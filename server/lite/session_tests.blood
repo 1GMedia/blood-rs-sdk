@@ -1,0 +1,348 @@
+namespace lite
+
+priv const ORIGIN: str = "http://localhost:1"
+
+/// A game server as one test needs it, and what it heard.
+priv struct Server {
+    pages: Map<str, Vec<u8>> = Map.new()
+    /// The answer to every login.
+    code: i32 = 2
+    /// What it sends after a login, with the opcodes still readable.
+    after: Vec<(i32, Vec<u8>)> = []
+    fetched: Vec<str> = []
+    /// The checksums of each login.
+    logins: Vec<Vec<i32>> = []
+    sent: Vec<Vec<u8>> = []
+    ready: Vec<u8> = []
+    open: bool = false
+}
+
+priv fn Server.hear(mut s: Server, bytes: [u8]) {
+    s.sent.push(bytes.to_vec())
+    if s.sent.len() == 1 {
+        s.ready = Vec.filled(17, 0u8)
+        return
+    }
+    if s.sent.len() > 2 { return }
+    let p = rsio.Packet.of(bytes)
+    let _ = p.gdata(6)
+    s.logins.push([p.g4s() for _ in 0..9])
+    s.ready.push(s.code.to_u8())
+    if s.code != 2 { return }
+    s.ready.push_bytes([0, 0])
+    let random = rsio.Packet.from_vec(std.rand.stream_bytes(0, 4))
+    let part = (random.g4() % 99_999_999).to_i32()
+    let cipher = rsio.Isaac.new([part + 50, part + 50, 50, 50])
+    for (opcode, body) in s.after {
+        s.ready.push((opcode.wrapping_add(cipher.next()) & 0xff).to_u8())
+        s.ready.push_bytes(body)
+    }
+}
+
+/// Everything on one socket. A new login starts over.
+priv layer Pretend(server: std.sync.Shared<std.sync.Mutex<Server>>): Link {
+    fn get(url: str, _timeout_ms: u64) -> Fetched fails { LinkError } {
+        std.sync.Shared.with_mutex(server, { mut s =>
+            s.fetched.push(url.clone())
+            if s.pages.get_cloned(url) is .Some(body) { Fetched { status: 200, body } } else { Fetched { status: 404, body: [] } }
+        })
+    }
+    fn open(_url: str, _protocol: Option<str>, _timeout_ms: u64) -> u64 fails { LinkError } {
+        std.sync.Shared.with_mutex(server, { mut s =>
+            s.sent = []
+            s.ready = []
+            s.open = true
+            1u64
+        })
+    }
+    fn send(_socket: u64, bytes: [u8]) fails { LinkError } {
+        let ok = std.sync.Shared.with_mutex(server, { mut s =>
+            if s.open { s.hear(bytes) }
+            s.open
+        })
+        if !ok { fail LinkError { why: "closed" } }
+    }
+    fn send_text(_socket: u64, _text: str) fails { LinkError } { fail LinkError { why: "no text here" } }
+    fn receive(_socket: u64, _wait_ms: u64) -> LinkEvent {
+        std.sync.Shared.with_mutex(server, { mut s =>
+            if !s.open {
+                LinkEvent.Closed { why: "closed" }
+            } else if s.ready.is_empty() {
+                LinkEvent.Quiet
+            } else {
+                LinkEvent.Bytes(std.mem.take(mut s.ready))
+            }
+        })
+    }
+    fn close(_socket: u64) { std.sync.Shared.with_mutex(server, { mut s => s.open = false }) }
+}
+
+priv fn counted(n: i32) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p2(n)
+    p.written().to_vec()
+}
+
+priv fn jag(files: [(str, Vec<u8>)]) -> Vec<u8> {
+    let out = rsio.Jagfile.new()
+    for (name, bytes) in files { out.write(name, bytes) }
+    out.encode()
+}
+
+/// The checksums of a server's archives, and the page that tells them.
+priv fn crc_page(checksums: [i32]) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    let sum: i32 = 1234
+    for c in checksums {
+        p.p4(c)
+        sum = sum.wrapping_add(sum).wrapping_add(c)
+    }
+    p.p4(sum)
+    p.written().to_vec()
+}
+
+priv fn crc_of(bytes: [u8]) -> i32 { std.hash.crc32(bytes).to_i32() }
+
+/// Serves a tiny game whose first archive has this checksum, which clients repeat but never check.
+priv fn Server.publish(mut s: Server, first: i32) -> Vec<i32> fails { zip.Error } {
+    let none = counted(0)
+    let config = jag([("obj.dat", none.clone()), ("npc.dat", none.clone()), ("loc.dat", none.clone()), ("seq.dat", none.clone()), ("spotanim.dat", none.clone()), ("varbit.dat", none.clone())])
+    let interface = jag([("data", none.clone())])
+    let zero: Vec<u8> = [0, 0, 0, 0]
+    let words = jag([("badenc.txt", zero.clone()), ("domainenc.txt", zero.clone()), ("fragmentsenc.txt", zero.clone()), ("tldlist.txt", zero.clone())])
+    // One map square, 50_50, whose land is file 1 and whose locs are file 2.
+    let squares = rsio.Packet.new()
+    squares.p2(50 << 8 | 50)
+    squares.p2(1)
+    squares.p2(2)
+    squares.p1(0)
+    let versions = jag([("map_index", squares.written().to_vec())])
+    let maps = zip.Archive.new()
+    // The first tile is blocked: 50 is flag 1 plus 49. The rest say nothing.
+    let land: Vec<u8> = Vec.filled(4 * 64 * 64 + 1, 0u8)
+    land[0] = 50
+    maps.put("4.1", rsio.gzip(land), .Stored)?
+    // Loc 5 at level 0, tile (1, 2), shape 10 and angle 3.
+    maps.put("4.2", rsio.gzip([6, 67, 43, 0, 0]), .Stored)?
+    let checksums = [first, 0, crc_of(config), crc_of(interface), 0, crc_of(versions), 0, crc_of(words), 0]
+    s.pages.insert("$ORIGIN/crc", crc_page(checksums))
+    s.pages.insert("$ORIGIN/config${checksums[2]}", config)
+    s.pages.insert("$ORIGIN/interface${checksums[3]}", interface)
+    s.pages.insert("$ORIGIN/versionlist${checksums[5]}", versions)
+    s.pages.insert("$ORIGIN/wordenc${checksums[7]}", words)
+    s.pages.insert("$ORIGIN/ondemand.zip", maps.to_bytes())
+    checksums
+}
+
+priv fn options() -> SessionOptions { SessionOptions { host: "localhost:1", username: "crctest", password: "x", quiet: true } }
+
+test "the login block matches the original's" {
+    let login = Login { url: "", username: "botone", password: "secret 1", checksums: [i.to_i32() for i in 1u64..10] }
+    let p = login_packet(login, [1, -2, 3, 2_000_000_000], rsio.RsaKey.public(RSA_MODULUS, RSA_EXPONENT)?)
+    let got = rsio.Packet.of(p.written())
+    assert got.g1() == 16
+    assert got.g1() == 105
+    assert got.g1() == 255
+    assert got.g2() == CLIENT_VERSION
+    assert got.g1() == 0
+    assert [got.g4s() for _ in 0..9] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert std.enc.hex_str(got.gdata(got.available())) == "402df736949d14090d9693c871fb03050851b8cfc4539a3f2cab097943116576e8fb0c09153c1fc6c8644d5c60a047d93b408a6c22293d0397827c5223cf77f901"
+}
+
+test "names and passwords that cannot be right are not sent" {
+    let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex(Server {})
+    defer std.sync.Shared.release_mutex(move server)
+    provide { Pretend(server), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        for (name, password) in [("", "x"), ("thirteen_long", "x"), ("bot", ""), ("bot", "x".repeat(21))] {
+            let bad = try log_in(Login { url: "ws://localhost:1/", username: name.clone(), password: password.clone(), checksums: [] })
+            assert bad is .Err(.Refused { code, .. }) && code == -1
+        }
+        assert !std.sync.Shared.with_mutex(server, { mut s => s.open })
+    }
+}
+
+test "a server that never answers is given up on" {
+    let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex(Server {})
+    defer std.sync.Shared.release_mutex(move server)
+    provide { Mute, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let r = try log_in(Login { url: "ws://localhost:1/", username: "bot", password: "x", checksums: [] })
+        assert r is .Err(.Failed { .. })
+    }
+}
+
+priv layer Mute: Link {
+    fn get(_url: str, _timeout_ms: u64) -> Fetched fails { LinkError } { fail LinkError { why: "mute" } }
+    fn open(_url: str, _protocol: Option<str>, _timeout_ms: u64) -> u64 fails { LinkError } { 1u64 }
+    fn send(_socket: u64, _bytes: [u8]) fails { LinkError } { () }
+    fn send_text(_socket: u64, _text: str) fails { LinkError } { () }
+    fn receive(_socket: u64, _wait_ms: u64) -> LinkEvent { .Quiet }
+    fn close(_socket: u64) { () }
+}
+
+test "a login refused after new content was published is tried once with the new checksums" {
+    let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex(Server { code: 6 })
+    defer std.sync.Shared.release_mutex(move server)
+    provide { Pretend(server), std.sys.Fs.Empty, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        provide { GameFiles.Live } {
+            let old = std.sync.Shared.with_mutex(server, { mut s => s.publish(7)? })
+            // The program loads the files, and then the server changes.
+            Assets.release(move GameFiles.load(AssetOptions { origin: ORIGIN, cache_dir: "/c", quiet: true })?)
+            let new = std.sync.Shared.with_mutex(server, { mut s =>
+                s.fetched = []
+                s.publish(8)?
+            })
+            assert refused_code(options())
+            let (logins, crcs) = std.sync.Shared.with_mutex(server, { mut s => (std.mem.take(mut s.logins), crc_fetches(mut s)) })
+            assert logins == [old, new.clone()]
+            assert crcs == 1
+            // Refused for another reason now: the checksums are up to date.
+            assert refused_code(options())
+            let again = std.sync.Shared.with_mutex(server, { mut s => std.mem.take(mut s.logins) })
+            assert again == [new]
+        }
+    }
+}
+
+priv fn crc_fetches(mut s: Server) -> i32 {
+    let n: i32 = 0
+    for url in std.mem.take(mut s.fetched) { if url.ends_with("/crc") { n += 1 } }
+    n
+}
+
+/// Whether the server refuses the login as outdated.
+priv fn refused_code(o: SessionOptions) -> bool needs { Link, GameFiles, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let r = try start_session(o)
+    match move r {
+        .Ok(started) => {
+            Started.run(move started, { _, _ => () })
+            false
+        }
+        .Err(.Refused { code, .. }) => code == 6
+        .Err(.Outdated { .. }) => true
+        .Err(.Failed { .. }) => false
+    }
+}
+
+test "a session plays until the server ends it" {
+    let line = rsio.Packet.new()
+    line.p1(6)
+    line.pjstr("hello")
+    let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex(Server { after: [(lite.server_prot.MESSAGE_GAME, line.written().to_vec()), (lite.server_prot.LOGOUT, [])] })
+    defer std.sync.Shared.release_mutex(move server)
+    provide { Pretend(server), std.sys.Fs.Empty, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        provide { GameFiles.Live } {
+            let _ = std.sync.Shared.with_mutex(server, { mut s => s.publish(7)? })
+            let started = start_session(options())?
+            let text = ""
+            let ended = false
+            let blocked: i32 = 0
+            let loc: Option<LocPlace> = .None
+            Started.run(move started, { mut session, game =>
+                blocked = game.world.terrain(0, 3200, 3200)
+                loc = unpack_loc(game.world.at(LAYER_GROUND, 0, 3201, 3202))
+                for _ in 0..3 { if session.step(game) is .Ended(why) && why == .LoggedOut { ended = true } }
+                if !session.client.chat.is_empty() { text = session.client.chat[0].text.clone() }
+            })
+            assert ended
+            assert text == "hello"
+            assert blocked == MAP_BLOCK
+            assert loc == .Some(LocPlace { id: 5, shape: 10, angle: 3 })
+        }
+    }
+}
+
+test "a session keeps its connection alive and notices a dead one" {
+    let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex(Server {})
+    defer std.sync.Shared.release_mutex(move server)
+    provide { Pretend(server), std.sys.Fs.Empty, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        provide { GameFiles.Live } {
+            let _ = std.sync.Shared.with_mutex(server, { mut s => s.publish(7)? })
+            let started = start_session(options())?
+            let steps: i32 = 0
+            let why: EndReason = .Stopped
+            Started.run(move started, { mut session, game =>
+                loop {
+                    steps += 1
+                    if session.step(game) is .Ended(reason) {
+                        why = reason
+                        break
+                    }
+                }
+            })
+            assert why == .Idle
+            assert steps == 3001
+            // The login was two messages, and one was sent every 50 cycles after it.
+            assert std.sync.Shared.with_mutex(server, { mut s => s.sent.len() }) == 2 + 60
+        }
+    }
+}
+
+test "damaged files from a server are refused" {
+    let server: std.sync.Shared<std.sync.Mutex<Server>> = std.sync.Shared.new_mutex(Server {})
+    defer std.sync.Shared.release_mutex(move server)
+    provide { Pretend(server), std.sys.Fs.Empty, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        provide { GameFiles.Live } {
+            let from = AssetOptions { origin: ORIGIN, cache_dir: "/c", quiet: true }
+            assert !loads(from)
+            let checksums = std.sync.Shared.with_mutex(server, { mut s => s.publish(7)? })
+            assert loads(from)
+            for page in ["crc", "config${checksums[2]}", "versionlist${checksums[5]}", "ondemand.zip"] {
+                GameFiles.forget()
+                let url = "$ORIGIN/$page"
+                let good = std.sync.Shared.with_mutex(server, { mut s =>
+                    let good = s.pages.get_cloned(url) ?? []
+                    s.pages.insert(url.clone(), [1, 2, 3])
+                    good
+                })
+                assert !loads(from)
+                std.sync.Shared.with_mutex(server, { mut s => s.pages.insert(url, good) })
+            }
+            assert loads(from)
+        }
+    }
+}
+
+priv fn loads(from: AssetOptions) -> bool needs { GameFiles } {
+    match move (try GameFiles.load(from)) {
+        .Ok(a) => {
+            Assets.release(move a)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+test "an index of locs survives being saved" {
+    let b = LocIndexBuilder.new()
+    b.add_loc(0, 3200, 3200, LocPlace { id: 5, shape: 10, angle: 1 })
+    b.add_loc(0, 3200, 3200, LocPlace { id: 6, shape: 11, angle: 2 })
+    b.add_loc(3, 16_383, 0, LocPlace { id: 0xffff, shape: 0, angle: 0 })
+    b.add_terrain(1, 0, 16_383, MAP_LINK_BELOW)
+    let index = LocIndexBuilder.finish(move b)
+    // Two of one kind share a tile only in damaged files. The later one counts.
+    assert index.len() == 3
+    let bytes = index.to_bytes()
+    let .Some(back) = LocIndex.from_bytes(bytes) else { fail std.NotFound {} }
+    assert back.to_bytes() == bytes
+    assert unpack_loc(back.at(LAYER_GROUND, 0, 3200, 3200)) == .Some(LocPlace { id: 6, shape: 11, angle: 2 })
+    assert unpack_loc(back.at(LAYER_WALL, 3, 16_383, 0)) == .Some(LocPlace { id: 0xffff, shape: 0, angle: 0 })
+    assert back.at(LAYER_WALL, 0, 3200, 3200) == 0
+    assert back.terrain(1, 0, 16_383) == MAP_LINK_BELOW
+    for n in 0..bytes.len() { assert LocIndex.from_bytes(bytes[0..n]) is .None }
+    let huge = bytes.clone()
+    for i in 8u64..12 { huge[i] = 0xff }
+    assert LocIndex.from_bytes(huge) is .None
+}
+
+test "damaged map files end" {
+    let random = std.rand.seeded(3)
+    for size in 0u64..300 {
+        let bytes = [random.below(256).to_u8() for _ in 0..size]
+        let b = LocIndexBuilder.new()
+        b.add_loc_file(50 << 8 | 50, rsio.Packet.of(bytes))
+        b.add_land_file(50 << 8 | 50, rsio.Packet.of(bytes))
+        let index = LocIndexBuilder.finish(move b)
+        assert LocIndex.from_bytes(index.to_bytes()) is .Some(_)
+    }
+}

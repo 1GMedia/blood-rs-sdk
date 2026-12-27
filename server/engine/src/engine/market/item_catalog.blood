@@ -1,0 +1,35 @@
+namespace engine
+
+/// What the grand exchange trades, and the bank note of each item. It belongs to the packed data.
+pub struct ItemCatalog {
+    priv search: accounts.ItemSearch
+    priv traded: std.Set<i32>
+    /// Notes by the item they stand for.
+    priv notes: Map<i32, i32>
+}
+
+/// A catalog with nothing in it.
+pub fn ItemCatalog.empty() -> ItemCatalog { ItemCatalog { search: accounts.ItemSearch.new([]), traded: std.Set.new(), notes: Map.new() } }
+
+pub fn ItemCatalog.new(cache: rscache.Cache) -> ItemCatalog {
+    let items = web.exchange_items(cache.objs)
+    let c = ItemCatalog.empty()
+    for item in items { c.traded.insert(item.id.to_i32()) }
+    for obj in cache.objs.all { if obj.certtemplate != -1 { c.notes.insert(obj.certlink, obj.id) } }
+    c.search = accounts.ItemSearch.new(items)
+    c
+}
+
+pub fn ItemCatalog.find(c: ItemCatalog, query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem> { c.search.find(query, sort) }
+
+pub fn ItemCatalog.trades(c: ItemCatalog, obj: i32) -> bool { c.traded.contains(obj) }
+
+/// The bank note of an item, or the item itself when it has none.
+pub fn ItemCatalog.note_for(c: ItemCatalog, obj: i32) -> i32 { c.notes.get_cloned(obj) ?? obj }
+
+/// The item that is traded when a player offers `obj`, which may be its note.
+pub fn ItemCatalog.offered_as(c: ItemCatalog, cache: rscache.Cache, obj: i32) -> Option<i32> {
+    let kind = cache.objs.get(obj)?
+    let id = if kind.certtemplate != -1 { kind.certlink } else { obj }
+    if c.trades(id) { .Some(id) } else { .None }
+}

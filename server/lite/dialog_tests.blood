@@ -1,0 +1,311 @@
+namespace lite
+
+priv const OPEN_CHAT: i32 = lite.server_prot.IF_OPENCHAT
+
+priv fn dialog_game() -> Game {
+    let game = test_game()
+    game.define(rscache.Component { id: 9200, com_type: rscache.com_type.TEXT, text: "First question", children: children([9201, 9202]) })
+    game.define(button(9201, "Yes", "Select"))
+    game.define(button(9202, "No", "Select"))
+    game.define(rscache.Component { id: 9210, com_type: rscache.com_type.TEXT, text: "Second question", children: children([9211]) })
+    game.define(button(9211, "Destroy item", "Select"))
+    game.define(text_line(9220, "Unrelated sidebar text"))
+    game.define(layer_of_buttons(9230, [9231]))
+    game.define(rscache.Component { id: 9231, com_type: rscache.com_type.TEXT, button_type: rscache.com_button.PAUSE, option: "Continue" })
+    game
+}
+
+priv fn Client.open_chat(mut c: Client, game: Game, id: i32) { assert c.get_packet(game, OPEN_CHAT, { mut p => p.p2(id) }) }
+
+priv fn Client.new_text(mut c: Client, game: Game, id: i32, text: str) {
+    assert c.get_packet(game, lite.server_prot.IF_SETTEXT, { mut p =>
+        p.p2(id)
+        p.pjstr(text)
+    })
+}
+
+priv fn Client.new_hide(mut c: Client, game: Game, id: i32, hide: bool) {
+    assert c.get_packet(game, lite.server_prot.IF_SETHIDE, { mut p =>
+        p.p2(id)
+        p.p1(if hide { 1 } else { 0 })
+    })
+}
+
+/// A click on an option of the page that is open now.
+priv fn Client.guarded(mut c: Client, game: Game, option: i32, component: i32) -> sdk.Action {
+    .ClickDialogOption { option_index: option, reason: "test", guard: .Some(sdk.DialogGuard { page_id: c.page_id(game) ?? "", component_id: component }) }
+}
+
+priv fn Client.answer(mut c: Client, game: Game, action: sdk.Action) -> sdk.ActionResult {
+    match c.execute(game, action) {
+        .Done { result } => result
+        .NeedsCount { .. } => result(false, "asked for a number")
+    }
+}
+
+test "a guarded click on an unchanged page is sent" {
+    let game = dialog_game()
+    let c = test_client(game)
+    c.open_chat(game, 9200)
+    let page = c.page_id(game)
+    assert page is .Some(_)
+    assert c.page_id(game) == page
+    assert c.dialog_options(game)[0].component_id == .Some(9201)
+    let click = c.guarded(game, 1, 9201)
+    assert c.answer(game, click).success
+    assert c.out.take() == wire(lite.client_prot.IF_BUTTON, [9201])
+}
+
+test "a click on a page that changed since is refused" {
+    let game = dialog_game()
+    let changes: [str; 5] = ["other interface", "same page again", "other question", "question and back", "hidden and back"]
+    for change in changes {
+        let c = test_client(game)
+        c.open_chat(game, 9200)
+        let click = c.guarded(game, 1, 9201)
+        match change {
+            "other interface" => c.open_chat(game, 9210)
+            "same page again" => c.open_chat(game, 9200)
+            "other question" => c.new_text(game, 9200, "Second question")
+            "question and back" => {
+                c.new_text(game, 9200, "Second question")
+                c.new_text(game, 9200, "First question")
+            }
+            _ => {
+                c.new_hide(game, 9201, true)
+                c.new_hide(game, 9201, false)
+            }
+        }
+        let refused = c.answer(game, click)
+        assert !refused.success
+        assert refused.phase == .Some(.Validation)
+        assert refused.reason == .Some("stale_dialog")
+        assert c.out.take().is_empty()
+    }
+}
+
+test "text that is the same or elsewhere does not change the page" {
+    let game = dialog_game()
+    let c = test_client(game)
+    c.open_chat(game, 9200)
+    let click = c.guarded(game, 1, 9201)
+    c.new_text(game, 9200, "First question")
+    c.new_text(game, 9220, "Updated sidebar")
+    assert c.answer(game, click).success
+}
+
+test "the button has to be the one the option had" {
+    let game = dialog_game()
+    let c = test_client(game)
+    c.open_chat(game, 9200)
+    let click = c.guarded(game, 1, 9202)
+    assert c.answer(game, click).reason == .Some("stale_dialog")
+    // Without a guard, the number is enough.
+    assert c.answer(game, .ClickDialogOption { option_index: 2, reason: "test" }).success
+    assert c.out.take() == wire(lite.client_prot.IF_BUTTON, [9202])
+    assert !c.answer(game, .ClickDialogOption { option_index: 3, reason: "test" }).success
+}
+
+test "continue is sent once" {
+    let game = dialog_game()
+    let c = test_client(game)
+    c.open_chat(game, 9230)
+    let click = c.guarded(game, 1, 9231)
+    assert c.answer(game, click).success
+    assert c.out.take() == wire(lite.client_prot.RESUME_PAUSEBUTTON, [9231])
+    assert c.answer(game, click).reason == .Some("stale_dialog")
+    assert !c.answer(game, .ClickDialogOption { option_index: 0, reason: "test" }).success
+    assert c.out.take().is_empty()
+}
+
+test "one client's page is not another's" {
+    let game = dialog_game()
+    let a = test_client(game)
+    let b = Client.new("botb", 2)
+    a.open_chat(game, 9200)
+    b.open_chat(game, 9200)
+    let click = a.guarded(game, 1, 9201)
+    assert b.answer(game, click).reason == .Some("stale_dialog")
+    assert b.out.take().is_empty()
+    assert a.answer(game, click).success
+}
+
+test "options are named after what they make" {
+    let game = test_game()
+    game.define(layer_of_buttons(9000, [9001, 9002, 9003, 9004]))
+    game.define(button(9001, "", "Make X"))
+    game.define(button(9002, "", "Make 10"))
+    game.define(button(9003, "\n\n\n\n", "Make 5"))
+    game.define(button(9004, "\n\n\n\n15 Arrow Shafts", "Make 1"))
+    let c = test_client(game)
+    c.open_chat(game, 9000)
+    let options = c.dialog_options(game)
+    assert [o.text.clone() for o in options] == ["Make X", "Make 10", "Make 5", "15 Arrow Shafts"]
+    assert options[3].index == 4
+}
+
+test "interface options leave out hidden layers and prefer the shown text" {
+    let game = test_game()
+    game.define(layer_of_buttons(100, [101, 103, 104]))
+    game.define(rscache.Component { hide: true, ..layer_of_buttons(101, [102]) })
+    game.define(button(102, "", "Confirm offer"))
+    game.define(button(103, "Collect as banknotes and coins", "Select"))
+    game.define(rscache.Component { width: 0, ..button(104, "No room", "Select") })
+    let c = test_client(game)
+    c.main_modal = 100
+    let options = c.interface_options(game)
+    assert options.len() == 1
+    assert options[0].index == 1
+    assert options[0].text == "Collect as banknotes and coins"
+    assert options[0].component_id == 103
+}
+
+test "components that contain each other end" {
+    let game = test_game()
+    game.define(layer_of_buttons(100, [101, 101, 101, 101, 101, 101]))
+    game.define(layer_of_buttons(101, [100, 100, 100, 100, 100, 100]))
+    let c = test_client(game)
+    c.main_modal = 100
+    c.chat_modal = 100
+    assert c.interface_options(game).is_empty()
+    assert c.page_id(game) is .Some(_)
+}
+
+// The Grand Exchange.
+
+priv const SNAPSHOT: str = "{\"isOpen\":true,\"session\":1,\"revision\":2,\"actionRevision\":0,\"screen\":\"home\",\"offers\":[],\"controls\":{\"home\":10},\"selectedOffer\":null,\"draft\":null,\"search\":null,\"input\":null,\"notice\":\"\",\"error\":null,\"receipt\":null}"
+
+priv fn coded(id: i32, code: i32, text: str) -> rscache.Component { rscache.Component { client_code: code, ..text_line(id, text) } }
+
+priv fn exchange_game() -> Game {
+    let game = test_game()
+    game.define(layer_of_buttons(200, [201, 202, 203, 204, 205]))
+    game.define(coded(201, SEARCH_FIELD, "Search"))
+    game.define(coded(202, 30_403, SNAPSHOT))
+    game.define(coded(203, SEARCH_ACK, "rune"))
+    game.define(coded(204, RESULT_BUTTON, ""))
+    game.define(rscache.Component { client_code: RESULT_ICON, ..inventory(205, 1, 1) })
+    game
+}
+
+test "the exchange's state is only there while it is open and whole" {
+    let game = exchange_game()
+    let c = test_client(game)
+    let .Some(state) = c.ui.exchange(game, 200) else { fail std.NotFound {} }
+    assert state.session == 1 && state.revision == 2 && state.screen == .Home
+    assert state.controls.get_cloned("home") == .Some(10)
+    assert c.ui.exchange(game, -1) is .None
+    assert c.ui.exchange(game, 999) is .None
+    c.ui.set_text(game, 202, "{")
+    assert c.ui.exchange(game, 200) is .None
+    c.ui.set_text(game, 202, "")
+    assert c.ui.exchange(game, 200) is .None
+}
+
+test "a search is sent only while the catalogue is open" {
+    let game = exchange_game()
+    let c = test_client(game)
+    assert !c.search_exchange(game, "logs")
+    c.main_modal = 200
+    assert c.search_exchange(game, "rscim")
+    let sent = rsio.Packet.from_vec(c.out.take())
+    assert sent.g1() == lite.client_prot.MARKET_SEARCH
+    assert sent.g1() == 8
+    assert sent.gjstr() == "rscim"
+    assert sent.g2() == 0
+    c.count_open = true
+    assert !c.search_exchange(game, "logs")
+    c.count_open = false
+    assert !c.search_exchange(game, "x".repeat(49))
+    assert !c.search_exchange(game, "☃")
+    assert c.out.take().is_empty()
+}
+
+test "a search result sends the item it shows" {
+    let game = exchange_game()
+    let c = test_client(game)
+    c.main_modal = 200
+    c.ui.set_slots(game, 205, [Slot { item: 1334, count: 1 }])
+    assert c.press(game, 204)
+    let sent = rsio.Packet.from_vec(c.out.take())
+    assert sent.g1() == lite.client_prot.MARKET_SEARCH
+    assert sent.g1() == 7
+    assert sent.gjstr() == "rune"
+    assert sent.g2() == 1333
+    // Once hidden or empty it is a button like any other.
+    c.ui.set_hidden(game, 200, true)
+    assert c.ui.search_result(game, 200, 204) is .None
+    c.ui.set_hidden(game, 200, false)
+    c.ui.set_slots(game, 205, [])
+    assert c.press(game, 204)
+    assert c.out.take() == wire(lite.client_prot.IF_BUTTON, [204])
+}
+
+// Special attacks.
+
+priv const TAB: i32 = 7000
+priv const BAR: i32 = 7002
+
+/// A player with a weapon in hand and a combat tab with a special attack bar.
+priv fn armed(game: Game, weapon: i32, energy: i32, on: bool) -> Client {
+    let c = test_client(game)
+    c.side_tabs[0] = TAB
+    c.give(game, EQUIPMENT, [(3, weapon)])
+    c.vars[300] = energy
+    c.vars[301] = if on { 1 } else { 0 }
+    c
+}
+
+priv fn combat_game(hidden: bool) -> Game {
+    let game = test_game()
+    game.define(layer_of_buttons(TAB, [7001]))
+    game.define(rscache.Component { hide: hidden, ..layer_of_buttons(7001, [BAR]) })
+    game.define(button(BAR, "", "Use @gre@Special Attack"))
+    game
+}
+
+priv fn data_of(r: sdk.ActionResult) -> str { if r.data is .Some(d) { std.json.encode(d) } else { "" } }
+
+test "the special attack bar is pressed only to change it" {
+    let game = combat_game(false)
+    let cases = [(false, true, true), (true, true, false), (true, false, true), (false, false, false)]
+    for (was, want, pressed) in cases {
+        let c = armed(game, 1215, 1000, was)
+        assert c.set_special(game, want).success
+        assert c.out.take() == (if pressed { wire(lite.client_prot.IF_BUTTON, [BAR]) } else { [] })
+    }
+    let c = armed(game, 1215, 1000, false)
+    let r = c.set_special(game, true)
+    assert r.phase == .Some(.Dispatch)
+    assert data_of(r) == "{\"specialEnergy\":100,\"specialActive\":false,\"clicked\":true,\"needed\":25,\"instant\":false}"
+}
+
+test "a weapon without a special attack hides the bar" {
+    let game = combat_game(true)
+    let c = armed(game, 1277, 1000, false)
+    let r = c.set_special(game, true)
+    assert !r.success && r.reason == .Some("no_special_attack") && r.phase == .Some(.Validation)
+    assert c.set_special(game, false).success
+    assert c.out.take().is_empty()
+    assert c.ui.special_bar(game, -1) is .None
+    assert c.ui.special_bar(game, BACKPACK) is .None
+}
+
+test "a special attack needs its energy" {
+    let game = combat_game(false)
+    let c = armed(game, 1215, 240, false)
+    let r = c.set_special(game, true)
+    assert !r.success && r.reason == .Some("insufficient_energy")
+    assert r.message.contains("have 24%, need 25%")
+    assert data_of(r) == "{\"specialEnergy\":24,\"specialActive\":false,\"clicked\":false,\"needed\":25}"
+    assert c.out.take().is_empty()
+    // The battleaxe's happens at once.
+    let axe = armed(game, 1377, 1000, false)
+    assert data_of(axe.set_special(game, true)).ends_with("\"needed\":100,\"instant\":true}")
+    let unknown = armed(game, 9999, 100, false)
+    let u = unknown.set_special(game, true)
+    assert u.success && u.message.contains("cost unknown")
+    assert data_of(u).contains("\"needed\":null")
+    c.vars[300] = 755
+    assert c.special_energy() == 75
+}

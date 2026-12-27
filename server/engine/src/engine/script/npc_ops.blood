@@ -1,0 +1,296 @@
+// Commands about npcs.
+
+namespace engine
+
+/// Runs the npc command `op`. False when it is none.
+pub fn World.run_npc_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    if w.run_npc_search_op(d, op, mut s)? { return true }
+    let cache = d.cache
+    match op {
+        engine.op.NPC_ADD => {
+            let (coord, id, ticks) = s.pop3()
+            let at = check_coord(coord)?
+            let kind = check_npc(cache, id)?
+            let _ = check_duration(ticks)?
+            let .Some(r) = w.add_npc(d, Npc.new(cache, at, kind, .Despawn), ticks) else { fail ScriptFault { why: "[EntityList] no space for new entities" } }
+            s.hold_npc(r)
+        }
+        engine.op.NPC_DEL => {
+            let n = w.active_npc(s)?
+            let kind = check_npc(cache, w.npcs[n].kind)?
+            // One with health left was sent away, not killed.
+            if w.npcs[n].levels[engine.stat.HITPOINTS] == 0 { w.record_kill(d, n) }
+            w.remove_npc(d, n, kind.respawnrate)
+        }
+
+        engine.op.NPC_TYPE => s.push_int(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.id)
+        engine.op.NPC_UID => s.push_int(w.npcs[w.active_npc(s)?].uid)
+        engine.op.NPC_NAME => s.push_text(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.name.clone() ?? "null")
+        engine.op.NPC_CATEGORY => s.push_int(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.category)
+        engine.op.NPC_ATTACKRANGE => s.push_int(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.attackrange)
+        engine.op.NPC_PARAM => {
+            let param = check_param(cache, s.pop_int())?
+            push_param(mut s, check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.params, param)
+        }
+        engine.op.NPC_HASOP => {
+            let option = check_not_null(s.pop_int())?
+            s.push_bool(has_npc_op(cache, w.npcs[w.active_npc(s)?].kind, option))
+        }
+        engine.op.NPC_COORD => s.push_int(w.npcs[w.active_npc(s)?].mob.at.pack())
+        engine.op.NPC_RANGE => {
+            let to = check_coord(s.pop_int())?
+            let me = w.npcs[w.active_npc(s)?].mob
+            s.push_int(if to.level == me.at.level { me.footprint().distance(Footprint { x: to.x, z: to.z, width: 1, length: 1 }) } else { -1 })
+        }
+        engine.op.NPC_DESTINATION => {
+            let n = w.active_npc(s)?
+            s.push_int(if w.npcs[n].mob.has_waypoints() { w.npcs[n].mob.waypoints[0] } else { w.npcs[n].mob.at.pack() })
+        }
+        engine.op.NPC_INRANGE => {
+            let n = w.active_npc(s)?
+            let near = if w.spot(cache, w.npcs[n].mob.target) is .Some(spot) && cache.npcs.get(w.npcs[n].kind) is .Some(kind) { w.npcs[n].is_in_range(kind, spot) } else { true }
+            s.push_bool(near)
+        }
+
+        engine.op.NPC_ANIM => {
+            let delay = check_not_null(s.pop_int())?
+            let seq = s.pop_int()
+            w.npcs[w.active_npc(s)?].animate(cache, seq, delay)
+        }
+        engine.op.SPOTANIM_NPC => {
+            let delay = check_not_null(s.pop_int())?
+            let height = check_not_null(s.pop_int())?
+            let spotanim = check_spotanim(cache, s.pop_int())?
+            w.npcs[w.active_npc(s)?].show_spotanim(spotanim, height, delay)
+        }
+        engine.op.NPC_SAY => {
+            let text = s.pop_text()
+            w.npcs[w.active_npc(s)?].say(move text)
+        }
+        engine.op.NPC_FACESQUARE => {
+            let at = check_coord(s.pop_int())?
+            w.npcs[w.active_npc(s)?].mob.face_square(at.x, at.z)
+        }
+        engine.op.NPC_TELE => {
+            let to = check_coord(s.pop_int())?
+            let n = w.active_npc(s)?
+            let _ = w.ground.teleport(mut w.npcs[n].mob, to, .Npc(w.npcs[n].nid), false)
+        }
+        engine.op.NPC_WALK => {
+            let to = check_coord(s.pop_int())?
+            w.npcs[w.active_npc(s)?].mob.queue_waypoint(to.x, to.z)
+        }
+        engine.op.NPC_CHANGETYPE | engine.op.NPC_CHANGETYPE_KEEPALL => {
+            let (id, ticks) = s.pop2()
+            let kind = check_npc(cache, id)?.id
+            let _ = check_duration(ticks)?
+            w.change_npc(d, w.active_npc(s)?, kind, ticks, op == engine.op.NPC_CHANGETYPE)
+        }
+
+        engine.op.NPC_DELAY => {
+            let n = w.active_npc(s)?
+            let ticks = check_not_null(s.pop_int())?
+            w.delay_npc(n, mut s, (w.tick + 1).saturating_add(ticks))
+        }
+        engine.op.NPC_ARRIVEDELAY => {
+            let n = w.active_npc(s)?
+            let moved = w.npcs[n].mob.last_movement
+            if moved >= w.tick - 1 { w.delay_npc(n, mut s, if moved == w.tick - 1 { w.tick + 1 } else { w.tick + 2 }) }
+        }
+        engine.op.NPC_QUEUE => {
+            let delay = check_not_null(s.pop_int())?
+            let arg = s.pop_int()
+            let queue = check_queue(s.pop_int())?
+            w.npcs[w.active_npc(s)?].enqueue(engine.trigger.AI_QUEUE1 + queue - 1, delay, arg)
+        }
+        engine.op.NPC_SETTIMER => {
+            let ticks = check_not_null(s.pop_int())?
+            w.npcs[w.active_npc(s)?].set_script_timer(ticks)
+        }
+        engine.op.NPC_WALKTRIGGER => {
+            let (queue, arg) = s.pop2()
+            let _ = check_queue(queue)?
+            let n = w.active_npc(s)?
+            w.npcs[n].mob.walktrigger = queue - 1
+            w.npcs[n].mob.walktrigger_arg = arg
+        }
+        engine.op.NPC_SETHUNT => {
+            let range = check_not_null(s.pop_int())?
+            w.npcs[w.active_npc(s)?].hunt_range = range
+        }
+        engine.op.NPC_SETHUNTMODE => {
+            let mode = s.pop_int()
+            let n = w.active_npc(s)?
+            w.npcs[n].hunt_mode = if mode == -1 { -1 } else { check_type(cache.hunts, mode, "Hunt")?.id }
+        }
+        engine.op.NPC_GETMODE => s.push_int(w.npcs[w.active_npc(s)?].mob.target_op)
+        engine.op.NPC_SETMODE => w.set_npc_mode(d, mut s)?
+
+        engine.op.NPC_STAT => {
+            let stat = check_npc_stat(s.pop_int())?
+            s.push_int(w.npcs[w.active_npc(s)?].levels[stat])
+        }
+        engine.op.NPC_BASESTAT => {
+            let stat = check_npc_stat(s.pop_int())?
+            s.push_int(w.npcs[w.active_npc(s)?].base_levels[stat])
+        }
+        engine.op.NPC_STATADD | engine.op.NPC_STATSUB | engine.op.NPC_STATHEAL => w.change_npc_stat(op, mut s)?
+        engine.op.NPC_DAMAGE => {
+            let amount = check_not_null(s.pop_int())?
+            let kind = check_hit(s.pop_int())?
+            w.npcs[w.active_npc(s)?].damage(amount, kind)
+        }
+        engine.op.NPC_HEROPOINTS => {
+            let n = w.active_npc(s)?
+            let p = w.active_player(s)?
+            w.npcs[n].hero_points.add(w.players[p].name37, check_not_null(s.pop_int())?)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn check_npc_stat(stat: i32) -> u64 fails { ScriptFault } { check_range(stat, 0, 5, "NpcStat")?.to_u64() }
+
+/// One of the twenty queues of an npc.
+priv fn check_queue(queue: i32) -> i32 fails { ScriptFault } { check_range(queue, 0, 19, "AIQueue")? }
+
+/// Runs a command that finds npcs, or the player who did the most to one. False when it is none.
+priv fn World.run_npc_search_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    let cache = d.cache
+    let found: Option<NpcRef> = match op {
+        engine.op.NPC_FINDUID => if w.npc_by_uid(s.pop_int()) is .Some(n) { .Some(w.npc_ref(n)) } else { .None }
+        engine.op.NPC_FINDEXACT => {
+            let (coord, id) = s.pop2()
+            let at = check_coord(coord)?
+            let kind = check_npc(cache, id)?.id
+            let search = w.search_zone(at)
+            let exact: Option<NpcRef> = .None
+            while w.find_next(cache, mut search, .Npc)? is .Some(.Npc(r)) {
+                if w.npcs[r.slot].kind != kind || w.npcs[r.slot].mob.at != at { continue }
+                exact = .Some(r)
+                break
+            }
+            // What comes after it is what `npc_findnext` goes on with.
+            s.npc_search = .Some(move search)
+            exact
+        }
+        engine.op.NPC_FINDNEXT => {
+            let next = w.go_on(cache, mut s.npc_search, .Npc)?
+            if next is .Some(.Npc(r)) { .Some(r) } else { .None }
+        }
+        engine.op.NPC_FIND => {
+            let (coord, id, range, vis) = s.pop4()
+            let at = check_coord(coord)?
+            let kind = check_npc(cache, id)?.id
+            let _ = check_not_null(range)?
+            w.nearest_npc(cache, w.search_near(at, range, check_vis(vis)?), { n => n.kind == kind })?
+        }
+        engine.op.NPC_FINDCAT => {
+            let (coord, category, range, vis) = s.pop4()
+            let at = check_coord(coord)?
+            let _ = check_category(cache, category)?
+            let _ = check_not_null(range)?
+            w.nearest_npc(cache, w.search_near(at, range, check_vis(vis)?), { n => if cache.npcs.get(n.kind) is .Some(kind) { kind.category == category } else { false } })?
+        }
+        engine.op.NPC_HUNT => {
+            let (coord, range, vis) = s.pop3()
+            let at = check_coord(coord)?
+            let _ = check_not_null(range)?
+            w.nearest_npc(cache, Search { attackable: true, ..w.search_near(at, range, check_vis(vis)?) }, { _ => true })?
+        }
+        engine.op.NPC_FINDHERO => {
+            let name = w.npcs[w.active_npc(s)?].hero_points.best()
+            let hero: Option<u64> = if name == NOBODY { .None } else { w.player_by_name(name) }
+            if hero is .Some(p) { s.hold_player(w.player_ref(p)) }
+            s.push_bool(hero.is_some())
+            return true
+        }
+        engine.op.NPC_HUNTALL | engine.op.NPC_FINDALLANY => {
+            let (coord, range, vis) = s.pop3()
+            let at = check_coord(coord)?
+            let _ = check_not_null(range)?
+            s.npc_search = .Some(Search { attackable: op == engine.op.NPC_HUNTALL, ..w.search_near(at, range, check_vis(vis)?) })
+            return true
+        }
+        engine.op.NPC_FINDALL => {
+            let (coord, id, range, vis) = s.pop4()
+            let at = check_coord(coord)?
+            let _ = check_not_null(range)?
+            let kind = check_npc(cache, id)?.id
+            s.npc_search = .Some(Search { npc: kind, ..w.search_near(at, range, check_vis(vis)?) })
+            return true
+        }
+        engine.op.NPC_FINDALLZONE => {
+            s.npc_search = .Some(w.search_zone(check_coord(s.pop_int())?))
+            return true
+        }
+        _ => return false
+    }
+    if found is .Some(r) { s.hold_npc(r) }
+    s.push_bool(found.is_some())
+    true
+}
+
+/// Makes the script wait until a tick, and its npc do nothing until then.
+priv fn World.delay_npc(mut w: World, n: u64, mut s: ScriptState, until: i32) {
+    w.npcs[n].mob.delayed = true
+    w.npcs[n].mob.delayed_until = until
+    s.execution = .NpcSuspended
+}
+
+/// Changes a level of the active npc by a constant and a share of what it is by nature.
+priv fn World.change_npc_stat(mut w: World, op: i32, mut s: ScriptState) fails { ScriptFault } {
+    let (stat, constant, percent) = s.pop3()
+    let i = check_npc_stat(stat)?
+    let _ = check_not_null(constant)?
+    let _ = check_not_null(percent)?
+    let n = w.active_npc(s)?
+    let base = w.npcs[n].base_levels[i].to_i64()
+    let now = w.npcs[n].levels[i].to_i64()
+    let by = share(constant, w.npcs[n].base_levels[i], percent)
+    let new = match op {
+        engine.op.NPC_STATADD => std.num.min(now + by, 255)
+        engine.op.NPC_STATSUB => std.num.max(now - by, 0)
+        _ => std.num.min(now + by, base)
+    }
+    // Levels have sixteen bits.
+    w.npcs[n].levels[i] = (new & 0xffff).to_i32()
+    if op == engine.op.NPC_STATHEAL && i == engine.stat.HITPOINTS && w.npcs[n].levels[i].to_i64() >= base { w.npcs[n].hero_points.clear() }
+}
+
+/// Tells the active npc what to do, and to whom: the other active npc, or the active player, loc or
+/// item without a dot.
+priv fn World.set_npc_mode(mut w: World, d: GameData, mut s: ScriptState) fails { ScriptFault } {
+    let mode = check_range(s.pop_int(), rscache.npc_mode.NULL, rscache.npc_mode.APNPC1 + 4, "NpcMode")?
+    let n = w.active_npc(s)?
+    match mode {
+        rscache.npc_mode.NONE | rscache.npc_mode.WANDER | rscache.npc_mode.PATROL => {
+            w.npcs[n].mob.clear_interaction()
+            w.npcs[n].mob.target_op = mode
+            if mode == rscache.npc_mode.PATROL {
+                w.npcs[n].patrol_point = 0
+                w.npcs[n].stuck = 0
+                w.npcs[n].patrol_delay = -1
+            }
+            return
+        }
+        rscache.npc_mode.NULL => return w.forget_npc_mode(d.cache, n)
+        _ => ()
+    }
+    w.npcs[n].mob.target_op = mode
+    let target: Target = if mode >= rscache.npc_mode.OPNPC1 {
+        if s.npcs[1 - s.side()] is .Some(r) { .Npc(r) } else { .None }
+    } else if mode >= rscache.npc_mode.OPOBJ1 {
+        // An item that joined a pile is one, but cannot be gone for.
+        if s.objs[0] is .Some(held) { if held.key is .Some(key) { .Obj(key) } else { return } } else { .None }
+    } else if mode >= rscache.npc_mode.OPLOC1 {
+        if s.locs[0] is .Some(held) { .Loc(held.key) } else { .None }
+    } else {
+        if s.players[0] is .Some(r) { .Player(r) } else { .None }
+    }
+    if target == .None { return w.forget_npc_mode(d.cache, n) }
+    let _ = w.set_npc_target(d, n, target, mode, -1)
+}
+
+priv fn World.forget_npc_mode(mut w: World, cache: rscache.Cache, n: u64) { if cache.npcs.get(w.npcs[n].kind) is .Some(kind) { w.npcs[n].reset_mode(kind) } }

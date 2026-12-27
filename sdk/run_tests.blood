@@ -1,0 +1,138 @@
+namespace sdk
+
+test "a bot.env may hold comments, blanks and values with an equals sign" {
+    let e = BotEnv.parse("# login\nBOT_USERNAME = ann\n\nPASSWORD=a=b \r\n=x\nnonsense\nSERVER=\n")
+    assert e.get("BOT_USERNAME") == "ann"
+    assert e.get("PASSWORD") == "a=b"
+    assert e.names("SERVER") && e.get("SERVER") == ""
+    assert !e.names("nonsense") && !e.names("")
+}
+
+test "the settings of a bot.env" {
+    assert shows_chat("") && shows_chat("true") && !shows_chat("False")
+    assert parse_launch_browser(" TRUE ") == .Some(.IfMissing)
+    assert parse_launch_browser("false") == .Some(.Never)
+    assert parse_launch_browser("Auto") == .Some(.Auto)
+    assert parse_launch_browser("") == .None && parse_launch_browser("no") == .None
+}
+
+test "the game's address follows from SERVER" {
+    assert game_origin("") == "http://localhost:8888"
+    assert game_origin("localhost:43594") == "http://localhost:8888"
+    assert game_origin("play.example.com") == "https://play.example.com"
+    assert game_origin("wss://play.example.com/gateway") == "https://play.example.com"
+    assert game_origin("ws://10.0.0.1:7780") == "http://10.0.0.1:7780"
+}
+
+priv const TEST_LOGIN: str = "BOT_USERNAME=ann\nPASSWORD=pw\nSERVER=\n"
+
+priv fn put_login(text: str = TEST_LOGIN) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("bots/ann1")?
+    std.sys.Fs.write("bots/ann1/bot.env", std.bytes.of_str(text))?
+}
+
+priv fn alive() -> Rule {
+    Rule { on: "sdk_connect", say: [
+        r#"{"type":"sdk_connected","success":true}"#, says_state(STANDING), "!wait 600", says_state(standing_at(3200, 3201, 6, ",\"nearbyLocs\":[{\"id\":1}]")),
+    ] }
+}
+
+test "a run finds the login, checks for a live game, and reports a result and the state" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, Link.Fake([alive()], "") } {
+        put_login()?
+        let run = Run.new("ann1")
+        let b = run.connect() ?? return assert false
+        assert FakeCtl.sent()[0].contains("\"username\":\"ann\"") && FakeCtl.sent()[0].contains("\"mode\":\"control\"")
+        output(b.state.tick)
+        output("plain text")
+        assert run.finish(.Ok(()), mut b) == 0
+        assert FakeCtl.logged()[0] == "\n── Result ──\n6"
+        assert FakeCtl.logged()[1] == "\n── Result ──\nplain text"
+        assert FakeCtl.logged()[2].starts_with("\n── State ──\nPos (3200, 3201)\nXP: none gained")
+        assert !b.is_connected()
+        assert std.sys.Stdio.Capture.stderr_text()? == "[Runner] Connecting to bot \"ann\"...\n[Runner] Connected to bot \"ann\"\n[Runner] Disconnecting bot \"ann\"...\n"
+    }
+}
+
+/// Whether a run gets as far as playing.
+priv fn try_run(bot: str = "") -> bool needs { Link, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let run = Run.new(bot)
+    run.connect() is .Some(_)
+}
+
+test "without a live game there is no run" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, Link.Fake([rule_login()], "") } {
+        put_login()?
+        std.sys.Env.Test.push_arg("--fast")
+        std.sys.Env.Test.push_arg("ann1")
+        assert !try_run()
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("[Runner] Failed to connect: No game client is attached to \"ann\" (its last state is 10s old and no new tick arrived in 10s).")
+        assert said.contains("  browser: http://localhost:8888/bot?bot=ann&password=<PASSWORD from bot.env>")
+        assert !said.contains("pw")
+    }
+}
+
+test "a run without a login says what is missing" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, Link.Fake([], "") } {
+        assert !try_run("nobody")
+        assert !try_run("../x")
+        assert !try_run()
+        std.sys.Env.Test.set("BOT_USERNAME", "ann")
+        put_login("BOT_USERNAME=ann\nPASSWORD=\n")?
+        assert !try_run("ann1")
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("Bot \"nobody\" not found: no bots/nobody/bot.env")
+        assert said.contains("BOT_USERNAME not set") && said.contains("PASSWORD not set")
+    }
+}
+
+test "a time limit and a lost connection end the run with exit code 1" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, Link.Fake([alive(), alive(), Rule { on: "closeModal", say: ["!close"] }], "") } {
+        std.sys.Env.Test.set("BOT_USERNAME", "ann")
+        std.sys.Env.Test.set("PASSWORD", "pw")
+        let run = Run.new("ignored", RunOptions { timeout_ms: 5_000, print_state: false })
+        let b = run.connect() ?? return assert false
+        assert run.finish(try b.pause(9_000), mut b) == 1
+        assert FakeCtl.logged()[0] == "\n── Error ── Script timeout after 5000ms"
+        let again = Run.new("", RunOptions { print_state: false })
+        let c = again.connect() ?? return assert false
+        let _ = try c.send_action(.CloseModal {})
+        assert again.finish(try c.pause(9_000), mut c) == 1
+        let logged = FakeCtl.logged()
+        assert logged[logged.len() - 1] == "\n── Error ── Bot client disconnected during script execution: gone"
+    }
+}
+
+test "a run for the MCP server hands over files instead of printing" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, Link.Fake([alive()], "{\"status\":\"active\"}") } {
+        put_login()?
+        std.sys.Fs.make_dir_all("run")?
+        std.sys.Env.Test.set(RUN_FOLDER_VARIABLE, "run")
+        std.sys.Fs.write("run/args.json", std.bytes.of_str("{\"n\":3}"))?
+        let run = Run.new("ann1")
+        let b = run.connect() ?? return assert false
+        assert std.json.decode<RunReport>(std.sys.Fs.read_text("run/report.json")?)? == RunReport { connected: true }
+        output(run_args())
+        assert run.finish(.Err(.OutOfTime), mut b) == 1
+        assert std.sys.Fs.read_text("run/result.json")? == "{\"n\":3}"
+        let report = std.json.decode<RunReport>(std.sys.Fs.read_text("run/report.json")?)?
+        assert report == RunReport { connected: true, finished: true, timed_out: true, error: .Some("Out of time") }
+        assert FakeCtl.logged().is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "a run for the MCP server tries three times" {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Stdio.Capture, Link.Fake([], "{\"status\":\"active\"}") } {
+        put_login()?
+        std.sys.Fs.make_dir_all("run")?
+        std.sys.Env.Test.set(RUN_FOLDER_VARIABLE, "run")
+        FakeCtl.refuse_next(3)
+        let from = Link.now()
+        assert !try_run("ann1")
+        assert Link.now() - from == 6_000
+        let report = std.json.decode<RunReport>(std.sys.Fs.read_text("run/report.json")?)?
+        assert !report.connected && (report.error ?? "").starts_with("Failed to connect after 3 attempts. Last error: refused")
+    }
+}

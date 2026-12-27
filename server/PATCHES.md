@@ -292,13 +292,13 @@ Upgrade hazards:
 
 ## Webclient (`server/webclient/`)
 
-### Lite client (wholly added — `src/lite/`, headless bot client; see `src/lite/README.md`)
+### Lite client (wholly added — `src/lite/`, headless bot client; the maintained one is `server/lite`, see its README)
 - [ ] `src/lite/**` is rs-sdk-only and has no upstream counterpart — it should survive
       a sync untouched. It **consumes** vendored modules though (`config/*Type`,
       `dash3d/Client{Player,Npc,Obj}`, `dash3d/CollisionMap`, `io/{Packet,Isaac,JagFile,
       ClientStream,ServerProt,ClientProt}`, `wordfilter/*`), so a decode change upstream
       lands in both clients — which is the point.
-      Verify: `bun src/lite/bench.ts 2` logs in and reports live sessions.
+      Verify: `blood run lite.bench.main -- 2` logs in and reports live sessions.
 - [ ] **Lite protocol decoder duplicates `Client.ts` packet reads** (`src/lite/protocol/incoming.ts`,
       `entities.ts`, `zone.ts`) and the login handshake (`src/lite/net/GameConnection.ts`
       `CLIENT_VERSION`). Opcode renumbering flows through the shared `ServerProt`/`ClientProt`

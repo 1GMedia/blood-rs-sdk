@@ -37,12 +37,14 @@ priv enum Question {
     Metrics
     Memory { history: bool }
     Outdated { name: str }
+    Ironman { name: str }
     Map
 }
 
 priv enum Answer {
     Text(str)
     Outdated(Option<web.OutdatedClient>)
+    Ironman(Option<web.LiveIronman>)
     /// It is on the desk.
     Ready
 }
@@ -158,6 +160,13 @@ pub layer Window(x: WorldWindow): web.World needs { std.sys.Clock } {
     }
 }
 
+/// Who is online, likewise.
+pub layer WindowOnPlayers(x: WorldWindow): web.OnlinePlayers {
+    fn ironman(safe_name: str) -> Option<web.LiveIronman> {
+        if ask_world(x, .Ironman { name: safe_name.clone() }) is .Some(.Ironman(player)) { player } else { .None }
+    }
+}
+
 /// Notes how many are online, and forgets what nobody asks for any more. For once a tick.
 pub fn World.note_for_web(w: World, x: WorldWindow) {
     let online = w.player_count().to_u64()
@@ -201,6 +210,7 @@ pub fn World.serve_web(w: World, d: GameData, x: WorldWindow, logins: () -> str)
                 .Text(x.inner.with { s => Mutex.with(s.memory) { log => log.json(context, history) } })
             }
             .Outdated { name } => .Outdated(w.outdated.get(name, wall_ms()))
+            .Ironman { name } => .Ironman(w.ironman_of(name))
             .Map => {
                 let copy = MapCopy { collision: w.ground.collision.clone(), locs: [door_loc_of(l) for l in d.cache.locs.all] }
                 at_desk(x) { mut k => k.map = .Some(copy.clone()) }
@@ -224,6 +234,15 @@ priv fn World.positions_json(w: World) -> str {
         rows.push("{\"x\":${who.mob.at.x},\"z\":${who.mob.at.z},\"level\":${who.mob.at.level},\"name\":${std.json.encode(who.display_name)}}")
     }
     "[${std.text.join(rows, ",")}]"
+}
+
+/// How a player who is online stands as an iron man.
+priv fn World.ironman_of(w: World, name: str) -> Option<web.LiveIronman> {
+    let who = w.players[w.player_by_name(rsio.to_base37(name))?]
+    .Some(web.LiveIronman {
+        username: who.username.clone(), staff_level: who.staff_level, ironman: who.ironman.eligible, reason: engine.ironman_reason.name(who.ironman.reason)
+        pvp_xp_tenths: who.ironman.pvp_xp.to_i64(), shop_advantage_gp: who.ironman.shop_advantage.to_i64()
+    })
 }
 
 /// What the world was doing, for the memory report.

@@ -1,0 +1,334 @@
+// The screens of the grand exchange. What a player sees is drawn again after everything they do.
+
+namespace engine
+
+/// The colours of an offer's progress bar as the client takes them, five bits each of red, green and
+/// blue.
+priv const BAR_CANCELLED: i32 = 0b10110_00110_00100
+priv const BAR_COMPLETED: i32 = 0b00101_10010_00100
+priv const BAR_OPEN: i32 = 0b11001_10010_00101
+/// How wide the bars are, on the first screen and on that of one offer.
+priv const SMALL_BAR: i64 = 140
+priv const WIDE_BAR: i64 = 460
+
+priv const RESULTS_PER_PAGE: u64 = 12
+
+/// The id of a part of the exchange's window.
+priv fn exchange_com(d: GameData, name: str) -> i32 { d.cache.components.id_of("grand_exchange:$name") }
+
+priv fn exchange_root(d: GameData) -> i32 { d.cache.components.id_of("grand_exchange") }
+
+priv fn exchange_side_root(d: GameData) -> i32 { d.cache.components.id_of("grand_exchange_side") }
+
+priv fn exchange_bag(d: GameData) -> i32 { d.cache.components.id_of("grand_exchange_side:inv") }
+
+priv fn Player.set_text(mut p: Player, d: GameData, name: str, text: str) { p.write(.IfSetText { com: exchange_com(d, name), text: text.clone() }) }
+
+/// Hands the client what programs read of the exchange. A pack from before there was such a thing has
+/// no component for it, and an id of -1 would break the client.
+pub fn Player.set_agent_state(mut p: Player, d: GameData, text: str) {
+    if exchange_com(d, "agent_state") >= 0 { p.set_text(d, "agent_state", text) }
+}
+
+priv fn Player.set_shown(mut p: Player, d: GameData, name: str, shown: bool) { p.write(.IfSetHide { com: exchange_com(d, name), hidden: !shown }) }
+
+/// Draws an item as an inventory shows it. The player does not have it.
+priv fn Player.set_icon(mut p: Player, d: GameData, name: str, item: i32, count: i64) {
+    let com = exchange_com(d, name)
+    let room = if d.cache.components.get(com) is .Some(c) { std.num.max(c.width * c.height, 0).to_u64() } else { 0 }
+    p.write(.InvFull { com, room, items: [.Some(Item { id: item, count: count.to_i32() })] })
+}
+
+priv fn Player.set_bar(mut p: Player, d: GameData, name: str, o: accounts.Offer, width: i64) {
+    let colour = match o.state { .Cancelled => BAR_CANCELLED, .Completed => BAR_COMPLETED, .Open => BAR_OPEN }
+    p.write(.IfSetColour { com: exchange_com(d, "${name}_fill"), colour })
+    p.write(.IfSetPosition { com: exchange_com(d, "${name}_mask"), x: (width * o.filled / o.quantity).to_i32(), y: 0 })
+}
+
+/// A number with commas between the thousands.
+pub fn with_commas(n: i64) -> str {
+    let digits = "${n.abs()}"
+    let out = if n < 0 { "-" } else { "" }
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(digits.byte(i))
+    }
+    out
+}
+
+/// Lays words out in lines of at most `width` characters where that is possible, and keeps two lines.
+priv fn two_lines(words: Vec<str>, width: u64, first_may_be_empty: bool) -> Vec<str> {
+    let lines: Vec<str> = [""]
+    for word in words {
+        let last = lines.len() - 1
+        let full = lines[last].len() + 1 + word.len() > width
+        if full && (first_may_be_empty || !lines[last].is_empty()) {
+            lines.push(word.clone())
+        } else {
+            if !lines[last].is_empty() { lines[last].push(" ") }
+            lines[last].push(word)
+        }
+    }
+    lines.truncate(2)
+    lines
+}
+
+/// A name in the two lines that fit beside or under an icon. The client reads `\n` as a new line.
+priv fn wrap_name(name: str) -> str {
+    let lines: Vec<str> = []
+    for line in two_lines(name.split(" "), 17, false) {
+        let kept = ""
+        let n = 0u64
+        for c in line.chars() {
+            if n == 19 { break }
+            kept.push_char(c)
+            n += 1
+        }
+        lines.push(kept)
+    }
+    std.text.join(lines, "\\n")
+}
+
+priv fn item_name(d: GameData, item: i64) -> str {
+    if d.cache.objs.get(item.to_i32()) is .Some(kind) && kind.name is .Some(name) { name.clone() } else { "Item" }
+}
+
+/// Whether an offer's items can be collected as notes. Items such as runes have none.
+priv fn has_notes(d: GameData, o: accounts.Offer) -> bool { o.items > 0 && d.items.note_for(o.item.to_i32()).to_i64() != o.item }
+
+/// What a player can sell: loose items and notes together, by the item itself.
+priv fn World.sellable(mut w: World, d: GameData, p: u64) -> Map<i64, i64> {
+    let owned: Map<i64, i64> = Map.new()
+    let .Some(at) = w.find_inv(d, p, d.cache.inv) else { return owned }
+    for held in w.inv_at(p, at).items {
+        let .Some(item) = held else { continue }
+        let .Some(id) = d.items.offered_as(d.cache, item.id) else { continue }
+        owned.insert(id.to_i64(), (owned.get_cloned(id.to_i64()) ?? 0) + item.count.to_i64())
+    }
+    owned
+}
+
+/// How many of an item a player can offer.
+pub fn World.available(mut w: World, d: GameData, p: u64, item: i32) -> i64 {
+    std.num.min(accounts.MAX_GP, w.sellable(d, p).get_cloned(item.to_i64()) ?? 0)
+}
+
+// ---- the screens ----
+
+/// Draws the screen a visit is at, and says `notice` in the chat box.
+pub fn World.draw_exchange(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit, notice: str) needs { ExchangeLedger } fails { accounts.MarketError } {
+    if v.screen is .Draft && !d.items.trades(v.item) { v.screen = .Home }
+    let offers = ExchangeLedger.offers(w.players[p].username)?
+    if v.screen is .Offer && !offers.any({ o => o.id == v.offer }) { v.screen = .Home }
+    w.players[p].set_shown(d, "grid", v.screen is .Home)
+    w.players[p].set_shown(d, "detail", false)
+    w.players[p].set_shown(d, "offer_view", v.screen is .Offer)
+    w.players[p].set_shown(d, "offer_setup", v.screen is .Draft)
+    // The client reads five messages a frame. A search shows only once all of it is there.
+    if !(v.screen is .Catalog) { w.players[p].set_shown(d, "search", false) }
+    w.players[p].set_text(d, "search_clear", if v.screen is .Catalog { "Clear search" } else { "" })
+    for i in 0..8 { w.players[p].set_text(d, "row$i", "") }
+    w.players[p].set_text(d, "previous", "")
+    w.players[p].set_text(d, "next", "")
+    w.players[p].set_text(d, "letters", "")
+    for i in 0..26 { w.players[p].set_text(d, "letter$i", "") }
+    match v.screen {
+        .Home => w.players[p].draw_slots(d, mut v, offers)
+        .Catalog => {
+            let owned = w.sellable(d, p)
+            w.players[p].draw_search(d, mut v, owned)
+        }
+        .Draft => {
+            let held = w.available(d, p, v.item)
+            w.players[p].draw_draft(d, v, held)
+        }
+        .Offer => for o in offers { if o.id == v.offer { w.players[p].draw_offer(d, o) } }
+    }
+    if v.screen is .Home | .Offer { v.shown = offers.clone() }
+    if !notice.is_empty() { w.players[p].message_game(notice.clone()) }
+    w.players[p].publish_exchange(d, mut v, offers, notice)
+}
+
+priv fn Player.draw_slots(mut p: Player, d: GameData, mut v: ExchangeVisit, offers: [accounts.Offer]) {
+    p.set_text(d, "heading", "Grand Exchange")
+    p.set_text(d, "subtitle", if offers.is_empty() { "Select an offer slot to set up or view an offer." } else { "Shown below is a summary of all your current offers." })
+    let money = d.cache.objs.id_of("coins_1000")
+    v.rows = []
+    for i in 0i64..accounts.OFFER_SLOTS {
+        let place = "slot$i"
+        let taken = offers.find_index({ o => o.slot == i })
+        p.set_shown(d, "${place}_occupied", taken.is_some())
+        p.set_shown(d, "${place}_empty", taken.is_none())
+        let .Some(k) = taken else {
+            v.rows.push(0)
+            p.set_text(d, "${place}_side", "Empty")
+            p.set_icon(d, "${place}_buy_coins", money, 1)
+            p.set_icon(d, "${place}_sell_coins", money, 1)
+            continue
+        }
+        let o = offers[k].clone()
+        v.rows.push(o.id)
+        p.set_text(d, "${place}_side", if o.side is .Buy { "Buy" } else { "Sell" })
+        p.set_icon(d, "${place}_icon", o.item.to_i32(), o.quantity)
+        p.set_text(d, "${place}_name", wrap_name(item_name(d, o.item)))
+        p.set_text(d, "${place}_price", "${with_commas(o.price)} gp")
+        p.set_bar(d, place, o, SMALL_BAR)
+    }
+}
+
+/// Finds the items for a search. `owned` is what the player can sell.
+priv fn ExchangeVisit.search(mut v: ExchangeVisit, d: GameData, owned: Map<i64, i64>) -> Vec<accounts.MarketItem> {
+    let found = d.items.find(v.query, v.sort)
+    if v.side is .Sell { found.retain { item => owned.contains(item.id) } }
+    v.matches = found.len()
+    v.page = std.num.min(v.page, if found.is_empty() { 0 } else { (found.len() - 1) / RESULTS_PER_PAGE })
+    let first = v.page * RESULTS_PER_PAGE
+    let page = [found[i].clone() for i in first..std.num.min(first + RESULTS_PER_PAGE, found.len())]
+    v.rows = [item.id for item in page]
+    page
+}
+
+priv fn Player.draw_search(mut p: Player, d: GameData, mut v: ExchangeVisit, owned: Map<i64, i64>) {
+    let buying = v.side is .Buy
+    let page = v.search(d, owned)
+    p.set_text(d, "heading", "Grand Exchange")
+    p.set_text(d, "subtitle", if buying { "Choose an item to buy." } else { "Choose an item from your inventory to sell." })
+    p.set_text(d, "search_prompt", "What would you like to ${v.side.text()}?")
+    p.set_text(d, "search_query", if v.query.is_empty() { "Type the name of an item..." } else { v.query.clone() })
+    p.set_text(d, "search_sort", match v.sort { .Relevance => "Sort: Best match", .Name => "Sort: A-Z", .NameDesc => "Sort: Z-A" })
+    for i in 0..RESULTS_PER_PAGE {
+        p.set_shown(d, "result$i", i < page.len())
+        if i >= page.len() { continue }
+        p.set_icon(d, "result${i}_icon", page[i].id.to_i32(), if buying { 1 } else { owned.get_cloned(page[i].id) ?? 0 })
+        p.set_text(d, "result${i}_name", wrap_name(page[i].name))
+    }
+    if v.matches == 0 {
+        p.set_text(d, "subtitle", if !buying && owned.is_empty() { "You have nothing in your inventory that you can sell." } else { "No items found." })
+    }
+    p.set_text(d, "search_ack", v.query)
+    p.set_shown(d, "search", true)
+    p.set_text(d, "previous", if v.page > 0 { "Previous page" } else { "" })
+    p.set_text(d, "next", if v.has_next_page() { "Next page" } else { "" })
+}
+
+pub fn ExchangeVisit.has_next_page(v: ExchangeVisit) -> bool { (v.page + 1) * RESULTS_PER_PAGE < v.matches }
+
+/// Draws the offer being made. `held` is how many the player could sell.
+priv fn Player.draw_draft(mut p: Player, d: GameData, v: ExchangeVisit, held: i64) {
+    let about: Option<str> = if d.cache.objs.get(v.item) is .Some(kind) { kind.desc.clone() } else { .None }
+    let words = std.text.split_whitespace(about ?? "Choose a quantity and a price for your offer.")
+    p.set_shown(d, "offer_sell_quantity", v.side is .Sell)
+    p.set_text(d, "heading", "Grand Exchange: Set up offer")
+    p.set_text(d, "subtitle", if v.side is .Buy { "Buy Offer" } else { "Sell Offer - ${with_commas(held)} in your inventory" })
+    p.set_text(d, "offer_name", item_name(d, v.item.to_i64()))
+    p.set_text(d, "offer_description", std.text.join(two_lines(words, 62, true), "\\n"))
+    p.write(.IfSetObject { com: exchange_com(d, "offer_icon"), obj: v.item, scale: 180 })
+    p.set_text(d, "offer_quantity", with_commas(v.quantity))
+    p.set_text(d, "offer_price", "${with_commas(v.price)} gp")
+    p.set_text(d, "offer_total", "${with_commas(v.price * v.quantity)} gp")
+}
+
+priv fn Player.draw_offer(mut p: Player, d: GameData, o: accounts.Offer) {
+    let state = match o.state { .Open => "", .Completed => " - Completed", .Cancelled => " - Aborted" }
+    p.set_text(d, "heading", "Grand Exchange: Offer status")
+    p.set_text(d, "subtitle", "${if o.side is .Buy { "Buy" } else { "Sell" }} Offer$state")
+    p.set_text(d, "view_name", item_name(d, o.item))
+    let item = o.item.to_i32()
+    p.write(.IfSetObject { com: exchange_com(d, "view_icon"), obj: item, scale: 140 })
+    p.set_text(d, "view_price", "Price per item: ${with_commas(o.price)} gp")
+    p.set_text(d, "view_value", "Quantity: ${with_commas(o.quantity)}")
+    let done = if o.side is .Buy { "bought" } else { "sold" }
+    p.set_text(d, "view_progress", "You have $done a total of ${with_commas(o.filled)} so far for a total price of ${with_commas(o.gross)} gp.")
+    p.set_bar(d, "view", o, WIDE_BAR)
+    p.write(.IfSetObject { com: exchange_com(d, "view_items_icon"), obj: item, scale: 100 })
+    p.write(.IfSetObject { com: exchange_com(d, "view_coins_icon"), obj: d.cache.objs.id_of("coins_1000"), scale: 100 })
+    p.set_text(d, "view_items", with_commas(o.items))
+    p.set_text(d, "view_coins", with_commas(o.coins))
+    let ready = o.items > 0 || o.coins > 0
+    p.set_shown(d, "view_claim_controls", ready)
+    for name in ["view_notes", "view_notes_edge", "view_notes_face"] { p.set_shown(d, name, has_notes(d, o)) }
+    p.set_shown(d, "view_cancel_controls", o.state is .Open)
+    p.set_text(d, "view_waiting", if ready { "" } else { "You have nothing to collect yet." })
+}
+
+// ---- for programs ----
+
+/// Sends what a program needs to know of the visit, in one piece and after everything it describes.
+pub fn Player.publish_exchange(mut p: Player, d: GameData, mut v: ExchangeVisit, offers: [accounts.Offer], notice: str) {
+    v.revision += 1
+    let state = sdk.GeState {
+        is_open: true
+        session: v.serial
+        revision: v.revision
+        action_revision: v.action_revision
+        screen: v.screen
+        offers: [ge_offer(d, o) for o in offers]
+        selected_offer: if v.screen is .Offer { .Some(v.offer) } else { .None }
+        controls: exchange_controls(d, v, offers)
+        input: v.input
+        notice: notice.clone()
+        error: v.error.clone()
+        receipt: v.receipt
+    }
+    if v.screen is .Draft {
+        let slot: Option<i32> = if v.slot is .Some(n) { .Some(n.to_i32()) } else { .None }
+        state.draft = .Some(sdk.GeDraft { item: v.item, name: item_name(d, v.item.to_i64()), side: ge_side(v.side), quantity: v.quantity, price: v.price, slot })
+    }
+    if v.screen is .Catalog {
+        let results: Vec<sdk.GeSearchResult> = []
+        for i in 0..v.rows.len() {
+            results.push(sdk.GeSearchResult { item: v.rows[i].to_i32(), name: item_name(d, v.rows[i]), component_id: exchange_com(d, "result${i}_select") })
+        }
+        state.search = .Some(sdk.GeSearch { query: v.query.clone(), side: ge_side(v.side), page: v.page.to_i32(), total: v.matches.to_i32(), results })
+    }
+    p.set_agent_state(d, std.json.encode(state))
+}
+
+priv fn ge_side(side: accounts.Side) -> sdk.GeSide { if side is .Buy { .Buy } else { .Sell } }
+
+priv fn ge_offer(d: GameData, o: accounts.Offer) -> sdk.GeOffer {
+    sdk.GeOffer {
+        id: o.id, slot: o.slot.to_i32(), item: o.item.to_i32(), side: ge_side(o.side), quantity: o.quantity, price: o.price
+        remaining: o.remaining, filled: o.filled, state: match o.state { .Open => .Open, .Completed => .Completed, .Cancelled => .Cancelled }
+        items: o.items, coins: o.coins, gross: o.gross, tax: o.tax, name: item_name(d, o.item)
+    }
+}
+
+/// The buttons that do something on the visit's screen, by what programs call them.
+priv fn exchange_controls(d: GameData, v: ExchangeVisit, offers: [accounts.Offer]) -> Map<str, i32> {
+    let named: Vec<(str, str)> = [("home", "home"), ("close", "close"), ("collectAll", "collect")]
+    match v.screen {
+        .Home => for i in 0i64..accounts.OFFER_SLOTS {
+            if offers.any({ o => o.slot == i }) {
+                named.push(("view$i", "slot${i}_view"))
+            } else {
+                named.push(("buy$i", "slot${i}_buy"))
+                named.push(("sell$i", "slot${i}_sell"))
+            }
+        }
+        .Catalog => {
+            named.push(("find", "find"))
+            named.push(("sort", "search_sort"))
+            named.push(("clear", "search_clear"))
+            if v.page > 0 { named.push(("previous", "previous")) }
+            if v.has_next_page() { named.push(("next", "next")) }
+        }
+        .Draft => {
+            named.push(("quantity", "offer_quantity"))
+            named.push(("price", "offer_price"))
+            named.push(("confirm", "offer_confirm"))
+            named.push(("change", "offer_change"))
+        }
+        .Offer => {
+            named.push(("collect", "row3"))
+            for o in offers {
+                if o.id != v.offer { continue }
+                if has_notes(d, o) { named.push(("collectNotes", "row4")) }
+                if o.state is .Open { named.push(("cancel", "row5")) }
+            }
+        }
+    }
+    let out: Map<str, i32> = Map.new()
+    for (name, com) in named { out.insert(name.clone(), exchange_com(d, com)) }
+    out
+}

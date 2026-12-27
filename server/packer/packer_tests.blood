@@ -103,3 +103,18 @@ test "settings come from world.json, or from an old .env" {
     let old = Settings.from_env("# x\nexport BUILD_VERIFY=false\nBUILD_SRC_DIR=\"../c\"\nBUILD_VERIFY_FOLDER=what\n")
     assert !old.verify && old.verify_folder && old.src == "../c"
 }
+
+test "scripts get their last line feed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("newlines")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        for (name, body) in [("scripts/a.rs2", "x"), ("scripts/b c.rs2", "x\n"), ("scripts/sub/empty.rs2", ""), ("other.txt", "x")] { write_bytes("$dir/$name", body)? }
+        let changed = end_lines(dir, .All)?
+        changed.sort()
+        assert changed == ["$dir/scripts/a.rs2", "$dir/scripts/sub/empty.rs2"]
+        assert read_text("$dir/scripts/a.rs2")? == "x\n" && read_text("$dir/other.txt")? == "x"
+        assert end_lines(dir, .All)?.is_empty()
+        assert message_of(try end_lines(dir, .Staged)).starts_with("git diff: ")
+    }
+}

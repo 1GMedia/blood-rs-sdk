@@ -11,7 +11,7 @@ test "the world answers what the web server asks" {
     defer board.release()
     let window = WorldWindow.new(MemoryLog { role: "engine", dir: "", history: std.VecDeque.new() })
     defer window.release()
-    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs(), std.tasks.Tasks = std.tasks.PoolTasks, Window(window) } {
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs(), std.tasks.Tasks = std.tasks.PoolTasks, Window(window), WindowOnPlayers(window) } {
         // Nobody answers yet, so nobody waits.
         assert web.World.positions_json() == "[]"
         assert web.World.tick_stats_json() == "{}"
@@ -28,6 +28,8 @@ test "the world answers what the web server asks" {
                 assert web.World.memory_json(true).contains("\"history\":[")
                 assert !web.World.memory_json(false).contains("\"history\"")
                 assert web.World.outdated_client("feed5").is_none()
+                assert web.OnlinePlayers.ironman("feed5") is .Some(player) && player.ironman && player.reason == "none"
+                assert web.OnlinePlayers.ironman("feed6").is_none()
                 let flags: Vec<i32> = []
                 assert web.World.zone_flags(3208, 3208, 0, mut flags)
                 assert flags.len() == 64
