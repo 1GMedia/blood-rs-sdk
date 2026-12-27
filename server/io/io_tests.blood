@@ -146,6 +146,20 @@ test "jagfiles round trip in both layouts" {
     }
 }
 
+test "files taken from one archive into another read the same" {
+    let from = rsio.Jagfile.new()
+    from.write("index.dat", b"the index")
+    from.write("title.dat", Vec.filled<u8>(500, 7))
+    for whole in [true, false] {
+        let to = rsio.Jagfile.new(whole)
+        for i in 0..2 { to.take(from, i)? }
+        assert to.read("index.dat")?.data.to_str()? == "the index"
+        assert to.read("title.dat")?.len() == 500 && to.entries[1].name == "title.dat"
+        let gone: Option<()> = try to.take(from, 2)
+        assert gone.is_none()
+    }
+}
+
 test "the cache stores files in linked sectors" {
     let s = rsio.FileStream.new()
     let big = noise(1300)

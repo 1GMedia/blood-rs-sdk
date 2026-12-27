@@ -196,8 +196,8 @@ priv fn item_view(v: MarketView, id: i64, now: i64) -> (str, str) needs { Site, 
     out.push("<div><small>Trade value · $window</small><strong>${short(.Some(row.gross.to_f64()))} gp</strong></div></div>")
     out.push(period_links(v.range, { days => MarketView { range: days, ..v.clone() }.href() }))
     let legend = if interval == HOUR_MS { "Hourly" } else { "Daily" }
-    out.push("<div class=\"chartpanel\"><div class=\"chart-title\"><h3>Price</h3><span class=\"legend\">$legend VWAP · gp</span></div>${price_chart(candles, from, now, v.range)}</div>")
-    out.push("<div class=\"chartpanel\"><div class=\"chart-title\"><h3>Volume</h3><span class=\"legend\">Units</span></div>${volume_chart(candles, from, now, interval, v.range)}</div>")
+    out.push("<div class=\"chartpanel\"><div class=\"chart-title\"><h3>Price</h3><span class=\"legend\">$legend VWAP · gp · UTC</span></div>${price_chart(candles, from, now, v.range)}</div>")
+    out.push("<div class=\"chartpanel\"><div class=\"chart-title\"><h3>Volume</h3><span class=\"legend\">Units · UTC</span></div>${volume_chart(candles, from, now, interval, v.range)}</div>")
     out.push("<h3 class=\"table-caption\">History</h3><div class=\"tablewrap\"><table><thead><tr><th>Date · UTC</th><th>Average · gp</th><th>Low · gp</th><th>High · gp</th><th>Volume</th></tr></thead><tbody>")
     for i in 0..std.num.min(candles.len(), 8) {
         let c = candles[candles.len() - 1 - i]
@@ -266,6 +266,19 @@ priv fn chart_cursor(x: f64, top: i64, bottom: i64) -> str { "<line x1=\"$x%\" y
 
 priv fn candle_label(c: accounts.MarketCandle) -> str { "${utc_minute(c.time)} · VWAP ${grouped(.Some(c.vwap))} gp · VOL ${grouped(.Some(c.volume.to_f64()))}" }
 
+/// The figures of the nearest candle, wherever on a chart the pointer rests.
+priv fn chart_bands(candles: [accounts.MarketCandle], from: i64, to: i64) -> str {
+    let out = ""
+    let left: f64 = 0.0
+    for i in 0..candles.len() {
+        let c = candles[i]
+        let right: f64 = if i + 1 < candles.len() { (chart_x(c.time, from, to) + chart_x(candles[i + 1].time, from, to)) / 2.0 } else { 100.0 }
+        out.push("<rect x=\"$left%\" width=\"${(right - left).max(0.0)}%\" height=\"100%\" fill=\"transparent\"><title>${candle_label(c)}</title></rect>")
+        left = right
+    }
+    out
+}
+
 priv fn price_chart(candles: [accounts.MarketCandle], from: i64, to: i64, days: i64) -> str {
     if candles.is_empty() { return "<div class=\"chart-empty\">No trades</div>" }
     let min = candles[0].vwap
@@ -293,7 +306,7 @@ priv fn price_chart(candles: [accounts.MarketCandle], from: i64, to: i64, days: 
     let (grid, figures) = chart_grid(4, 25.0, 225.0, { part => high - (high - low) * part })
     let line = "<svg width=\"100%\" height=\"290\" viewBox=\"0 0 1000 290\" preserveAspectRatio=\"none\"><polygon points=\"${chart_x(candles[0].time, from, to) * 10.0},250 $points${last_x * 10.0},250\" fill=\"#718c9d\" opacity=\".10\"/><polyline points=\"${points.trim()}\" fill=\"none\" stroke=\"#527996\" stroke-width=\"2\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\"/></svg>"
     let selected = "${chart_cursor(last_x, 25, 250)}<circle cx=\"$last_x%\" cy=\"$last_y\" r=\"4\" fill=\"#273f52\" pointer-events=\"none\"/>"
-    "<div class=\"chart\" role=\"img\" aria-label=\"Average trade price over time\"><svg class=\"scale\" width=\"44\" height=\"290\">$figures</svg><svg class=\"plot\" height=\"290\">$grid${chart_times(from, to, days, 276)}$line$dots$selected</svg></div><p class=\"chart-readout\">${candle_label(last)}</p>"
+    "<div class=\"chart\" role=\"img\" aria-label=\"Average trade price over time\"><svg class=\"scale\" width=\"44\" height=\"290\">$figures</svg><svg class=\"plot\" height=\"290\">$grid${chart_times(from, to, days, 276)}$line${chart_bands(candles, from, to)}$dots$selected</svg></div><p class=\"chart-readout\">${candle_label(last)}</p>"
 }
 
 priv fn volume_chart(candles: [accounts.MarketCandle], from: i64, to: i64, interval: i64, days: i64) -> str {
@@ -305,11 +318,11 @@ priv fn volume_chart(candles: [accounts.MarketCandle], from: i64, to: i64, inter
     for c in candles {
         let x = chart_x(c.time, from, to)
         let height = c.volume.to_f64() / most.to_f64() * 110.0
-        bars.push("<i style=\"--at:$x%;top:${130.0 - height}px;height:${height}px\" title=\"${candle_label(c)}\"></i>")
+        bars.push("<i style=\"--at:$x%;top:${130.0 - height}px;height:${height}px\"></i>")
     }
     let (grid, figures) = chart_grid(2, 20.0, 110.0, { part => most.to_f64() * (1.0 - part) })
     let last = candles[candles.len() - 1]
-    "<div class=\"chart volume\" style=\"--bar:clamp(1px, $width%, 25px)\" role=\"img\" aria-label=\"Item trade volume over time\"><svg class=\"scale\" width=\"44\" height=\"170\">$figures</svg><svg class=\"plot\" height=\"170\">$grid${chart_times(from, to, days, 155)}${chart_cursor(chart_x(last.time, from, to), 20, 130)}</svg><div class=\"plot\">$bars</div></div>"
+    "<div class=\"chart volume\" style=\"--bar:clamp(1px, $width%, 25px)\" role=\"img\" aria-label=\"Item trade volume over time\"><svg class=\"scale\" width=\"44\" height=\"170\">$figures</svg><svg class=\"plot\" height=\"170\">$grid${chart_times(from, to, days, 155)}${chart_cursor(chart_x(last.time, from, to), 20, 130)}${chart_bands(candles, from, to)}</svg><div class=\"plot\">$bars</div></div>"
 }
 
 priv fn real(n: Option<i64>) -> Option<f64> { if n is .Some(v) { .Some(v.to_f64()) } else { .None } }

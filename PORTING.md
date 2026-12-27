@@ -68,6 +68,10 @@ its `data/pack` is the reference output. Print reference values from the origina
   JavaScript and gives it no access to the page, so this file lends it canvas, input, sockets, storage and
   audio. It holds no game logic. It replaces two workers of the original: files now download on the page's
   own thread, and one worker only keeps time.
+  No Blood test can run it, so its timer was checked by hand in Chromium, in place of `WorkerTimer.test.ts`.
+  Behind another tab, with nothing set against throttling, the game's timer kept waking about 100 times a
+  second while the page's own `setTimeout` fell to one. Without `Worker`, under a policy that forbids the
+  worker, and after the worker failed, waits still ended, on `setTimeout`.
 - `rscache` refuses a varp, varbit, varn or vars record with an unknown opcode. The original printed
   a line and read on from the wrong place.
 - `rscache` filters each chat message when asked. The original kept the last answer, because it
@@ -192,6 +196,8 @@ its `data/pack` is the reference output. Print reference values from the origina
   maps and no copies in `out/` itself, and it needs no minifier.
 - `client` reads a damaged cache file or packet as far as it goes. The original threw, and an error in a
   packet logged the player out. A packet about players or npcs that does not add up still logs out.
+- `::fpson` shows the module's memory as `Mem:` in every browser. The original showed the page's JavaScript
+  heap, which only Chrome tells and which does not hold the game any more.
 - `client` draws an item note's picture without a note inside it. No shipped item asks for that, and the
   original would never have returned.
 - `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
@@ -278,8 +284,9 @@ its `data/pack` is the reference output. Print reference values from the origina
   passed everything through a worker thread over loopback, which it called "WebTransport". That was HTTP
   and WebSocket, never HTTP/3, and no client opens a browser WebTransport session, so nothing is lost.
 - `web` draws `/market` on the server. An item or list is chosen by query (`?item=1511&range=30`), not by
-  `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, shows times in UTC,
-  and has no figures that follow the pointer over a chart. `/api/market/*` returns the same data.
+  `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, and shows
+  times in UTC, since only a script can tell the reader's own zone. A chart gives the figures of the nearest
+  trade as a tooltip; the original moved its cursor there. `/api/market/*` returns the same data.
 - `web` draws the item icons of `/hiscores/bank`, as it does on the outfit page. The original had each browser
   fetch all of the game's models, 10 MB, and draw them there.
 - `/viewer/index.html` is sent as a page. The original sent it without a type, and the browser showed nothing.
