@@ -96,6 +96,8 @@ reference output. Print reference values from the original code and put them in 
   pressure; the original also listed limits, skipped states and frames.
 - `/prometheus` has the numbers of the world and the process, and the login times that the original counted but
   never showed. The `nodejs_` numbers are gone, and `/tickstats` has no `heapMB`.
+  Outgoing bandwidth counts every byte. The original forgot what it wrote before a tick's last phase, such as
+  the packets of a login.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
 - `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat`
