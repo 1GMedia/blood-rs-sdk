@@ -12,9 +12,9 @@ same commit that finishes the replacement.
 | `routefinder` | `server/routefinder` | `server/vendor/rsmod-pathfinder`, engine `src/engine/routefinder` |
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
-| `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
+| `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), the ledger and search of `src/engine/market`, hiscore queries |
 | `app` | `server/app` | the programs: engine `src/app.ts` (`app.game.main`), `login.ts`, `friend.ts`, `logger.ts`, `hiscores.ts` |
-| `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
+| `web` | `server/web` | engine `src/web` (except `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
 | `engine` | `server/engine` | the rest of engine `src` |
 | `engine.config` | `server/engine/config` | engine `src/util/Environment.ts`, `WorldConfig.ts` |
 | `packer` | `server/packer` | engine `tools`, web client `rsa.ts`, the content's Git hook script |
@@ -115,6 +115,26 @@ reference output. Print reference values from the original code and put them in 
 - `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
   are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
   one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
+- `accounts.migrate.main reset` prints its own text. It was not compared with Prisma's.
+- `accounts` opens its ledger and account database with `bsqlite`, which has no `EXPLAIN QUERY PLAN`. The
+  tests check that the ranking indexes exist, not that a query uses them.
+- The login, friend and logger servers, and the game's links to them, each run one loop that waits for
+  their sockets. A message that cannot be read is logged and skipped. A server without a free file
+  descriptor stops accepting for 100 ms at a time.
+- `accounts` login server: an empty password gets "invalid credentials", not silence. A name that would
+  leave the save folder is refused. Saves are written to a second file and then renamed. All boards of a
+  logout change in one transaction. The original's counters per address are gone, as nothing read them.
+- `accounts` logger skips a damaged part of a stored trace, and compacts only days whose file exists.
+- The hiscore pages live in `web`, and `app.services.main hiscores` serves them on their own port:
+  - The markup has no indentation; everything a browser shows is the same.
+  - The first request after a ranking is too old waits while it is read again; the others get the old
+    one meanwhile. The original read it in a worker thread and gave everyone the old one. At most 200
+    rankings are kept.
+  - A database that cannot be read gives a 500 with one line of text. What was read before stays good for
+    30 seconds more.
+  - `/crc` has the checksum of `wordenc`. The original sent 0, because its pack folder has no such file.
+    Files have no `Content-Disposition`, which Bun added.
+- `app.services.main login`, `friend`, `logger` and `hiscores` replace the four entry programs.
 - `wiki` sorts names like `localeCompare` for ASCII only, which covers every name in the game. The
   programs run from the repository's root and take an optional output directory.
 - `gateway` counts traffic in UTF-8 bytes. The original counted UTF-16 units.

@@ -14,7 +14,15 @@ priv fn start() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.
     let which = if args.len() == 1 { args[0].clone() } else { "" }
     let c = engine.WorldConfig.load()
     match which {
-        "login" | "friend" | "logger" => if app.SideServers.of(c).run(which) { 0 } else { 1 }
+        "login" | "friend" | "logger" => {
+            let samples = std.sys.Env.var("MEMORY_DIAGNOSTICS_DIR") ?? ""
+            let servers = app.SideServers.of(c)
+            scope {
+                let watch = fork { watch_memory(which, samples) }
+                defer std.tasks.Task.cancel(watch)
+                if servers.run(which) { 0 } else { 1 }
+            }
+        }
         "hiscores" => {
             try { hiscores(c)? } catch {
                 std.sys.IoError { path, kind } => {
@@ -32,6 +40,15 @@ priv fn start() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.
             std.sys.Stdio.eprintln(USAGE)
             2
         }
+    }
+}
+
+/// Samples the memory in use until the program ends.
+priv fn watch_memory(role: str, dir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let log = engine.MemoryLog.in_dir(role, dir)
+    while !std.tasks.scope_cancelled() {
+        log.record(std.json.object().finish())
+        if (try std.tasks.sleep(std.time.millis(engine.MEMORY_SAMPLE_MS.to_i64()))) is .Err(_) { return }
     }
 }
 

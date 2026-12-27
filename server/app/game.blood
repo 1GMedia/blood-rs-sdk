@@ -60,16 +60,37 @@ priv fn run_game(config: engine.WorldConfig) -> u8 needs { AppServices } {
     defer board.release()
     let site = web_config(config).with_env()
     let side = app.SideServers.of(config)
+    let ledger_path = accounts.market_database_path()
     provide {
         http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), web.Sockets.On(board)
-        web.World.None, web.Market.None, web.SpritePainter.None, web.Site.Live(site), web.Mounts.None
+        web.World.None, web.SpritePainter.None, web.Mounts.None
     } {
-        scope {
-            let game = fork { provide { engine.ExchangeLedger.Closed } { run_world(config, side, bell) } }
-            // The web server needs this thread, and ends when the world does.
-            run_web(site)
-            game.join_ok()
+        if !accounts.market_store_wanted(ledger_path, config.extra.exchange) {
+            return provide { web.Market.None, web.Site.Live(site), engine.ExchangeLedger.Closed } { run_threads(config, side, bell, site) }
         }
+        let book = engine.ExchangeBook.open(ledger_path) catch { e => {
+            std.sys.Stdio.eprintln("Cannot open $ledger_path: $e")
+            return 1
+        } }
+        defer book.release()
+        // The world tells it what there is to trade once it has read the packed data.
+        let pages = web.LedgerReader.open(ledger_path, []) catch { e => {
+            std.sys.Stdio.eprintln("Cannot open $ledger_path: $e")
+            return 1
+        } }
+        defer pages.release()
+        provide { web.Market.Ledger(pages), web.Site.Live(site), engine.ExchangeLedger.Open(book) } { run_threads(config, side, bell, site) }
+    }
+}
+
+/// Runs the world, and the web server beside it.
+priv fn run_threads(config: engine.WorldConfig, side: app.SideServers, bell: i32, site: web.Config) -> u8
+    needs { AppServices, engine.ExchangeLedger, web.Sockets, web.Site, web.World, web.Market, web.Mounts, http.Client } {
+    scope {
+        let game = fork { run_world(config, side, bell) }
+        // The web server needs this thread, and ends when the world does.
+        run_web(site)
+        game.join_ok()
     }
 }
 
@@ -87,7 +108,7 @@ priv fn web_config(c: engine.WorldConfig) -> web.Config {
 }
 
 /// Runs the world and everything that helps it, and returns the exit code of the server.
-priv fn run_world(config: engine.WorldConfig, side: app.SideServers, signals: i32) -> u8 needs { GameServices, engine.ExchangeLedger, web.Sockets, web.Site } {
+priv fn run_world(config: engine.WorldConfig, side: app.SideServers, signals: i32) -> u8 needs { GameServices, engine.ExchangeLedger, web.Sockets, web.Site, web.Market } {
     let login_orders: std.sync.Channel<accounts.LoginOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move login_orders)
     let login_answers: std.sync.Channel<accounts.LoginAnswer> = std.sync.Channel.unbounded()
@@ -126,6 +147,7 @@ priv fn run_world(config: engine.WorldConfig, side: app.SideServers, signals: i3
         }
         std.sys.Stdio.eprintln("Starting world")
         let d = engine.GameData.load(config, engine.PACK_DIR, engine.Scripts.new()) catch { e => return stop_start(e.why) }
+        web.Market.renew(web.exchange_items(d.cache.objs))
         let w = engine.World.new(d)
         w.load_maps(d) catch { e => return stop_start(e.why) }
 
@@ -209,7 +231,7 @@ priv fn run_ticks(
     friend_orders: std.sync.Channel<accounts.FriendOrder>, friend_news: std.sync.Channel<accounts.FriendNews>, logger_orders: std.sync.Channel<accounts.LoggerOrder>,
     pack_requests: std.sync.Channel<()>, pack_news: std.sync.Channel<app.PackNews>
 ) -> u8
-    needs { engine.CycleServices } {
+    needs { engine.CycleServices, web.Market } {
     let started = std.sys.Clock.now() / 1_000_000
     let announced = false
     let next = started + w.tick_ms.to_u64()
@@ -227,6 +249,7 @@ priv fn run_ticks(
         if w.reload_wanted {
             w.reload(mut d)
             web.Site.reload_cache()
+            web.Market.renew(web.exchange_items(d.cache.objs))
         }
         if w.rebuild_wanted {
             w.rebuild_wanted = false
