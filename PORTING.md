@@ -83,9 +83,9 @@ reference output. Print reference values from the original code and put them in 
 - `engine` dates logs with the start of the tick.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
-- `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat` and
-  `::advancestat` refuse a level that is not a number from 1 to 99, and `::givecrap` picks among the items
-  that can be given instead of trying numbers until one fits.
+- `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat`
+  refuses a level that is not a number, `::advancestat` one that is not from 1 to 99, and `::givecrap`
+  picks among the items that can be given instead of trying numbers until one fits.
 - `engine` removes an npc whose own walk trigger removes it. The original left it in its zone as a ghost.
 - `engine` starts a patrol from the first stop when an npc turns into a type with a shorter round, and a
   hunt that asks for an inventory that does not exist finds nobody. Both stopped the original's cycle.
