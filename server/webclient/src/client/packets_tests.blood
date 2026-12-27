@@ -1,0 +1,38 @@
+namespace client
+
+priv fn JavaRandom.bytes(mut r: JavaRandom, most: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..r.below(most) { out.push(if r.below(3) == 0 { 255 } else { r.below(256).to_u8() }) }
+    out
+}
+
+test "no bytes about players or npcs can stop the client" {
+    let dice = JavaRandom.new(1)
+    let c = Client.new(Setup {}, 7)
+    for round in 0..3000i64 {
+        if round % 50 == 0 { c = Client.new(Setup { low_mem: round % 100 == 0 }, round) }
+        for op in [IN_PLAYER_INFO, IN_NPC_INFO] {
+            c.in = rsio.Packet.from_vec(dice.bytes(if round % 2 == 0 { 40 } else { 900 }))
+            c.psize = c.in.available().to_i32()
+            if op == IN_PLAYER_INFO { let _ = try c.read_players() } else { let _ = try c.read_npcs() }
+        }
+    }
+}
+
+test "public chat adds a line, unless its sender is ignored" {
+    assert IN_SIZES[IN_MESSAGE_PUBLIC.to_u64()] == -1
+    let c = Client.new(Setup {}, 7)
+    for (from, lines) in [("someone else", 1u64), ("pest", 1), ("someone else", 2)] {
+        if from == "pest" { c.ignores.push(rsio.to_base37("pest")) }
+        let p = rsio.Packet.new()
+        p.p8(rsio.to_base37(from))
+        rscache.pack_words(mut p, "hello you", 80)
+        c.psize = p.pos.to_i32()
+        c.in = rsio.Packet.from_vec(p.written().to_vec())
+        assert c.take_social(IN_MESSAGE_PUBLIC)
+        assert c.lines.len() == lines
+    }
+    assert c.lines[0].kind == LINE_PUBLIC
+    assert c.lines[0].sender == "Someone Else"
+    assert c.lines[0].text == "Hello you"
+}

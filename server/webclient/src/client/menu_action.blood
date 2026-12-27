@@ -1,0 +1,356 @@
+namespace client
+
+/// What an entry of the menu about the world sends.
+priv const TARGET_PACKETS: [(i32, i32); 35] = [
+    (DO_OP_OBJ1, OUT_OPOBJ1), (DO_OP_OBJ2, OUT_OPOBJ2), (DO_OP_OBJ3, OUT_OPOBJ3), (DO_OP_OBJ4, OUT_OPOBJ4), (DO_OP_OBJ5, OUT_OPOBJ5),
+    (DO_OP_NPC1, OUT_OPNPC1), (DO_OP_NPC2, OUT_OPNPC2), (DO_OP_NPC3, OUT_OPNPC3), (DO_OP_NPC4, OUT_OPNPC4), (DO_OP_NPC5, OUT_OPNPC5),
+    (DO_OP_LOC1, OUT_OPLOC1), (DO_OP_LOC2, OUT_OPLOC2), (DO_OP_LOC3, OUT_OPLOC3), (DO_OP_LOC4, OUT_OPLOC4), (DO_OP_LOC5, OUT_OPLOC5),
+    (DO_OP_PLAYER1, OUT_OPPLAYER1), (DO_OP_PLAYER2, OUT_OPPLAYER2), (DO_OP_PLAYER3, OUT_OPPLAYER3), (DO_OP_PLAYER4, OUT_OPPLAYER4), (DO_OP_PLAYER5, OUT_OPPLAYER5),
+    (DO_OP_HELD1, OUT_OPHELD1), (DO_OP_HELD2, OUT_OPHELD2), (DO_OP_HELD3, OUT_OPHELD3), (DO_OP_HELD4, OUT_OPHELD4), (DO_OP_HELD5, OUT_OPHELD5),
+    (DO_INV_BUTTON1, OUT_INV_BUTTON1), (DO_INV_BUTTON2, OUT_INV_BUTTON2), (DO_INV_BUTTON3, OUT_INV_BUTTON3), (DO_INV_BUTTON4, OUT_INV_BUTTON4), (DO_INV_BUTTON5, OUT_INV_BUTTON5),
+    (DO_TGT_OBJ, OUT_OPOBJT), (DO_TGT_NPC, OUT_OPNPCT), (DO_TGT_PLAYER, OUT_OPPLAYERT), (DO_TGT_LOC, OUT_OPLOCT), (DO_TGT_HELD, OUT_OPHELDT),
+]
+
+priv fn packet_for(action: i32) -> i32 {
+    for (a, packet) in TARGET_PACKETS { if a == action { return packet } }
+    -1
+}
+
+/// Shows a cross where the mouse was clicked.
+pub fn Client.put_cross(mut c: Client, mode: i32) {
+    c.cross_x = c.shell.click.x
+    c.cross_y = c.shell.click.y
+    c.cross_mode = mode
+    c.cross_cycle = 0
+}
+
+/// Walks to someone or something at (`x`, `z`), or next to it.
+priv fn Client.approach(mut c: Client, x: i32, z: i32, size: i32) -> bool { c.walk_to(Goal { x, z, width: size, length: size }, OUT_MOVE_OPCLICK) }
+
+/// Adds to what counts towards anti-cheat packet `n`, and returns whether that is due.
+priv fn Client.count_op(mut c: Client, n: u64, by: i32, limit: i32) -> bool {
+    c.op_counts[n] = add(c.op_counts[n], by)
+    c.op_counts[n] >= limit
+}
+
+/// The anti-cheat packets that go with some actions.
+priv fn Client.count_action(mut c: Client, action: i32, e: Entry) {
+    match action {
+        DO_OP_OBJ1 => {
+            if c.count_op(7, if e.b & 3 == 0 { 1 } else { 0 }, 123) {
+                c.send(OUT_ANTICHEAT_OPLOGIC7)
+                c.out.p4(0)
+            }
+        }
+        DO_OP_OBJ4 => {
+            if c.count_op(8, e.c, 75) {
+                c.send(OUT_ANTICHEAT_OPLOGIC8)
+                c.out.p1(19)
+            }
+        }
+        DO_OP_OBJ5 => {
+            if c.count_op(3, c.base_z, 118) {
+                c.send(OUT_ANTICHEAT_OPLOGIC3)
+                c.out.p4(0)
+            }
+        }
+        DO_OP_LOC2 => {
+            if c.count_op(1, e.c, 139) {
+                c.send(OUT_ANTICHEAT_OPLOGIC1)
+                c.out.p4(0)
+            }
+        }
+        DO_OP_LOC3 => {
+            if c.count_op(2, 1, 124) {
+                c.send(OUT_ANTICHEAT_OPLOGIC2)
+                c.out.p2(37954)
+            }
+        }
+        DO_OP_PLAYER1 | DO_ACCEPT_DUELREQ => {
+            if c.count_op(4, 1, 52) {
+                c.send(OUT_ANTICHEAT_OPLOGIC4)
+                c.out.p1(131)
+            }
+        }
+        DO_OP_PLAYER4 | DO_ACCEPT_TRADEREQ => {
+            if c.count_op(5, e.a, 66) {
+                c.send(OUT_ANTICHEAT_OPLOGIC5)
+                c.out.p1(154)
+            }
+        }
+        DO_OP_HELD4 => {
+            if c.count_op(9, 1, 116) {
+                c.send(OUT_ANTICHEAT_OPLOGIC9)
+                c.out.p3(13018169)
+            }
+        }
+        DO_INV_BUTTON1 => {
+            if c.count_op(6, if e.a & 3 == 0 { 1 } else { 0 }, 133) {
+                c.send(OUT_ANTICHEAT_OPLOGIC6)
+                c.out.p2(6118)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds the object in use to a packet.
+priv fn Client.put_use(mut c: Client) {
+    c.out.p2(c.use_obj)
+    c.out.p2(c.use_slot)
+    c.out.p2(c.use_widget)
+}
+
+/// Does what entry `i` of the menu says.
+pub fn Client.do_entry(mut c: Client, i: u64) needs { webhost.Browser } {
+    if i >= c.menu.entries.len() { return }
+    if c.dialog_open {
+        c.dialog_open = false
+        c.redraw_chat = true
+    }
+    let e = c.menu.entries[i].clone()
+    let action = if e.action >= DO_PRIORITY { e.action - DO_PRIORITY } else { e.action }
+    match action {
+        DO_USEHELD_START => {
+            c.using = true
+            c.use_slot = e.b
+            c.use_widget = e.c
+            c.use_obj = e.a
+            c.use_name = c.cast.lib.kinds.objs.at(e.a).name.clone()
+            c.targeting = false
+            c.redraw_side = true
+            return
+        }
+        DO_TGT_BUTTON => {
+            c.start_target(e.c)
+            return
+        }
+        DO_IF_BUTTON => {
+            if c.click_market(e.c) { return }
+            let code = c.ui.all.at(e.c).client_code
+            if code <= 0 || c.press_button(code) {
+                c.send(OUT_IF_BUTTON)
+                c.out.p2(e.c)
+            }
+        }
+        DO_WALK => {
+            let (x, y) = if c.menu.open { (e.b, e.c) } else { (c.shell.click.x, c.shell.click.y) }
+            c.world.view.pick_ground(x - 4, y - 4)
+        }
+        DO_OP_OBJ1 | DO_OP_OBJ2 | DO_OP_OBJ3 | DO_OP_OBJ4 | DO_OP_OBJ5 | DO_TGT_OBJ | DO_USEHELD_ONOBJ => c.act_on_obj(action, e)
+        DO_OP_NPC1 | DO_OP_NPC2 | DO_OP_NPC3 | DO_OP_NPC4 | DO_OP_NPC5 | DO_TGT_NPC | DO_USEHELD_ONNPC => c.act_on_npc(action, e)
+        DO_OP_PLAYER1 | DO_OP_PLAYER2 | DO_OP_PLAYER3 | DO_OP_PLAYER4 | DO_OP_PLAYER5 | DO_TGT_PLAYER | DO_USEHELD_ONPLAYER => c.act_on_player(action, e)
+        DO_OP_LOC1 | DO_OP_LOC2 | DO_OP_LOC3 | DO_OP_LOC4 | DO_OP_LOC5 => {
+            c.count_action(action, e)
+            let _ = c.use_loc(e.b, e.c, e.a, packet_for(action))
+        }
+        DO_TGT_LOC => { if c.use_loc(e.b, e.c, e.a, OUT_OPLOCT) { c.out.p2(c.target_widget) } }
+        DO_USEHELD_ONLOC => { if c.use_loc(e.b, e.c, e.a, OUT_OPLOCU) { c.put_use() } }
+        DO_OP_HELD1 | DO_OP_HELD2 | DO_OP_HELD3 | DO_OP_HELD4 | DO_OP_HELD5 | DO_INV_BUTTON1 | DO_INV_BUTTON2 | DO_INV_BUTTON3 | DO_INV_BUTTON4 | DO_INV_BUTTON5 | DO_TGT_HELD | DO_USEHELD_ONHELD => c.act_on_slot(action, e)
+        DO_OP_OBJ6 | DO_OP_NPC6 | DO_OP_LOC6 | DO_OP_HELD6 => c.examine(action, e)
+        DO_ACCEPT_TRADEREQ | DO_ACCEPT_DUELREQ => c.accept_request(action, e)
+        DO_TOGGLE_BUTTON | DO_SELECT_BUTTON => c.switch_button(e.c, action == DO_TOGGLE_BUTTON)
+        DO_PAUSE_BUTTON => {
+            if !c.paused_button {
+                c.send(OUT_RESUME_PAUSEBUTTON)
+                c.out.p2(e.c)
+                c.paused_button = true
+            }
+        }
+        DO_CLOSE_BUTTON => c.close_modal()
+        DO_ABUSE_REPORT => { if name_in(e.text) is .Some(name) { c.open_report(name) } }
+        DO_FRIENDLIST_ADD | DO_IGNORELIST_ADD | DO_FRIENDLIST_DEL | DO_IGNORELIST_DEL | DO_MESSAGE_PRIVATE => { if name_in(e.text) is .Some(name) { c.act_on_name(action, rsio.to_base37(name)) } }
+        _ => {}
+    }
+    c.using = false
+    c.targeting = false
+    c.redraw_side = true
+}
+
+/// The name an entry of the menu is about.
+priv fn name_in(text: str) -> Option<str> {
+    let at = std.text.find(text, "@whi@") catch { std.NotFound { .. } => return .None }
+    .Some(text[at + 5..].trim().clone())
+}
+
+/// Waits for a target for the spell of component `id`.
+priv fn Client.start_target(mut c: Client, id: i32) {
+    let com: view Component = c.ui.all.at(id)
+    let (verb, rest) = split_verb(com.target_verb)
+    c.targeting = true
+    c.target_widget = id
+    c.target_mask = com.target_mask
+    c.target_op = "$verb ${com.target_base} $rest"
+    c.using = false
+    c.redraw_side = true
+    if c.target_mask == 16 {
+        c.tab = 3
+        c.redraw_tabs = true
+    }
+}
+
+priv fn Client.act_on_obj(mut c: Client, action: i32, e: Entry) {
+    if c.me().is_none() { return }
+    if !c.approach(e.b, e.c, 0) { let _ = c.approach(e.b, e.c, 1) }
+    c.put_cross(2)
+    c.count_action(action, e)
+    c.send(if action == DO_USEHELD_ONOBJ { OUT_OPOBJU } else { packet_for(action) })
+    c.out.p2(e.b + c.base_x)
+    c.out.p2(e.c + c.base_z)
+    c.out.p2(e.a)
+    if action == DO_TGT_OBJ { c.out.p2(c.target_widget) }
+    if action == DO_USEHELD_ONOBJ { c.put_use() }
+}
+
+priv fn Client.act_on_npc(mut c: Client, action: i32, e: Entry) {
+    let .Some(at) = c.cast.npcs.find(e.a) else { return }
+    let _ = c.approach(c.cast.npcs.slab.items[at].body.route_x[0], c.cast.npcs.slab.items[at].body.route_z[0], 1)
+    c.put_cross(2)
+    c.send(if action == DO_USEHELD_ONNPC { OUT_OPNPCU } else { packet_for(action) })
+    c.out.p2(e.a)
+    if action == DO_TGT_NPC { c.out.p2(c.target_widget) }
+    if action == DO_USEHELD_ONNPC { c.put_use() }
+}
+
+priv fn Client.act_on_player(mut c: Client, action: i32, e: Entry) {
+    let .Some(at) = c.cast.players.find(e.a) else { return }
+    let _ = c.approach(c.cast.players.slab.items[at].body.route_x[0], c.cast.players.slab.items[at].body.route_z[0], 1)
+    c.put_cross(2)
+    c.count_action(action, e)
+    c.send(if action == DO_USEHELD_ONPLAYER { OUT_OPPLAYERU } else { packet_for(action) })
+    c.out.p2(e.a)
+    if action == DO_TGT_PLAYER { c.out.p2(c.target_widget) }
+    if action == DO_USEHELD_ONPLAYER { c.put_use() }
+}
+
+/// Goes to whoever asked to trade or duel, and accepts.
+priv fn Client.accept_request(mut c: Client, action: i32, e: Entry) {
+    let .Some(asked) = name_in(e.text) else { return }
+    let name = name_of(rsio.to_base37(asked))
+    for i in 0..c.player_ids.len() {
+        let id = c.player_ids[i]
+        let .Some(at) = c.cast.players.find(id) else { continue }
+        if c.cast.players.slab.items[at].name.lower() != name.lower() { continue }
+        let _ = c.approach(c.cast.players.slab.items[at].body.route_x[0], c.cast.players.slab.items[at].body.route_z[0], 1)
+        c.count_action(action, e)
+        c.send(if action == DO_ACCEPT_TRADEREQ { OUT_OPPLAYER4 } else { OUT_OPPLAYER1 })
+        c.out.p2(id)
+        return
+    }
+    c.add_line(LINE_GAME, "Unable to find $name", "")
+}
+
+priv fn Client.act_on_slot(mut c: Client, action: i32, e: Entry) {
+    c.count_action(action, e)
+    c.send(if action == DO_USEHELD_ONHELD { OUT_OPHELDU } else { packet_for(action) })
+    c.out.p2(e.a)
+    c.out.p2(e.b)
+    c.out.p2(e.c)
+    if action == DO_TGT_HELD { c.out.p2(c.target_widget) }
+    if action == DO_USEHELD_ONHELD { c.put_use() }
+    c.picked_cycle = 0
+    c.picked_widget = e.c
+    c.picked_slot = e.b
+    c.picked_area = c.area_of(e.c)
+}
+
+priv fn Client.examine(mut c: Client, action: i32, e: Entry) {
+    let (name, desc) = match action {
+        DO_OP_LOC6 => {
+            let l: view LocType = c.cast.lib.kinds.locs.at(e.a >> 14 & 0x7fff)
+            (l.name.clone(), l.desc.clone())
+        }
+        DO_OP_NPC6 => {
+            let .Some(at) = c.cast.npcs.find(e.a) else { return }
+            let seen = c.cast.seen_npc(c.cast.npcs.slab.items[at].kind)
+            if seen == -1 { return }
+            let n: view NpcType = c.cast.lib.kinds.npcs.at(seen)
+            (n.name.clone(), n.desc.clone())
+        }
+        _ => {
+            let o: view ObjType = c.cast.lib.kinds.objs.at(e.a)
+            (o.name.clone(), o.desc.clone())
+        }
+    }
+    let text = if desc.is_empty() { "It's a $name." } else { desc }
+    if action == DO_OP_HELD6 {
+        let slots: view Vec<Slot> = c.ui.all.at(e.c).slots
+        if e.b.to_u64() < slots.len() && slots[e.b.to_u64()].count >= 100000 { text = "${slots[e.b.to_u64()].count} x $name" }
+    }
+    c.add_line(LINE_GAME, text, "")
+}
+
+/// Presses a button that shows the state of a variable, and changes that at once.
+pub fn Client.switch_button(mut c: Client, id: i32, toggle: bool) needs { webhost.Browser } {
+    c.send(OUT_IF_BUTTON)
+    c.out.p2(id)
+    let com: view Component = c.ui.all.at(id)
+    if com.scripts.is_empty() || cell(com.scripts[0], 0) != 5 { return }
+    let var = cell(com.scripts[0], 1)
+    if toggle {
+        c.set_var(var, 1 - cell(c.cast.vars, var))
+    } else if !com.compares.is_empty() {
+        c.set_var(var, com.compares[0].1)
+    }
+}
+
+priv fn Client.act_on_name(mut c: Client, action: i32, hash: i64) {
+    match action {
+        DO_FRIENDLIST_ADD => c.add_friend(hash)
+        DO_IGNORELIST_ADD => c.add_ignore(hash)
+        DO_FRIENDLIST_DEL => c.del_friend(hash)
+        DO_IGNORELIST_DEL => c.del_ignore(hash)
+        _ => {
+            for i in 0..c.friends.len() {
+                if c.friends[i].hash != hash { continue }
+                if c.friends[i].node <= 0 { return }
+                c.ask(ASK_MESSAGE, "Enter message to send to ${c.friends[i].name}")
+                c.social_hash = hash
+                return
+            }
+        }
+    }
+}
+
+/// Walks to the loc `code` at (`x`, `z`) and sends packet `op` about it. False when it is not there.
+pub fn Client.use_loc(mut c: Client, x: i32, z: i32, code: i32, op: i32) -> bool {
+    let id = code >> 14 & 0x7fff
+    let info = c.world.info_of(c.level, x, z, code)
+    if info == -1 { return false }
+    c.count_scenery()
+    let shape = info & 31
+    let angle = info >> 6 & 3
+    let goal = Goal { x, z }
+    if shape == 10 || shape == 11 || shape == 22 {
+        let l: view LocType = c.cast.lib.kinds.locs.at(id)
+        let sideways = angle == 1 || angle == 3
+        let closed = if angle == 0 { l.forceapproach } else { (l.forceapproach << angle & 15) + (l.forceapproach >> (4 - angle)) }
+        goal = Goal { x, z, width: if sideways { l.length } else { l.width }, length: if sideways { l.width } else { l.length }, closed }
+    } else {
+        goal = Goal { x, z, shape, angle }
+    }
+    let _ = c.walk_to(goal, OUT_MOVE_OPCLICK)
+    c.put_cross(2)
+    c.send(op)
+    c.out.p2(x + c.base_x)
+    c.out.p2(z + c.base_z)
+    c.out.p2(id)
+    true
+}
+
+priv fn Client.count_scenery(mut c: Client) {
+    if !c.count_cycle(2, 1086) { return }
+    c.out.p1(0)
+    let start = c.out.pos
+    if c.cast.random.below(2) == 0 { c.out.p2(16791) }
+    c.out.p1(254)
+    c.out.p2(c.cast.random.below(65536))
+    c.out.p2(16128)
+    c.out.p2(52610)
+    c.out.p2(c.cast.random.below(65536))
+    c.out.p2(55420)
+    if c.cast.random.below(2) == 0 { c.out.p2(35025) }
+    c.out.p2(46628)
+    c.out.p1(c.cast.random.below(256))
+    c.out.psize1(c.out.pos - start)
+}

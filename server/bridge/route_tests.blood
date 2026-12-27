@@ -1,4 +1,4 @@
-namespace lite
+namespace bridge
 
 /// The generator the reference values were made with.
 @overflow(wrap)
@@ -59,6 +59,17 @@ test "collision flags and reach rules match the browser client" {
     assert h == 609_896_218
 }
 
+/// The bytes a client sends to run along a route in a build area at (3200, 3200).
+priv fn walk_packet(turns: [(i32, i32)], opcode: i32) -> Vec<i32> {
+    let (x, z) = turns[0]
+    let out: Vec<i32> = [opcode, turns.len().to_i32() * 2 + 3, 1, (x + 3200) >> 8, (x + 3200) & 0xff, (z + 3200) >> 8, (z + 3200) & 0xff]
+    for i in 1..turns.len() {
+        out.push((turns[i].0 - x) & 0xff)
+        out.push((turns[i].1 - z) & 0xff)
+    }
+    out
+}
+
 test "routes match the browser client, and the flood agrees with them" {
     let seed: u32 = 12_345
     let map = random_map(mut seed)
@@ -79,7 +90,6 @@ test "routes match the browser client, and the flood agrees with them" {
         if kind == 3 { goal = Goal { width, length, blocked_sides: sides, ..goal } }
         let route = find_route(map, x, z, goal, kind == 0)
         if kind != 0 { assert flood(map, x, z, .None).reaches(map, goal) == (route is .Some(_)) }
-        let p = rsio.Packet.new()
         if route is .Some(r) {
             found += 1
             mix(mut h, 1)
@@ -89,13 +99,12 @@ test "routes match the browser client, and the flood agrees with them" {
             } else {
                 mix(mut h, r.end.0)
                 mix(mut h, r.end.1)
-                p.p1(if kind == 0 { lite.client_prot.MOVE_GAMECLICK } else { lite.client_prot.MOVE_OPCLICK })
-                r.write(mut p, 3200, 3200, true)
+                let packet = walk_packet(r.turns, if kind == 0 { 234 } else { 67 })
+                for b in packet { mix(mut h, b) }
             }
         } else {
             for _ in 0..3 { mix(mut h, 0) }
         }
-        for b in p.written() { mix(mut h, b.to_i32()) }
     }
     assert found == 393
     assert h == 1_304_577_599

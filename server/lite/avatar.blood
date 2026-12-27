@@ -1,0 +1,177 @@
+namespace lite
+
+// How SDK programs see a headless client and play it.
+
+/// The locs a state lists, in this order.
+priv const LOC_LAYERS: [u64; 4] = [LAYER_GROUND, LAYER_WALL, LAYER_WALL_DECOR, LAYER_GROUND_DECOR]
+
+priv fn Entity.body(e: Entity) -> bridge.Body {
+    bridge.Body {
+        tile_x: e.tile_x, tile_z: e.tile_z, x: e.x, z: e.z, combat_until: e.combat_until, health: e.health, max_health: e.max_health,
+        hit_damage: e.hit_damage, hit_until: e.hit_until, facing: e.facing, anim: e.anim.id, spotanim: e.spotanim.id
+    }
+}
+
+priv fn Player.person(p: Player, index: i32) -> bridge.Person {
+    bridge.Person { index, body: p.body.body(), name: p.name.clone(), combat_level: p.combat_level, headicons: p.headicons, weapon: std.num.max(p.appearance[3] - 512, -1) }
+}
+
+/// Backpack options show even if they say `hidden`.
+priv fn held_options(item: Item) -> Vec<sdk.MenuOption> {
+    let out: Vec<sdk.MenuOption> = []
+    for i in 0..item.iop.len() { if item.iop[i] is .Some(text) && !text.is_empty() { out.push(sdk.MenuOption { text: text.clone(), op_index: i.to_i32() + 1 }) } }
+    out
+}
+
+impl bridge.Avatar<Game> for Client {
+    fn cycle(c: Self) -> i32 { c.cycle }
+    fn in_game(c: Self) -> bool { c.in_game }
+    fn place(c: Self) -> bridge.Place { bridge.Place { base_x: c.scene.base_x, base_z: c.scene.base_z, level: c.level } }
+    fn me(c: Self, _game: Game) -> Option<bridge.Person> { .Some(c.me.person(SELF_INDEX)) }
+    fn people(c: Self, _game: Game) -> Vec<bridge.Person> {
+        let out: Vec<bridge.Person> = []
+        for index in c.player_ids { if c.players.get_view(index) is .Some(p) { out.push(p.person(index)) } }
+        out
+    }
+    fn npcs(c: Self, game: Game) -> Vec<bridge.Npc> {
+        let out: Vec<bridge.Npc> = []
+        for index in c.npc_ids {
+            let .Some(npc) = c.npcs.get_view(index) else { continue }
+            let own = game.npcs.get(npc.kind)
+            let can_attack = own is .Some(kind) && bridge.menu_options(kind.op).any({ o => o.text.lower() == "attack" })
+            let look: Option<bridge.NpcLook> = .None
+            if game.visible_npc(npc.kind, c.vars) is .Some(kind) {
+                look = .Some(bridge.NpcLook { id: kind.id, name: bridge.name_or_unknown(kind.name), combat_level: kind.vislevel, size: kind.size, options: bridge.menu_options(kind.op) })
+            }
+            out.push(bridge.Npc { index, body: npc.body.body(), can_attack, look })
+        }
+        out
+    }
+    fn locs_at(c: Self, game: Game, x: i32, z: i32) -> Vec<bridge.Loc> {
+        let out: Vec<bridge.Loc> = []
+        for layer in LOC_LAYERS {
+            let .Some(place) = c.scene.loc_at(game, layer, c.level, x, z) else { continue }
+            let .Some(loc) = game.locs.get(place.id) else { continue }
+            let .Some(name) = loc.name else { continue }
+            out.push(bridge.Loc { id: place.id, name: name.clone(), options: bridge.menu_options(loc.op), goal: .Some(c.scene.loc_goal(game, c.level, x, z, place.id)), scenery: layer == LAYER_GROUND })
+        }
+        out
+    }
+    fn objects_at(c: Self, x: i32, z: i32) -> Vec<bridge.Object> {
+        if c.ground.is_empty() { return [] }
+        let .Some(stack) = c.ground.get_view(pack_coord(c.level, c.scene.base_x + x, c.scene.base_z + z)) else { return [] }
+        [bridge.Object { id: o.id, count: o.count } for o in stack[..]]
+    }
+    fn collision(mut c: Self, game: Game) -> Option<bridge.CollisionMap> {
+        c.scene.refresh(game)
+        if c.scene.collision(c.level) is .Some(map) { .Some(bridge.CollisionMap { flags: map.flags.clone() }) } else { .None }
+    }
+    fn vitals(c: Self) -> bridge.Vitals {
+        bridge.Vitals { levels: c.levels.to_vec(), base_levels: c.base_levels.to_vec(), xp: c.xp.to_vec(), run_energy: c.run_energy, run_weight: c.run_weight, map_flags_cleared: c.map_flags_cleared }
+    }
+    fn setting(c: Self, id: i32) -> i32 { var_at(c.vars, id) }
+    fn line(c: Self, n: u64) -> Option<bridge.Line> {
+        if n >= c.chat.len() { return .None }
+        let l = c.chat[c.chat.len() - 1 - n]
+        .Some(bridge.Line { key: l.number, kind: l.kind, text: l.text.clone(), sender: l.sender.clone() })
+    }
+    // There is no mouse to open one.
+    fn menu(_c: Self) -> Vec<sdk.MenuAction> { [] }
+    fn screens(c: Self) -> bridge.Screens { bridge.Screens { main: c.main_modal, chat: c.chat_modal, combat: c.side_tabs[0], waiting: c.dialog_waiting } }
+    fn part(_c: Self, game: Game, id: i32) -> Option<bridge.Part> {
+        let .Some(com) = game.components.get(id) else { return .None }
+        .Some(bridge.Part {
+            id: com.id
+            kind: com.com_type
+            button: com.button_type
+            label: button_text(com)
+            width: com.width
+            height: com.height
+            client_code: com.client_code
+            operand: if com.script_operand.is_empty() { .None } else { .Some(com.script_operand[0]) }
+            children: [child.id for child in com.children]
+        })
+    }
+    fn text(c: Self, game: Game, id: i32) -> str { c.ui.text(game, id) }
+    fn hidden(c: Self, game: Game, id: i32) -> bool { c.ui.hidden(game, id) }
+    fn script(c: Self, game: Game, id: i32, n: u64) -> i32 { if game.components.get(id) is .Some(com) { c.script_value(game, com, n) } else { -2 } }
+    fn slots(c: Self, id: i32) -> Vec<bridge.Slot> { c.ui.slots(id) }
+    fn item(_c: Self, game: Game, id: i32) -> Option<bridge.Item> {
+        let .Some(item) = game.item(id) else { return .None }
+        .Some(bridge.Item { name: bridge.name_or_unknown(item.name), cost: item.cost, options: held_options(item) })
+    }
+    fn prayers(_c: Self, game: Game) -> Vec<(i32, i32)> { game.prayers.clone() }
+    fn shop_open(c: Self) -> bool { c.main_modal == bridge.SHOP }
+    fn bank_open(c: Self) -> bool {
+        c.main_modal == bridge.BANK || (c.main_modal != -1 && c.ui.slots(bridge.BANK_ITEMS).any({ s => s.item > 0 }))
+    }
+    fn bank_name(_c: Self, _id: i32) -> str { "" }
+    fn dialog_parts(c: Self, game: Game) -> Vec<sdk.DialogComponent> { c.dialog_components(game) }
+    fn interface_lines(c: Self, game: Game) -> Vec<str> { c.component_lines(game, c.main_modal) }
+    fn interface_options(c: Self, game: Game) -> Vec<sdk.InterfaceOption> { bridge.interface_options(c, game, false) }
+    fn count_open(c: Self) -> bool { c.count_open }
+    fn chat_limit(c: Self) -> u64 { c.chat_limit }
+
+    fn walk_to(mut c: Self, game: Game, x: i32, z: i32, run: bool) -> bridge.Walk { Client.walk_to(mut c, game, x, z, run) }
+    fn use_npc(mut c: Self, game: Game, index: i32, option: i32) -> bridge.Sent { Client.use_npc(mut c, game, index, option) }
+    fn use_player(mut c: Self, game: Game, index: i32, option: i32, approach: bool) -> bridge.Sent { Client.use_player(mut c, game, index, option, approach) }
+    fn use_loc(mut c: Self, game: Game, x: i32, z: i32, id: i32, option: i32) -> bridge.Sent { Client.use_loc(mut c, game, x, z, id, option) }
+    fn use_object(mut c: Self, game: Game, x: i32, z: i32, id: i32, option: i32) -> bridge.Sent { c.use_ground_item(game, x, z, id, option) }
+    fn use_item(mut c: Self, slot: i32, option: i32, inventory: i32) -> bool { Client.use_item(mut c, slot, option, inventory) }
+    fn use_equipment(mut c: Self, slot: i32, option: i32) -> bool { Client.use_equipment(mut c, slot, option) }
+    fn use_item_on_item(mut c: Self, source: i32, target: i32) -> bool { Client.use_item_on_item(mut c, source, target) }
+    fn use_item_on_npc(mut c: Self, game: Game, slot: i32, index: i32) -> bridge.Sent { Client.use_item_on_npc(mut c, game, slot, index) }
+    fn use_item_on_loc(mut c: Self, game: Game, slot: i32, x: i32, z: i32, id: i32) -> bridge.Sent { Client.use_item_on_loc(mut c, game, slot, x, z, id) }
+    fn cast_on_npc(mut c: Self, game: Game, index: i32, spell: i32) -> bridge.Sent { Client.cast_on_npc(mut c, game, index, spell) }
+    fn cast_on_player(mut c: Self, game: Game, index: i32, spell: i32) -> bridge.Sent { Client.cast_on_player(mut c, game, index, spell) }
+    fn cast_on_loc(mut c: Self, game: Game, x: i32, z: i32, id: i32, spell: i32) -> bridge.Sent { Client.cast_on_loc(mut c, game, x, z, id, spell) }
+    fn cast_on_object(mut c: Self, _game: Game, x: i32, z: i32, id: i32, spell: i32) -> bridge.Sent { c.cast_on_ground_item(x, z, id, spell) }
+    fn cast_on_item(mut c: Self, slot: i32, spell: i32) -> bool { Client.cast_on_item(mut c, slot, spell) }
+    fn press(mut c: Self, game: Game, component: i32) -> bool { Client.press(mut c, game, component) }
+    fn press_slot(mut c: Self, component: i32, option: i32, slot: i32) -> bool { Client.press_slot(mut c, component, option, slot) }
+    fn click_dialog(mut c: Self, game: Game, option: i32) -> bool { Client.click_dialog(mut c, game, option) }
+    fn search_exchange(mut c: Self, game: Game, query: str) -> bool { Client.search_exchange(mut c, game, query) }
+    fn buy(mut c: Self, slot: i32, amount: i32) -> bool { Client.buy(mut c, slot, amount) }
+    fn sell(mut c: Self, slot: i32, amount: i32) -> bool { Client.sell(mut c, slot, amount) }
+    fn close_shop(mut c: Self) -> bool { Client.close_shop(mut c) }
+    fn close_modal(mut c: Self) -> bool { Client.close_modal(mut c) }
+    fn deposit(mut c: Self, slot: i32, amount: i32) -> bool { Client.deposit(mut c, slot, amount) }
+    fn withdraw(mut c: Self, slot: i32, amount: i32) -> bool { Client.withdraw(mut c, slot, amount) }
+    fn submit_count(mut c: Self, value: i32) -> bool { Client.submit_count(mut c, value) }
+    fn set_combat_style(mut c: Self, game: Game, style: i32) -> bool { Client.set_combat_style(mut c, game, style) }
+    fn set_tab(mut c: Self, tab: i32) -> bool { Client.set_tab(mut c, tab) }
+    fn accept_design(mut c: Self, game: Game) -> bool { Client.accept_design(mut c, game) }
+    fn randomize_design(mut c: Self) { Client.randomize_design(mut c) }
+    fn say(mut c: Self, game: Game, message: str) -> bridge.Said { Client.say(mut c, game, message) }
+    fn tell(mut c: Self, game: Game, name: str, message: str) -> bridge.Said { Client.tell(mut c, game, name, message) }
+    fn warn_unreachable(mut c: Self, target: str) { c.note_unreachable(target) }
+}
+
+impl bridge.Player<Game> for Client {
+    fn state(mut p: Self, game: Game, tick: i32) -> sdk.WorldState {
+        let state = p.collect(game, tick)
+        if std.mem.take(mut p.fast_kbd) is .Some(f) {
+            let fast = f
+            fast.on_state(mut p, game, mut state, tick)
+            p.fast_kbd = .Some(fast)
+        }
+        state
+    }
+    fn do_action(mut p: Self, game: Game, action: sdk.Action) -> bridge.Outcome { p.execute(game, action) }
+    fn give_count(mut p: Self, game: Game, value: i32, message: str, waited_ms: i64) -> Option<sdk.ActionResult> { bridge.answer_count(mut p, game, value, message, waited_ms) }
+}
+
+/// Tells the gateway about a tick of the server.
+pub fn Client.publish_tick(mut c: Client, game: Game, mut gateway: bridge.Gateway) {
+    if std.mem.take(mut c.fast_kbd) is .Some(f) {
+        let fast = f
+        fast.before_state(mut c, game, gateway.tick + 1)
+        c.fast_kbd = .Some(fast)
+    }
+    gateway.on_tick(mut c, game)
+}
+
+/// Introduces the client on a new connection to the gateway.
+pub fn Client.introduce(c: Client, mut gateway: bridge.Gateway, password: str, unix_ms: i64) {
+    gateway.on_connected(c.username, password, "${c.username}-lite-$unix_ms", c.chat_limit)
+}

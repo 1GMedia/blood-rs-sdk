@@ -1,0 +1,249 @@
+namespace client
+
+/// Added to a player's id where npcs have theirs.
+priv const PLAYER: i32 = 32768
+
+/// What moving one body through one turn needs to know.
+@derive(Copy)
+priv struct MoveTurn {
+    cycle: i32
+    /// How much faster than normal the server's turns are.
+    speed: f64
+    base_x: i32
+    base_z: i32
+    /// How close to the edge of the map the body may come, in tiles.
+    margin: i32
+    /// Where whoever it faces stands.
+    faced: Option<(i32, i32)>
+}
+
+/// Moves everyone in sight on by one turn.
+pub fn Client.move_people(mut c: Client) {
+    if c.me() is .Some(at) {
+        let turn = c.move_turn(c.cast.players.slab.items[at].body.face_entity, PLAYER + SELF, 12)
+        c.cast.players.slab.items[at].body.advance(c.cast.lib.kinds, c.cast.lib.frames, turn)
+    }
+    for i in 0..c.player_ids.len() {
+        if c.cast.players.find(c.player_ids[i]) is .Some(at) {
+            let turn = c.move_turn(c.cast.players.slab.items[at].body.face_entity, PLAYER + c.player_ids[i], 1)
+            c.cast.players.slab.items[at].body.advance(c.cast.lib.kinds, c.cast.lib.frames, turn)
+        }
+    }
+    for i in 0..c.npc_ids.len() {
+        if c.cast.npcs.find(c.npc_ids[i]) is .Some(at) {
+            let turn = c.move_turn(c.cast.npcs.slab.items[at].body.face_entity, c.npc_ids[i], 1)
+            c.cast.npcs.slab.items[at].body.advance(c.cast.lib.kinds, c.cast.lib.frames, turn)
+        }
+    }
+}
+
+/// How the body with number `own` turns towards `faces`. Nobody turns towards themselves.
+priv fn Client.move_turn(c: Client, faces: i32, own: i32, margin: i32) -> MoveTurn {
+    let faced: Option<(i32, i32)> = .None
+    if faces >= PLAYER {
+        let i = if faces - PLAYER == c.self_slot { SELF } else { faces - PLAYER }
+        if PLAYER + i != own && c.cast.players.find(i) is .Some(at) { faced = .Some((c.cast.players.slab.items[at].body.x, c.cast.players.slab.items[at].body.z)) }
+    } else if faces != -1 && faces != own && c.cast.npcs.find(faces) is .Some(at) {
+        faced = .Some((c.cast.npcs.slab.items[at].body.x, c.cast.npcs.slab.items[at].body.z))
+    }
+    MoveTurn { cycle: c.cast.cycle, speed: c.tick_speed, base_x: c.base_x, base_z: c.base_z, margin, faced }
+}
+
+priv fn Body.advance(mut b: Body, kinds: Kinds, frames: Frames, turn: MoveTurn) {
+    let near = turn.margin * 128
+    let far = (AREA - turn.margin) * 128
+    if b.x < near || b.z < near || b.x >= far || b.z >= far {
+        b.anim = -1
+        b.spot = -1
+        b.exact_move_end = 0
+        b.exact_move_start = 0
+        b.x = b.centre(b.route_x[0])
+        b.z = b.centre(b.route_z[0])
+        b.stop()
+    }
+    if b.exact_move_end > turn.cycle {
+        b.go_to_start(turn.cycle)
+    } else if b.exact_move_start >= turn.cycle {
+        b.go_to_end(kinds.seqs, frames, turn.cycle)
+    } else {
+        b.walk(kinds.seqs, turn.speed)
+    }
+    b.face(turn)
+    b.animate(kinds, frames, turn)
+}
+
+/// The middle of the body when its corner is on tile `tile`.
+priv fn Body.centre(b: Body, tile: i32) -> i32 { tile * 128 + b.size * 64 }
+
+priv fn exact_yaw(facing: i32) -> i32 { match facing { 0 => 1024, 1 => 1536, 2 => 0, _ => 512 } }
+
+/// Moves to where a scripted move begins.
+priv fn Body.go_to_start(mut b: Body, cycle: i32) {
+    let left = b.exact_move_end - cycle
+    b.x += (b.centre(b.exact_start_x) - b.x) / left
+    b.z += (b.centre(b.exact_start_z) - b.z) / left
+    b.delay_move = 0
+    if b.exact_facing >= 0 && b.exact_facing < 4 { b.dst_yaw = exact_yaw(b.exact_facing) }
+}
+
+/// Moves along a scripted move.
+priv fn Body.go_to_end(mut b: Body, seqs: Table<SeqType>, frames: Frames, cycle: i32) {
+    if b.exact_move_start == cycle || b.anim == -1 || b.anim_delay != 0 || b.frame_cycle + 1 > seqs.at(b.anim).delay(frames, b.frame) {
+        let length = b.exact_move_start - b.exact_move_end
+        let gone = cycle - b.exact_move_end
+        b.x = div(b.centre(b.exact_start_x) * (length - gone) + b.centre(b.exact_end_x) * gone, length)
+        b.z = div(b.centre(b.exact_start_z) * (length - gone) + b.centre(b.exact_end_z) * gone, length)
+    }
+    b.delay_move = 0
+    if b.exact_facing >= 0 && b.exact_facing < 4 { b.dst_yaw = exact_yaw(b.exact_facing) }
+    b.yaw = b.dst_yaw
+}
+
+/// Walks towards the oldest tile of the route.
+priv fn Body.walk(mut b: Body, seqs: Table<SeqType>, speed: f64) {
+    b.second_anim = b.readyanim
+    if b.route_len == 0 {
+        b.delay_move = 0
+        return
+    }
+    if b.anim != -1 && b.anim_delay == 0 {
+        let seq: view SeqType = seqs.at(b.anim)
+        if if b.preanim_route_len > 0 { seq.preanim_move == DELAY_MOVE } else { seq.postanim_move == DELAY_MOVE } {
+            b.delay_move += 1
+            return
+        }
+    }
+    let last = b.route_len - 1
+    let to_x = b.centre(b.route_x[last])
+    let to_z = b.centre(b.route_z[last])
+    if abs(to_x - b.x) > 256 || abs(to_z - b.z) > 256 {
+        b.x = to_x
+        b.z = to_z
+        return
+    }
+    let side = sign(to_x - b.x)
+    let ahead = sign(to_z - b.z)
+    b.dst_yaw = if side == 0 { if ahead > 0 { 1024 } else { 0 } } else { 1024 + side * 512 - side * ahead * 256 }
+    let turned = (b.dst_yaw - b.yaw) & 0x7ff
+    if turned > 1024 { turned -= 2048 }
+    let seq = if turned >= -256 && turned <= 256 {
+        b.walkanim
+    } else if turned >= 256 && turned < 768 {
+        b.walkanim_r
+    } else if turned >= -768 && turned <= -256 {
+        b.walkanim_l
+    } else {
+        b.walkanim_b
+    }
+    b.second_anim = if seq == -1 { b.walkanim } else { seq }
+
+    let step: i32 = if b.yaw != b.dst_yaw && b.face_entity == -1 && b.turnspeed != 0 { 2 } else { 4 }
+    if b.route_len > 2 { step = 6 }
+    if b.route_len > 3 { step = 8 }
+    if b.delay_move > 0 && b.route_len > 1 {
+        step = 8
+        b.delay_move -= 1
+    }
+    if b.route_run[last] { step *= 2 }
+    if step >= 8 && b.second_anim == b.walkanim && b.runanim != -1 { b.second_anim = b.runanim }
+    step = std.f64.ceil(step.to_f64() * speed).to_i32()
+    b.x = towards(b.x, to_x, step)
+    b.z = towards(b.z, to_z, step)
+    if b.x == to_x && b.z == to_z {
+        b.route_len -= 1
+        if b.preanim_route_len > 0 { b.preanim_route_len -= 1 }
+    }
+}
+
+priv fn sign(n: i32) -> i32 { if n > 0 { 1 } else if n < 0 { -1 } else { 0 } }
+
+priv fn towards(from: i32, to: i32, step: i32) -> i32 { if from < to { min(from + step, to) } else { max(from - step, to) } }
+
+/// The yaw that looks from (`dx`, `dz`) to the origin.
+priv fn yaw_of(dx: i32, dz: i32) -> i32 { (std.f64.atan2(dx.to_f64(), dz.to_f64()) * 325.949).to_i32() & 0x7ff }
+
+priv fn Body.face(mut b: Body, turn: MoveTurn) {
+    if b.turnspeed == 0 { return }
+    if turn.faced is .Some((x, z)) && (b.x != x || b.z != z) { b.dst_yaw = yaw_of(b.x - x, b.z - z) }
+    if (b.face_x != 0 || b.face_z != 0) && (b.route_len == 0 || b.delay_move > 0) {
+        let dx = b.x - (b.face_x - turn.base_x * 2) * 64
+        let dz = b.z - (b.face_z - turn.base_z * 2) * 64
+        if dx != 0 || dz != 0 { b.dst_yaw = yaw_of(dx, dz) }
+        b.face_x = 0
+        b.face_z = 0
+    }
+    let step = std.f64.ceil(b.turnspeed.to_f64() * turn.speed).to_i32()
+    let left = (b.dst_yaw - b.yaw) & 0x7ff
+    if left == 0 { return }
+    if left < step || left > 2048 - step {
+        b.yaw = b.dst_yaw
+    } else if left > 1024 {
+        b.yaw -= step
+    } else {
+        b.yaw += step
+    }
+    b.yaw &= 0x7ff
+    if b.second_anim == b.readyanim && b.yaw != b.dst_yaw { b.second_anim = if b.turnanim != -1 { b.turnanim } else { b.walkanim } }
+}
+
+priv fn Body.animate(mut b: Body, kinds: Kinds, frames: Frames, turn: MoveTurn) {
+    b.reaches = false
+    let step = std.f64.ceil(turn.speed).to_i32()
+    if b.second_anim != -1 {
+        let seq: view SeqType = kinds.seqs.at(b.second_anim)
+        b.second_cycle += step
+        if b.second_frame < seq.len() && b.second_cycle > seq.delay(frames, b.second_frame) {
+            b.second_cycle = 0
+            b.second_frame += 1
+        }
+        if b.second_frame >= seq.len() {
+            b.second_cycle = 0
+            b.second_frame = 0
+        }
+    }
+    if b.spot != -1 && turn.cycle >= b.spot_last_cycle {
+        b.spot_frame = max(b.spot_frame, 0)
+        b.spot_cycle += step
+        let anim = kinds.spots.at(b.spot).anim
+        if anim != -1 {
+            let seq: view SeqType = kinds.seqs.at(anim)
+            while b.spot_frame < seq.len() && b.spot_cycle > seq.delay(frames, b.spot_frame) {
+                b.spot_cycle -= seq.delay(frames, b.spot_frame)
+                b.spot_frame += 1
+            }
+            if b.spot_frame >= seq.len() { b.spot = -1 }
+        }
+    }
+    if b.anim != -1 && b.anim_delay <= 1 && kinds.seqs.at(b.anim).preanim_move == DELAY_ANIM && b.preanim_route_len > 0
+        && b.exact_move_end <= turn.cycle && b.exact_move_start < turn.cycle {
+        b.anim_delay = 1
+        return
+    }
+    if b.anim != -1 && b.anim_delay == 0 {
+        let seq: view SeqType = kinds.seqs.at(b.anim)
+        b.frame_cycle += step
+        while b.frame < seq.len() && b.frame_cycle > seq.delay(frames, b.frame) {
+            b.frame_cycle -= seq.delay(frames, b.frame)
+            b.frame += 1
+        }
+        if b.frame >= seq.len() {
+            b.frame -= seq.loops
+            b.anim_loop += 1
+            if b.anim_loop >= seq.maxloops || b.frame < 0 || b.frame >= seq.len() { b.anim = -1 }
+        }
+        b.reaches = seq.reachforward
+    }
+    if b.anim_delay > 0 { b.anim_delay = max(b.anim_delay - step, 0) }
+}
+
+/// Lets what people said over their heads run out.
+pub fn Client.fade_speech(mut c: Client) {
+    for p in mut c.cast.players.slab.items { p.body.fade_speech() }
+    for n in mut c.cast.npcs.slab.items { n.body.fade_speech() }
+}
+
+priv fn Body.fade_speech(mut b: Body) {
+    if b.chat_timer <= 0 { return }
+    b.chat_timer -= 1
+    if b.chat_timer == 0 { b.chat = .None }
+}

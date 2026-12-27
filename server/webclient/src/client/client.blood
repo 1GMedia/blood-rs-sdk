@@ -1,0 +1,533 @@
+namespace client
+
+pub const REVISION: i32 = 289
+/// Where the player's own character is among the players.
+pub const SELF: i32 = 2047
+pub const SKILLS: u64 = 25
+/// Places in `Client.fonts`.
+pub const P11: u64 = 0
+pub const P12: u64 = 1
+pub const B12: u64 = 2
+pub const Q8: u64 = 3
+
+/// How the page wants the game to run.
+pub struct Setup {
+    pub node: i32 = 10
+    pub members: bool = true
+    pub low_mem: bool = false
+    /// The longest chat message the server takes.
+    pub max_message: u64 = 80
+    /// Whether chat is censored.
+    pub filter: bool = true
+    /// Whether the bot tools are part of this page.
+    pub bot: bool = false
+    /// The only host name that may run the game, or "".
+    pub origin: str = ""
+    pub key: Option<rsio.RsaKey> = .None
+    /// The page's query string.
+    pub query: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Trouble { None, Loading, Host }
+
+/// A list of things in one place, such as the objects on a square.
+@derive(Copy, Eq)
+pub struct GroundObj { pub id: i32, pub count: i32 }
+
+/// A loc that takes another's place between two moments.
+@derive(Copy)
+pub struct LocChange {
+    pub level: i32 = 0
+    pub layer: i32 = 0
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub old_id: i32 = 0
+    pub old_angle: i32 = 0
+    pub old_shape: i32 = 0
+    pub new_id: i32 = 0
+    pub new_angle: i32 = 0
+    pub new_shape: i32 = 0
+    pub start: i32 = 0
+    pub end: i32 = -1
+}
+
+/// One line of the right-click menu; the last one is the default.
+pub struct Entry {
+    pub text: str
+    pub action: i32
+    pub a: i32 = 0
+    pub b: i32 = 0
+    pub c: i32 = 0
+}
+
+pub struct Menu {
+    pub open: bool = false
+    /// 0 for the world, 1 for the side panel and 2 for the chat box.
+    pub area: i32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub entries: Vec<Entry> = []
+}
+
+/// One line of the chat box.
+pub struct Line {
+    pub kind: i32
+    pub sender: str
+    pub text: str
+    /// When it came, in the server's turns.
+    pub tick: i32
+    pub sequence: i32
+}
+
+pub struct Friend { pub name: str, pub hash: i64, pub node: i32 }
+
+/// An arrow over something: 0 nothing, 1 an npc, 2 to 6 a square, 10 a player.
+@derive(Copy)
+pub struct Hint {
+    pub kind: i32 = 0
+    pub npc: i32 = 0
+    pub player: i32 = 0
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub height: i32 = 0
+    pub offset_x: i32 = 0
+    pub offset_z: i32 = 0
+}
+
+@derive(Copy)
+pub struct Shake { pub on: bool = false, pub axis: i32 = 0, pub random: i32 = 0, pub amp: i32 = 0, pub cycle: i32 = 0 }
+
+/// Where the camera goes or looks when the server moves it.
+@derive(Copy)
+pub struct CameraGoal { pub x: i32 = 0, pub z: i32 = 0, pub height: i32 = 0, pub rate: i32 = 0, pub rate2: i32 = 0 }
+
+@derive(Copy)
+pub struct Eye { pub x: i32 = 0, pub y: i32 = 0, pub z: i32 = 0, pub pitch: i32 = 0, pub yaw: i32 = 0 }
+
+/// The camera that follows the player, with the slow drift of its aim and of the minimap.
+@derive(Copy)
+pub struct Orbit {
+    pub pitch: i32 = 200
+    pub yaw: i32 = 0
+    pub yaw_speed: i32 = 0
+    pub pitch_speed: i32 = 0
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub min_pitch: i32 = 0
+}
+
+@derive(Copy)
+pub struct Drift {
+    pub x: i32 = 0
+    pub x_step: i32 = 2
+    pub z: i32 = 0
+    pub z_step: i32 = 2
+    pub angle: i32 = 0
+    pub angle_step: i32 = 1
+    pub cycle: i32 = 0
+    pub map_angle: i32 = 0
+    pub map_angle_step: i32 = 2
+    pub map_zoom: i32 = 0
+    pub map_zoom_step: i32 = 1
+    pub map_cycle: i32 = 0
+}
+
+/// The object being dragged, and the slot the mouse is over.
+@derive(Copy)
+pub struct Drag {
+    pub area: i32 = 0
+    pub widget: i32 = 0
+    pub slot: i32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub over_widget: i32 = 0
+    pub over_slot: i32 = 0
+    pub moved: bool = false
+    pub cycles: i32 = 0
+}
+
+/// Sprites of the game's frame.
+pub struct Art {
+    pub title_box: Pix8 = Pix8 {}
+    pub title_button: Pix8 = Pix8 {}
+    pub side_back: Pix8 = Pix8 {}
+    pub chat_back: Pix8 = Pix8 {}
+    pub map_back: Pix8 = Pix8 {}
+    pub base1: Pix8 = Pix8 {}
+    pub base2: Pix8 = Pix8 {}
+    pub hmid1: Pix8 = Pix8 {}
+    pub side_icons: Vec<Pix8> = []
+    /// The lit side icon backgrounds, in the order of the tabs.
+    pub redstones: Vec<Pix8> = []
+    pub mod_icons: Vec<Pix8> = []
+    pub scroll_up: Pix8 = Pix8 {}
+    pub scroll_down: Pix8 = Pix8 {}
+    pub compass: Pix32 = Pix32 {}
+    pub map_edge: Pix32 = Pix32 {}
+    pub map_scenes: Vec<Pix8> = []
+    pub map_functions: Vec<Pix32> = []
+    pub hit_marks: Vec<Pix32> = []
+    pub head_icons: Vec<Pix32> = []
+    pub markers: Vec<Pix32> = []
+    pub crosses: Vec<Pix32> = []
+    pub dots: Vec<Pix32> = []
+}
+
+/// The parts of the screen, each with its own pixels.
+pub struct Areas {
+    /// The nine parts of the title screen: left and right flames, top, bottom, the box in the
+    /// middle, and what is around it.
+    pub title: Vec<Canvas>
+    pub chat: Canvas = Canvas.new(479, 96)
+    pub map: Canvas = Canvas.new(172, 156)
+    pub side: Canvas = Canvas.new(190, 261)
+    pub game: Canvas = Canvas.new(512, 334)
+    pub base1: Canvas = Canvas.new(496, 50)
+    pub base2: Canvas = Canvas.new(269, 37)
+    pub hmid1: Canvas = Canvas.new(249, 45)
+    /// The frame around the game, in the order of `FRAME_AT`.
+    pub frame: Vec<Canvas> = []
+    scratch: Vec<u32> = []
+}
+
+/// Where the parts of `Areas.title` go on the screen, and how big they are.
+pub const TITLE_AT: [(i32, i32, i32, i32); 9] = [
+    (0, 0, 128, 265), (637, 0, 128, 265), (128, 0, 509, 171), (202, 371, 360, 132), (202, 171, 360, 200),
+    (0, 265, 202, 238), (562, 265, 203, 238), (128, 171, 74, 94), (562, 171, 75, 94),
+]
+/// Where the parts of `Areas.frame` go.
+pub const FRAME_AT: [(i32, i32); 9] = [(0, 4), (0, 357), (722, 4), (743, 205), (0, 0), (516, 4), (516, 205), (496, 357), (0, 338)]
+
+/// The rows a round thing on the minimap shows: where each starts and how long it is.
+pub struct Mask { pub starts: Vec<i32> = [], pub widths: Vec<i32> = [] }
+
+/// The files of the map squares around the player while they come in.
+pub struct MapPart { pub square: i32, pub land_file: i32, pub loc_file: i32, pub land: Option<Vec<u8>> = .None, pub locs: Option<Vec<u8>> = .None }
+
+/// The game client: all it knows about the page, the server and the world.
+pub struct Client {
+    pub setup: Setup
+    /// The time of this turn: milliseconds on the page's clock, and since 1970.
+    pub now: f64 = 0.0
+    pub date: f64 = 0.0
+    /// When to go on.
+    due: f64 = 0.0
+    pub shell: Shell = Shell {}
+    pub keyboard: Keyboard = Keyboard {}
+    pub width: i32 = 765
+    pub height: i32 = 503
+
+    pub trouble: Trouble = .None
+    pub trouble_text: str = ""
+    pub load: Loading = Loading {}
+    pub login: Login = Login {}
+    pub flames: Flames
+    pub ingame: bool = false
+
+    pub demand: OnDemand
+    pub fonts: Vec<Font> = []
+    pub art: Art = Art {}
+    pub areas: Areas
+    pub compass_mask: Mask = Mask {}
+    pub map_mask: Mask = Mask {}
+    pub words: Option<rscache.WordEnc> = .None
+    pub ui: Components
+
+    pub cast: Cast
+    pub world: World
+    pub r: Raster
+    pub stage: Stage
+    pub walk: Vec<Collision>
+    /// The objects on each square of each level.
+    pub ground: Vec<Vec<GroundObj>>
+    pub loc_changes: Vec<LocChange> = []
+    pub npc_ids: Vec<i32> = []
+    pub player_ids: Vec<i32> = []
+    /// Players and npcs whose details follow, and those that may have left.
+    pub updated: Vec<i32> = []
+    pub removed: Vec<i32> = []
+    /// What each player looks like, kept for when they come back into view.
+    pub looks: Vec<Vec<u8>>
+    /// The player's number on the server.
+    pub self_slot: i32 = -1
+    pub members_account: i32 = 0
+    pub player_ops: [str; 5] = ["", "", "", "", ""]
+    pub player_ops_first: [bool; 5] = [true; 5]
+
+    pub stream: Stream = Stream.none()
+    pub out: rsio.Packet = rsio.Packet.new()
+    pub out_key: rsio.Isaac
+    pub in_key: rsio.Isaac
+    pub in: rsio.Packet = rsio.Packet.new()
+    /// The packet that is coming in and its size, or -1, and the three before it.
+    pub ptype: i32 = -1
+    pub psize: i32 = 0
+    pub ptypes: [i32; 3] = [-1; 3]
+    pub last_read: f64 = 0.0
+    pub last_write: f64 = 0.0
+    pub logout_timer: i32 = 0
+    pub reboot_timer: i32 = 0
+    pub op_counts: [i32; 11] = [0; 11]
+    pub cycle_counts: [i32; 11] = [0; 11]
+
+    /// 0 nothing, 1 loading and 2 ready.
+    pub scene_state: i32 = 0
+    pub scene_start: f64 = 0.0
+    pub level: i32 = 0
+    pub base_x: i32 = 0
+    pub base_z: i32 = 0
+    /// The level the map was last built for.
+    pub built_level: i32 = 0
+    pub tint: MapTint
+    pub prev_base_x: i32 = 0
+    pub prev_base_z: i32 = 0
+    pub centre_zone_x: i32 = 0
+    pub centre_zone_z: i32 = 0
+    pub map_parts: Vec<MapPart> = []
+    pub on_tutorial_island: bool = false
+    pub awaiting_players: bool = false
+    pub zone_x: i32 = 0
+    pub zone_z: i32 = 0
+    pub multizone: i32 = 0
+    pub scene_cycle: i32 = 0
+    pub draw_cycle: i32 = 0
+    pub world_update: i32 = 0
+    /// When each square last had someone drawn on it.
+    pub occupied: Vec<i32>
+
+    /// Whether the last way only led next to where it should.
+    pub walked_near: bool = false
+
+    pub eye: Eye = Eye {}
+    pub orbit: Orbit = Orbit {}
+    pub drift: Drift = Drift {}
+    pub cinema: bool = false
+    pub shakes: [Shake; 5] = [Shake {}; 5]
+    pub move_to: CameraGoal = CameraGoal {}
+    pub look_at: CameraGoal = CameraGoal {}
+    pub camera_delay: i32 = 0
+    pub camera_turned: bool = false
+
+    pub minimap: Pix32 = Pix32 {}
+    /// 0 shown, 1 not clickable, 2 hidden.
+    pub minimap_state: i32 = 0
+    pub minimap_level: i32 = -1
+    /// Icons on the minimap: which, and the square.
+    pub map_icons: Vec<(i32, i32, i32)> = []
+    pub flag_x: i32 = 0
+    pub flag_z: i32 = 0
+    /// How often the server cleared the flag.
+    pub flag_clears: i32 = 0
+    pub hint: Hint = Hint {}
+
+    pub cross_x: i32 = 0
+    pub cross_y: i32 = 0
+    pub cross_cycle: i32 = 0
+    /// 0 none, 1 yellow, 2 red.
+    pub cross_mode: i32 = 0
+
+    pub stat_levels: Vec<i32>
+    pub stat_bases: Vec<i32>
+    pub stat_xp: Vec<i32>
+    pub xp_table: Vec<i32>
+    /// The variables as the server last set them.
+    pub server_vars: Vec<i32>
+    pub run_energy: i32 = 0
+    pub run_weight: i32 = 0
+    pub staff_level: i32 = 0
+
+    pub menu: Menu = Menu {}
+    /// The object chosen with "Use": its interface, slot, id and name.
+    pub using: bool = false
+    pub use_widget: i32 = 0
+    pub use_slot: i32 = 0
+    pub use_obj: i32 = 0
+    pub use_name: str = ""
+    /// The spell waiting for a target.
+    pub targeting: bool = false
+    pub target_widget: i32 = 0
+    pub target_mask: i32 = 0
+    pub target_op: str = ""
+    /// The slot whose object was just clicked, shown faded: area 1 for the main window, 2 for the
+    /// side and 3 for the chat box.
+    pub picked_area: i32 = 0
+    pub picked_widget: i32 = 0
+    pub picked_slot: i32 = 0
+    pub picked_cycle: i32 = 0
+    pub drag: Drag = Drag {}
+
+    pub chat_modal: i32 = -1
+    pub main_modal: i32 = -1
+    pub side_modal: i32 = -1
+    pub overlay: i32 = -1
+    pub over_last: i32 = 0
+    pub over_chat: i32 = 0
+    pub over_main: i32 = 0
+    pub over_side: i32 = 0
+    pub tab: i32 = 3
+    pub tabs: [i32; 15] = [-1; 15]
+    pub tutorial: i32 = -1
+    pub tutorial_message: Option<str> = .None
+    pub flash_tab: i32 = -1
+    pub redraw_all: bool = true
+    pub redraw_side: bool = false
+    pub redraw_chat: bool = false
+    pub redraw_tabs: bool = false
+    pub redraw_modes: bool = false
+    pub scroll_grabbed: bool = false
+    pub scroll_padding: i32 = 0
+    pub scroll_cycle: i32 = 0
+
+    pub one_button: i32 = 0
+    pub chat_effects: i32 = 0
+    pub split_private: i32 = 0
+    pub bank_mode: i32 = 0
+    pub chat_disabled: i32 = 0
+    pub paused_button: bool = false
+
+    pub chat_height: i32 = 78
+    pub chat_scroll: i32 = 0
+    pub chat_input: str = ""
+    /// Newest first.
+    pub lines: Vec<Line> = []
+    pub next_line: i32 = 0
+    pub public_mode: i32 = 0
+    pub private_mode: i32 = 0
+    pub trade_mode: i32 = 0
+    /// Private messages that already came.
+    pub message_ids: Vec<i32>
+    pub message_count: i32 = 0
+
+    pub social_open: bool = false
+    pub social_input: str = ""
+    pub social_kind: i32 = 0
+    pub social_header: str = ""
+    pub social_hash: i64 = 0
+    pub dialog_open: bool = false
+    pub dialog_input: str = ""
+    pub report_input: str = ""
+    pub report_mute: bool = false
+    pub report_widget: i32 = -1
+    pub friends: Vec<Friend> = []
+    pub friend_state: i32 = 0
+    pub ignores: Vec<i64> = []
+    pub market: Market = Market {}
+
+    pub last_address: i32 = 0
+    /// The name of the last address, once it is known.
+    pub last_host: str = ""
+    pub host_call: i32 = -1
+    pub login_days: i32 = 0
+    pub recovery_days: i32 = 0
+    pub unread: i32 = 0
+    pub members_warning: i32 = 0
+
+    pub design_male: bool = true
+    pub design_redraw: bool = false
+    pub design_parts: [i32; 7] = [0; 7]
+    pub design_colours: [i32; 5] = [0; 5]
+    pub design_buttons: [i32; 2] = [-1; 2]
+
+    pub sound: Sound = Sound {}
+    pub mouse_track: MouseTrack = MouseTrack {}
+    pub show_fps: bool = false
+    /// Whether the player was told to reload the page for newer interfaces.
+    warned_reload: bool = false
+    /// Updates about players that came.
+    pub ticks: i32 = 0
+    /// How long the server's turns take, and how much faster to walk because of it.
+    pub last_tick: f64 = 0.0
+    pub tick_length: f64 = 420.0
+    pub tick_speed: f64 = 1.0
+    /// What the bot tools last saw.
+    pub watch: bridge.Watch
+    pub bot: Option<Bot> = .None
+    /// The last packet that was started.
+    pub last_op: i32 = -1
+    /// Targets of a bot that had no route, until the log says so.
+    pub unreachable: Vec<str> = []
+}
+
+/// The experience at which each level begins, from level 2.
+pub fn experience_table() -> Vec<i32> {
+    let total: i32 = 0
+    let table: Vec<i32> = []
+    for level in 1..100i32 {
+        total += level + (std.f64.pow(2.0, level.to_f64() / 10.0) * 300.0).to_i32()
+        table.push(total / 4)
+    }
+    table
+}
+
+pub fn Client.new(move setup: Setup, seed: i64) -> Client {
+    let random = JavaRandom.new(seed)
+    let none = rsio.Jagfile.new()
+    let demand = OnDemand.new(none)
+    let world = World.new(AREA, AREA)
+    world.low_mem = setup.low_mem
+    let r = Raster.new(Canvas.new(0, 0))
+    r.low_mem = setup.low_mem
+    let area = (AREA * AREA).to_u64()
+    let kinds = Kinds.read(none, setup.members, mut random)
+    Client {
+        setup: move setup
+        watch: bridge.Watch.new("$seed")
+        demand: move demand
+        flames: Flames.new()
+        areas: Areas { title: [Canvas.new(w, h) for (_, _, w, h) in TITLE_AT] }
+        out_key: rsio.Isaac.new([])
+        in_key: rsio.Isaac.new([])
+        tint: MapTint.new(mut random)
+        ui: Components.read(none, none)
+        cast: Cast { lib: Library { kinds: move kinds, files: ModelFiles.new(0) }, random }
+        world: move world
+        r: move r
+        stage: Stage.new()
+        walk: [Collision.new() for _ in 0..LEVELS]
+        ground: [[] for _ in 0..LEVELS * AREA * AREA]
+        looks: [[] for _ in 0..2048]
+        occupied: Vec.filled(area, 0)
+        stat_levels: Vec.filled(SKILLS, 0)
+        stat_bases: Vec.filled(SKILLS, 0)
+        stat_xp: Vec.filled(SKILLS, 0)
+        xp_table: experience_table()
+        server_vars: Vec.filled(2000, 0)
+        message_ids: Vec.filled(100, 0)
+    }
+}
+
+/// Starts packet `op`.
+pub fn Client.send(mut c: Client, op: i32) {
+    c.last_op = op
+    let key = c.out_key.next() & 0xff
+    c.out.p1(op + key)
+}
+
+/// Counts towards anti-cheat packet `op`, the `n`th of its kind, and starts it once the count passes
+/// `limit`. The caller adds what the packet holds.
+pub fn Client.count_cycle(mut c: Client, n: u64, limit: i32) -> bool {
+    c.cycle_counts[n] += 1
+    if c.cycle_counts[n] <= limit { return false }
+    c.cycle_counts[n] = 0
+    c.send(CYCLE_OPS[n])
+    true
+}
+
+priv const CYCLE_OPS: [i32; 8] = [
+    0, OUT_ANTICHEAT_CYCLELOGIC1, OUT_ANTICHEAT_CYCLELOGIC2, OUT_ANTICHEAT_CYCLELOGIC3, OUT_ANTICHEAT_CYCLELOGIC4,
+    OUT_ANTICHEAT_CYCLELOGIC5, OUT_ANTICHEAT_CYCLELOGIC6, OUT_ANTICHEAT_CYCLELOGIC7,
+]
+
+/// Where the player's own character is in `cast.players.slab`.
+pub fn Client.me(c: Client) -> Option<u64> { c.cast.players.find(SELF) }
+
+pub fn ground_at(level: i32, x: i32, z: i32) -> u64 { ((level * AREA + x) * AREA + z).to_u64() }
+
+/// Copies an area to the screen.
+pub fn show(area: Canvas, mut scratch: Vec<u32>, x: i32, y: i32) needs { webhost.Browser } {
+    area.to_rgba(mut scratch)
+    webhost.Browser.canvas_put(scratch, area.width, area.height, x, y)
+}

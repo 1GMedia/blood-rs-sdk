@@ -1,0 +1,319 @@
+namespace client
+
+/// A packet about players or npcs that does not fit what is known.
+priv enum BadPeople { Extra, Unknown, Size }
+
+/// Parts of an update about a player.
+priv const P_LOOK: i32 = 0x1
+priv const P_ANIM: i32 = 0x2
+priv const P_FACE: i32 = 0x4
+priv const P_SAY: i32 = 0x8
+priv const P_HIT: i32 = 0x10
+priv const P_FACE_SQUARE: i32 = 0x20
+priv const P_CHAT: i32 = 0x40
+priv const P_MORE: i32 = 0x80
+priv const P_SPOT: i32 = 0x100
+priv const P_EXACT: i32 = 0x200
+priv const P_HIT2: i32 = 0x400
+
+/// And about an npc.
+priv const N_HIT2: i32 = 0x1
+priv const N_ANIM: i32 = 0x2
+priv const N_FACE: i32 = 0x4
+priv const N_SAY: i32 = 0x8
+priv const N_HIT: i32 = 0x10
+priv const N_KIND: i32 = 0x20
+priv const N_SPOT: i32 = 0x40
+priv const N_FACE_SQUARE: i32 = 0x80
+
+/// Numbers that end the lists of new players and npcs.
+priv const LAST_PLAYER: i32 = 2047
+priv const LAST_NPC: i32 = 16383
+
+priv fn none_at(id: i32) -> i32 { if id == 65535 { -1 } else { id } }
+
+/// A distance in five bits.
+priv fn take_step(mut p: rsio.Packet) -> i32 {
+    let d = p.gbit(5)
+    if d > 15 { d - 32 } else { d }
+}
+
+/// Reads who moved where among the players around this one.
+pub fn Client.read_players(mut c: Client) fails { BadPeople } {
+    c.updated.clear()
+    c.removed.clear()
+    c.in.bit_start()
+    c.read_self()
+    c.read_known_players()?
+    c.read_new_players()
+    for i in 0..c.updated.len() { c.read_player(c.updated[i])? }
+    for i in 0..c.removed.len() {
+        let id = c.removed[i]
+        if c.cast.players.find(id) is .Some(at) && c.cast.players.slab.items[at].body.cycle != c.cast.cycle { c.cast.players.drop(id, Player {}) }
+    }
+    if c.in.pos != c.psize.to_u64() || c.in.overrun { return fail BadPeople.Size }
+    for id in c.player_ids { if c.cast.players.find(id).is_none() { return fail BadPeople.Unknown } }
+}
+
+/// Reads a walk or a run, and whether more follows about `id`.
+priv fn Client.read_steps(mut c: Client, mut b: Body, id: i32, run: bool) {
+    b.step(c.cast.lib.kinds.seqs, run, c.in.gbit(3))
+    if run { b.step(c.cast.lib.kinds.seqs, true, c.in.gbit(3)) }
+    if c.in.gbit(1) == 1 { c.updated.push(id) }
+}
+
+priv fn Client.read_self(mut c: Client) {
+    if c.in.gbit(1) == 0 { return }
+    let .Some(me) = c.me() else { return }
+    match c.in.gbit(2) {
+        0 => c.updated.push(SELF)
+        k if k == 1 || k == 2 => {
+            let b = c.cast.players.slab.items[me].body.clone()
+            c.read_steps(mut b, SELF, k == 2)
+            c.cast.players.slab.items[me].body = move b
+        }
+        _ => {
+            c.level = c.in.gbit(2)
+            let x = c.in.gbit(7)
+            let z = c.in.gbit(7)
+            let jump = c.in.gbit(1) == 1
+            c.cast.players.slab.items[me].body.teleport(c.cast.lib.kinds.seqs, jump, x, z)
+            if c.in.gbit(1) == 1 { c.updated.push(SELF) }
+        }
+    }
+}
+
+priv fn Client.read_known_players(mut c: Client) fails { BadPeople } {
+    let count = c.in.gbit(8).to_u64()
+    if count > c.player_ids.len() { return fail BadPeople.Extra }
+    let known = c.player_ids.clone()
+    for id in known[count..] { c.removed.push(id) }
+    c.player_ids.clear()
+    for id in known[..count] {
+        let .Some(at) = c.cast.players.find(id) else { return fail BadPeople.Unknown }
+        let kind = if c.in.gbit(1) == 0 { -1 } else { c.in.gbit(2) }
+        if kind == 3 {
+            c.removed.push(id)
+            continue
+        }
+        c.player_ids.push(id)
+        c.cast.players.slab.items[at].body.cycle = c.cast.cycle
+        if kind == 0 { c.updated.push(id) }
+        if kind == 1 || kind == 2 {
+            let b = c.cast.players.slab.items[at].body.clone()
+            c.read_steps(mut b, id, kind == 2)
+            c.cast.players.slab.items[at].body = move b
+        }
+    }
+}
+
+/// Where the player will be, which others are told from.
+pub fn Client.own_square(c: Client) -> (i32, i32) {
+    let .Some(me) = c.me() else { return (0, 0) }
+    (c.cast.players.slab.items[me].body.route_x[0], c.cast.players.slab.items[me].body.route_z[0])
+}
+
+priv fn Client.read_new_players(mut c: Client) {
+    let (x, z) = c.own_square()
+    while c.in.bit_pos + 10 < c.psize.to_u64() * 8 {
+        let id = c.in.gbit(11)
+        if id == LAST_PLAYER { break }
+        if c.cast.players.find(id).is_none() {
+            let p = Player {}
+            if !c.looks[id.to_u64()].is_empty() {
+                let look = rsio.Packet.of(c.looks[id.to_u64()])
+                p.read_appearance(mut look, c.cast.lib.kinds.objs)
+            }
+            c.cast.players.put(id, move p)
+        }
+        c.player_ids.push(id)
+        let dx = take_step(mut c.in)
+        let dz = take_step(mut c.in)
+        let jump = c.in.gbit(1) == 1
+        if c.in.gbit(1) == 1 { c.updated.push(id) }
+        let .Some(at) = c.cast.players.find(id) else { continue }
+        c.cast.players.slab.items[at].body.cycle = c.cast.cycle
+        c.cast.players.slab.items[at].body.teleport(c.cast.lib.kinds.seqs, jump, x + dx, z + dz)
+    }
+    c.in.bit_end()
+}
+
+/// Starts an animation, unless a more important one plays.
+priv fn Body.perform(mut b: Body, seqs: Table<SeqType>, anim: i32, delay: i32) {
+    if anim == b.anim { b.anim_loop = 0 }
+    if anim == b.anim && anim != -1 {
+        if seqs.at(anim).duplicatebehaviour != 1 { return }
+    } else if anim != -1 && b.anim != -1 && seqs.at(anim).priority < seqs.at(b.anim).priority {
+        return
+    } else {
+        b.anim = anim
+        b.preanim_route_len = b.route_len
+    }
+    b.frame = 0
+    b.frame_cycle = 0
+    b.anim_delay = delay
+    b.anim_loop = 0
+}
+
+priv fn Body.take_hit(mut b: Body, mut p: rsio.Packet, cycle: i32) {
+    let value = p.g1()
+    let kind = p.g1()
+    b.hit(cycle, kind, value)
+    b.combat_cycle = cycle + 300
+    b.health = p.g1()
+    b.total_health = p.g1()
+}
+
+priv fn Body.take_spot(mut b: Body, mut p: rsio.Packet, cycle: i32) {
+    b.spot = none_at(p.g2())
+    let info = p.g4s()
+    b.spot_height = info >> 16
+    b.spot_last_cycle = cycle + (info & 0xffff)
+    b.spot_frame = if b.spot_last_cycle > cycle { -1 } else { 0 }
+    b.spot_cycle = 0
+}
+
+priv fn Client.read_player(mut c: Client, id: i32) fails { BadPeople } {
+    let mask = c.in.g1()
+    if mask & P_MORE != 0 { mask += c.in.g1() << 8 }
+    let .Some(at) = c.cast.players.find(id) else { return fail BadPeople.Unknown }
+    let cycle = c.cast.cycle
+    if mask & P_LOOK != 0 {
+        let size = c.in.g1().to_u64()
+        let look = c.in.gdata(size)
+        let p = rsio.Packet.of(look)
+        c.cast.players.slab.items[at].read_appearance(mut p, c.cast.lib.kinds.objs)
+        c.looks[id.to_u64()] = move look
+    }
+    let b = c.cast.players.slab.items[at].body.clone()
+    let name = c.cast.players.slab.items[at].name.clone()
+    if mask & P_ANIM != 0 {
+        let anim = none_at(c.in.g2())
+        b.perform(c.cast.lib.kinds.seqs, anim, c.in.g1())
+    }
+    if mask & P_FACE != 0 { b.face_entity = none_at(c.in.g2()) }
+    if mask & P_SAY != 0 {
+        let text = c.in.gjstr()
+        let aloud = text.starts_with("~")
+        if aloud { text = text[1..].clone() }
+        if aloud || id == SELF { c.add_line(LINE_PUBLIC, text, name) }
+        b.say(text, 0, 0, 150)
+    }
+    if mask & P_HIT != 0 { b.take_hit(mut c.in, cycle) }
+    if mask & P_FACE_SQUARE != 0 {
+        b.face_x = c.in.g2()
+        b.face_z = c.in.g2()
+    }
+    if mask & P_CHAT != 0 { c.read_chat(mut b, name, c.cast.players.slab.items[at].ready) }
+    if mask & P_SPOT != 0 { b.take_spot(mut c.in, cycle) }
+    if mask & P_EXACT != 0 {
+        b.exact_start_x = c.in.g1()
+        b.exact_start_z = c.in.g1()
+        b.exact_end_x = c.in.g1()
+        b.exact_end_z = c.in.g1()
+        b.exact_move_end = c.in.g2() + cycle
+        b.exact_move_start = c.in.g2() + cycle
+        b.exact_facing = c.in.g1()
+        b.stop()
+    }
+    if mask & P_HIT2 != 0 { b.take_hit(mut c.in, cycle) }
+    c.cast.players.slab.items[at].body = move b
+}
+
+/// Reads what someone nearby said.
+priv fn Client.read_chat(mut c: Client, mut b: Body, name: str, ready: bool) {
+    let style = c.in.g2()
+    let staff = c.in.g1()
+    let length = c.in.g1().to_u64()
+    let start = c.in.pos
+    let ignored = staff <= 1 && c.ignores.contains(rsio.to_base37(name))
+    if ready && !name.is_empty() && !ignored && c.chat_disabled == 0 {
+        let text = c.censor(rscache.unpack_words(mut c.in, length, MAX_PACKED))
+        b.say(text, style >> 8, style & 0xff, 150)
+        let crown = match staff { 1 => "@cr1@", 2 | 3 => "@cr2@", _ => "" }
+        c.add_line(if crown.is_empty() { LINE_PUBLIC } else { LINE_PUBLIC_STAFF }, text, "$crown$name")
+    }
+    c.in.pos = start + length
+}
+
+/// Reads who moved where among the npcs around the player.
+pub fn Client.read_npcs(mut c: Client) fails { BadPeople } {
+    c.updated.clear()
+    c.removed.clear()
+    c.in.bit_start()
+    c.read_known_npcs()?
+    c.read_new_npcs()
+    for i in 0..c.updated.len() { c.read_npc(c.updated[i])? }
+    for i in 0..c.removed.len() {
+        let id = c.removed[i]
+        if c.cast.npcs.find(id) is .Some(at) && c.cast.npcs.slab.items[at].body.cycle != c.cast.cycle { c.cast.npcs.drop(id, Npc {}) }
+    }
+    if c.in.pos != c.psize.to_u64() || c.in.overrun { return fail BadPeople.Size }
+    for id in c.npc_ids { if c.cast.npcs.find(id).is_none() { return fail BadPeople.Unknown } }
+}
+
+priv fn Client.read_known_npcs(mut c: Client) fails { BadPeople } {
+    let count = c.in.gbit(8).to_u64()
+    if count > c.npc_ids.len() { return fail BadPeople.Extra }
+    let known = c.npc_ids.clone()
+    for id in known[count..] { c.removed.push(id) }
+    c.npc_ids.clear()
+    for id in known[..count] {
+        let .Some(at) = c.cast.npcs.find(id) else { return fail BadPeople.Unknown }
+        let kind = if c.in.gbit(1) == 0 { -1 } else { c.in.gbit(2) }
+        if kind == 3 {
+            c.removed.push(id)
+            continue
+        }
+        c.npc_ids.push(id)
+        c.cast.npcs.slab.items[at].body.cycle = c.cast.cycle
+        if kind == 0 { c.updated.push(id) }
+        if kind == 1 || kind == 2 {
+            let b = c.cast.npcs.slab.items[at].body.clone()
+            c.read_steps(mut b, id, kind == 2)
+            c.cast.npcs.slab.items[at].body = move b
+        }
+    }
+}
+
+priv fn Client.read_new_npcs(mut c: Client) {
+    let (x, z) = c.own_square()
+    while c.in.bit_pos + 21 < c.psize.to_u64() * 8 {
+        let id = c.in.gbit(14)
+        if id == LAST_NPC { break }
+        if c.cast.npcs.find(id).is_none() { c.cast.npcs.put(id, Npc {}) }
+        c.npc_ids.push(id)
+        let kind = c.in.gbit(11)
+        let dx = take_step(mut c.in)
+        let dz = take_step(mut c.in)
+        let jump = c.in.gbit(1) == 1
+        if c.in.gbit(1) == 1 { c.updated.push(id) }
+        let .Some(at) = c.cast.npcs.find(id) else { continue }
+        c.cast.npcs.slab.items[at].body.cycle = c.cast.cycle
+        c.cast.npcs.slab.items[at].become(c.cast.lib.kinds.npcs, kind)
+        c.cast.npcs.slab.items[at].body.teleport(c.cast.lib.kinds.seqs, jump, x + dx, z + dz)
+    }
+    c.in.bit_end()
+}
+
+priv fn Client.read_npc(mut c: Client, id: i32) fails { BadPeople } {
+    let mask = c.in.g1()
+    let .Some(at) = c.cast.npcs.find(id) else { return fail BadPeople.Unknown }
+    let cycle = c.cast.cycle
+    let b = c.cast.npcs.slab.items[at].body.clone()
+    if mask & N_HIT2 != 0 { b.take_hit(mut c.in, cycle) }
+    if mask & N_ANIM != 0 {
+        let anim = none_at(c.in.g2())
+        b.perform(c.cast.lib.kinds.seqs, anim, c.in.g1())
+    }
+    if mask & N_FACE != 0 { b.face_entity = none_at(c.in.g2()) }
+    if mask & N_SAY != 0 { b.say(c.in.gjstr(), b.chat_colour, b.chat_effect, 100) }
+    if mask & N_HIT != 0 { b.take_hit(mut c.in, cycle) }
+    c.cast.npcs.slab.items[at].body = move b
+    if mask & N_KIND != 0 { c.cast.npcs.slab.items[at].become(c.cast.lib.kinds.npcs, c.in.g2()) }
+    if mask & N_SPOT != 0 { c.cast.npcs.slab.items[at].body.take_spot(mut c.in, cycle) }
+    if mask & N_FACE_SQUARE != 0 {
+        c.cast.npcs.slab.items[at].body.face_x = c.in.g2()
+        c.cast.npcs.slab.items[at].body.face_z = c.in.g2()
+    }
+}
