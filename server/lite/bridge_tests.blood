@@ -1,0 +1,230 @@
+namespace lite
+
+priv fn nothing() -> sdk.Action { .None { reason: "test" } }
+
+priv fn add(mut q: ActionQueue, name: str, now: i64 = 0, ttl: i64 = ACTION_TTL_MS) -> u64 { q.enqueue(nothing(), .Some(name.clone()), now, ttl) ?? 0 }
+
+priv fn started(mut q: ActionQueue) -> u64 { if q.start_next() is .Some(e) { e.id } else { 0 } }
+
+test "actions run one at a time, in order" {
+    let q = ActionQueue {}
+    let first = add(mut q, "first")
+    let second = add(mut q, "second")
+    assert started(mut q) == first
+    assert started(mut q) == 0
+    assert (if q.active() is .Some(e) { e.id } else { 0 }) == first
+    assert q.complete(first) is .Some(_)
+    assert started(mut q) == second
+}
+
+test "an answer to a forgotten action ends nothing" {
+    let q = ActionQueue {}
+    let stale = add(mut q, "stale", 0, 10)
+    assert started(mut q) == stale
+    assert q.expire_active(10) is .Some(_)
+    let fresh = add(mut q, "fresh")
+    assert started(mut q) == fresh
+    assert q.complete(stale) is .None
+    assert q.active() is .Some(_)
+}
+
+test "after a reconnect new actions wait for the old one to end" {
+    let q = ActionQueue {}
+    let stale = add(mut q, "stale")
+    assert started(mut q) == stale
+    q.begin_generation()
+    let fresh = add(mut q, "fresh")
+    assert q.active() is .Some(e) && !q.is_current(e)
+    assert started(mut q) == 0
+    assert q.complete(stale) is .Some(_)
+    assert started(mut q) == fresh
+}
+
+test "a full queue takes no more" {
+    let q = ActionQueue { max_pending: 2 }
+    assert add(mut q, "one") != 0
+    assert add(mut q, "two") != 0
+    assert add(mut q, "three") == 0
+}
+
+test "actions expire" {
+    let q = ActionQueue {}
+    let _ = add(mut q, "waiting", 1000, 4000)
+    assert q.expire_pending(4999).is_empty()
+    assert q.expire_pending(5000).len() == 1
+    assert started(mut q) == 0
+    let stalled = add(mut q, "stalled", 1000, 4000)
+    let next = add(mut q, "next", 1000, 10_000)
+    assert started(mut q) == stalled
+    assert q.expire_active(4999) is .None
+    assert q.expire_active(5000) is .Some(_)
+    assert q.active() is .None
+    assert started(mut q) == next
+}
+
+// The gateway.
+
+priv fn linked(c: Client) -> Bridge {
+    let b = Bridge.new("secret")
+    b.on_connected(c, 1000)
+    b
+}
+
+/// The messages since the last look, without the states.
+priv fn Bridge.said(mut b: Bridge) -> Vec<str> {
+    let out = std.mem.take(mut b.out)
+    out.retain({ m => !m.starts_with("{\"type\":\"state\"") })
+    out
+}
+
+test "the client introduces itself" {
+    let game = test_game()
+    let c = test_client(game)
+    let b = linked(c)
+    assert b.said() == ["{\"type\":\"connected\",\"clientId\":\"bota-lite-1000\",\"username\":\"bota\",\"password\":\"secret\",\"maxMessageLength\":400}"]
+}
+
+test "an action is answered and followed by the state it led to" {
+    let game = test_game()
+    let c = test_client(game)
+    let b = linked(c)
+    let _ = b.said()
+    b.on_message("{\"type\":\"action\",\"actionId\":\"a1\",\"action\":{\"type\":\"say\",\"message\":\"hi\",\"reason\":\"t\"}}", 0)
+    b.on_cycle(mut c, game, 0)
+    assert b.out.len() == 2
+    assert b.out[0].starts_with("{\"type\":\"actionResult\"") && b.out[0].contains("\"actionId\":\"a1\"") && b.out[0].contains("\"success\":true")
+    assert b.out[1].starts_with("{\"type\":\"state\"")
+}
+
+test "waiting takes as many cycles as it says" {
+    let game = test_game()
+    let c = test_client(game)
+    let b = linked(c)
+    let _ = b.said()
+    b.on_message("{\"type\":\"action\",\"actionId\":\"w\",\"action\":{\"type\":\"wait\",\"ticks\":3,\"reason\":\"t\"}}", 0)
+    for _ in 0..3 {
+        b.on_cycle(mut c, game, 0)
+        assert b.said().is_empty()
+    }
+    b.on_cycle(mut c, game, 0)
+    let done = b.said()
+    assert done.len() == 1 && done[0].contains("Wait complete")
+}
+
+test "bad messages are survived, and unknown actions refused" {
+    let game = test_game()
+    let c = test_client(game)
+    let b = linked(c)
+    let _ = b.said()
+    for text in ["", "{", "[]", "null", "{\"type\":\"nonsense\"}", "{\"type\":5}"] { b.on_message(text, 0) }
+    b.on_cycle(mut c, game, 0)
+    assert b.said().is_empty()
+    b.on_message("{\"type\":\"action\",\"actionId\":\"x\",\"action\":{\"type\":\"dance\"}}", 0)
+    let refused = b.said()
+    assert refused.len() == 1 && refused[0].contains("Unknown action type: dance")
+    b.on_message("{\"type\":\"screenshot_request\",\"screenshotId\":\"s\"}", 0)
+    assert b.said().len() == 1
+    assert !b.stopping
+    b.on_message("{\"type\":\"save_and_disconnect\",\"reason\":\"replaced\"}", 0)
+    assert b.stopping
+}
+
+test "answers from before a reconnect are not sent on the new connection" {
+    let game = test_game()
+    let c = test_client(game)
+    let b = linked(c)
+    b.on_message("{\"type\":\"action\",\"actionId\":\"n\",\"action\":{\"type\":\"submitCountDialog\",\"value\":5,\"reason\":\"t\"}}", 0)
+    b.on_cycle(mut c, game, 0)
+    b.on_closed()
+    b.on_connected(c, 2000)
+    let _ = b.said()
+    c.count_open = true
+    b.on_cycle(mut c, game, 20)
+    assert b.said().is_empty()
+    assert b.queue.active() is .None
+}
+
+test "an action too old to matter is not started" {
+    let game = test_game()
+    let c = test_client(game)
+    let b = linked(c)
+    let _ = b.said()
+    b.on_message("{\"type\":\"action\",\"actionId\":\"late\",\"actionTimeoutMs\":3000,\"action\":{\"type\":\"say\",\"message\":\"hi\",\"reason\":\"t\"}}", 0)
+    b.on_cycle(mut c, game, 2000)
+    let said = b.said()
+    assert said.len() == 1 && said[0].contains("queue_expired")
+    assert c.out.take().is_empty()
+}
+
+// The King Black Dragon.
+
+priv fn lair() -> sdk.WorldState {
+    sdk.WorldState {
+        player: .Some(sdk.PlayerState { world_x: 2718, world_z: 9819, hp: 70 })
+        equipment: [sdk.InventoryItem { name: "Rune 2h sword" }]
+        nearby_npcs: [sdk.NearbyNpc { name: KBD_NAME, index: 2771, reachable: .Some(true) }]
+        prayers: sdk.PrayerState { active_prayers: Vec.filled(15, false), prayer_points: 70, prayer_level: 70 }
+    }
+}
+
+priv fn holding(names: [str]) -> sdk.WorldState { sdk.WorldState { inventory: [sdk.InventoryItem { name: n.clone() } for n in names], ..lair() } }
+
+test "the dragon is attacked only by a player set up for it" {
+    assert fast_kbd_target(lair()) == .Some(2771)
+    assert fast_kbd_target(holding(["Dragonhide", "Coal"])) == .Some(2771)
+    assert fast_kbd_target(holding(["Dragonhide", "Coal", "Yew logs"])) is .None
+    assert fast_kbd_target(holding(["Dragonhide", "Coal", "Dragon bones"])) == .Some(2771)
+    assert fast_kbd_target(holding(["Coins"])) is .None
+    assert fast_kbd_target(sdk.WorldState { modal_open: true, ..lair() }) is .None
+    assert fast_kbd_target(sdk.WorldState { player: .Some(sdk.PlayerState { world_x: 3094, world_z: 3957 }), ..lair() }) is .None
+    assert is_fast_kbd_policy(sdk.WorldState { nearby_npcs: [], ..lair() })
+}
+
+test "prayers follow the dragon" {
+    assert fast_kbd_prayers_on(lair()) == [10, 11]
+    let hurt = sdk.WorldState { player: .Some(sdk.PlayerState { world_x: 2718, world_z: 9819, hp: 60 }), ..holding(["Dragonhide"]) }
+    assert fast_kbd_prayers_on(hurt) == [10, 11, 12, 8]
+    let on = Vec.filled(15, false)
+    on[10] = true
+    on[11] = true
+    let praying = sdk.WorldState { prayers: sdk.PrayerState { active_prayers: on.clone(), prayer_points: 60, prayer_level: 70 }, ..lair() }
+    assert fast_kbd_prayers_on(praying).is_empty()
+    let empty = sdk.WorldState { prayers: sdk.PrayerState { active_prayers: Vec.filled(15, false), prayer_points: 0, prayer_level: 70 }, ..lair() }
+    assert fast_kbd_prayers_on(empty).is_empty()
+    assert fast_kbd_prayers_off(praying, true).is_empty()
+    let gone = sdk.WorldState { nearby_npcs: [], ..praying }
+    assert fast_kbd_prayers_off(gone, true) == [10, 11]
+    assert fast_kbd_prayers_off(gone, false).is_empty()
+}
+
+// Settings.
+
+test "bot files hold one setting per line" {
+    let env = BotEnv.parse("# a comment\nBOT_USERNAME=alice\r\nPASSWORD = a=b \n\nSERVER=\nnonsense\n")
+    assert env.get("BOT_USERNAME") == .Some("alice")
+    assert env.get("PASSWORD") == .Some("a=b")
+    assert env.non_empty("SERVER") is .None
+    let s = env.session()?
+    assert s.username == "alice" && s.host == "localhost"
+    assert (try BotEnv.parse("PASSWORD=x").session()) is .Err(_)
+}
+
+test "each server has its gateway" {
+    assert gateway_url("") == "ws://localhost:7780"
+    assert gateway_url("ws://other:1") == "ws://other:1"
+    assert gateway_url("localhost") == "ws://localhost:7780"
+    assert gateway_url("localhost:9") == "ws://localhost:9"
+    assert gateway_url("example.com") == "wss://example.com/gateway"
+    for no in ["false", "0", "OFF", "No"] { assert says_no(no) }
+    assert !says_no("true") && !says_no("")
+}
+
+test "program arguments" {
+    let f = Flags.parse(["bot", "--minutes=1.5", "--name=a=b", "-x", "--loose", "--bad=-1", "--odd=inf"])
+    assert f.plain == ["bot"]
+    assert f.number("minutes", 10.0)? == 1.5
+    assert f.number("other", 10.0)? == 10.0
+    assert f.text("name", "") == "a=b"
+    assert (try f.number("bad", 0.0)) is .Err(_)
+    assert (try f.number("odd", 0.0)) is .Err(_)
+}
