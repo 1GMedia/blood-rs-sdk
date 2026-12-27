@@ -284,8 +284,9 @@ reference output. Print reference values from the original code and put them in 
   passed everything through a worker thread over loopback, which it called "WebTransport". That was HTTP
   and WebSocket, never HTTP/3, and no client opens a browser WebTransport session, so nothing is lost.
 - `web` draws `/market` on the server. An item or list is chosen by query (`?item=1511&range=30`), not by
-  `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, shows times in UTC,
-  and has no figures that follow the pointer over a chart. `/api/market/*` returns the same data.
+  `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, and shows
+  times in UTC, since only a script can tell the reader's own zone. A chart gives the figures of the nearest
+  trade as a tooltip; the original moved its cursor there. `/api/market/*` returns the same data.
 - `web` draws the item icons of `/hiscores/bank`, as it does on the outfit page. The original had each browser
   fetch all of the game's models, 10 MB, and draw them there.
 - `/viewer/index.html` is sent as a page. The original sent it without a type, and the browser showed nothing.
