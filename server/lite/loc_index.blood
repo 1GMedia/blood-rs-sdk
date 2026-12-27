@@ -1,0 +1,191 @@
+namespace lite
+
+/// The kinds of loc that can share a tile.
+pub const LAYER_WALL: u64 = 0
+pub const LAYER_WALL_DECOR: u64 = 1
+pub const LAYER_GROUND: u64 = 2
+pub const LAYER_GROUND_DECOR: u64 = 3
+/// The section that holds terrain flags instead of locs.
+priv const TERRAIN: u64 = 4
+priv const SECTIONS: u64 = 5
+
+/// Terrain flags: nobody can stand on the tile, and the tile is a bridge that belongs one level down.
+pub const MAP_BLOCK: i32 = 1
+pub const MAP_LINK_BELOW: i32 = 2
+
+/// Tiles along one side of a map square, the unit map files cover.
+priv const SQUARE_SIZE: i32 = 64
+
+/// A loc as a map file or a server packet places it.
+@derive(Copy, Eq, Show)
+pub struct LocPlace {
+    pub id: i32
+    pub shape: i32
+    pub angle: i32
+}
+
+/// Every loc and terrain flag of the unchanged world. Clients in one process can share it.
+pub struct LocIndex {
+    priv sections: Vec<Section>
+}
+
+/// Values by packed coordinate, sorted.
+priv struct Section {
+    keys: Vec<i32> = []
+    values: Vec<i32> = []
+}
+
+pub fn layer_of(shape: i32) -> u64 {
+    if shape < 4 { LAYER_WALL } else if shape < 9 { LAYER_WALL_DECOR } else if shape < 22 { LAYER_GROUND } else { LAYER_GROUND_DECOR }
+}
+
+/// A coordinate as one number. World tiles take 14 bits each and levels 2.
+pub fn pack_coord(level: i32, x: i32, z: i32) -> i32 { (level & 3) << 28 | (x & 0x3fff) << 14 | (z & 0x3fff) }
+
+/// A loc as one number. 0 means no loc.
+pub fn LocPlace.pack(p: LocPlace) -> i32 { (p.id & 0xff_ffff) << 7 | (p.shape & 0x1f) << 2 | (p.angle & 3) }
+
+pub fn unpack_loc(value: i32) -> Option<LocPlace> {
+    if value == 0 { return .None }
+    .Some(LocPlace { id: (value >> 7) & 0xff_ffff, shape: (value >> 2) & 0x1f, angle: value & 3 })
+}
+
+/// An index of a world with nothing in it.
+pub fn LocIndex.new() -> LocIndex { LocIndex { sections: [Section {} for _ in 0..SECTIONS] } }
+
+/// How many locs and flagged tiles it holds.
+pub fn LocIndex.len(index: LocIndex) -> u64 {
+    let n: u64 = 0
+    for s in index.sections { n += s.keys.len() }
+    n
+}
+
+/// The packed loc of a layer at a world tile, or 0.
+pub fn LocIndex.at(index: LocIndex, layer: u64, level: i32, x: i32, z: i32) -> i32 {
+    let key = pack_coord(level, x, z)
+    let low: u64 = 0
+    let high = index.sections[layer].keys.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if index.sections[layer].keys[mid] < key { low = mid + 1 } else { high = mid }
+    }
+    if low < index.sections[layer].keys.len() && index.sections[layer].keys[low] == key { index.sections[layer].values[low] } else { 0 }
+}
+
+/// The terrain flags of a world tile.
+pub fn LocIndex.terrain(index: LocIndex, level: i32, x: i32, z: i32) -> i32 { index.at(TERRAIN, level, x, z) }
+
+/// Collects the map files of a world into a [[LocIndex]].
+pub struct LocIndexBuilder {
+    priv sections: Vec<Vec<(i32, i32)>>
+}
+
+pub fn LocIndexBuilder.new() -> LocIndexBuilder { LocIndexBuilder { sections: [[] for _ in 0..SECTIONS] } }
+
+/// Adds a loc. Of two in one layer on one tile, the later one counts.
+pub fn LocIndexBuilder.add_loc(mut b: LocIndexBuilder, level: i32, x: i32, z: i32, place: LocPlace) {
+    b.sections[layer_of(place.shape)].push((pack_coord(level, x, z), place.pack()))
+}
+
+pub fn LocIndexBuilder.add_terrain(mut b: LocIndexBuilder, level: i32, x: i32, z: i32, flags: i32) {
+    b.sections[TERRAIN].push((pack_coord(level, x, z), flags))
+}
+
+pub fn LocIndexBuilder.finish(move b: LocIndexBuilder) -> LocIndex {
+    let out = LocIndex { sections: [] }
+    for entries in mut b.sections {
+        entries.sort_by_key({ e => e.0 })
+        let s = Section {}
+        for (key, value) in entries {
+            if !s.keys.is_empty() && s.keys[s.keys.len() - 1] == key {
+                s.values[s.values.len() - 1] = value
+            } else {
+                s.keys.push(key)
+                s.values.push(value)
+            }
+        }
+        out.sections.push(move s)
+    }
+    out
+}
+
+/// Adds a map square's locs. `square` is its number, `x << 8 | z` in map squares.
+pub fn LocIndexBuilder.add_loc_file(mut b: LocIndexBuilder, square: i32, move file: rsio.Packet) {
+    let (base_x, base_z) = square_base(square)
+    let id: i32 = -1
+    while !file.overrun {
+        let step = file.gsmart_unsigned()
+        if step == 0 { return }
+        id = id.wrapping_add(step)
+        let at: i32 = 0
+        while !file.overrun {
+            let skip = file.gsmart_unsigned()
+            if skip == 0 { break }
+            at = at.wrapping_add(skip - 1)
+            let info = file.g1()
+            b.add_loc(at >> 12, base_x + ((at >> 6) & 63), base_z + (at & 63), LocPlace { id, shape: info >> 2, angle: info & 3 })
+        }
+    }
+}
+
+/// Adds a map square's terrain flags. Heights and floor types only matter for drawing.
+pub fn LocIndexBuilder.add_land_file(mut b: LocIndexBuilder, square: i32, move file: rsio.Packet) {
+    let (base_x, base_z) = square_base(square)
+    for level in 0i32..4 {
+        for x in 0..SQUARE_SIZE {
+            for z in 0..SQUARE_SIZE {
+                while !file.overrun {
+                    let code = file.g1()
+                    if code == 0 { break }
+                    if code == 1 {
+                        let _ = file.g1()
+                        break
+                    }
+                    if code <= 49 {
+                        let _ = file.g1()
+                    } else if code <= 81 {
+                        b.add_terrain(level, base_x + x, base_z + z, code - 49)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn square_base(square: i32) -> (i32, i32) { ((square >> 8) * SQUARE_SIZE, (square & 0xff) * SQUARE_SIZE) }
+
+/// The first bytes of a saved index: `LOC1` and a format number.
+priv const MAGIC: u32 = 0x4c4f_4331
+priv const FORMAT: u32 = 2
+
+pub fn LocIndex.to_bytes(index: LocIndex) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(28 + index.len() * 8)
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(FORMAT)
+    for s in index.sections {
+        out.push_u32_le(s.keys.len().to_u32())
+        for k in s.keys { out.push_u32_le(k.to_u32()) }
+        for v in s.values { out.push_u32_le(v.to_u32()) }
+    }
+    out
+}
+
+/// Reads a saved index. A damaged one, or one from another version, gives nothing.
+pub fn LocIndex.from_bytes(bytes: [u8]) -> Option<LocIndex> {
+    if bytes.len() < 8 || std.bytes.load_u32_le(bytes, 0) != MAGIC || std.bytes.load_u32_le(bytes, 4) != FORMAT { return .None }
+    let at: u64 = 8
+    let out = LocIndex { sections: [] }
+    for _ in 0..SECTIONS {
+        if bytes.len() - at < 4 { return .None }
+        let count = std.bytes.load_u32_le(bytes, at).to_u64()
+        at += 4
+        if (bytes.len() - at) / 8 < count { return .None }
+        let keys = [std.bytes.load_i32_le(bytes, at + i * 4) for i in 0..count]
+        at += count * 4
+        let values = [std.bytes.load_i32_le(bytes, at + i * 4) for i in 0..count]
+        at += count * 4
+        for i in 1..keys.len() { if keys[i - 1] >= keys[i] { return .None } }
+        out.sections.push(Section { keys, values })
+    }
+    .Some(out)
+}

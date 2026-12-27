@@ -1,0 +1,160 @@
+namespace lite
+
+/// What an item looks like to a player. The packed records hold much more, mostly for drawing.
+pub struct Item {
+    pub name: Option<str> = .None
+    pub cost: i32 = 1
+    pub members: bool = false
+    /// The team a cape puts its wearer in, or 0.
+    pub team: i32 = 0
+    /// Menu options on the ground and in the backpack.
+    pub op: Vec<Option<str>> = []
+    pub iop: Vec<Option<str>> = []
+}
+
+/// An item record without the `Take` and `Drop` options `ObjType` assumes, which a client only shows
+/// when the record names them.
+priv struct RawItem {
+    obj: rscache.ObjType
+}
+
+impl rscache.Config for RawItem {
+    fn kind(c: Self) -> str { "obj" }
+    fn blank(id: i32) -> Self {
+        RawItem { obj: rscache.ObjType { id, op: [.None, .None, .None, .None, .None], iop: [.None, .None, .None, .None, .None] } }
+    }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool { c.obj.decode(code, mut dat) }
+    fn script_name(c: Self) -> str { "" }
+}
+
+/// The parts of the game's cache a headless client needs. It never changes, so every client in a
+/// process can share one.
+pub struct Game {
+    pub items: Vec<Item> = []
+    pub npcs: rscache.Configs<rscache.NpcType> = rscache.Configs.new<rscache.NpcType>()
+    pub locs: rscache.Configs<rscache.LocType> = rscache.Configs.new<rscache.LocType>()
+    pub seqs: rscache.Configs<rscache.SeqType> = rscache.Configs.new<rscache.SeqType>()
+    pub spotanims: rscache.Configs<rscache.SpotanimType> = rscache.Configs.new<rscache.SpotanimType>()
+    pub varbits: rscache.Configs<rscache.VarBitType> = rscache.Configs.new<rscache.VarBitType>()
+    pub components: rscache.Components = rscache.Components {}
+    /// The chat filter. Without it, chat shows as it was sent.
+    pub words: Option<rscache.WordEnc> = .None
+    pub world: LocIndex = LocIndex.new()
+    /// The prayer book's buttons, in order: the component and the variable that says it is on.
+    pub prayers: Vec<(i32, i32)> = []
+}
+
+pub const PRAYER_COUNT: u64 = 15
+
+/// Reads the `config`, `interface` and `wordenc` archives. `members` must match the server's world.
+pub fn Game.load(config: rsio.Jagfile, interface: rsio.Jagfile, words: rsio.Jagfile, move world: LocIndex, members: bool) -> Game fails { rscache.CacheError } {
+    let names = rsio.Packet.zeroed(2)
+    let components = rscache.Components.parse(rscache.read_jag(interface, "data")?, move names)?
+    let prayers = find_prayers(components)
+    Game {
+        items: read_items(rscache.read_jag(config, "obj.dat")?, members)?
+        npcs: rscache.parse_configs(rscache.read_jag(config, "npc.dat")?)?
+        locs: rscache.parse_configs(rscache.read_jag(config, "loc.dat")?)?
+        seqs: rscache.parse_configs(rscache.read_jag(config, "seq.dat")?)?
+        spotanims: rscache.parse_configs(rscache.read_jag(config, "spotanim.dat")?)?
+        varbits: rscache.parse_configs(rscache.read_jag(config, "varbit.dat")?)?
+        components: move components
+        words: .Some(rscache.WordEnc.load(words)?)
+        world: move world
+        prayers: move prayers
+    }
+}
+
+priv fn read_items(move dat: rsio.Packet, members: bool) -> Vec<Item> fails { rscache.CacheError } {
+    let raw: rscache.Configs<RawItem> = rscache.parse_configs(move dat)?
+    let out: Vec<Item> = []
+    for r in raw.all {
+        let item = Item {
+            name: r.obj.name.clone()
+            cost: r.obj.cost
+            members: r.obj.members
+            team: r.obj.team
+            op: [shown_option(r.obj.op[i]) for i in 0..5]
+            iop: [r.obj.iop[i].clone() for i in 0..5]
+        }
+        // A note goes by the item it stands for.
+        if r.obj.certtemplate != -1 && raw.get(r.obj.certlink) is .Some(link) {
+            item.name = link.obj.name.clone()
+            item.cost = link.obj.cost
+            item.members = link.obj.members
+        }
+        if item.members && !members {
+            item.name = .Some("Members Object")
+            item.op = []
+            item.iop = []
+        }
+        out.push(move item)
+    }
+    out
+}
+
+/// The five numbered options, without the ones that say `hidden`.
+priv fn shown_option(op: Option<str>) -> Option<str> {
+    if op is .Some(text) && text.lower() != "hidden" { .Some(text.clone()) } else { .None }
+}
+
+pub fn Game.item(game: Game, id: i32) -> Option<view Item> { if id < 0 { .None } else { game.items.get_view(id.to_u64()) } }
+
+/// The name of an item, or `Unknown`.
+pub fn Game.item_name(game: Game, id: i32) -> str {
+    if game.item(id) is .Some(item) { name_or_unknown(item.name) } else { "Unknown" }
+}
+
+pub fn name_or_unknown(name: Option<str>) -> str {
+    if name is .Some(n) && !n.is_empty() { n.clone() } else { "Unknown" }
+}
+
+/// Menu options with their numbers from 1, leaving out missing, empty and `hidden` ones.
+pub fn menu_options(ops: [Option<str>]) -> Vec<sdk.MenuOption> {
+    let out: Vec<sdk.MenuOption> = []
+    for i in 0..ops.len() {
+        if ops[i] is .Some(text) && !text.is_empty() && text.lower() != "hidden" {
+            out.push(sdk.MenuOption { text: text.clone(), op_index: i.to_i32() + 1 })
+        }
+    }
+    out
+}
+
+/// The value of a variable, or 0 for one that does not exist.
+pub fn var_at(vars: [i32], id: i32) -> i32 { if id >= 0 && id.to_u64() < vars.len() { vars[id.to_u64()] } else { 0 } }
+
+/// The value of some bits of a variable, by variable-bit id.
+pub fn Game.varbit(game: Game, id: i32, vars: [i32]) -> Option<i32> {
+    let .Some(bits) = game.varbits.get(id) else { return .None }
+    if bits.startbit < 0 || bits.startbit > 31 || bits.endbit < bits.startbit { return .None }
+    let value = var_at(vars, bits.basevar).to_u32() >> bits.startbit.to_u32()
+    let width = bits.endbit - bits.startbit + 1
+    .Some((if width >= 32 { value } else { value & ((1u32 << width.to_u32()) - 1) }).to_i32())
+}
+
+/// The npc a player with these variables sees in place of npc type `id`, or nothing if it is hidden.
+pub fn Game.visible_npc(game: Game, id: i32, vars: [i32]) -> Option<view rscache.NpcType> {
+    let .Some(npc) = game.npcs.get(id) else { return .None }
+    if npc.multinpc.is_empty() { return .Some(npc) }
+    let index: Option<i32> = if npc.multivarbit != -1 { game.varbit(npc.multivarbit, vars) } else if npc.multivarp != -1 { .Some(var_at(vars, npc.multivarp)) } else { .None }
+    let .Some(i) = index else { return .None }
+    if i < 0 || i.to_u64() >= npc.multinpc.len() { return .None }
+    game.npcs.get(npc.multinpc[i.to_u64()])
+}
+
+/// The prayer book is the interface with exactly fifteen toggles that each test one variable for 1.
+priv fn find_prayers(components: rscache.Components) -> Vec<(i32, i32)> {
+    let groups: Map<i32, Vec<(i32, i32)>> = Map.new()
+    let order: Vec<i32> = []
+    for com in components.all {
+        if com.id == -1 || com.button_type != rscache.com_button.TOGGLE || com.scripts.is_empty() || com.script_comparator.is_empty() { continue }
+        if com.scripts[0].len() < 3 || com.scripts[0][0] != 5 || com.scripts[0][2] != 0 { continue }
+        if com.script_comparator[0] != 1 || com.script_operand[0] != 1 { continue }
+        if !groups.contains(com.root_layer) { order.push(com.root_layer) }
+        groups.push_entry(com.root_layer, (com.id, com.scripts[0][1]))
+    }
+    for root in order {
+        if groups.get_view(root) is .Some(found) && found.len() == PRAYER_COUNT { return found.to_owned() }
+    }
+    []
+}
