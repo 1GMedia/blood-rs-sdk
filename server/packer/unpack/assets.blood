@@ -1,7 +1,7 @@
 namespace packer
 
 /// Writes the music to `songs` and `jingles`.
-pub fn unpack_midi() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+pub fn unpack_midi() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
     let u = Unpack.open()?
     let ids = Ids.load("midi", u.settings.src)?
     make_dir(u.src("songs"))?
@@ -28,7 +28,7 @@ pub fn unpack_midi() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Li
 }
 
 /// Writes the models over the files of their names, and new ones to `models/_unpack`.
-pub fn unpack_models() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+pub fn unpack_models() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
     let u = Unpack.open()?
     let ids = Ids.load("model", u.settings.src)?
     let known = u.by_name("models", ".ob2")
@@ -52,7 +52,7 @@ pub fn unpack_models() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.
 
 /// Writes the animation sets, and names the bases and frames in them. Files of single bases and
 /// frames, which the sets replace, are deleted.
-pub fn unpack_anims() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+pub fn unpack_anims() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
     let u = Unpack.open()?
     let sets = Ids.load("animset", u.settings.src)?
     let bases = Ids.load("base", u.settings.src)?
@@ -93,9 +93,9 @@ pub fn print_anim_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError 
 }
 
 /// Prints which songs the client fetches early.
-pub fn print_midi_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+pub fn print_midi_index() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
     let index = read_entry(read_cache_jag(open_client_cache(UNPACK_DIR)?, 5)?, "midi_index")?
-    let ids = Ids.load("midi", Settings.load()?.src)?
+    let ids = Ids.load("midi", Settings.load().src)?
     for i in 0..index.available().to_i32() { rslog.say("$i ${ids.name_of(i)} ${index.g1()}") }
 }
 
@@ -103,9 +103,9 @@ pub fn print_midi_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError 
 priv const MODEL_USES: [str; 8] = ["tutorial", "dynamic", "static", "wornf2p", "worn", "invf2p", "inv", "player"]
 
 /// Writes what each model is used for to `model_index.txt`, beside the raw index.
-pub fn write_model_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+pub fn write_model_index() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
     let index = read_entry(read_cache_jag(open_client_cache(UNPACK_DIR)?, 5)?, "model_index")?
-    let ids = Ids.load("model", Settings.load()?.src)?
+    let ids = Ids.load("model", Settings.load().src)?
     write_bytes("$UNPACK_DIR/model_index", index.data.view_of())?
     let out = ""
     for id in 0..index.available().to_i32() {
@@ -131,8 +131,8 @@ priv fn binary(n: i32) -> str {
 priv fn hex(n: i32, width: u64) -> str { std.text.fmt_hex_u64((n.to_i64() & 0xffff_ffff).to_u64(), width) }
 
 /// Prints a world map's floor colours, beside the name of each floor, and its labels.
-pub fn print_worldmap() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
-    let s = Settings.load()?
+pub fn print_worldmap() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()
     let flos = load_split_from<rscache.FloType>(s.out, "flo")?
     let textures = Ids.load("texture", s.src)?
     let map = read_jag("$UNPACK_DIR/worldmap.jag")?

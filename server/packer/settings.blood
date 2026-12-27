@@ -15,68 +15,11 @@ pub struct Settings {
     pub out: str = "data/pack"
 }
 
-/// Reads the `build` section of `data/config/world.json`, or `BUILD_*` lines of a `.env` file when
-/// there is no `world.json`. A file that does not parse gives the defaults and a warning.
-pub fn Settings.load() -> Settings needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
-    let path = "data/config/world.json"
-    if exists(path)? {
-        let text = read_text(path)?
-        return Settings.from_json(text) catch {
-            e => {
-                std.sys.Stdio.eprintln("[Config] Failed to parse $path: ${e.format()}. Using defaults.")
-                return Settings {}
-            }
-        }
-    }
-    if exists(".env")? { return Settings.from_env(read_text(".env")?) }
-    Settings {}
-}
+/// The settings of the world in this directory: the `build` section of `data/config/world.json`, or
+/// what an old `.env` file says, with this process's `BUILD_*` variables over them.
+pub fn Settings.load() -> Settings needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } { Settings.from_world(engine.WorldConfig.load()) }
 
-pub fn Settings.from_json(text: str) -> Settings fails { std.json.Bad } {
-    let s = Settings {}
-    let root = std.json.Value.parse(text)?
-    let .Some(build) = root.get_view("build") else { return s }
-    s.verbose = json_flag(build, "verbose", s.verbose)
-    s.verify = json_flag(build, "verify", s.verify)
-    s.verify_folder = json_flag(build, "verifyFolder", s.verify_folder)
-    s.verify_pack = json_flag(build, "verifyPack", s.verify_pack)
-    if build.get_view("srcDir") is .Some(v) && v.as_str() is .Some(dir) { s.src = dir }
-    s
-}
-
-priv fn json_flag(section: std.json.Value, key: str, other: bool) -> bool {
-    let .Some(v) = section.get_view(key) else { return other }
-    if v.as_bool() is .Some(flag) { return flag }
-    text_flag(v.as_str() ?? "", other)
-}
-
-priv fn text_flag(text: str, other: bool) -> bool {
-    match text {
-        "true" => true
-        "false" => false
-        _ => other
-    }
-}
-
-pub fn Settings.from_env(text: str) -> Settings {
-    let s = Settings {}
-    for raw in text.lines_views() {
-        let line = raw.trim()
-        if line.starts_with("#") { continue }
-        let .Some(pair) = (try line.split_once("=")).ok() else { continue }
-        let key = pair.before.trim()
-        if key.starts_with("export ") { key = key[7..].trim() }
-        let value = pair.after.trim()
-        let quoted = value.len() >= 2 && (value.starts_with("\"") && value.ends_with("\"") || value.starts_with("'") && value.ends_with("'"))
-        if quoted { value = value[1..value.len() - 1].clone() }
-        match key {
-            "BUILD_VERBOSE" => s.verbose = text_flag(value, s.verbose)
-            "BUILD_VERIFY" => s.verify = text_flag(value, s.verify)
-            "BUILD_VERIFY_FOLDER" => s.verify_folder = text_flag(value, s.verify_folder)
-            "BUILD_VERIFY_PACK" => s.verify_pack = text_flag(value, s.verify_pack)
-            "BUILD_SRC_DIR" => s.src = value
-            _ => ()
-        }
-    }
-    s
+priv fn Settings.from_world(c: engine.WorldConfig) -> Settings {
+    let b = c.build
+    Settings { verbose: b.verbose, verify: b.verify, verify_folder: b.verify_folder, verify_pack: b.verify_pack, src: b.src_dir.clone() }
 }
