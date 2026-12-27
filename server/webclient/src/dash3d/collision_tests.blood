@@ -1,0 +1,44 @@
+namespace client
+
+priv fn Dice.flip(mut d: Dice) -> bool { d.of(0, 2) == 0 }
+
+test "walls and scenery block the same squares as in the original, and are used from the same sides" {
+    let d = Dice { random: JavaRandom.new(77) }
+    let c = Collision.new()
+    for _ in 0..4000 {
+        let x = d.of(1, 24)
+        let z = d.of(1, 24)
+        let on = d.of(0, 3) != 0
+        let sight = d.flip()
+        let angle = d.of(0, 4)
+        match d.of(0, 3) {
+            0 => {
+                let width = d.of(1, 4)
+                let length = d.of(1, 4)
+                c.scenery(x, z, width, length, angle, sight, on)
+            }
+            1 => { c.wall(x, z, d.of(0, 4), angle, sight, on) }
+            _ => { if on { c.block_floor(x, z) } else { c.unblock_floor(x, z) } }
+        }
+    }
+    let blocked: i32 = 0
+    for x in 0..AREA { for z in 0..AREA { blocked = hash_on(blocked, c.at(x, z)) } }
+    assert blocked == -898887498
+
+    let uses: i32 = 0
+    for _ in 0..20000 {
+        let x = d.of(2, 20)
+        let z = d.of(2, 20)
+        let from_x = x + d.of(-2, 4)
+        let from_z = z + d.of(-2, 4)
+        let shape = d.of(0, 10)
+        let angle = d.of(0, 4)
+        let width = d.of(1, 4)
+        let length = d.of(1, 4)
+        let closed = d.of(0, 16)
+        for ok in [c.reaches_wall(from_x, from_z, x, z, shape, angle), c.reaches_decor(from_x, from_z, x, z, shape, angle), c.reaches_scenery(from_x, from_z, x, z, width, length, closed)] {
+            uses = hash_on(uses, if ok { 1 } else { 0 })
+        }
+    }
+    assert uses == -515609078
+}

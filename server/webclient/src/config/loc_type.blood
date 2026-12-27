@@ -1,0 +1,131 @@
+namespace client
+
+/// A tree, a door, a wall: anything fixed in the world.
+pub struct LocType {
+    pub id: i32 = -1
+    pub models: Vec<i32> = []
+    /// Which shape each model is for. Empty when they all make up the one shape there is.
+    pub shapes: Vec<i32> = []
+    pub name: str = ""
+    pub desc: str = ""
+    recolours: Vec<Recolour> = []
+    pub width: i32 = 1
+    pub length: i32 = 1
+    pub blockwalk: bool = true
+    pub blockrange: bool = true
+    pub active: bool = false
+    pub hillskew: bool = false
+    pub sharelight: bool = false
+    pub occlude: bool = false
+    pub anim: i32 = -1
+    pub wallwidth: i32 = 16
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+    pub ops: Vec<str> = []
+    pub mapfunction: i32 = -1
+    pub mapscene: i32 = -1
+    pub mirror: bool = false
+    pub shadow: bool = true
+    pub resizex: i32 = 128
+    pub resizey: i32 = 128
+    pub resizez: i32 = 128
+    pub offsetx: i32 = 0
+    pub offsety: i32 = 0
+    pub offsetz: i32 = 0
+    /// Sides it can not be used from, as direction bits.
+    pub forceapproach: i32 = 0
+    pub forcedecor: bool = false
+    pub raiseobject: bool = false
+    pub multi: Multi = Multi {}
+}
+
+pub fn LocType.table(jag: rsio.Jagfile) -> Table<LocType> {
+    let p = config_file(jag, "loc.dat")
+    let t = Table { blank: LocType {} }
+    for at in offsets(jag, "loc") {
+        p.pos = at
+        t.rows.push(LocType.read(mut p, t.rows.len().to_i32()))
+    }
+    t
+}
+
+priv fn LocType.read(mut p: rsio.Packet, id: i32) -> LocType {
+    let l = LocType { id }
+    let active: i32 = -1
+    let raise: i32 = -1
+    let in_the_way = true
+    while true {
+        let code = p.g1()
+        match code {
+            0 => { break }
+            1 => {
+                let count = p.g1()
+                if count > 0 {
+                    l.models = []
+                    l.shapes = []
+                }
+                for _ in 0..count {
+                    l.models.push(p.g2())
+                    l.shapes.push(p.g1())
+                }
+            }
+            2 => { l.name = p.gjstr() }
+            3 => { l.desc = p.gjstr() }
+            5 => {
+                let models = take_ids(mut p)
+                if !models.is_empty() {
+                    l.models = move models
+                    l.shapes = []
+                }
+            }
+            14 => { l.width = p.g1() }
+            15 => { l.length = p.g1() }
+            17 => { l.blockwalk = false }
+            18 => { l.blockrange = false }
+            19 => {
+                active = p.g1()
+                if active == 1 { l.active = true }
+            }
+            21 => { l.hillskew = true }
+            22 => { l.sharelight = true }
+            23 => { l.occlude = true }
+            24 => { l.anim = take_id(mut p) }
+            28 => { l.wallwidth = p.g1() }
+            29 => { l.ambient = p.g1b() }
+            39 => { l.contrast = p.g1b() }
+            40 => { l.recolours = take_recolours(mut p) }
+            60 => { l.mapfunction = p.g2() }
+            62 => { l.mirror = true }
+            64 => { l.shadow = false }
+            65 => { l.resizex = p.g2() }
+            66 => { l.resizey = p.g2() }
+            67 => { l.resizez = p.g2() }
+            68 => { l.mapscene = p.g2() }
+            69 => { l.forceapproach = p.g1() }
+            70 => { l.offsetx = p.g2s() }
+            71 => { l.offsety = p.g2s() }
+            72 => { l.offsetz = p.g2s() }
+            73 => { l.forcedecor = true }
+            74 => { in_the_way = false }
+            75 => { raise = p.g1() }
+            77 => { l.multi = Multi.take(mut p) }
+            _ => { if code >= 30 && code < 39 { set_op(mut l.ops, code - 30, p.gjstr()) } }
+        }
+    }
+    if active == -1 { l.active = !l.models.is_empty() && (l.shapes.is_empty() || l.shapes[0] == CENTREPIECE) || !l.ops.is_empty() }
+    if !in_the_way {
+        l.blockwalk = false
+        l.blockrange = false
+    }
+    l.raiseobject = if raise == -1 { l.blockwalk } else { raise == 1 }
+    l
+}
+
+/// Whether the model for `shape` is here; asks for it if not.
+pub fn LocType.ready(l: LocType, mut files: ModelFiles, shape: i32) -> bool {
+    if l.shapes.is_empty() { return shape != CENTREPIECE || files.all_ready(l.models) }
+    for i in 0..l.shapes.len() { if l.shapes[i] == shape { return files.ready(l.models[i]) } }
+    true
+}
+
+pub fn LocType.all_ready(l: LocType, mut files: ModelFiles) -> bool { files.all_ready(l.models) }
