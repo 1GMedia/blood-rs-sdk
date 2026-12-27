@@ -80,7 +80,7 @@ priv fn read_offers(rows: bsqlite.RowSet) -> Vec<GeOffer> {
 }
 
 priv fn all_offers(ledger: str) -> Vec<GeOffer> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(ledger)?
+    let db = accounts.open_db_to_read(ledger, 5000)?
     defer bsqlite.Database.close(move db)
     read_offers(accounts.db_query(mut db, "$OFFER_FIELDS ORDER BY owner", [])?)
 }
@@ -191,7 +191,7 @@ pub fn print_owners(objs: Vec<i32>, players: str, ledger: str)
 
 priv fn print_offers(objs: Vec<i32>, ledger: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let ids = std.text.join(["$id" for id in objs], ",")
-    let db = bsqlite.Database.open(ledger)?
+    let db = accounts.open_db_to_read(ledger, 5000)?
     defer bsqlite.Database.close(move db)
     let offers = read_offers(accounts.db_query(mut db, "$OFFER_FIELDS WHERE item IN ($ids) ORDER BY id", [])?)
     packer.say("\nGE offers touching obj $ids: ${offers.len()}")
