@@ -42,8 +42,9 @@ priv struct Link {
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
     sent: u64 = 0
     wants_write: bool = false
-    /// When it was last heard from, in milliseconds.
+    /// When it was last heard from, in milliseconds. For a raw one, sending counts too.
     heard: u64
+    end: SocketEnd = .Web
     pinged: bool = false
     /// When to close it politely and when to give up on it; 0 for never.
     close_at: u64 = 0
@@ -181,7 +182,7 @@ priv fn adopt(mut h: Hub, j: Joined) needs { std.sys.Net, std.sys.Poll, std.sys.
     let kind: LinkKind = match j.terms.kind { .Game => .Game, .Feed => .Feed, .Gateway => .GatewayClient }
     // A socket that waits would hold up every other connection.
     let watched = set_nonblocking(j.fd) && watch(mut h.poller, j.fd, j.id)
-    h.links.insert(j.id, Link { fd: j.fd, kind, address: j.terms.address.clone(), raw: j.terms.raw, peer: WsPeer { deflate: j.terms.deflate }, heard: h.now })
+    h.links.insert(j.id, Link { fd: j.fd, kind, address: j.terms.address.clone(), raw: j.terms.raw, peer: WsPeer { deflate: j.terms.deflate }, heard: h.now, end: if j.terms.raw { .Tcp } else { .Web } })
     if !watched || (kind == .GatewayClient && !open_upstream(mut h, j.id, j.terms.label)) {
         h.doomed.push((j.id, true))
         return
@@ -225,8 +226,9 @@ priv fn on_event(mut h: Hub, id: u64, readable: bool, writable: bool) needs { st
     let .Some(link) = h.links.get_view(id) else { return }
     let bytes = std.bytes.Bytes.new()
     let state = receive(link.fd, mut bytes)
-    if state == .Data { on_bytes(mut h, id, bytes.view_of()) }
-    if state == .Ended {
+    if state is .Data { on_bytes(mut h, id, bytes.view_of()) }
+    if state is .Broken(why) { h.note_end(id, .Broken { why: why.clone() }) }
+    if state is .Ended | .Broken(_) {
         // A connection to the gateway that breaks without a goodbye takes the client with it.
         let upstream = h.clients.contains(id)
         h.doomed.push((id, upstream))
@@ -464,12 +466,16 @@ priv fn pump(mut h: Hub, id: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(l) = h.links.get_view(id) else { return }
     if l.connecting { return }
     let sent = l.sent
+    let broken = ""
     let failed = false
     let blocked = false
     while sent < l.tx.len() && !failed && !blocked {
         match send_some(l.fd, l.tx, sent) {
-            .Some(n) => { if n == 0 { blocked = true } else { sent += n } }
-            .None => failed = true
+            .Out(n) => { if n == 0 { blocked = true } else { sent += n } }
+            .Broken(why) => {
+                broken = why
+                failed = true
+            }
         }
     }
     let left = l.tx.len() - sent
@@ -477,7 +483,10 @@ priv fn pump(mut h: Hub, id: u64) needs { std.sys.Net, std.sys.Poll } {
     let fd = l.fd
     let waits = left > 0 && !failed
     let switch = waits != l.wants_write
+    if failed { h.note_end(id, .Broken { why: broken }) }
+    let now = h.now
     let _ = h.links.modify(id) { mut link =>
+        if link.raw && sent > link.sent { link.heard = now }
         link.wants_write = waits
         if left == 0 {
             link.tx = std.bytes.Bytes.new()
@@ -562,8 +571,14 @@ priv fn run_timers(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random
         queue(mut h, id, ping.view_of())
     }
     for id in closes { say_goodbye(mut h, id, 1000, "") }
-    for id in drops { h.doomed.push((id, true)) }
+    for id in drops {
+        if h.links.get_view(id) is .Some(l) && l.close_at == 0 { h.note_end(id, .Idle) }
+        h.doomed.push((id, true))
+    }
 }
+
+/// Notes why a plain connection ends.
+priv fn Hub.note_end(mut h: Hub, id: u64, end: SocketEnd) { let _ = h.links.modify(id) { mut l => if l.raw { l.end = end.clone() } } }
 
 /// Drops the slowest readers while all of them together have too much waiting.
 priv fn relieve(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
@@ -602,7 +617,7 @@ priv fn reap(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
             // One that was never registered fails here, and closing ends any registration too.
             let _ = (try std.sys.Poll.deregister(mut h.poller, l.fd))
             close_fd(l.fd)
-            if l.kind == .Game || l.kind == .Files || l.kind == .Feed { h.turn.gone.push(id) }
+            if l.kind == .Game || l.kind == .Files || l.kind == .Feed { h.turn.gone.push((id, l.end.clone())) }
             if l.kind == .Game && !l.raw { h.leaving.push((id, l.address.clone())) }
             if l.other == 0 { continue }
             // A half that is saying goodbye already may finish that.
@@ -614,25 +629,36 @@ priv fn reap(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     }
 }
 
-@derive(Copy, std.Eq)
-priv enum Received { Data, Nothing, Ended }
+priv enum Received { Data, Nothing, Ended, Broken(str) }
+
+priv enum Sent { Out(u64), Broken(str) }
+
+/// The system's name for an error, such as `ECONNRESET`.
+priv fn error_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .BrokenPipe => "EPIPE"
+        .TimedOut => "ETIMEDOUT"
+        .Other { code } => std.os.Errno { code }.name()
+        _ => "$kind"
+    }
+}
 
 priv fn receive(fd: i32, mut into: std.bytes.Bytes) -> Received needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     defer { let _ = std.os.into_raw(move f) }
     match (try std.sys.Net.recv_upto(f, mut into, READ_BYTES)) {
         .Ok(n) => if n == 0 { .Ended } else { .Data }
-        .Err(e) => if e.kind == .WouldBlock { .Nothing } else { .Ended }
+        .Err(e) => if e.kind == .WouldBlock { .Nothing } else { .Broken("read ${error_name(e.kind)}") }
     }
 }
 
-/// How many bytes went out, 0 when the network takes no more now, or none when the connection broke.
-priv fn send_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } {
+/// How many bytes went out, 0 when the network takes no more now.
+priv fn send_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Sent needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     defer { let _ = std.os.into_raw(move f) }
     match (try std.sys.Net.send_from(f, tx, from)) {
-        .Ok(n) => .Some(n)
-        .Err(e) => if e.kind == .WouldBlock { .Some(0) } else { .None }
+        .Ok(n) => .Out(n)
+        .Err(e) => if e.kind == .WouldBlock { .Out(0) } else { .Broken("write ${error_name(e.kind)}") }
     }
 }
 

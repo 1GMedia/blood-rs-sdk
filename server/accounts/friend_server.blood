@@ -413,7 +413,10 @@ pub fn run_friend_server(port: u16, database: str, profile: str, log: QueryLog)
             match event {
                 .Text { peer, text } => try { server.receive(peer, text)? } catch {
                     FriendFault.Malformed { why } => std.sys.Stdio.eprintln("[Friends]: message ignored: $why"),
-                    FriendFault.Store(e) => std.sys.Stdio.eprintln("[Friends]: $e"),
+                    FriendFault.Store(e) => {
+                        std.sys.Stdio.eprintln("[Friends]: $e")
+                        account_db_at(database).recover(mut server.db)
+                    }
                 },
                 .Closed { peer } => server.gone(peer),
                 _ => {}

@@ -234,3 +234,16 @@ test "kills and trades are written down" {
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
+
+test "a script's session log keeps every kind of line, counted from the third" {
+    let ops: Vec<ScriptOp> = []
+    for kind in [-1i32, 0, 1, 5, -2] {
+        ops.push(int(kind))
+        ops.push(op(engine.op.PUSH_CONSTANT_STRING, 1))
+        ops.push(op(engine.op.SESSION_LOG, 0))
+    }
+    let (w, _, said) = play(ops)
+    assert said == ""
+    assert [e.kind for e in w.journal.sessions] == [1, 2, 3, 7, 0]
+    assert w.journal.sessions.all({ e => e.text == "hello" && e.coord == w.players[1].mob.at.pack() })
+}

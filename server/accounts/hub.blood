@@ -87,13 +87,6 @@ pub fn Hub.listen_http(port: u16) -> Hub needs { std.sys.Poll, std.sys.Net } fai
     hub
 }
 
-/// The port `listen` got.
-pub fn Hub.port(h: Hub) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.os.from_raw(h.listener)
-    defer { let _ = std.os.into_raw(move fd) }
-    std.sys.Net.local_port(fd)?
-}
-
 /// Starts connecting to `addr`. An `Opened` or a `Closed` event says how it went.
 pub fn Hub.dial(mut h: Hub, addr: std.sys.SocketAddr) -> u64
     needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
@@ -184,6 +177,7 @@ pub fn Hub.close(mut h: Hub) needs { std.sys.Poll, std.sys.Net } {
     h.peers = []
     if h.listener >= 0 { close_raw(h.listener) }
     h.listener = -1
+    // Everything it watched is closed, so a failure leaves nothing to do.
     let _ = try std.sys.Poll.close(mut h.poll)
 }
 
@@ -232,6 +226,7 @@ priv fn Hub.accept(mut h: Hub) needs { std.sys.Poll, std.sys.Net, std.sys.Clock 
                 return
             }
         }
+        // One that cannot be watched was closed by `adopt`. Its client dials again.
         let _ = try h.adopt(raw, .Handshake, .None, "")
     }
 }
@@ -250,9 +245,11 @@ priv fn Hub.sweep(mut h: Hub) needs { std.sys.Poll, std.sys.Net } {
         let p = h.peers[i]
         if p.broken || (p.phase is .Closing && p.sent >= p.tx.len()) {
             let (id, fd) = (p.id, p.fd)
+            // Closing it ends the watch too.
             let _ = try std.sys.Poll.deregister(mut h.poll, fd)
             close_raw(fd)
             h.events.push(HubEvent.Closed { peer: id })
+            // `i` is in range, so this cannot fail.
             let _ = try h.peers.remove(i)
         } else {
             i += 1

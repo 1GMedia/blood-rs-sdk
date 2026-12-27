@@ -125,13 +125,12 @@ pub fn bench_checkpoints() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.s
     let bytes: u64 = 0
     let written = sample("serialize-2000", 9) { for p in players { bytes += accounts.write_save(p).len() } }
     written.print(2000)
-    let checkpoints = accounts.Checkpoints.new()
     try {
-        let same = sample("checkpoint-2000-unchanged", 9) { let _ = checkpoints.store(mut ledger, [], player_saves(players))? }?
+        let same = sample("checkpoint-2000-unchanged", 9) { ledger.checkpoint_all(player_saves(players))? }?
         same.print(2000)
         let changing = sample("checkpoint-2000-changing", 9) {
             for p in mut players { p.playtime += 1 }
-            let _ = checkpoints.store(mut ledger, [], player_saves(players))?
+            ledger.checkpoint_all(player_saves(players))?
         }?
         changing.print(2000)
     } catch { e => fail market_error(path, e) }

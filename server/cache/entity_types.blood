@@ -48,6 +48,8 @@ pub struct LocType {
     pub params: Map<i32, Value> = Map.new()
     /// Whether it lists models, even an empty list.
     priv has_models: bool = false
+    /// Whether its models are listed by shape.
+    priv is_shaped: bool = false
 }
 
 impl Config for LocType {
@@ -57,6 +59,7 @@ impl Config for LocType {
         match code {
             1 => {
                 c.has_models = true
+                c.is_shaped = true
                 c.models.clear()
                 c.shapes.clear()
                 for _ in 0..dat.g1() {
@@ -68,6 +71,7 @@ impl Config for LocType {
             3 => c.desc = .Some(dat.gjstr())
             5 => {
                 c.has_models = true
+                c.is_shaped = false
                 c.models = read_ids(mut dat)
                 c.shapes.clear()
             }
@@ -113,7 +117,7 @@ impl Config for LocType {
     }
     fn finish(mut c: Self) {
         if c.active != -1 { return }
-        let centrepiece = c.has_models && (c.shapes.is_empty() || c.shapes[0] == 10)
+        let centrepiece = c.has_models && (!c.is_shaped || c.shapes.get_cloned(0) == .Some(10))
         c.active = if centrepiece || !c.op.is_empty() { 1 } else { 0 }
     }
     fn script_name(c: Self) -> str { c.debugname.clone() }

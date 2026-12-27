@@ -129,6 +129,25 @@ test "saves: older versions count their ticks at the old speed" {
     assert older.playtime_ms == 3_000_000 && older.level_playtime_ms[MINING] == 0
 }
 
+test "saves: a variable that an old version saved as 0 stays 0" {
+    let game = sample_game()
+    let p = SavedPlayer.fresh()
+    p.vars = [(1, 5), (2, 6)]
+    let bytes = write_save(p)
+    // Up to version 6 the values of the first variables stand there without their ids. Two pairs of
+    // an id and a small number take six bytes, so one value and half of another fit in their place.
+    let start = 2 + 2 + 5 + 7 + 5 + 1 + 2 + 4 + 21 * 5
+    assert bytes[start..start + 8] == [0, 2, 0, 1, 5, 0, 2, 6]
+    let old = bytes[..start].to_vec()
+    old.push_bytes([0, 2, 0, 0, 0, 0, 0, 0, 0, 9])
+    old.push_bytes(bytes[start + 8..])
+    seal(mut old, 6)
+    let back = read_save(old, game.invs, game.varps)?
+    assert back.vars == [(0, 0), (1, 9)]
+    // It is not written again.
+    assert read_save(write_save(back), game.invs, game.varps)?.vars == [(1, 9)]
+}
+
 test "saves: a playtime that cannot be is refused, and a boosted level loads as the base level" {
     let game = sample_game()
     for ms in [-1i64, 9_007_199_254_740_992] {
@@ -190,7 +209,7 @@ test "boards: a level counts from when it was reached, not from the logout" {
         gain(mut p, FISHING, 10_000_000)
         p.playtime = 9999
         p.playtime_ms = 3_899_600
-        update_hiscores(mut db, QueryLog {}, game, one, p, "main")?
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, one, p, "main")?
         assert score(mut db, "hiscore", 1, 9)? == (99, 1000, 300_000, 0)
         assert score(mut db, "hiscore", 1, 11)? == (99, 1500, 500_000, 0)
         let (_, ticks, ms, _) = score(mut db, "hiscore_large", 1, 0)?
@@ -199,7 +218,7 @@ test "boards: a level counts from when it was reached, not from the logout" {
         // More experience at the same level keeps the stamps.
         p.playtime = 20000
         gain(mut p, WOODCUTTING, 1)
-        update_hiscores(mut db, QueryLog {}, game, one, p, "main")?
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, one, p, "main")?
         assert score(mut db, "hiscore", 1, 9)? == (99, 1000, 300_000, 0)
         assert cell_int(db_query(mut db, "SELECT value FROM hiscore WHERE account_id = 1 AND type = 9", [])?, 0, 0) == 10_000_001
 
@@ -214,14 +233,14 @@ test "boards: a level counts from when it was reached, not from the logout" {
         gain(mut r, FISHING, 10_000_000)
         r.relogs = 9
         r.playtime = 300
-        update_hiscores(mut db, QueryLog {}, game, two, r, "main")?
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, two, r, "main")?
         assert score(mut db, "hiscore", 2, 9)?.3 == 0
         assert score(mut db, "hiscore", 2, 11)?.3 == 5
         assert score(mut db, "hiscore_large", 2, 0)?.3 == 5
         db_script(mut db, "INSERT INTO account_relogs (account_id, profile, relogs) VALUES (2, 'main', 1000)")?
         gain(mut r, WOODCUTTING, 1)
         gain(mut r, MINING, 10_000_000)
-        update_hiscores(mut db, QueryLog {}, game, two, r, "main")?
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, two, r, "main")?
         assert score(mut db, "hiscore", 2, 9)?.3 == 0
         assert score(mut db, "hiscore", 2, 15)?.3 == 1009
         assert score(mut db, "hiscore_large", 2, 0)?.3 == 1009
@@ -230,14 +249,14 @@ test "boards: a level counts from when it was reached, not from the logout" {
         let old = SavedPlayer.fresh()
         old.base_levels[MINING] = 20
         old.playtime = 4242
-        update_hiscores(mut db, QueryLog {}, game, ScoreAccount { id: 3 }, old, "main")?
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, ScoreAccount { id: 3 }, old, "main")?
         assert score(mut db, "hiscore", 3, 15)?.1 == 4242
         assert score(mut db, "hiscore_large", 3, 0)?.1 == 4242
 
         // Moderators and banned players are left out.
         let later = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 1_000_000_000_000 }
-        update_hiscores(mut db, QueryLog {}, game, ScoreAccount { id: 4, staff_level: 2 }, p, "main")?
-        update_hiscores(mut db, QueryLog {}, game, ScoreAccount { id: 4, banned_until: .Some(later) }, p, "main")?
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, ScoreAccount { id: 4, staff_level: 2 }, p, "main")?
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, ScoreAccount { id: 4, banned_until: .Some(later) }, p, "main")?
         assert cell_int(db_query(mut db, "SELECT count(*) FROM hiscore_large WHERE account_id = 4", [])?, 0, 0) == 0
     }
 }
@@ -260,25 +279,25 @@ test "boards: an emptied bank replaces the old row, and equal rows are left alon
         }
         let one = ScoreAccount { id: 1 }
         let p = SavedPlayer.fresh()
-        update_extras(mut db, QueryLog {}, game, one, p, "main")?
+        update_extras(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, one, p, "main")?
         let (value, items, _) = bank_row(mut db, "main")?
         assert value == 0 && items == "[]"
         assert bank_row(mut db, "iron")? == (2, hats.clone(), "old")
         db_script(mut db, "UPDATE hiscore_bank SET date = 'unchanged' WHERE profile = 'main'")?
-        update_extras(mut db, QueryLog {}, game, one, p, "main")?
+        update_extras(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, one, p, "main")?
         assert bank_row(mut db, "main")? == (0, "[]", "unchanged")
 
         let slots: Vec<Option<SavedObj>> = [.None for _ in 0i32..576]
         slots[3] = .Some(SavedObj { id: 1042, count: 2 })
         p.invs = [SavedInv { type_id: 95, slots }]
-        update_extras(mut db, QueryLog {}, game, one, p, "main")?
+        update_extras(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, one, p, "main")?
         assert bank_row(mut db, "main")?.1 == hats
-        update_extras(mut db, QueryLog {}, game, ScoreAccount { id: 2 }, SavedPlayer.fresh(), "main")?
+        update_extras(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, ScoreAccount { id: 2 }, SavedPlayer.fresh(), "main")?
         assert cell_int(db_query(mut db, "SELECT count(*) FROM hiscore_bank WHERE account_id = 2", [])?, 0, 0) == 0
 
         // The sample's boards: worth sorted high to low, the arrows left out, quest points and standing.
         let q = read_save(sample_save()?, game.invs, game.varps)?
-        update_extras(mut db, QueryLog {}, game, ScoreAccount { id: 2 }, q, "main")?
+        update_extras(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, ScoreAccount { id: 2 }, q, "main")?
         let outfit = db_query(mut db, "SELECT value, items FROM hiscore_outfit WHERE account_id = 2", [])?
         assert cell_int(outfit, 0, 0) == 35200 + 64000 + 65000
         assert cell_text(outfit, 0, 1).starts_with("[{\"id\":1163,\"name\":\"Rune full helm\",\"value\":35200},{\"id\":1319")
