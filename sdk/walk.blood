@@ -130,6 +130,15 @@ pub fn Bot.open_door_at(mut b: Bot, x: i32, z: i32) -> DoorResult needs { Link }
     .CannotReach
 }
 
+/// Prepares another try after "I can't reach that": walks to another side of `at`, or else opens a door
+/// close by. False if neither helped.
+pub fn Bot.try_another_way(mut b: Bot, at: Option<(i32, i32)>) -> bool needs { Link } fails { Halt } {
+    let moved = match at { .Some((x, z)) => b.walk_beside(x, z)?, .None => false }
+    if !moved && !b.open_nearest_door(5)? { return false }
+    let _ = b.wait_ticks(1)?
+    true
+}
+
 /// The nearest thing within `tiles` that can be opened.
 priv fn Bot.nearest_door(b: Bot, tiles: i32) -> Option<NearbyLoc> {
     let best: Option<NearbyLoc> = .None
@@ -387,7 +396,7 @@ priv fn Bot.open_doors_at(mut b: Bot, mut w: Walk, mut doors: Vec<Door>, c: Wayp
         if axis_steps(d.x, d.z, c.x, c.z) > 1 { i += 1; continue }
         if b.is_avoiding(d.level, d.x, d.z) { return }
         let how = b.open_door_at(d.x, d.z)?
-        if !(how is .CannotReach) { let _ = try doors.remove(i) }
+        if !(how is .CannotReach) { doors.retain({ x => x != d }) }
         match how {
             .NotFound => continue,
             .Opened | .AlreadyOpen => { let _ = b.wait_ticks(1)? }

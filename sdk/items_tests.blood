@@ -1,0 +1,98 @@
+namespace sdk
+
+/// The character next to a tree, a cow and a dropped coin, with `items` and `more` fields.
+priv fn scene(tick: i32, items: str, more: str = "", around: str = TREE_NEAR) -> str {
+    standing_at(3200, 3201, tick, ",\"nearbyLocs\":[$around],\"inventory\":[$items]$more")
+}
+
+priv const TREE_NEAR: str = r#"{"id":1276,"name":"Tree","x":3201,"z":3201,"distance":1}"#
+priv const STUMP: str = r#"{"id":1342,"name":"Tree stump","x":3201,"z":3201,"distance":1}"#
+priv const COW: str = r#","nearbyNpcs":[{"index":5,"name":"Cow","distance":1,"reachable":true}]"#
+priv const COIN: str = r#","groundItems":[{"id":995,"name":"Coins","count":3,"x":3201,"z":3201,"distance":1}]"#
+
+priv fn thing(slot: i32, id: i32, name: str, count: i32 = 1) -> str { "{\"slot\":$slot,\"id\":$id,\"name\":\"$name\",\"count\":$count}" }
+
+test "chopping counts only logs that the bot got" {
+    let axe = thing(0, 1351, "Bronze axe")
+    let logs = thing(1, 1511, "Logs")
+    let rules = [
+        rule_start(scene(1, axe)),
+        rule_on("interactLoc", [scene(2, axe), scene(4, "$axe,$logs", "", STUMP)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.chop_tree("tree")?
+        assert how.success && how.amount == 1 && how.message == "Chopped Tree"
+    }
+    // The tree falls, but the logs are the ones held before.
+    let others = [
+        rule_start(scene(1, logs)), rule_on("interactLoc", [scene(4, logs, "", STUMP)]),
+    ].to_vec()
+    provide { Link.Fake(others, "") } {
+        let b = connect(test_config())?
+        assert b.chop_tree("tree")?.reason == "taken_by_other"
+    }
+}
+
+test "using an item shows by its effect, or fails" {
+    let bucket = thing(0, 1925, "Bucket")
+    let rules = [
+        rule_start(scene(1, bucket, COW)),
+        rule_on("useItemOnNpc", [scene(2, bucket, COW), scene(3, thing(0, 1927, "Bucket of milk"), COW)]),
+        Rule { on: "useItemOnLoc", say: [says_ok()] },
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.use_item_on_npc("bucket", "cow")? == did("Used Bucket on Cow")
+        assert b.use_item_on_loc("bucket", "tree")?.reason == "timeout"
+        assert b.use_item_on_loc("rope", "tree")?.reason == "item_not_found"
+        assert b.use_item_on_npc("bucket", "dragon")?.reason == "npc_not_found"
+    }
+}
+
+test "picking up counts what arrived, and dropping waits for each slot" {
+    let two = "${thing(0, 526, "Bones")},${thing(1, 526, "Bones")}"
+    let one = thing(1, 526, "Bones")
+    let rules = [
+        rule_start(scene(1, two, COIN)),
+        rule_on("walkTo", [scene(2, two, COIN)]),
+        rule_on("pickupItem", [scene(4, "$two,${thing(2, 995, "Coins", 3)}"), scene(5, "$two,${thing(2, 995, "Coins", 3)}")]),
+        rule_on("dropItem", [scene(6, one)]),
+        rule_on("dropItem", [scene(7, "")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        FakeCtl.say([says_state(scene(2, two, COIN))])
+        let how = b.pickup_item("coins")?
+        assert (how.success, how.amount) == (true, 3)
+        assert b.drop_item("bones")?.amount == 2
+        assert b.drop_item("bones")?.reason == "item_not_found"
+        assert b.drop_item("bones", 29)?.reason == "invalid_amount"
+    }
+}
+
+test "logs burn, or the place is wrong" {
+    let kit = "${thing(0, 590, "Tinderbox")},${thing(1, 1511, "Logs")}"
+    let rules = [
+        rule_start(scene(1, kit)),
+        rule_on("useItemOnItem", [scene(2, kit, ",\"gameMessages\":[{\"type\":0,\"tick\":2,\"text\":\"You can't light a fire here.\"}]")]),
+        rule_on("useItemOnItem", [scene(5, thing(0, 590, "Tinderbox"), ",\"skills\":[{\"name\":\"Firemaking\",\"experience\":40}]")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.burn_logs("logs")?.reason == "rejected"
+        assert b.burn_logs("logs")?.xp_gained == 40
+    }
+}
+
+test "talking ends when the npc answers" {
+    let rules = [
+        rule_start(scene(1, "", COW)),
+        rule_on("talkToNpc", [scene(2, "", "$COW,\"dialog\":{\"isOpen\":true,\"text\":\"Moo.\",\"options\":[{\"index\":1,\"text\":\"Click here to continue\"}]}")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.talk_to("cow")? == did("Talking to Cow")
+        assert b.state.dialog.text == .Some("Moo.")
+    }
+}
