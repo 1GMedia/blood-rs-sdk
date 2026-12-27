@@ -1,0 +1,112 @@
+namespace mapview
+
+/// Where people walked over a week, as one heat value for each tile anyone crossed.
+pub struct Heat {
+    /// Row `y` holds entries `rows[y]..rows[y + 1]`.
+    priv rows: Vec<u64>
+    priv xs: Vec<u16>
+    /// 1 to 255, on a log scale against the busiest tile.
+    priv values: Vec<u8>
+    /// The colour for each value.
+    priv palette: Vec<i32>
+}
+
+/// Steps longer than this are teleports or gaps in the record, not walking.
+priv const LONGEST_STEP: i32 = 80
+
+/// Far outside any map, yet safe to do arithmetic on.
+priv const FAR: f64 = 1000000.0
+
+priv fn tile_of(n: f64) -> i32 { std.num.clamp(n, -FAR, FAR).to_i32() }
+
+/// Reads `{"lines": [[x1, z1, x2, z2, ..], ..]}`. A line of one point is a sample that joins no other.
+pub fn Heat.parse(json: [u8], a: Atlas) -> Heat fails { std.json.Bad } {
+    let count = Vec.filled<u16>(a.width.to_u64() * a.height.to_u64(), 0)
+    let p = std.json.Pull.new(json)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if !std.json.key_eq(key, "lines") {
+            p.skip_value()?
+            continue
+        }
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            p.enter_array()?
+            let last: Option<(i32, i32)> = .None
+            let first = true
+            while p.next_elem_kind()? is .Some(_) {
+                let x = tile_of(p.read_f64()?) - a.origin_x
+                if p.next_elem_kind()? is .None { break }
+                let here: Option<(i32, i32)> = .None
+                if a.row_of(tile_of(p.read_f64()?)) is .Some(y) { here = .Some((x, y)) }
+                if here is .Some(to) {
+                    if first { warm(mut count, a, to.0, to.1) }
+                    if last is .Some(from) && std.i32.abs(to.0 - from.0) <= LONGEST_STEP && std.i32.abs(to.1 - from.1) <= LONGEST_STEP {
+                        walk(from.0, from.1, to.0, to.1) { px, py => warm(mut count, a, px, py) }
+                    }
+                }
+                last = here
+                first = false
+            }
+        }
+    }
+    Heat.of(count, a.width.to_u64())
+}
+
+priv fn warm(mut count: [u16], a: Atlas, x: i32, y: i32) {
+    if x < 0 || x >= a.width || y < 0 || y >= a.height { return }
+    let at = y.to_u64() * a.width.to_u64() + x.to_u64()
+    if count[at] < 0xffff { count[at] += 1 }
+}
+
+priv fn Heat.of(count: [u16], width: u64) -> Heat {
+    let most: u16 = 1
+    for n in count { most = std.num.max(most, n) }
+    let scale = 1.0 / std.f64.ln(1.0 + most.to_f64())
+    let heat = Heat { rows: [0], xs: [], values: [], palette: palette() }
+    for i in 0..count.len() {
+        if count[i] != 0 {
+            heat.xs.push((i % width).to_u16())
+            // The power lifts the faintest traces out of the dark end of the palette.
+            let value = std.f64.pow(std.f64.ln(1.0 + count[i].to_f64()) * scale, 0.55) * 255.0
+            heat.values.push(std.num.min(value.to_i32(), 255).to_u8())
+        }
+        if (i + 1) % width == 0 { heat.rows.push(heat.xs.len()) }
+    }
+    heat
+}
+
+/// Blue, cyan, yellow, red. White would hide the land under the busiest tiles.
+priv fn palette() -> Vec<i32> {
+    let stops: [[i32; 3]; 4] = [[0x20, 0x40, 0xb0], [0x20, 0xd0, 0xf0], [0xf0, 0xe0, 0x30], [0xff, 0x30, 0x10]]
+    Vec.from_fn<i32>(256) { i =>
+        let t = i.to_f64() / 255.0 * 3.0
+        let from = std.num.min(t.to_u64(), 2)
+        let part = t - from.to_f64()
+        let rgb: i32 = 0
+        for k in 0..3 {
+            let a = stops[from][k].to_f64()
+            rgb = rgb << 8 | (a + (stops[from + 1][k].to_f64() - a) * part).to_i32()
+        }
+        rgb
+    }
+}
+
+pub fn Heat.paint(heat: Heat, mut c: client.Canvas, v: Viewport) {
+    if v.right <= v.left || v.bottom <= v.top { return }
+    let scale_x = c.width.to_f64() / (v.right - v.left).to_f64()
+    let scale_y = c.height.to_f64() / (v.bottom - v.top).to_f64()
+    let w = std.num.max(1, std.f64.ceil(scale_x).to_i32())
+    let h = std.num.max(1, std.f64.ceil(scale_y).to_i32())
+    for y in std.num.max(0, v.top)..std.num.min(heat.rows.len().to_i32() - 1, v.bottom) {
+        let top = (scale_y * (y - v.top).to_f64()).to_i32()
+        for i in heat.rows[y.to_u64()]..heat.rows[y.to_u64() + 1] {
+            let x = heat.xs[i].to_i32()
+            if x < v.left || x >= v.right { continue }
+            let value = heat.values[i]
+            let left = (scale_x * (x - v.left).to_f64()).to_i32()
+            // Never faint enough to miss, nor solid enough to hide the land.
+            c.rect_trans(left, top, w, h, heat.palette[value.to_u64()], 70 + (value.to_i32() * 90 >> 8))
+        }
+    }
+}

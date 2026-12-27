@@ -1,0 +1,215 @@
+namespace client
+
+pub const TEXTURES: u64 = 50
+
+/// How many textures keep their lit pixels at once.
+priv const TEXEL_POOL: u64 = 20
+
+priv struct Texture {
+    image: Pix8
+    /// The palette at the current brightness.
+    pal: Vec<i32> = []
+    average: i32 = 0
+    /// The pixels at four light levels, one after another. Empty until something draws the texture.
+    texels: Vec<i32> = []
+    lit: bool = false
+    see_through: bool = false
+    used: i32 = 0
+}
+
+/// Fills triangles on a canvas: one colour, shaded between corners, or textured.
+pub struct Raster {
+    pub to: Canvas
+    /// The screen position of the camera's axis.
+    pub origin_x: i32 = 0
+    pub origin_y: i32 = 0
+    /// Half-size textures.
+    pub low_mem: bool = false
+    /// Shade in blocks of four pixels.
+    pub low_detail: bool = true
+    /// Whether the next triangle may cross the left or right edge.
+    pub crosses: bool = false
+    /// How transparent the next triangle is, out of 256.
+    pub trans: i32 = 0
+    /// Colours by hue, saturation and lightness, at the current brightness.
+    pub colours: Vec<i32>
+    pub sin: Vec<i32>
+    pub cos: Vec<i32>
+    /// Those the archive lacks are blank, with an empty palette.
+    priv textures: Vec<Texture> = []
+    priv cycle: i32 = 0
+}
+
+pub fn Raster.new(move to: Canvas) -> Raster {
+    let sin: Vec<i32> = Vec.with_capacity(2048)
+    let cos: Vec<i32> = Vec.with_capacity(2048)
+    for i in 0..2048 {
+        let angle = i.to_f64() * 0.0030679615
+        sin.push((std.f64.sin(angle) * 65536.0).to_i32())
+        cos.push((std.f64.cos(angle) * 65536.0).to_i32())
+    }
+    let r = Raster { to: move to, colours: Vec.filled(65536, 0), sin: move sin, cos: move cos }
+    r.centre()
+    r
+}
+
+/// Puts the camera's axis in the middle of the canvas.
+pub fn Raster.centre(mut r: Raster) {
+    r.origin_x = r.to.width / 2
+    r.origin_y = r.to.height / 2
+}
+
+/// Swaps the canvas drawn on with `other`.
+pub fn Raster.swap(mut r: Raster, mut other: Canvas) { std.mem.swap(mut r.to, mut other) }
+
+/// Loads every texture `jag` has.
+pub fn Raster.load_textures(mut r: Raster, jag: rsio.Jagfile) {
+    r.textures = []
+    for i in 0..TEXTURES {
+        let image = Pix8.read(jag, "$i") catch { _ => Pix8 {} }
+        if r.low_mem && image.full_w == 128 { image.halve() } else { image.trim() }
+        r.textures.push(Texture { image: move image })
+    }
+}
+
+/// The mean colour of texture `id` at the brightness of the first call, or 0 when it is not loaded.
+pub fn Raster.texture_average(mut r: Raster, id: i32) -> i32 {
+    let at = id.to_u64()
+    if at >= r.textures.len() { return 0 }
+    if r.textures[at].average == 0 { r.textures[at].average = average(r.textures[at].pal) }
+    r.textures[at].average
+}
+
+priv fn average(pal: [i32]) -> i32 {
+    if pal.len() == 0 { return 0 }
+    let red: i32 = 0
+    let green: i32 = 0
+    let blue: i32 = 0
+    for rgb in pal {
+        red += rgb >> 16 & 0xff
+        green += rgb >> 8 & 0xff
+        blue += rgb & 0xff
+    }
+    let n = pal.len().to_i32()
+    max(brighten((red / n) << 16 | (green / n) << 8 | blue / n, 1.4), 1)
+}
+
+/// `rgb` with each channel raised to `gamma`: below 1 brightens.
+priv fn brighten(rgb: i32, gamma: f64) -> i32 {
+    level(rgb >> 16, gamma) << 16 | level(rgb >> 8 & 0xff, gamma) << 8 | level(rgb & 0xff, gamma)
+}
+
+priv fn level(channel: i32, gamma: f64) -> i32 { (std.f64.pow(channel.to_f64() / 256.0, gamma) * 256.0).to_i32() }
+
+/// Rebuilds the colour table and the texture palettes. `gamma` below 1 brightens.
+pub fn Raster.set_brightness(mut r: Raster, gamma: f64) {
+    let levels = Vec.with_capacity<i32>(256)
+    for i in 0..256 { levels.push(level(i.to_i32(), gamma)) }
+    let at: u64 = 0
+    for tone in 0..512 {
+        let hue = (tone / 8).to_f64() / 64.0 + 0.0078125
+        let saturation = (tone & 7).to_f64() / 8.0 + 0.0625
+        for light in 0..128 {
+            let l = light.to_f64() / 128.0
+            let q = if l < 0.5 { l * (saturation + 1.0) } else { l + saturation - l * saturation }
+            let p = l * 2.0 - q
+            let red = channel(p, q, if hue + 0.3333333333333333 > 1.0 { hue + 0.3333333333333333 - 1.0 } else { hue + 0.3333333333333333 })
+            let green = channel(p, q, hue)
+            let blue = channel(p, q, if hue - 0.3333333333333333 < 0.0 { hue - 0.3333333333333333 + 1.0 } else { hue - 0.3333333333333333 })
+            r.colours[at] = levels[red] << 16 | levels[green] << 8 | levels[blue]
+            at += 1
+        }
+    }
+    for t in mut r.textures {
+        let pal: Vec<i32> = Vec.with_capacity(t.image.pal.len())
+        for i in 0..t.image.pal.len() {
+            let rgb = brighten(t.image.pal[i], gamma)
+            pal.push(if i != 0 && rgb & 0xf8f8ff == 0 { 1 } else { rgb })
+        }
+        t.pal = move pal
+        t.lit = false
+    }
+}
+
+/// One channel of a hue between the limits `p` and `q`, out of 255.
+priv fn channel(p: f64, q: f64, t: f64) -> u64 {
+    let v = if t * 6.0 < 1.0 {
+        p + (q - p) * 6.0 * t
+    } else if t * 2.0 < 1.0 {
+        q
+    } else if t * 3.0 < 2.0 {
+        p + (q - p) * (0.6666666666666666 - t) * 6.0
+    } else {
+        p
+    }
+    std.num.min((v * 256.0).to_u64(), 255)
+}
+
+/// Counts textures drawn; a texture drawn later than a reading of this is on show.
+pub fn Raster.texture_cycle(r: Raster) -> i32 { r.cycle }
+
+/// Rolls texture `id` down by `rows` rows if it has been drawn since `cycle`.
+pub fn Raster.roll_texture(mut r: Raster, id: u64, cycle: i32, rows: i32) {
+    if id >= r.textures.len() || r.textures[id].used < cycle { return }
+    let len = r.textures[id].image.data.len()
+    let by = (rows * r.textures[id].image.w).to_u64()
+    let rolled: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { rolled.push(r.textures[id].image.data[(i + len - by % len) % len]) }
+    r.textures[id].image.data = move rolled
+    r.textures[id].lit = false
+}
+
+/// Frees every texture's lit pixels.
+pub fn Raster.drop_texels(mut r: Raster) {
+    for t in mut r.textures {
+        t.texels = []
+        t.lit = false
+    }
+}
+
+/// Lights texture `id` unless it still is, taking over the least recently drawn one's memory when
+/// enough are lit. Returns false when it is not loaded.
+priv fn light_texture(mut r: Raster, id: u64) -> bool {
+    if id >= r.textures.len() || r.textures[id].image.pal.is_empty() { return false }
+    r.textures[id].used = r.cycle
+    r.cycle += 1
+    if r.textures[id].lit { return true }
+    let texels = std.mem.take(mut r.textures[id].texels)
+    if texels.is_empty() { texels = spare_texels(mut r) }
+    let shades: u64 = if r.low_mem { 4096 } else { 16384 }
+    if texels.len() != shades * 4 { texels = Vec.filled(shades * 4, 0) }
+    r.textures[id].see_through = r.textures[id].light(mut texels, shades, !r.low_mem && r.textures[id].image.w == 64)
+    r.textures[id].texels = move texels
+    r.textures[id].lit = true
+    true
+}
+
+/// Writes the four light levels, `shades` pixels each, and tells whether any pixel is transparent.
+/// `doubled` draws a 64-pixel image at 128.
+priv fn Texture.light(t: Texture, mut texels: [i32], shades: u64, doubled: bool) -> bool {
+    let holes = false
+    for i in 0..shades {
+        let from = if doubled { (i & 127) >> 1 | (i >> 8) << 6 } else { i }
+        let rgb = if from < t.image.data.len() { cell(t.pal, t.image.data[from].to_i32()) & 0xf8f8ff } else { 0 }
+        if rgb == 0 { holes = true }
+        texels[i] = rgb
+        texels[i + shades] = rgb - (rgb >> 3) & 0xf8f8ff
+        texels[i + shades * 2] = rgb - (rgb >> 2) & 0xf8f8ff
+        texels[i + shades * 3] = rgb - (rgb >> 2) - (rgb >> 3) & 0xf8f8ff
+    }
+    holes
+}
+
+/// The texels of the texture drawn longest ago, once enough are lit.
+priv fn spare_texels(mut r: Raster) -> Vec<i32> {
+    let held: u64 = 0
+    let oldest: u64 = 0
+    for i in 0..r.textures.len() {
+        if r.textures[i].texels.is_empty() { continue }
+        if held == 0 || r.textures[i].used < r.textures[oldest].used { oldest = i }
+        held += 1
+    }
+    if held < TEXEL_POOL { return [] }
+    r.textures[oldest].lit = false
+    std.mem.take(mut r.textures[oldest].texels)
+}
