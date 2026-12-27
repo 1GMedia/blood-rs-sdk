@@ -1,0 +1,63 @@
+namespace bridge
+
+priv fn nothing() -> sdk.Action { .None { reason: "test" } }
+
+priv fn add(mut q: ActionQueue, name: str, now: i64 = 0, ttl: i64 = ACTION_TTL_MS) -> u64 { q.enqueue(nothing(), .Some(name.clone()), now, ttl) ?? 0 }
+
+priv fn started(mut q: ActionQueue) -> u64 { if q.start_next() is .Some(e) { e.id } else { 0 } }
+
+test "actions run one at a time, in order" {
+    let q = ActionQueue {}
+    let first = add(mut q, "first")
+    let second = add(mut q, "second")
+    assert started(mut q) == first
+    assert started(mut q) == 0
+    assert (if q.active() is .Some(e) { e.id } else { 0 }) == first
+    assert q.complete(first) is .Some(_)
+    assert started(mut q) == second
+}
+
+test "an answer to a forgotten action ends nothing" {
+    let q = ActionQueue {}
+    let stale = add(mut q, "stale", 0, 10)
+    assert started(mut q) == stale
+    assert q.expire_active(10) is .Some(_)
+    let fresh = add(mut q, "fresh")
+    assert started(mut q) == fresh
+    assert q.complete(stale) is .None
+    assert q.active() is .Some(_)
+}
+
+test "after a reconnect new actions wait for the old one to end" {
+    let q = ActionQueue {}
+    let stale = add(mut q, "stale")
+    assert started(mut q) == stale
+    q.begin_generation()
+    let fresh = add(mut q, "fresh")
+    assert q.active() is .Some(e) && !q.is_current(e)
+    assert started(mut q) == 0
+    assert q.complete(stale) is .Some(_)
+    assert started(mut q) == fresh
+}
+
+test "a full queue takes no more" {
+    let q = ActionQueue { max_pending: 2 }
+    assert add(mut q, "one") != 0
+    assert add(mut q, "two") != 0
+    assert add(mut q, "three") == 0
+}
+
+test "actions expire" {
+    let q = ActionQueue {}
+    let _ = add(mut q, "waiting", 1000, 4000)
+    assert q.expire_pending(4999).is_empty()
+    assert q.expire_pending(5000).len() == 1
+    assert started(mut q) == 0
+    let stalled = add(mut q, "stalled", 1000, 4000)
+    let next = add(mut q, "next", 1000, 10_000)
+    assert started(mut q) == stalled
+    assert q.expire_active(4999) is .None
+    assert q.expire_active(5000) is .Some(_)
+    assert q.active() is .None
+    assert started(mut q) == next
+}

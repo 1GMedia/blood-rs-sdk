@@ -45,7 +45,7 @@ pub fn Client.handle(mut c: Client, game: Game, opcode: i32, mut buf: rsio.Packe
         lite.server_prot.UPDATE_INV_STOP_TRANSMIT => c.ui.set_slots(game, buf.g2(), [])
         lite.server_prot.UPDATE_INV_FULL => {
             let com = buf.g2()
-            let slots: Vec<Slot> = []
+            let slots: Vec<bridge.Slot> = []
             for _ in 0..buf.g2() {
                 if buf.overrun { break }
                 slots.push(read_slot(mut buf))
@@ -68,16 +68,16 @@ pub fn Client.handle(mut c: Client, game: Game, opcode: i32, mut buf: rsio.Packe
             let text = buf.gjstr()
             let who = text.split(":")[0].clone()
             if text.ends_with(":tradereq:") {
-                c.add_chat(CHAT_TRADE_REQUEST, "wishes to trade with you.", move who)
+                c.add_chat(bridge.CHAT_TRADE_REQUEST, "wishes to trade with you.", move who)
             } else if text.ends_with(":duelreq:") {
-                c.add_chat(CHAT_DUEL_REQUEST, "wishes to duel with you.", move who)
+                c.add_chat(bridge.CHAT_DUEL_REQUEST, "wishes to duel with you.", move who)
             } else {
-                c.add_chat(CHAT_GAME, move text, "")
+                c.add_chat(bridge.CHAT_GAME, move text, "")
             }
         }
         lite.server_prot.MESSAGE_PUBLIC => {
             let from = buf.g8()
-            c.add_chat(CHAT_PUBLIC, read_chat(mut buf, buf.available(), game), screen_name(from))
+            c.add_chat(bridge.CHAT_PUBLIC, read_chat(mut buf, buf.available(), game), screen_name(from))
         }
         lite.server_prot.MESSAGE_PRIVATE => {
             let from = screen_name(buf.g8())
@@ -86,9 +86,9 @@ pub fn Client.handle(mut c: Client, game: Game, opcode: i32, mut buf: rsio.Packe
             let rank = buf.g1()
             let text = read_chat(mut buf, buf.available(), game)
             match rank {
-                2 | 3 => c.add_chat(CHAT_PRIVATE_STAFF, move text, "@cr2@$from")
-                1 => c.add_chat(CHAT_PRIVATE_STAFF, move text, "@cr1@$from")
-                _ => c.add_chat(CHAT_PRIVATE_IN, move text, move from)
+                2 | 3 => c.add_chat(bridge.CHAT_PRIVATE_STAFF, move text, "@cr2@$from")
+                1 => c.add_chat(bridge.CHAT_PRIVATE_STAFF, move text, "@cr1@$from")
+                _ => c.add_chat(bridge.CHAT_PRIVATE_IN, move text, move from)
             }
         }
         lite.server_prot.UPDATE_STAT => {
@@ -155,10 +155,10 @@ priv fn Client.open(mut c: Client, main: i32, chat: i32, side: i32) {
     c.dialog_waiting = false
 }
 
-priv fn read_slot(mut buf: rsio.Packet) -> Slot {
+priv fn read_slot(mut buf: rsio.Packet) -> bridge.Slot {
     let item = buf.g2()
     let count = buf.g1()
-    Slot { item, count: if count == 255 { buf.g4s() } else { count } }
+    bridge.Slot { item, count: if count == 255 { buf.g4s() } else { count } }
 }
 
 priv fn Client.set_var(mut c: Client, id: i32, value: i32) {
@@ -196,7 +196,7 @@ priv fn Client.rebuild(mut c: Client, game: Game, zone_x: i32, zone_z: i32) {
     c.players.for_each_mut({ _, p => p.body.shift(dx, dz) })
     c.npcs.for_each_mut({ _, n => n.body.shift(dx, dz) })
     let (base_x, base_z) = (c.scene.base_x, c.scene.base_z)
-    c.ground.retain({ at, _ => in_scene(((at >> 14) & 0x3fff) - base_x, (at & 0x3fff) - base_z) })
+    c.ground.retain({ at, _ => bridge.in_scene(((at >> 14) & 0x3fff) - base_x, (at & 0x3fff) - base_z) })
     c.cycle += 1
 }
 

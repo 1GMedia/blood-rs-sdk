@@ -1,16 +1,5 @@
 namespace lite
 
-/// One slot of an inventory on screen.
-@derive(Copy, Eq, Show, Default)
-pub struct Slot {
-    /// One more than the item's id, or 0 when the slot is empty.
-    pub item: i32 = 0
-    pub count: i32 = 0
-}
-
-/// How far down a client looks for components inside components.
-pub const MAX_DEPTH: i32 = 12
-
 /// The most slots an inventory can have, since packets number them with two bytes.
 priv const MAX_SLOTS: i32 = 65536
 
@@ -18,7 +7,7 @@ priv const MAX_SLOTS: i32 = 65536
 priv struct Changed {
     text: Option<str> = .None
     hide: Option<bool> = .None
-    slots: Vec<Slot> = []
+    slots: Vec<bridge.Slot> = []
 }
 
 /// The interface as one client sees it: the shared components, and what the server changed since.
@@ -45,13 +34,13 @@ pub fn slot_count(game: Game, id: i32) -> u64 {
 }
 
 /// The contents of an inventory. Empty when it is not one, or when the server never sent it.
-pub fn Ui.slots(ui: Ui, id: i32) -> Vec<Slot> {
+pub fn Ui.slots(ui: Ui, id: i32) -> Vec<bridge.Slot> {
     if ui.changed.get_view(id) is .Some(c) { c.slots.clone() } else { [] }
 }
 
-pub fn Ui.slot(ui: Ui, id: i32, slot: i32) -> Slot {
+pub fn Ui.slot(ui: Ui, id: i32, slot: i32) -> bridge.Slot {
     if slot >= 0 && ui.changed.get_view(id) is .Some(c) && slot.to_u64() < c.slots.len() { return c.slots[slot.to_u64()] }
-    Slot {}
+    bridge.Slot {}
 }
 
 priv fn Ui.change(mut ui: Ui, id: i32, f: |mut Changed|) {
@@ -70,19 +59,19 @@ pub fn Ui.set_hidden(mut ui: Ui, game: Game, id: i32, hide: bool) {
 }
 
 /// Fills an inventory from its first slot and empties the rest.
-pub fn Ui.set_slots(mut ui: Ui, game: Game, id: i32, slots: [Slot]) {
+pub fn Ui.set_slots(mut ui: Ui, game: Game, id: i32, slots: [bridge.Slot]) {
     let size = slot_count(game, id)
     if size == 0 { return }
-    let all = [if i < slots.len() { slots[i] } else { Slot {} } for i in 0..size]
+    let all = [if i < slots.len() { slots[i] } else { bridge.Slot {} } for i in 0..size]
     ui.change(id, { mut c => c.slots = all.clone() })
 }
 
 /// Changes one slot. One the inventory does not have is ignored.
-pub fn Ui.set_slot(mut ui: Ui, game: Game, id: i32, slot: i32, value: Slot) {
+pub fn Ui.set_slot(mut ui: Ui, game: Game, id: i32, slot: i32, value: bridge.Slot) {
     let size = slot_count(game, id)
     if slot < 0 || slot.to_u64() >= size { return }
     ui.change(id, { mut c =>
-        if c.slots.is_empty() { c.slots = Vec.filled(size, Slot {}) }
+        if c.slots.is_empty() { c.slots = Vec.filled(size, bridge.Slot {}) }
         c.slots[slot.to_u64()] = value
     })
 }

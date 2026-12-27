@@ -1,9 +1,9 @@
-namespace lite
+namespace bridge
 
 /// What came of asking for an action.
 pub enum Outcome {
     Done { result: sdk.ActionResult }
-    /// Waiting for the server to ask for a number. See [[Client.answer_count]].
+    /// Waiting for the server to ask for a number. See [[answer_count]].
     NeedsCount { value: i32, message: str }
 }
 
@@ -36,7 +36,7 @@ priv struct ChatReport {
     final_text: str
 }
 
-priv fn Client.used(mut c: Client, how: Sent, move message: str, failure: str) -> Outcome {
+priv fn used<C: Avatar<W>, W>(mut c: C, _w: W, how: Sent, move message: str, failure: str) -> Outcome {
     let result = match how {
         .Sent => sdk.ActionResult { success: true, message: move message, phase: .Some(.Dispatch) }
         .Unrouted => {
@@ -48,102 +48,91 @@ priv fn Client.used(mut c: Client, how: Sent, move message: str, failure: str) -
     .Done { result }
 }
 
-/// How long to stay quiet about a target after a warning, in cycles.
-priv const WARN_CYCLES: i32 = 500
-
-/// Nothing else says that a target had no route, and a bot that keeps trying looks busy.
-priv fn Client.warn_unreachable(mut c: Client, target: str) {
-    if c.warned.get_cloned(target) is .Some(at) && c.cycle - at < WARN_CYCLES { return }
-    let cycle = c.cycle
-    if c.warned.len() > 64 { c.warned.retain({ _, at => cycle - at < WARN_CYCLES }) }
-    c.warned.insert(target.clone(), cycle)
-    c.notes.push("[bot] cant_reach: $target - no route. The server decides whether it is in range. Prefer a target whose `reachable` flag is true.")
-}
-
-priv fn Client.chatted(c: Client, said: Said, head: str, move failure: str) -> Outcome {
+priv fn chatted<C: Avatar<W>, W>(c: C, _w: W, said: Said, head: str, move failure: str) -> Outcome {
     if !said.ok { return done(false, move failure) }
-    let cut = if said.truncated { " (truncated to ${c.chat_limit} chars)" } else { "" }
+    let cut = if said.truncated { " (truncated to ${c.chat_limit()} chars)" } else { "" }
     let masked = if said.filtered { " (word-filtered)" } else { "" }
     let report = ChatReport { truncated: said.truncated, filtered: said.filtered, final_text: said.text.clone() }
     .Done { result: sdk.ActionResult { success: true, message: "$head: ${said.text}$cut$masked", data: to_value(report) } }
 }
 
-/// Does what an SDK program asked for. The packets it takes are left in `out`.
-pub fn Client.execute(mut c: Client, game: Game, action: sdk.Action) -> Outcome {
+/// Has the client do what an SDK program asked for. `watch` is what the state the program acts on
+/// came from.
+pub fn execute<C: Avatar<W>, W>(mut c: C, w: W, mut watch: Watch, action: sdk.Action) -> Outcome {
     match action {
         .None { .. } => done(true, "No action")
         .Wait { ticks, .. } => done(true, "Waiting ${wait_ticks(ticks)} ticks")
-        .WalkTo { x, z, running, .. } => c.walk(game, x, z, running ?? true)
+        .WalkTo { x, z, running, .. } => walk_to(mut c, w, x, z, running ?? true)
         .TalkToNpc { npc_index, .. } => {
-            let how = c.use_npc(game, npc_index, 1)
-            c.used(how, "Talking to NPC #$npc_index", "Failed to talk to NPC")
+            let how = c.use_npc(w, npc_index, 1)
+            used(mut c, w, how, "Talking to NPC #$npc_index", "Failed to talk to NPC")
         }
         .InteractNpc { npc_index, option_index, .. } => {
-            let how = c.use_npc(game, npc_index, option_index)
-            c.used(how, "Interacting with NPC #$npc_index", "Failed to interact with NPC")
+            let how = c.use_npc(w, npc_index, option_index)
+            used(mut c, w, how, "Interacting with NPC #$npc_index", "Failed to interact with NPC")
         }
         .InteractPlayer { player_index, option_index, approach, .. } => {
-            let how = c.use_player(game, player_index, option_index, approach ?? true)
-            c.used(how, "Interacting with player #$player_index", "Failed to interact with player")
+            let how = c.use_player(w, player_index, option_index, approach ?? true)
+            used(mut c, w, how, "Interacting with player #$player_index", "Failed to interact with player")
         }
         .InteractLoc { x, z, loc_id, option_index, .. } => {
-            let how = c.use_loc(game, x, z, loc_id, option_index)
-            c.used(how, "Interacting with loc $loc_id", "Failed to interact with location")
+            let how = c.use_loc(w, x, z, loc_id, option_index)
+            used(mut c, w, how, "Interacting with loc $loc_id", "Failed to interact with location")
         }
         .UseInventoryItem { slot, option_index, interface_id, .. } => sent(c.use_item(slot, option_index, interface_id ?? BACKPACK), "Using inventory slot $slot", "Failed to use inventory item")
-        .DropItem { slot, .. } => sent(c.use_item(slot, 5), "Dropping item at slot $slot", "Failed to drop item")
+        .DropItem { slot, .. } => sent(c.use_item(slot, 5, BACKPACK), "Dropping item at slot $slot", "Failed to drop item")
         .PickupItem { x, z, item_id, .. } => {
-            let how = c.use_ground_item(game, x, z, item_id, 3)
-            c.used(how, "Picking up item $item_id", "Failed to pickup item")
+            let how = c.use_object(w, x, z, item_id, 3)
+            used(mut c, w, how, "Picking up item $item_id", "Failed to pickup item")
         }
         .InteractGroundItem { x, z, item_id, option_index, .. } => {
-            let how = c.use_ground_item(game, x, z, item_id, option_index)
-            c.used(how, "Interacting with ground item $item_id", "Failed to interact with ground item")
+            let how = c.use_object(w, x, z, item_id, option_index)
+            used(mut c, w, how, "Interacting with ground item $item_id", "Failed to interact with ground item")
         }
         .ClickDialogOption { option_index, guard, .. } => {
-            if guard is .Some(g) && !c.on_page(game, g, option_index) {
+            if guard is .Some(g) && !on_page(c, w, mut watch, g, option_index) {
                 return .Done { result: sdk.ActionResult { success: false, message: "Dialogue changed before the click; read fresh state and choose again", reason: .Some("stale_dialog"), phase: .Some(.Validation) } }
             }
-            sent(c.click_dialog(game, option_index), "Clicked dialog option $option_index", "Failed to click dialog option")
+            sent(c.click_dialog(w, option_index), "Clicked dialog option $option_index", "Failed to click dialog option")
         }
-        .SearchGe { query, .. } => sent(c.search_exchange(game, query), "GE search dispatched", "Open the GE catalogue before searching")
-        .ClickComponent { component_id, .. } => sent(c.press(game, component_id), "Clicked component $component_id", "Failed to click component")
+        .SearchGe { query, .. } => sent(c.search_exchange(w, query), "GE search dispatched", "Open the GE catalogue before searching")
+        .ClickComponent { component_id, .. } => sent(c.press(w, component_id), "Clicked component $component_id", "Failed to click component")
         .ClickComponentWithOption { component_id, option_index, slot, .. } => {
             let at = slot ?? 0
             sent(c.press_slot(component_id, option_index, at), "Clicked component $component_id option $option_index slot $at", "Failed to click component with option")
         }
         .UseItemOnItem { source_slot, target_slot, .. } => sent(c.use_item_on_item(source_slot, target_slot), "Using slot $source_slot on $target_slot", "Failed to use item on item")
         .UseItemOnLoc { item_slot, x, z, loc_id, .. } => {
-            let how = c.use_item_on_loc(game, item_slot, x, z, loc_id)
-            c.used(how, "Using item on location", "Failed to use item on location")
+            let how = c.use_item_on_loc(w, item_slot, x, z, loc_id)
+            used(mut c, w, how, "Using item on location", "Failed to use item on location")
         }
         .UseItemOnNpc { item_slot, npc_index, .. } => {
-            let how = c.use_item_on_npc(game, item_slot, npc_index)
-            c.used(how, "Using item on NPC #$npc_index", "Failed to use item on NPC")
+            let how = c.use_item_on_npc(w, item_slot, npc_index)
+            used(mut c, w, how, "Using item on NPC #$npc_index", "Failed to use item on NPC")
         }
         .UseEquipmentItem { slot, option_index, .. } => sent(c.use_equipment(slot, option_index), "Using equipment slot $slot", "Failed to use equipment item")
         .ShopBuy { slot, amount, .. } => sent(c.buy(slot, amount), "Buying from slot $slot", "Failed to buy from shop")
         .ShopSell { slot, amount, .. } => sent(c.sell(slot, amount), "Selling from slot $slot", "Failed to sell to shop")
         .CloseShop { .. } => sent(c.close_shop(), "Closed shop", "Failed to close shop")
         .CloseModal { .. } => sent(c.close_modal(), "Closed modal", "Failed to close modal")
-        .SetCombatStyle { style, .. } => sent(c.set_combat_style(game, style), "Set combat style to $style", "Failed to set combat style")
-        .SetSpecialAttack { on, .. } => .Done { result: c.set_special(game, on) }
+        .SetCombatStyle { style, .. } => sent(c.set_combat_style(w, style), "Set combat style to $style", "Failed to set combat style")
+        .SetSpecialAttack { on, .. } => .Done { result: set_special(mut c, w, on) }
         .SpellOnNpc { npc_index, spell_component, .. } => {
-            let how = c.cast_on_npc(game, npc_index, spell_component)
-            c.used(how, "Casting spell on NPC #$npc_index", "Failed to cast spell on NPC")
+            let how = c.cast_on_npc(w, npc_index, spell_component)
+            used(mut c, w, how, "Casting spell on NPC #$npc_index", "Failed to cast spell on NPC")
         }
         .SpellOnPlayer { player_index, spell_component, .. } => {
-            let how = c.cast_on_player(game, player_index, spell_component)
-            c.used(how, "Casting spell on player #$player_index", "Failed to cast spell on player")
+            let how = c.cast_on_player(w, player_index, spell_component)
+            used(mut c, w, how, "Casting spell on player #$player_index", "Failed to cast spell on player")
         }
         .SpellOnItem { slot, spell_component, .. } => sent(c.cast_on_item(slot, spell_component), "Casting spell on item slot $slot", "Failed to cast spell on item")
         .SpellOnGroundItem { x, z, item_id, spell_component, .. } => {
-            let how = c.cast_on_ground_item(x, z, item_id, spell_component)
-            c.used(how, "Casting spell on ground item $item_id at ($x, $z)", "Failed to cast spell on ground item")
+            let how = c.cast_on_object(w, x, z, item_id, spell_component)
+            used(mut c, w, how, "Casting spell on ground item $item_id at ($x, $z)", "Failed to cast spell on ground item")
         }
         .SpellOnLoc { x, z, loc_id, spell_component, .. } => {
-            let how = c.cast_on_loc(game, x, z, loc_id, spell_component)
-            c.used(how, "Casting spell on loc $loc_id at ($x, $z)", "Failed to cast spell on location")
+            let how = c.cast_on_loc(w, x, z, loc_id, spell_component)
+            used(mut c, w, how, "Casting spell on loc $loc_id at ($x, $z)", "Failed to cast spell on location")
         }
         .SetTab { tab_index, .. } => sent(c.set_tab(tab_index), "Switched to tab $tab_index", "Failed to switch tab")
         .BankDeposit { slot, amount, .. } => {
@@ -157,37 +146,38 @@ pub fn Client.execute(mut c: Client, game: Game, action: sdk.Action) -> Outcome 
             done(true, "Withdrawing from slot $slot")
         }
         .SubmitCountDialog { value, .. } => .NeedsCount { value, message: "Submitted $value to count dialog" }
-        .AcceptCharacterDesign { .. } => sent(c.accept_design(game), "Character design accepted", "Failed to accept character design")
+        .AcceptCharacterDesign { .. } => sent(c.accept_design(w), "Character design accepted", "Failed to accept character design")
         .RandomizeCharacterDesign { .. } => {
             c.randomize_design()
             sent(true, "Character design randomized", "")
         }
         .Say { message, .. } => {
-            let said = c.say(game, message)
-            c.chatted(said, "Said", "Failed to send message")
+            let said = c.say(w, message)
+            chatted(c, w, said, "Said", "Failed to send message")
         }
         .PrivateMessage { target_name, message, .. } => {
-            let said = c.tell(game, target_name, message)
-            c.chatted(said, "PM to $target_name", "Failed to send PM to $target_name")
+            let said = c.tell(w, target_name, message)
+            chatted(c, w, said, "PM to $target_name", "Failed to send PM to $target_name")
         }
-        .ScanNearbyLocs { radius, .. } => .Done { result: sdk.ActionResult { success: true, message: "Scanned nearby locations", data: to_value(c.scan_locs(game, radius ?? SCAN_RADIUS)) } }
-        .ScanGroundItems { radius, .. } => .Done { result: sdk.ActionResult { success: true, message: "Scanned ground items", data: to_value(c.scan_ground(game, radius ?? SCAN_RADIUS)) } }
+        .ScanNearbyLocs { radius, .. } => .Done { result: sdk.ActionResult { success: true, message: "Scanned nearby locations", data: to_value(watch.scan_locs(mut c, w, radius ?? SCAN_RADIUS)) } }
+        .ScanGroundItems { radius, .. } => .Done { result: sdk.ActionResult { success: true, message: "Scanned ground items", data: to_value(watch.scan_ground(mut c, w, radius ?? SCAN_RADIUS)) } }
         .TogglePrayer { prayer_index, .. } => {
             if prayer_index < 0 || prayer_index.to_u64() >= PRAYER_COUNT { return done(false, "Invalid prayer index: $prayer_index") }
-            if prayer_index.to_u64() >= game.prayers.len() { return done(false, "Prayer component not found for index $prayer_index") }
-            let (component, _) = game.prayers[prayer_index.to_u64()]
-            sent(c.press(game, component), "Toggled prayer $prayer_index", "Failed to toggle prayer $prayer_index")
+            let buttons = c.prayers(w)
+            if prayer_index.to_u64() >= buttons.len() { return done(false, "Prayer component not found for index $prayer_index") }
+            let (component, _) = buttons[prayer_index.to_u64()]
+            sent(c.press(w, component), "Toggled prayer $prayer_index", "Failed to toggle prayer $prayer_index")
         }
     }
 }
 
-priv fn wait_ticks(ticks: Option<i32>) -> i32 {
+pub fn wait_ticks(ticks: Option<i32>) -> i32 {
     let n = ticks ?? 1
     if n == 0 { 1 } else { n }
 }
 
-priv fn Client.walk(mut c: Client, game: Game, x: i32, z: i32, run: bool) -> Outcome {
-    let walk = c.walk_to(game, x, z, run)
+priv fn walk_to<C: Avatar<W>, W>(mut c: C, w: W, x: i32, z: i32, run: bool) -> Outcome {
+    let walk = c.walk_to(w, x, z, run)
     let result = if !walk.moved {
         if walk.out_of_range { sdk.ActionResult { success: false, message: "($x, $z) is outside the current build area and no path leads toward its edge", reason: .Some("out_of_range"), phase: .Some(.Validation) } } else { sdk.ActionResult { success: false, message: "Failed to walk", reason: .Some("client_rejected"), phase: .Some(.Validation) } }
     } else if walk.out_of_range {
@@ -199,17 +189,17 @@ priv fn Client.walk(mut c: Client, game: Game, x: i32, z: i32, run: bool) -> Out
 }
 
 /// Whether a dialog click is still for the page it was meant for.
-priv fn Client.on_page(mut c: Client, game: Game, guard: sdk.DialogGuard, option: i32) -> bool {
-    let .Some(page) = c.page_id(game) else { return false }
+priv fn on_page<C: Avatar<W>, W>(c: C, w: W, mut watch: Watch, guard: sdk.DialogGuard, option: i32) -> bool {
+    let .Some(page) = watch.pages.current(c, w) else { return false }
     let component: Option<i32> = .Some(guard.component_id)
-    page == guard.page_id && c.dialog_options(game).any({ o => o.component_id == component && o.index == option })
+    page == guard.page_id && dialog_options(c, w).any({ o => o.component_id == component && o.index == option })
 }
 
 /// Sends the number an action was waiting to give, once the server has asked for it. The answer
 /// comes at the latest after [[COUNT_WAIT_MS]].
-pub fn Client.answer_count(mut c: Client, value: i32, message: str, waited_ms: i64) -> Option<sdk.ActionResult> {
+pub fn answer_count<C: Avatar<W>, W>(mut c: C, _w: W, value: i32, message: str, waited_ms: i64) -> Option<sdk.ActionResult> {
     if waited_ms >= COUNT_WAIT_MS { return .Some(result(false, "Timeout waiting for count dialog")) }
-    if !c.count_open { return .None }
+    if !c.count_open() { return .None }
     .Some(if c.submit_count(value) { result(true, message.clone()) } else { result(false, "Failed to submit count dialog") })
 }
 
@@ -249,7 +239,8 @@ pub fn describe(action: sdk.Action) -> str {
 /// The `type` an action has in messages.
 pub fn action_type(action: sdk.Action) -> str { tag_of(std.json.encode(action)) }
 
-priv fn tag_of(action: str) -> str {
+/// The `type` of an action that may not be a known one.
+pub fn tag_of(action: str) -> str {
     let raw: Map<str, std.json.Value> = std.json.decode(action) catch { std.json.Bad { .. } => return "unknown" }
     if raw.get_view("type") is .Some(.Str { value }) { value.clone() } else { "unknown" }
 }

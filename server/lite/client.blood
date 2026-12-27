@@ -6,7 +6,6 @@ pub const SELF_INDEX: i32 = 2047
 pub const SKILL_COUNT: u64 = 25
 priv const VAR_COUNT: u64 = 5000
 priv const MAX_CHAT_LINES: u64 = 100
-priv const MAX_DIALOGS: u64 = 20
 
 /// This many damaged packets within this many cycles mean the client no longer knows what the server
 /// knows. Ending the session gets it restarted, which is better than a bot acting on a lie.
@@ -24,12 +23,6 @@ pub const DEFAULT_CHAT_LIMIT: u64 = 400
 pub struct GroundObj {
     pub id: i32
     pub count: i32
-}
-
-pub struct DialogPage {
-    pub text: Vec<str>
-    pub interface_id: i32
-    pub first_seen: Seen = Seen {}
 }
 
 /// What one logged-in player knows about the world. It does no I/O: [[Client.receive]] takes the
@@ -88,14 +81,11 @@ pub struct Client {
     pub dialog_waiting: bool = false
     /// The server is asking for a number.
     pub count_open: bool = false
-    /// Earlier dialogs, newest last.
-    pub dialogs: Vec<DialogPage> = []
-    priv last_dialog: i32 = -1
-    priv page: Page = Page {}
 
     pub chat_limit: u64 = DEFAULT_CHAT_LIMIT
     /// Chat lines, newest last.
     pub chat: Vec<ChatLine> = []
+    priv chat_lines: i64 = 0
 
     /// The character design screen's choices.
     pub design_male: bool = true
@@ -118,24 +108,15 @@ pub struct Client {
     priv last_tick_ms: Option<i64> = .None
     priv tick_ms: f64 = ANIM_TICK_MS
 
-    pub watch: Watch = Watch {}
-}
-
-/// Tells one page of a dialog from the next. Servers reuse the same interface and buttons, so ids
-/// cannot.
-priv struct Page {
-    /// Makes the ids of two clients, or of one after a restart, differ.
-    prefix: str = ""
-    count: i32 = 0
-    /// What the current page shows. Empty when it has no id yet.
-    shown: str = ""
+    pub watch: bridge.Watch
+    pub fast_kbd: Option<FastKbd> = .None
 }
 
 /// A client that has just logged in. `seed` should differ from one client to the next.
 pub fn Client.new(username: str, seed: u64) -> Client {
     let random = std.rand.seeded(seed)
     let prefix = "${random.next()}"
-    Client { username: username.clone(), page: Page { prefix }, random: move random }
+    Client { username: username.clone(), watch: bridge.Watch.new(prefix), random: move random }
 }
 
 /// Handles the packets that have arrived, stopping after one that ends a game tick so the caller can
@@ -197,7 +178,8 @@ pub fn Client.next_cycle(mut c: Client, game: Game) {
 
 pub fn Client.add_chat(mut c: Client, kind: i32, move text: str, move sender: str) {
     if c.chat.len() >= MAX_CHAT_LINES { c.chat.drop_front(c.chat.len() + 1 - MAX_CHAT_LINES) }
-    c.chat.push(ChatLine { kind, text: move text, sender: move sender })
+    c.chat_lines += 1
+    c.chat.push(ChatLine { kind, text: move text, sender: move sender, number: c.chat_lines })
 }
 
 pub fn Client.player(c: Client, index: i32) -> Option<view Player> {
@@ -208,37 +190,40 @@ pub fn Client.player(c: Client, index: i32) -> Option<view Player> {
 pub fn Client.position(c: Client) -> (i32, i32) { (c.scene.base_x + (c.me.body.x >> 7), c.scene.base_z + (c.me.body.z >> 7)) }
 
 /// Forgets which dialog page is open, so the next one gets a new id even if it looks the same.
-pub fn Client.new_page(mut c: Client) { c.page.shown = "" }
+pub fn Client.new_page(mut c: Client) { c.watch.pages.forget() }
 
 /// The id of the open dialog page. It changes whenever the page's text or buttons do.
 pub fn Client.page_id(mut c: Client, game: Game) -> Option<str> {
-    let shown = c.page_contents(game)
-    if shown.is_empty() {
-        c.new_page()
-        return .None
-    }
-    if shown != c.page.shown {
-        c.page.count += 1
-        c.page.shown = move shown
-    }
-    .Some("${c.page.prefix}:${c.page.count}")
+    let watch = std.mem.take(mut c.watch)
+    let id = watch.pages.current(c, game)
+    c.watch = move watch
+    id
 }
 
-priv fn Client.page_contents(c: Client, game: Game) -> str {
-    if c.chat_modal == -1 { return "" }
-    let out = std.bytes.Bytes.new()
-    walk(
-        game
-        c.chat_modal
-        MAX_DEPTH
-        { com, _ =>
-            let text = c.ui.text(game, com.id)
-            // The length keeps text that holds digits and spaces from looking like another field.
-            out.push_bytes(std.bytes.of_str("${com.id} ${text.len()} $text ${c.ui.hidden(game, com.id)} "))
-            true
-        }
-    )
-    if out.is_empty() { return "" }
-    out.push_bytes(std.bytes.of_str("${c.dialog_waiting}"))
-    std.bytes.Bytes.into_str_lossy(move out)
+/// The state SDK programs get. With `publish` it counts as sent to them, and gets the next revision.
+pub fn Client.collect(mut c: Client, game: Game, tick: i32, publish: bool = true) -> sdk.WorldState {
+    let watch = std.mem.take(mut c.watch)
+    let state = watch.collect(mut c, game, tick, publish)
+    c.watch = move watch
+    state
+}
+
+/// Does what an SDK program asked for. The packets it takes are left in `out`.
+pub fn Client.execute(mut c: Client, game: Game, action: sdk.Action) -> bridge.Outcome {
+    let watch = std.mem.take(mut c.watch)
+    let outcome = bridge.execute(mut c, game, mut watch, action)
+    c.watch = move watch
+    outcome
+}
+
+/// How long to stay quiet about a target after a warning, in cycles.
+priv const WARN_CYCLES: i32 = 500
+
+/// Nothing else says that a target had no route, and a bot that keeps trying looks busy.
+pub fn Client.note_unreachable(mut c: Client, target: str) {
+    if c.warned.get_cloned(target) is .Some(at) && c.cycle - at < WARN_CYCLES { return }
+    let cycle = c.cycle
+    if c.warned.len() > 64 { c.warned.retain({ _, at => cycle - at < WARN_CYCLES }) }
+    c.warned.insert(target.clone(), cycle)
+    c.notes.push("[bot] cant_reach: $target - no route. The server decides whether it is in range. Prefer a target whose `reachable` flag is true.")
 }

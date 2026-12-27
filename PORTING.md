@@ -23,6 +23,7 @@ same commit that finishes the replacement.
 | `rsmcp` | `mcp` | `mcp` |
 | `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
 | `lite` | `server/lite` | web client `src/lite` |
+| `bridge` | `server/bridge` | what web client `src/lite` and `src/bot` share: state, actions, queue, reach, gateway protocol |
 | `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
 | `webhost` | `server/webhost` | the browser half of the web client: page, canvas, input, sockets, storage, audio |
 | `client` | `server/webclient` | the rest of `server/webclient` |

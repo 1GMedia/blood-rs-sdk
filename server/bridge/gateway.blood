@@ -1,0 +1,195 @@
+namespace bridge
+
+/// How long the gateway needs to pass an answer on. An action that has less time left than this is
+/// not started.
+priv const ANSWER_MARGIN_MS: i64 = 1_000
+
+/// A client that a [[Gateway]] can hand its actions to. `W` is as in [[Avatar]].
+pub trait Player<W> {
+    /// The state to publish.
+    fn state(mut p: Self, w: W, tick: i32) -> sdk.WorldState
+    fn do_action(mut p: Self, w: W, action: sdk.Action) -> Outcome
+    /// See [[answer_count]].
+    fn give_count(mut p: Self, w: W, value: i32, message: str, waited_ms: i64) -> Option<sdk.ActionResult>
+}
+
+/// The client's side of its conversation with the gateway: which actions wait, and what to say.
+/// The caller carries the messages, so nothing here waits or connects.
+@derive(Default)
+pub struct Gateway {
+    pub queue: ActionQueue = ActionQueue {}
+    /// Whether the gateway is listening.
+    pub connected: bool = false
+    /// Messages to send, oldest first.
+    pub out: Vec<str> = []
+    /// What happened to actions, for people who watch. Nothing is kept unless `watched`.
+    pub news: Vec<News> = []
+    pub watched: bool = false
+    /// The server's ticks since the login.
+    pub tick: i32 = 0
+    /// Cycles the current `wait` action has left.
+    priv wait_left: i32 = 0
+    priv counting: Option<Counting> = .None
+}
+
+pub fn Gateway.new() -> Gateway { Gateway {} }
+
+/// A line about an action: what happened, such as its type, and the details.
+pub struct News { pub what: str, pub detail: str }
+
+/// What a message asks for that the caller has to do.
+pub enum Request {
+    Nothing
+    Unreadable
+    /// Answer with [[Gateway.show]].
+    Screenshot { id: Option<str> }
+    /// Log out, as another session takes over.
+    Leave { reason: str }
+}
+
+/// A current action that waits for the server to ask for a number.
+priv struct Counting {
+    id: u64
+    value: i32
+    message: str
+    since: i64
+}
+
+priv fn Gateway.send(mut g: Gateway, message: sdk.BotClientMessage) { if g.connected { g.out.push(std.json.encode(message)) } }
+
+priv fn Gateway.note(mut g: Gateway, what: str, detail: str) { if g.watched { g.news.push(News { what: what.clone(), detail: detail.clone() }) } }
+
+/// Introduces the client on a new connection. `id` has to be unlike earlier ones.
+pub fn Gateway.on_connected(mut g: Gateway, username: str, password: str, id: str, chat_limit: u64) {
+    g.connected = true
+    g.send(sdk.BotClientMessage {
+        kind: "connected"
+        username: .Some(username.clone())
+        password: .Some(password.clone())
+        client_id: .Some(id.clone())
+        max_message_length: .Some(chat_limit.to_i32())
+    })
+    g.note("connected", "Connected to SDK gateway")
+    g.queue.begin_generation()
+    if g.wait_left > 0 && g.queue.active() is .Some(e) { let _ = g.queue.complete(e.id) }
+    g.wait_left = 0
+}
+
+pub fn Gateway.on_closed(mut g: Gateway) {
+    g.connected = false
+    g.out.clear()
+    g.note("disconnected", "Disconnected from SDK gateway")
+}
+
+/// Takes in a message from the gateway. `now` is in milliseconds, on the clock `on_cycle` gets.
+pub fn Gateway.on_message(mut g: Gateway, text: str, now: i64) -> Request {
+    let m: sdk.SyncToBotMessage = std.json.decode(text) catch { std.json.Bad { .. } => return .Unreadable }
+    match m.kind {
+        "action" => {
+            g.on_action(m, now)
+            .Nothing
+        }
+        "screenshot_request" => .Screenshot { id: m.screenshot_id.clone() }
+        "save_and_disconnect" => {
+            let reason = m.reason.clone() ?? ""
+            if reason.is_empty() { reason = "Session being replaced" }
+            g.note("disconnecting", "Save and disconnect: $reason")
+            .Leave { reason }
+        }
+        _ => .Nothing
+    }
+}
+
+/// Sends the picture somebody asked for, as a `data:` URL.
+pub fn Gateway.show(mut g: Gateway, id: Option<str>, picture: str) {
+    g.send(sdk.BotClientMessage { kind: "screenshot_response", data_url: .Some(picture.clone()), screenshot_id: id.clone() })
+}
+
+priv fn Gateway.on_action(mut g: Gateway, m: sdk.SyncToBotMessage, now: i64) {
+    let id: Option<str> = if m.action_id is .Some(id) && !id.is_empty() { .Some(id.clone()) } else { .None }
+    let action: sdk.Action = std.json.decode(m.action) catch {
+        std.json.Bad { .. } => {
+            let failure = result(false, "Unknown action type: ${tag_of(m.action)}")
+            g.answer(id, failure)
+            g.note("failed", failure.message)
+            return
+        }
+    }
+    let ttl = if m.action_timeout_ms is .Some(ms) { ms.saturating_sub(ANSWER_MARGIN_MS) } else { ACTION_TTL_MS }
+    let news = News { what: "", detail: "" }
+    if g.watched { news = News { what: action_type(action), detail: describe(action) } }
+    if g.queue.enqueue(move action, id.clone(), now, ttl) is .None {
+        g.refuse(id, "Action queue is full", .Validation, "busy")
+        return
+    }
+    if g.watched { g.news.push(move news) }
+}
+
+priv fn Gateway.refuse(mut g: Gateway, id: Option<str>, message: str, phase: sdk.Phase, reason: str) {
+    g.answer(id, sdk.ActionResult { success: false, message: message.clone(), phase: .Some(phase), reason: .Some(reason.clone()) })
+    g.note("failed", message)
+}
+
+priv fn Gateway.answer(mut g: Gateway, id: Option<str>, result: sdk.ActionResult) {
+    let .Some(name) = id else { return }
+    g.send(sdk.BotClientMessage { kind: "actionResult", action_id: .Some(name.clone()), result: std.json.encode(result) })
+}
+
+/// Counts a tick of the server and publishes the state as of then.
+pub fn Gateway.on_tick<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W) {
+    g.tick += 1
+    g.publish(mut p, w)
+}
+
+priv fn Gateway.publish<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W) {
+    if !g.connected { return }
+    let state = p.state(w, g.tick)
+    g.send(sdk.BotClientMessage { kind: "state", state: std.json.encode(state) })
+}
+
+/// Moves the actions on. Call it once per cycle.
+pub fn Gateway.on_cycle<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W, now: i64) {
+    for e in g.queue.expire_pending(now) { g.refuse(e.action_id, "Action expired in queue: ${action_type(e.action)}", .Validation, "queue_expired") }
+    if g.queue.expire_active(now) is .Some(e) {
+        // Whoever sent it over an earlier connection is gone.
+        let id: Option<str> = if g.queue.is_current(e) { e.action_id.clone() } else { .None }
+        g.refuse(id, "Action expired while active: ${action_type(e.action)}", .Completion, "queue_expired")
+        g.counting = .None
+        g.publish(mut p, w)
+    }
+    if g.wait_left > 0 {
+        g.wait_left -= 1
+        if g.wait_left == 0 && g.queue.active() is .Some(e) {
+            g.finish(mut p, w, e.id, sdk.ActionResult { success: true, message: "Wait complete", phase: .Some(.Completion) })
+        }
+        return
+    }
+    if std.mem.take(mut g.counting) is .Some(n) {
+        match p.give_count(w, n.value, n.message, now - n.since) {
+            .Some(r) => g.finish(mut p, w, n.id, r)
+            .None => { g.counting = .Some(n) }
+        }
+        return
+    }
+    let .Some(next) = g.queue.start_next() else { return }
+    match p.do_action(w, next.action) {
+        .NeedsCount { value, message } => { g.counting = .Some(Counting { id: next.id, value, message, since: now }) }
+        .Done { result } => {
+            if next.action is .Wait { ticks, .. } && result.success {
+                g.wait_left = wait_ticks(ticks)
+            } else {
+                g.finish(mut p, w, next.id, result)
+            }
+        }
+    }
+}
+
+/// Answers the current action, unless it came over an earlier connection, and publishes the state
+/// it led to.
+priv fn Gateway.finish<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W, id: u64, result: sdk.ActionResult) {
+    let .Some(e) = g.queue.complete(id) else { return }
+    if !g.queue.is_current(e) { return }
+    g.answer(e.action_id, result)
+    if e.action_id is .Some(_) { g.note(if result.success { "success" } else { "failed" }, result.message) }
+    g.publish(mut p, w)
+}
