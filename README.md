@@ -65,7 +65,8 @@ Then, in another terminal:
 ```sh
 blood run bots.{username}.main
 ```
-Without a client the script exits with `No game client is attached`.
+Without a client the script exits with `No game client is attached`. The name in this command is in small letters, and
+one that starts with a digit has `bot_` before it: `bots.create.main` prints the command for your bot.
 
 The first start of each program compiles it, which can take some minutes. For a fleet, build the lite
 client once and start the binary for each bot:
