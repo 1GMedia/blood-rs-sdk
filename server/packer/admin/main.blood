@@ -23,7 +23,8 @@ const USAGE: str = """
       quest-points [--dry-run] [--verify]
       outfits [--dry-run]               fill what the hiscores miss from the saves
       backup-playtime [dir]             copy what the playtime migration changes
-      new-keys                          write a new login key pair to data/config
+      new-keys [--client=../webclient]  write a new login key pair to data/config, and the public key to
+                                        the .env file that the clients are built with
 
       bench sqlite|packets|checkpoints|frames [streams.json]
     """
@@ -92,7 +93,7 @@ priv fn run_admin(args: Vec<str>) -> u8
         "backup-playtime" if count <= 1 => {
             let _ = backup_playtime(if count == 1 { first } else { "/opt/server/data" })?
         }
-        "new-keys" if count == 0 => new_keys()?
+        "new-keys" if count == 0 => new_keys(flags.get("client") ?? "../webclient")?
         "bench" if count == 1 || count == 2 && first == "frames" => return bench(first, flags.words.get_cloned(1))?
         _ => return admin_usage()
     }
@@ -119,8 +120,10 @@ priv fn bench(what: str, file: Option<str>) -> u8 needs { std.sys.Env, std.sys.F
     0
 }
 
-/// Writes a new 1024-bit key pair, and prints the half that goes into the clients.
-priv fn new_keys() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { packer.PackError } {
+/// Writes a new 1024-bit key pair for the server, and the public half into `client`'s `.env`, where the
+/// clients' build takes it from. Prints the public half only.
+priv fn new_keys(client: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { packer.PackError } {
+    if !packer.exists(client)? { fail refused("there is no $client for the clients' key; name its folder with --client") }
     let pair = rsio.RsaPair.generate(1024, { size => std.sys.Random.bytes(size)? }) catch {
         std.DivByZero {} => fail refused("cannot make a key")
         e => fail refused("cannot make a key: $e")
@@ -128,6 +131,18 @@ priv fn new_keys() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { p
     let private = pair.private_pem() ?? fail refused("cannot make a key")
     packer.write_bytes("data/config/public.pem", pair.public_pem())?
     packer.write_bytes("data/config/private.pem", private)?
+    let env = "$client/.env"
+    packer.write_bytes(env, env_with_key(if packer.exists(env)? { packer.read_text(env)? } else { "" }, pair))?
     packer.say("exponent: ${pair.e.to_str()}")
     packer.say("modulus: ${pair.n.to_str()}")
+}
+
+/// The text of a `.env` file with the login key of `pair` in place of any it had.
+priv fn env_with_key(old: str, pair: rsio.RsaPair) -> str {
+    let out = ""
+    for line in old.lines() {
+        if !line.starts_with("LOGIN_RSAE=") && !line.starts_with("LOGIN_RSAN=") { out.push("$line\n") }
+    }
+    out.push("LOGIN_RSAE=${pair.e.to_str()}\nLOGIN_RSAN=${pair.n.to_str()}\n")
+    out
 }

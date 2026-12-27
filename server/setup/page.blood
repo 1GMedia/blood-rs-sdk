@@ -1,0 +1,336 @@
+namespace setup
+
+/// What the line under the buttons says, and in which colour.
+pub struct Notice {
+    pub kind: str = "ok"
+    pub text: str
+    /// Whether the settings were just saved, so that a running server needs a restart.
+    pub saved: bool = false
+}
+
+/// The page with `c` filled in. It needs no script: a preset is a link and saving submits the form.
+pub fn setup_page(c: engine.WorldConfig, notice: Notice, chosen: Option<Preset>) -> str {
+    let config = config_json(c)
+    let cards = ""
+    for p in PRESETS {
+        let active = if chosen == .Some(p) { " active" } else { "" }
+        cards.push("<a class=\"preset-card$active\" href=\"/setup?preset=${p.key()}\"><span class=\"preset-name\">${p.title()}</span><span class=\"preset-desc\">${p.about()}</span></a>\n")
+    }
+    let (db, rest) = ("", "")
+    if config.get_view("db") is .Some(section) { put_fields(mut db, section.to_owned(), "db", "") }
+    put_fields(mut rest, config, "", "db")
+    let restart = if notice.saved { "<div class=\"restart-note\">Configuration saved. Restart the server for changes to take effect.</div>" } else { "" }
+    """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>World Setup</title>
+    <style>
+    $STYLE
+    </style>
+    </head>
+    <body>
+    <main class="layout">
+    <h1>World Setup</h1>
+    <p class="subtitle">Choose a preset, then fine-tune any key in advanced settings.</p>
+    <form method="post" action="/setup">
+    <div class="toolbar"><a class="button" href="/setup">Reload</a><button type="submit" class="primary">Save</button></div>
+    <div class="status ${notice.kind}" role="status">${html.escape_text(notice.text)}</div>
+    <div class="path">File: ${engine.WORLD_CONFIG_PATH}</div>
+    $restart
+    <section class="section">
+    <h2 class="section-title">Presets</h2>
+    <p class="section-help">Apply a baseline configuration. Preset changes are local until you click Save.</p>
+    <div class="preset-grid">
+    $cards</div>
+    <p class="preset-note">Preset actions do not auto-save. Review advanced settings and click Save when ready.</p>
+    </section>
+    <section class="section">
+    <h2 class="section-title">Database</h2>
+    <p class="section-help">Accounts and hiscores are kept in SQLite, in db.sqlite.</p>
+    $db</section>
+    <details class="section">
+    <summary>Advanced settings</summary>
+    <p class="advanced-note">All other world.json fields are available below.</p>
+    $rest</details>
+    </form>
+    </main>
+    </body>
+    </html>
+    """
+}
+
+priv const STYLE: str = r#"
+:root {
+    --root-bg: #1b1d19;
+    --color-base-100: #131512;
+    --color-primary: #2d322a;
+    --color-primary-content: #e6e3d5;
+    --color-secondary: #3c4a3b;
+    --color-accent: #c9a86a;
+    --color-accent-content: #1b1b1b;
+    --color-success: #6a8f6e;
+    --color-warning: #c0a357;
+    --color-error: #a15a4a;
+    --color-siam-300: #a3aa9e;
+    --color-siam-600: #4f564b;
+    --color-siam-700: #41473e;
+    --color-harvest-gold-200: #ede0bb;
+    --bg: var(--root-bg);
+    --surface: var(--color-base-100);
+    --surface-2: var(--color-primary);
+    --surface-3: var(--color-secondary);
+    --text: var(--color-primary-content);
+    --muted: var(--color-siam-300);
+    --accent: var(--color-accent);
+    --ok: var(--color-success);
+    --warn: var(--color-warning);
+    --err: var(--color-error);
+    --border: var(--color-siam-700);
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html {
+    min-height: 100%;
+    background: var(--bg);
+}
+
+body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: 'Segoe UI', Tahoma, sans-serif;
+    background-color: var(--bg);
+    color: var(--text);
+}
+
+.layout {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 24px 16px 64px;
+}
+
+h1 {
+    margin: 0 0 4px;
+    font-size: 28px;
+}
+
+.subtitle {
+    margin: 0 0 16px;
+    color: var(--muted);
+}
+
+.toolbar {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+}
+
+button,
+.button {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    padding: 10px 14px;
+    cursor: pointer;
+    font: inherit;
+    text-decoration: none;
+}
+
+button.primary {
+    background: var(--color-success);
+    color: var(--color-accent-content);
+    border-color: var(--color-success);
+    font-weight: 700;
+}
+
+.status {
+    min-height: 22px;
+    margin: 0 0 16px;
+    font-size: 14px;
+    color: var(--muted);
+}
+
+.status.ok {
+    color: var(--ok);
+}
+
+.status.warn {
+    color: var(--warn);
+}
+
+.status.err {
+    color: var(--err);
+}
+
+.path {
+    margin-bottom: 16px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.restart-note {
+    margin-bottom: 16px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(192, 163, 87, 0.14);
+    border: 1px solid rgba(192, 163, 87, 0.45);
+    color: var(--color-harvest-gold-200);
+    font-size: 14px;
+}
+
+.section {
+    margin-bottom: 16px;
+    border: 1px solid var(--border);
+    background: rgba(27, 29, 25, 0.9);
+    border-radius: 10px;
+    padding: 12px;
+}
+
+.section-title {
+    margin: 0 0 8px;
+    font-size: 16px;
+}
+
+.section-help {
+    margin: 0 0 12px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.preset-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.preset-card {
+    display: block;
+    color: var(--text);
+    text-decoration: none;
+    text-align: left;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+}
+
+.preset-card:hover {
+    border-color: var(--color-siam-600);
+}
+
+.preset-card.active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(201, 168, 106, 0.35) inset;
+    background: var(--surface-3);
+}
+
+.preset-name {
+    display: block;
+    font-size: 15px;
+    font-weight: 700;
+    margin-bottom: 4px;
+}
+
+.preset-desc {
+    display: block;
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.35;
+}
+
+.preset-note {
+    margin: 10px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+details summary {
+    cursor: pointer;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--accent);
+    user-select: none;
+}
+
+.advanced-note {
+    margin: 10px 0 12px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+fieldset {
+    margin: 0 0 14px;
+    border: 1px solid var(--border);
+    background: rgba(27, 29, 25, 0.9);
+    border-radius: 10px;
+    padding: 12px;
+}
+
+legend {
+    padding: 0 6px;
+    color: var(--accent);
+    font-weight: 700;
+    text-transform: capitalize;
+}
+
+.row {
+    display: grid;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.row:last-child {
+    margin-bottom: 0;
+}
+
+.label {
+    color: var(--muted);
+    font-size: 13px;
+}
+
+input[type="text"],
+input[type="number"] {
+    width: 100%;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 9px 10px;
+}
+
+.boolean {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-2);
+}
+
+.boolean input {
+    width: 18px;
+    height: 18px;
+}
+
+@media (max-width: 720px) {
+    .layout {
+        padding: 16px 10px 40px;
+    }
+
+    h1 {
+        font-size: 24px;
+    }
+
+    .preset-grid {
+        grid-template-columns: 1fr;
+    }
+}
+"#
