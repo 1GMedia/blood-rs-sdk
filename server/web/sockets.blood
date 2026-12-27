@@ -218,9 +218,7 @@ pub layer Sockets.On(x: Switchboard): Sockets {
             let _ = b.lines.modify(id) { mut l =>
                 if l.unread.len() < count { return }
                 out = .Some(l.unread[..count].to_vec())
-                let left = l.unread.len() - count
-                l.unread.copy_within(0, count, left)
-                l.unread.truncate(left)
+                l.unread.consume(count)
                 spare(mut l.unread)
             }
             out
@@ -352,7 +350,7 @@ priv fn spare(mut buffer: Vec<u8>) { if buffer.is_empty() && buffer.cap() > MAX_
 priv fn release_pending(mut b: Board, id: u64) {
     let bytes: Vec<u8> = []
     let _ = b.lines.modify(id) { mut l =>
-        bytes = l.pending.clone()
+        bytes.push_bytes(l.pending)
         l.pending.clear()
         spare(mut l.pending)
     }
