@@ -1,0 +1,374 @@
+namespace sdk
+
+// --- Waiting for a product ---
+
+/// Something is being made. The state from before says what is new.
+priv struct Making {
+    skill: str
+    xp: i32
+    mark: i64
+    before: Vec<InventoryItem>
+}
+
+priv fn Bot.new_making(b: Bot, skill: str) -> Making {
+    Making { skill: skill.clone(), xp: b.state.xp(skill), mark: b.message_mark(), before: b.state.inventory.clone() }
+}
+
+/// A server message that ends the wait, the reason it stands for, and the message for the caller. An
+/// empty one passes the server's words on.
+priv struct Refusal { said: str, reason: str, message: str }
+
+priv fn refusal(s: WorldState, m: Making, refusals: [Refusal]) -> Option<Outcome> {
+    for r in refusals {
+        match server_said(s, m.mark, [r.said.clone()]) {
+            .Some(said) => return .Some(did_not(r.reason, if r.message.is_empty() { said } else { r.message.clone() })),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn level_refusals(skill: str) -> Vec<Refusal> {
+    let message = "$skill level too low"
+    [
+        Refusal { said: "need a ${skill.lower()} level", reason: "level_too_low", message: message.clone() },
+        Refusal { said: "level to", reason: "level_too_low", message },
+    ].to_vec()
+}
+
+/// An item there is more of than before.
+priv fn new_item(s: WorldState, before: [InventoryItem]) -> Option<InventoryItem> {
+    s.inventory.find({ i => count_held(s, i.id) > count_id(before, i.id) })
+}
+
+/// The success, once the experience has arrived. The product can come a moment later.
+priv fn Bot.made(mut b: Bot, m: Making, message: str) -> Outcome needs { Link } fails { Halt } {
+    let gained = b.state.xp(m.skill) - m.xp
+    let _ = b.wait_until(1_200, { s => new_item(s, m.before) is .Some { .. } })?
+    Outcome { item: new_item(b.state, m.before), amount: 1, xp_gained: gained, ..did(message) }
+}
+
+priv fn Bot.finish_making(mut b: Bot, m: Making, refusals: [Refusal], timeout_ms: u64, done: str, late: str) -> Outcome
+    needs { Link } fails { Halt } {
+    let _ = b.wait_until(timeout_ms, { s => s.xp(m.skill) > m.xp || refusal(s, m, refusals) is .Some { .. } })?
+    if b.state.xp(m.skill) > m.xp { return b.made(m, done)? }
+    refusal(b.state, m, refusals) ?? did_not("timeout", late)
+}
+
+// --- Knife and needle ---
+
+/// Cuts logs into the product whose label on the menu matches, such as `"arrow shaft"`, `"shortbow"` or
+/// `"oak long"`. An empty name takes the first one. Each call makes one batch: 15 shafts, or one bow.
+pub fn Bot.fletch_logs(mut b: Bot, product: str = "") -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    // The server ignores the knife behind these windows, without a word.
+    if b.state.shop.is_open || b.state.bank.is_open {
+        let open = if b.state.shop.is_open { "shop" } else { "bank" }
+        return did_not("interface_blocking", "Cannot fletch with the $open interface open - close it first (bot.close_interface()).")
+    }
+    let knife = b.item("knife") ?? return did_not("no_knife", "No knife in inventory")
+    let logs = b.item("logs") ?? return did_not("no_logs", "No logs in inventory")
+    let m = b.new_making("Fletching")
+    let refusals = [
+        Refusal { said: "need a higher", reason: "level_too_low", message: "Fletching level too low" },
+        Refusal { said: "level to", reason: "level_too_low", message: "Fletching level too low" },
+    ]
+    let sent = b.send_use_item_on_item(knife.slot, logs.slot)?
+    if !sent.success { return sent_outcome(sent) }
+    if !b.wait_until(5_000, { s => s.dialog.is_open || s.interface.is_open })? {
+        return refusal(b.state, m, refusals) ?? did_not("interface_not_opened", "Fletching dialog did not open")
+    }
+    let chosen = ""
+    let clicked = false
+    for _ in 0..30 {
+        if b.state.xp(m.skill) > m.xp { return b.made(m, if chosen.is_empty() { "Fletched logs successfully" } else { "Fletched $chosen" })? }
+        if b.state.interface.is_open {
+            let options = b.state.interface.options.clone()
+            let wanted: Option<InterfaceOption> = if clicked || product.is_empty() { .None } else { options.find({ o => contains_text(o.text, product) }) }
+            if wanted is .None { wanted = options.get_cloned(if clicked { 0 } else { 1 }) }
+            match wanted {
+                .Some(o) => { let _ = b.send_click_component(o.component_id)? }
+                .None => (),
+            }
+            clicked = true
+        } else if b.state.dialog.is_open {
+            let options = b.state.dialog.options.clone()
+            let wanted: Option<DialogOption> = if clicked { .None } else { product_button(options, product) }
+            match wanted {
+                .Some(o) => {
+                    let _ = b.send_click_dialog(o.index)?
+                    chosen = o.text.clone()
+                    clicked = true
+                }
+                .None => {
+                    let offered = options.filter({ o => is_product(o.text) })
+                    if !clicked && !offered.is_empty() {
+                        let labels = std.text.join(offered.map({ o => "\"${o.text}\"" }), ", ")
+                        return did_not("no_match", "No fletching product matched \"$product\". Available: $labels")
+                    }
+                    // A new level or a refusal, which only needs a "continue". If it came in place of the
+                    // menu, the knife is needed again.
+                    let _ = b.send_click_dialog(if options.is_empty() { 0 } else { options[0].index })?
+                    if !clicked {
+                        let _ = b.wait_ticks(1)?
+                        match (b.item("knife"), b.item("logs")) {
+                            (.Some(k), .Some(l)) => { let _ = b.send_use_item_on_item(k.slot, l.slot)? }
+                            _ => (),
+                        }
+                    }
+                }
+            }
+        } else {
+            match refusal(b.state, m, refusals) { .Some(o) => return o, .None => () }
+        }
+        let _ = b.wait_ticks(1)?
+    }
+    if b.state.xp(m.skill) > m.xp { return b.made(m, if chosen.is_empty() { "Fletched logs successfully" } else { "Fletched $chosen" })? }
+    did_not("timeout", "Fletching timed out")
+}
+
+/// A skill menu has four buttons for each product: "Make X", "Make 10", "Make 5" and the product's name,
+/// which makes one.
+priv fn is_product(text: str) -> bool {
+    let t = text.trim().lower()
+    if t.is_empty() || t == "click here to continue" { return false }
+    if !t.starts_with("make ") { return true }
+    let rest = t.replace("make", "").trim()
+    rest != "x" && !(rest.len() > 0 && digits_only(rest))
+}
+
+priv fn digits_only(text: str) -> bool {
+    for c in text.chars() { if !(c >= '0' && c <= '9') { return false } }
+    true
+}
+
+/// The button of a product: the first one with every word of `product`, or else one that contains it
+/// without regard to spaces, so that "shortbow" finds "Oak Short Bow".
+pub fn product_button(options: [DialogOption], product: str) -> Option<DialogOption> {
+    let words = product.lower().split(" ").filter({ w => !w.is_empty() })
+    for o in options {
+        if !is_product(o.text) { continue }
+        let label = o.text.lower()
+        let all = true
+        for w in words { if !label.contains(w) { all = false } }
+        if all { return .Some(o.clone()) }
+    }
+    let wanted = squashed(product)
+    for o in options { if is_product(o.text) && squashed(o.text).contains(wanted) { return .Some(o.clone()) } }
+    .None
+}
+
+priv fn squashed(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_scalar(c) } }
+    out
+}
+
+/// Makes one piece of armour from leather, with needle and thread. `product` is part of the label, such as
+/// `"gloves"`, `"body"` or `"chaps"`. An empty one makes gloves of plain leather.
+pub fn Bot.craft_leather(mut b: Bot, product: str = "") -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let needle = b.item("needle") ?? return did_not("no_needle", "No needle in inventory")
+    let leather = b.item("^leather$$") ?? b.item("^(hard leather|(green|blue|red|black) dragon leather)$$") ?? return did_not("no_leather", "No leather in inventory")
+    if b.item("thread") is .None { return did_not("no_thread", "No thread in inventory") }
+    let m = b.new_making("Crafting")
+    let refusals = level_refusals("Crafting")
+    refusals.push(Refusal { said: "don't have any thread", reason: "no_thread", message: "Out of thread" })
+    refusals.push(Refusal { said: "don't have enough thread", reason: "no_thread", message: "Out of thread" })
+    let sent = b.send_use_item_on_item(needle.slot, leather.slot)?
+    if !sent.success { return sent_outcome(sent) }
+    if !b.wait_until(10_000, { s => s.dialog.is_open || s.interface.is_open })? {
+        return refusal(b.state, m, refusals) ?? did_not("interface_not_opened", "Crafting interface did not open")
+    }
+    for _ in 0..50 {
+        if b.state.xp(m.skill) > m.xp { return b.made(m, "Crafted leather item successfully")? }
+        if b.state.interface.is_open {
+            match leather_option(b.state.interface, product) {
+                .Some(component) => { let _ = b.send_click_component(component)? }
+                .None => (),
+            }
+        } else if b.state.dialog.is_open {
+            let _ = b.send_click_dialog(leather_answer(b.state.dialog.options, product))?
+        } else {
+            match refusal(b.state, m, refusals) { .Some(o) => return o, .None => () }
+        }
+        let _ = b.wait_ticks(1)?
+    }
+    if b.state.xp(m.skill) > m.xp { return b.made(m, "Crafted leather item successfully")? }
+    did_not("timeout", "Crafting timed out")
+}
+
+/// The menu for plain leather. Its options are body (level 14), gloves (1) and chaps (18).
+priv const LEATHER_MENU: i32 = 2311
+
+priv fn leather_option(menu: InterfaceState, product: str) -> Option<i32> {
+    let wanted = product.lower()
+    if !wanted.is_empty() {
+        match menu.options.find({ o => contains_text(o.text, wanted) }) { .Some(o) => return .Some(o.component_id), .None => () }
+    }
+    let position: u64 = if menu.interface_id != LEATHER_MENU { 0 }
+        else if wanted.contains("body") || wanted.contains("armour") { 0 }
+        else if wanted.contains("chaps") || wanted.contains("legs") { 2 }
+        else { 1 }
+    menu.options.get_cloned(position).map({ move o => o.component_id })
+}
+
+priv fn leather_answer(options: [DialogOption], product: str) -> i32 {
+    if !product.is_empty() { for o in options { if contains_text(o.text, product) { return o.index } } }
+    let any = Pattern.new("glove|make|craft|leather|body|chaps|vamb")
+    for o in options { if any.matches(o.text) { return o.index } }
+    if options.is_empty() { 0 } else { options[0].index }
+}
+
+// --- Anvil ---
+
+priv const ANVIL_MENU: i32 = 994
+
+/// The anvil menu: a product, the column that shows it, and its row there.
+priv const SMITHING: [(str, i32, i32); 34] = [
+    ("dagger", 1119, 0), ("sword", 1119, 1), ("scimitar", 1119, 2), ("longsword", 1119, 3), ("long sword", 1119, 3),
+    ("2h sword", 1119, 4), ("two-handed sword", 1119, 4),
+    ("axe", 1120, 0), ("mace", 1120, 1), ("warhammer", 1120, 2), ("war hammer", 1120, 2), ("battleaxe", 1120, 3), ("battle axe", 1120, 3),
+    ("chainbody", 1121, 0), ("chain body", 1121, 0), ("platelegs", 1121, 1), ("plate legs", 1121, 1),
+    ("plateskirt", 1121, 2), ("plate skirt", 1121, 2), ("platebody", 1121, 3), ("plate body", 1121, 3),
+    ("med helm", 1122, 0), ("medium helm", 1122, 0), ("full helm", 1122, 1), ("sq shield", 1122, 2), ("square shield", 1122, 2),
+    ("kiteshield", 1122, 3), ("kite shield", 1122, 3),
+    ("dart tips", 1123, 0), ("arrowheads", 1123, 1), ("arrow tips", 1123, 1), ("arrowtips", 1123, 1),
+    ("knives", 1123, 2), ("nails", 1123, 3),
+]
+
+/// Where a product is on the anvil menu. The longest known name wins, so that "longsword" isn't a sword.
+pub fn smithing_place(product: str) -> Option<(i32, i32)> {
+    let wanted = product.lower().trim()
+    if wanted.is_empty() { return .None }
+    let best: Option<(i32, i32)> = .None
+    let best_len: u64 = 0
+    for (name, column, row) in SMITHING {
+        if name == wanted { return .Some((column, row)) }
+        if name.len() > best_len && (name.contains(wanted) || wanted.contains(name)) {
+            best = .Some((column, row))
+            best_len = name.len()
+        }
+    }
+    best
+}
+
+/// A metal in front of a product, and the name of its bars.
+priv const METALS: [(str, str); 8] = [
+    ("bronze", "bronze bar"), ("iron", "iron bar"), ("steel", "steel bar"), ("mithril", "mithril bar"),
+    ("adamantite", "adamantite bar"), ("adamant", "adamantite bar"), ("runite", "runite bar"), ("rune", "runite bar"),
+]
+
+/// Smiths one item at an anvil nearby, such as `"dagger"` or `"mithril longsword"`. Without a metal it uses
+/// the first bars it finds, unless `bars` is a `Pattern` for them.
+pub fn Bot.smith_at_anvil(mut b: Bot, product: str = "dagger", bars: str = "", timeout_ms: u64 = 10_000) -> Outcome
+    needs { Link } fails { Halt } {
+    let metal = ""
+    let wanted_bars = if bars.is_empty() { "bar$$" } else { bars.clone() }
+    let name = product.lower().trim()
+    for (m, bar) in METALS {
+        if metal.is_empty() && name.starts_with("$m ") {
+            metal = m.clone()
+            name = name[m.len()..].trim()
+            if bars.is_empty() { wanted_bars = "^$bar$$" }
+        }
+    }
+    b.dismiss_blocking_ui()?
+    if b.item("hammer") is .None { return did_not("no_hammer", "No hammer in inventory") }
+    let bar = b.item(wanted_bars) ?? return did_not("no_bars", "No ${if metal.is_empty() { "bars" } else { "$metal bars" }} in inventory")
+    let anvil = b.loc("anvil") ?? return did_not("no_anvil", "No anvil nearby")
+    let (column, row) = smithing_place(name) ?? return did_not("unknown_product", "Unknown smithing product: $product")
+    let m = b.new_making("Smithing")
+    let refusals = level_refusals("Smithing")
+    refusals.push(Refusal { said: "don't have enough", reason: "no_bars", message: "Not enough bars" })
+    let sent = b.send_use_item_on_loc(bar.slot, anvil.x, anvil.z, anvil.id)?
+    if !sent.success {
+        let reason = match sent.reason { .Some(r) => if r == "cant_reach" || r == "timeout" { r.clone() } else if r == "item_not_found" { "no_bars" } else { "no_anvil" }, .None => "no_anvil" }
+        return did_not(reason, sent.message)
+    }
+    if !b.wait_until(5_000, { s => s.interface.is_open && s.interface.interface_id == ANVIL_MENU })? {
+        return refusal(b.state, m, refusals) ?? did_not("interface_not_opened", "Smithing interface did not open")
+    }
+    if !b.send_click_component_option(column, 1, row)?.success { return did_not("interface_not_opened", "Failed to click smithing option") }
+    b.finish_making(m, refusals, timeout_ms, "Smithed item successfully", "Smithing timed out")?
+}
+
+// --- Jewellery ---
+
+priv const JEWELRY_MENU: i32 = 4161
+priv const JEWELRY: [(str, i32); 3] = [("ring", 4233), ("necklace", 4239), ("amulet", 4245)]
+priv const GEMS: [(str, i32); 7] = [("gold", 0), ("plain", 0), ("sapphire", 1), ("emerald", 2), ("ruby", 3), ("diamond", 4), ("dragonstone", 5)]
+
+/// Makes a `"ring"`, `"necklace"` or `"amulet"` at a furnace nearby, from a bar and a mould.
+///
+/// `gem` is `"sapphire"` and so on, or `"gold"` for none. What is left empty comes from the mould and the
+/// gem in the inventory.
+pub fn Bot.craft_jewelry(mut b: Bot, product: str = "", gem: str = "", bar: str = "gold bar", timeout_ms: u64 = 10_000) -> Outcome
+    needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let held = b.item(bar) ?? return did_not("no_bar", "No bar in inventory")
+    let mould = b.item("mould") ?? return did_not("no_mould", "No mould in inventory (need ring mould, necklace mould, or amulet mould)")
+    let kind = if product.is_empty() { mould.name.lower().replace(" mould", "") } else { product.lower() }
+    let column = -1i32
+    for (name, id) in JEWELRY { if name == kind { column = id } }
+    if column < 0 { return did_not("no_mould", "Unknown jewelry product: $kind. Use 'ring', 'necklace', or 'amulet'.") }
+    let stone = if !gem.is_empty() { gem.lower() } else {
+        match b.item("^(sapphire|emerald|ruby|diamond|dragonstone)$$") { .Some(g) => g.name.lower(), .None => "gold" }
+    }
+    let row = -1i32
+    for (name, at) in GEMS { if name == stone { row = at } }
+    if row < 0 { return did_not("no_gem", "Unknown gem '$stone'. Use one of: gold, plain, sapphire, emerald, ruby, diamond, dragonstone") }
+    let furnace = b.loc("furnace") ?? return did_not("no_furnace", "No furnace nearby")
+    if furnace.distance > 2 {
+        let walk = b.walk_to(furnace.x, furnace.z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach furnace: ${walk.message}") }
+    }
+    let m = b.new_making("Crafting")
+    let refusals = level_refusals("Crafting")
+    refusals.push(Refusal { said: "don't have", reason: "no_gem", message: "" })
+    let sent = b.send_use_item_on_loc(held.slot, furnace.x, furnace.z, furnace.id)?
+    if !sent.success { return sent_outcome(sent) }
+    if !b.wait_until(5_000, { s => s.interface.is_open && s.interface.interface_id == JEWELRY_MENU })? {
+        return refusal(b.state, m, refusals) ?? did_not("interface_not_opened", "Jewelry crafting interface did not open")
+    }
+    if !b.send_click_component_option(column, 1, row)?.success { return did_not("interface_not_opened", "Failed to click jewelry option") }
+    let how = b.finish_making(m, refusals, timeout_ms, "Crafted jewelry successfully", "Jewelry crafting timed out")?
+    if how.success { b.dismiss_blocking_ui()? }
+    how
+}
+
+/// Enchants a piece of jewellery. `level` goes with the gem: 1 sapphire, 2 emerald, 3 ruby, 4 diamond,
+/// 5 dragonstone.
+pub fn Bot.enchant_item<I: ItemTarget>(mut b: Bot, target: I, level: i32, timeout_ms: u64 = 5_000) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = ItemTarget.choose_item(target)
+    let item = b.pick_item(choice) ?? return did_not("item_not_found", "Item not found: ${choice.label()}")
+    let spell = match level {
+        1 => sdk.spell.ENCHANT_LVL1,
+        2 => sdk.spell.ENCHANT_LVL2,
+        3 => sdk.spell.ENCHANT_LVL3,
+        4 => sdk.spell.ENCHANT_LVL4,
+        5 => sdk.spell.ENCHANT_LVL5,
+        _ => return did_not("invalid_level", "Invalid enchant level: $level"),
+    }
+    let m = b.new_making("Magic")
+    let refusals = level_refusals("Magic")
+    for said in ["do not have enough", "don't have enough", "need runes"] {
+        refusals.push(Refusal { said: said.clone(), reason: "no_runes", message: "Not enough runes" })
+    }
+    let sent = b.send_spell_on_item(item.slot, spell)?
+    if !sent.success { return sent_outcome(sent) }
+    b.finish_making(m, refusals, timeout_ms, "Enchanted item successfully", "Enchantment timed out")?
+}
+
+/// Strings an amulet with a ball of wool.
+pub fn Bot.string_amulet<I: ItemTarget>(mut b: Bot, target: I, timeout_ms: u64 = 5_000) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = ItemTarget.choose_item(target)
+    let amulet = b.pick_item(choice) ?? return did_not("no_amulet", "Amulet not found: ${choice.label()}")
+    let wool = b.item("ball of wool") ?? return did_not("no_string", "No ball of wool in inventory")
+    let m = b.new_making("Crafting")
+    let sent = b.send_use_item_on_item(wool.slot, amulet.slot)?
+    if !sent.success { return sent_outcome(sent) }
+    b.finish_making(m, level_refusals("Crafting"), timeout_ms, "Strung amulet successfully", "Stringing amulet timed out")?
+}
