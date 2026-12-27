@@ -139,14 +139,20 @@ priv fn web_config(c: engine.WorldConfig) -> web.Config {
 priv fn run_world(config: engine.WorldConfig, side: app.SideServers, window: engine.WorldWindow, signals: i32) -> u8 needs { GameServices, engine.ExchangeLedger, web.Sockets, web.Site, web.Market } {
     let login_orders: std.sync.Channel<accounts.LoginOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move login_orders)
+    let login_spent: std.sync.Channel<accounts.LoginOrder> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move login_spent)
     let login_answers: std.sync.Channel<accounts.LoginAnswer> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move login_answers)
     let friend_orders: std.sync.Channel<accounts.FriendOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move friend_orders)
+    let friend_spent: std.sync.Channel<accounts.FriendOrder> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move friend_spent)
     let friend_news: std.sync.Channel<accounts.FriendNews> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move friend_news)
     let logger_orders: std.sync.Channel<accounts.LoggerOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move logger_orders)
+    let logger_spent: std.sync.Channel<accounts.LoggerOrder> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move logger_spent)
     let pack_requests: std.sync.Channel<()> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move pack_requests)
     let pack_news: std.sync.Channel<app.PackNews> = std.sync.Channel.unbounded()
@@ -181,9 +187,9 @@ priv fn run_world(config: engine.WorldConfig, side: app.SideServers, window: eng
         w.report_scripts(d)
         w.load_maps(d) catch { e => return stop_start(e.why) }
 
-        helpers.push(fork { report("login thread", try accounts.run_login_link(login, login_orders, login_answers, times)) })
-        helpers.push(fork { report("friend thread", try accounts.run_friend_link(friend, friend_orders, friend_news)) })
-        helpers.push(fork { report("logger thread", try accounts.run_logger_link(logger, logger_orders)) })
+        helpers.push(fork { report("login thread", try accounts.run_login_link(login, login_orders, login_spent, login_answers, times)) })
+        helpers.push(fork { report("friend thread", try accounts.run_friend_link(friend, friend_orders, friend_spent, friend_news)) })
+        helpers.push(fork { report("logger thread", try accounts.run_logger_link(logger, logger_orders, logger_spent)) })
         helpers.push(fork { report("game port", try serve_raw_clients(app.port_of(config.node.port))) })
         helpers.push(fork { report("signal", try wait_for_signal(signals, stop)) })
         helpers.push(fork { engine.watch_world({ => ticks.load(.Relaxed) }, { => std.tasks.scope_cancelled() }, { => std.sys.Process.exit(1) }) })
@@ -194,7 +200,7 @@ priv fn run_world(config: engine.WorldConfig, side: app.SideServers, window: eng
         let port_text = if config.web.port == 80 { "" } else { ":${config.web.port}" }
         rslog.log(.Info, rslog.headline("World ready", ": Visit http://localhost$port_text/rs2.cgi"))
         window.open()
-        let code = run_ticks(mut w, mut d, window, times, ticks, stop, login_orders, login_answers, friend_orders, friend_news, logger_orders, pack_requests, pack_news)
+        let code = run_ticks(mut w, mut d, window, times, ticks, stop, login_orders, login_spent, login_answers, friend_orders, friend_spent, friend_news, logger_orders, logger_spent, pack_requests, pack_news)
         window.close()
         // The links send what they were given before they end.
         login_orders.close()
@@ -277,8 +283,9 @@ test "a late world catches up on two ticks at most" {
 /// Runs the world until it has shut down, or cannot go on.
 priv fn run_ticks(
     mut w: engine.World, mut d: engine.GameData, window: engine.WorldWindow, times: std.sync.Shared<std.sync.Mutex<accounts.LoginTimes>>, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
-    login_orders: std.sync.Channel<accounts.LoginOrder>, login_answers: std.sync.Channel<accounts.LoginAnswer>,
-    friend_orders: std.sync.Channel<accounts.FriendOrder>, friend_news: std.sync.Channel<accounts.FriendNews>, logger_orders: std.sync.Channel<accounts.LoggerOrder>,
+    login_orders: std.sync.Channel<accounts.LoginOrder>, login_spent: std.sync.Channel<accounts.LoginOrder>, login_answers: std.sync.Channel<accounts.LoginAnswer>,
+    friend_orders: std.sync.Channel<accounts.FriendOrder>, friend_spent: std.sync.Channel<accounts.FriendOrder>, friend_news: std.sync.Channel<accounts.FriendNews>,
+    logger_orders: std.sync.Channel<accounts.LoggerOrder>, logger_spent: std.sync.Channel<accounts.LoggerOrder>,
     pack_requests: std.sync.Channel<()>, pack_news: std.sync.Channel<app.PackNews>
 ) -> u8
     needs { engine.CycleServices, web.Market } {
@@ -294,6 +301,9 @@ priv fn run_ticks(
         while login_answers.try_recv() is .Ok(answer) { w.take_login_answer(d, answer) }
         while friend_news.try_recv() is .Ok(news) { w.take_friend_news(d, news) }
         while pack_news.try_recv() is .Ok(news) { take_pack_news(mut w, d, news) }
+        accounts.clear_spent(login_spent)
+        accounts.clear_spent(friend_spent)
+        accounts.clear_spent(logger_spent)
         if !stopping && stop.load(.Relaxed) {
             stopping = true
             w.reboot_timer(0)

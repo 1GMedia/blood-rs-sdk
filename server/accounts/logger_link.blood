@@ -62,21 +62,22 @@ pub enum LoggerOrder {
 }
 
 /// Carries orders to the logger until the channel closes or the task scope is cancelled. While the
-/// logger cannot be reached they are lost, as nothing in the game waits for them.
-pub fn run_logger_link(config: LoggerLinkConfig, orders: std.sync.Channel<LoggerOrder>)
+/// logger cannot be reached they are lost, as nothing in the game waits for them. Each order goes back
+/// through `spent`; see [[clear_spent]].
+pub fn run_logger_link(config: LoggerLinkConfig, orders: std.sync.Channel<LoggerOrder>, spent: std.sync.Channel<LoggerOrder>)
     needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
     let link = Link.new(config.host, config.port)?
     defer Link.close(mut link)
     while !std.tasks.scope_cancelled() {
-        loop {
-            match orders.try_recv() {
-                .Ok(order) => if config.enabled || order is .Movement { .. } || order is .Runite { .. } {
-                    link.tell(logger_message(config, order, std.sys.Clock.wall().ns / 1_000_000))
-                }
-                .Err(.Closed) => return
-                .Err(.Empty) => break
+        let closed = orders.is_closed()
+        let due = waiting(orders)
+        for order in move due {
+            if config.enabled || order is .Movement { .. } || order is .Runite { .. } {
+                link.tell(logger_message(config, order, std.sys.Clock.wall().ns / 1_000_000))
             }
+            let _ = spent.send(move order)
         }
+        if closed { return }
         let _ = link.wait(LINK_POLL_MS)?
     }
 }

@@ -78,16 +78,20 @@ priv enum Asked {
 }
 
 /// Carries out orders until the channel closes and the last answer is in, or until the task scope
-/// is cancelled. Every login and logout gets one answer.
-pub fn run_login_link(config: LoginLinkConfig, orders: std.sync.Channel<LoginOrder>, answers: std.sync.Channel<LoginAnswer>, times: std.sync.Shared<std.sync.Mutex<LoginTimes>>)
+/// is cancelled. Every login and logout gets one answer. Each order goes back through `spent`; see
+/// [[clear_spent]].
+pub fn run_login_link(
+    config: LoginLinkConfig, orders: std.sync.Channel<LoginOrder>, spent: std.sync.Channel<LoginOrder>, answers: std.sync.Channel<LoginAnswer>,
+    times: std.sync.Shared<std.sync.Mutex<LoginTimes>>
+)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
     if !config.enabled {
         while !std.tasks.scope_cancelled() {
-            match orders.recv_timeout(1_000_000_000) {
-                .Ok(order) => answer_alone(config, order, answers)
-                .Err(.Closed) => break
-                .Err(.Timeout) => {}
-            }
+            let closed = orders.is_closed()
+            if orders.recv_timeout(1_000_000_000) is .Ok(order) {
+                answer_alone(config, order, answers)
+                let _ = spent.send(move order)
+            } else if closed { break }
         }
         return
     }
@@ -96,12 +100,11 @@ pub fn run_login_link(config: LoginLinkConfig, orders: std.sync.Channel<LoginOrd
     let asked: std.OrderedMap<u64, Asked> = std.OrderedMap.new()
     let closed = false
     while !std.tasks.scope_cancelled() && !(closed && link.waiting() == 0) {
-        while !closed {
-            match orders.try_recv() {
-                .Ok(order) => send_order(config, mut link, mut asked, order, times)
-                .Err(.Closed) => closed = true
-                .Err(_) => break
-            }
+        closed = orders.is_closed()
+        let due = waiting(orders)
+        for order in move due {
+            send_order(config, mut link, mut asked, order, times)
+            let _ = spent.send(move order)
         }
         for event in link.wait(LINK_POLL_MS)? {
             match event {

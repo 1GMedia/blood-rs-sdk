@@ -44,6 +44,8 @@ test "links: friend orders reach the server and its news come back" {
         }
         let orders: std.sync.Channel<FriendOrder> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move orders)
+        let spent: std.sync.Channel<FriendOrder> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move spent)
         let news: std.sync.Channel<FriendNews> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move news)
         let config = FriendLinkConfig { enabled: true, host: "127.0.0.1", port, node_id: 10, profile: "main" }
@@ -54,7 +56,7 @@ test "links: friend orders reach the server and its news come back" {
             } }
             defer server.cancel()
             wait_for_server(port)?
-            let client = fork { try { run_friend_link(config, orders, news)? } catch { e => std.sys.Stdio.eprintln("friend link: $e") } }
+            let client = fork { try { run_friend_link(config, orders, spent, news)? } catch { e => std.sys.Stdio.eprintln("friend link: $e") } }
             defer {
                 orders.close()
                 client.join_ok()
