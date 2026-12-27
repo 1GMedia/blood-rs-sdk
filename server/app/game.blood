@@ -224,6 +224,24 @@ priv fn run_web(site: web.Config) needs { AppServices, web.Sockets, web.Site, we
     }
 }
 
+/// When a tick that was planned for `next` counts as due, if it is `now`. A world that was held up
+/// catches up on two ticks at most, rather than rush through all it missed.
+priv fn next_due(next: u64, now: u64, tick_ms: u64) -> u64 { std.num.max(next, std.u64.saturating_sub(now, 2 * tick_ms)) }
+
+test "a late world catches up on two ticks at most" {
+    // Each row: how late the world is, and how many ticks it then runs at once.
+    for (late, ticks) in [(0u64, 1u64), (600, 2), (1200, 3), (30_000, 3)] {
+        let next = 100_000u64
+        let now = next + late
+        let ran = 0u64
+        while now >= next {
+            next = next_due(next, now, 600) + 600
+            ran += 1
+        }
+        assert ran == ticks
+    }
+}
+
 /// Runs the world until it has shut down, or cannot go on.
 priv fn run_ticks(
     mut w: engine.World, mut d: engine.GameData, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
@@ -262,8 +280,7 @@ priv fn run_ticks(
         }
         let now = std.sys.Clock.now() / 1_000_000
         if now >= next {
-            // An overloaded world catches up on two ticks at most, rather than rush through all it missed.
-            next = std.num.max(next, std.u64.saturating_sub(now, 2 * w.tick_ms.to_u64()))
+            next = next_due(next, now, w.tick_ms.to_u64())
             if (try w.cycle(d)) is .Err(e) {
                 std.sys.Stdio.eprintln("eep eep cabbage! An unhandled error occurred during the cycle: ${e.why}")
                 w.abandon(d)
