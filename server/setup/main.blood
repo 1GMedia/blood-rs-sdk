@@ -36,7 +36,7 @@ priv fn serve(port: u16)
             if !opened {
                 opened = true
                 open_browser(url)
-                std.sys.Stdio.eprintln("Continue setup: Visit $url")
+                rslog.say(rslog.headline("Continue setup", ": Visit $url"))
             }
             .Continue
         }?
@@ -44,12 +44,12 @@ priv fn serve(port: u16)
 }
 
 /// Leaves the browser running by itself. Without one, whoever runs this reads the address.
-priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
+priv fn open_browser(url: str) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let program = if std.os.linux() { "xdg-open" } else { "open" }
     let cmd = std.sys.argv_command(["sh", "-c", "\"$$0\" \"$$1\" >/dev/null 2>&1 </dev/null &", program, url.clone()])
     cmd.timeout_ns = 5_000_000_000
     let started: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if started.is_none() { std.sys.Stdio.eprintln("The browser could not be started") }
+    if started.is_none() { rslog.log(.Info, "Unable to open browser automatically. Open this URL manually: $url") }
 }
 
 priv const EVERY_METHOD: [http.Method; 7] = [.Get, .Head, .Post, .Put, .Delete, .Options, .Patch]

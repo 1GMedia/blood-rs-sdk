@@ -52,7 +52,7 @@ priv fn run_game(config: engine.WorldConfig) -> u8 needs { AppServices } {
     } }
     defer { let _ = (try std.sys.Signals.close(move signals)) }
     app.pack_if_missing(config.build) catch { e => {
-        std.sys.Stdio.eprintln(e.message)
+        rslog.log(.Error, e.message)
         return 1
     } }
     let bell = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
@@ -155,17 +155,19 @@ priv fn run_world(config: engine.WorldConfig, side: app.SideServers, window: eng
         let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         defer { for task in move helpers { task.cancel() } }
         if config.easy_startup {
-            for name in ["login", "friend", "logger"] { helpers.push(fork { let _ = side.run(name) }) }
+            for name in ["login", "friend", "logger"] { helpers.push(fork { if !side.run(name) { rslog.log(.Error, "$name server worker exited with code 1") } }) }
         }
-        std.sys.Stdio.eprintln("Starting world")
+        rslog.log(.Info, "Starting world")
         let d = engine.GameData.load(config, engine.PACK_DIR, engine.Scripts.new()) catch { e => return stop_start(e.why) }
         web.Market.renew(web.exchange_items(d.cache.objs))
+        d.report_songs()
         let w = engine.World.new(d)
+        w.report_scripts(d)
         w.load_maps(d) catch { e => return stop_start(e.why) }
 
-        helpers.push(fork { report("login link", try accounts.run_login_link(login, login_orders, login_answers, times)) })
-        helpers.push(fork { report("friend link", try accounts.run_friend_link(friend, friend_orders, friend_news)) })
-        helpers.push(fork { report("logger link", try accounts.run_logger_link(logger, logger_orders)) })
+        helpers.push(fork { report("login thread", try accounts.run_login_link(login, login_orders, login_answers, times)) })
+        helpers.push(fork { report("friend thread", try accounts.run_friend_link(friend, friend_orders, friend_news)) })
+        helpers.push(fork { report("logger thread", try accounts.run_logger_link(logger, logger_orders)) })
         helpers.push(fork { report("game port", try serve_raw_clients(app.port_of(config.node.port))) })
         helpers.push(fork { report("signal", try wait_for_signal(signals, stop)) })
         helpers.push(fork { engine.watch_world({ => ticks.load(.Relaxed) }, { => std.tasks.scope_cancelled() }, { => std.sys.Process.exit(1) }) })
@@ -174,7 +176,7 @@ priv fn run_world(config: engine.WorldConfig, side: app.SideServers, window: eng
             if config.build.startup { w.rebuild_wanted = true }
         }
         let port_text = if config.web.port == 80 { "" } else { ":${config.web.port}" }
-        std.sys.Stdio.eprintln("World ready: Visit http://localhost$port_text/rs2.cgi")
+        rslog.log(.Info, rslog.headline("World ready", ": Visit http://localhost$port_text/rs2.cgi"))
         window.open()
         let code = run_ticks(mut w, mut d, window, times, ticks, stop, login_orders, login_answers, friend_orders, friend_news, logger_orders, pack_requests, pack_news)
         window.close()
@@ -187,14 +189,14 @@ priv fn run_world(config: engine.WorldConfig, side: app.SideServers, window: eng
     }
 }
 
-priv fn stop_start(why: str) -> u8 needs { web.Sockets, std.sys.Stdio } {
-    std.sys.Stdio.eprintln(why)
+priv fn stop_start(why: str) -> u8 needs { web.Sockets, std.sys.Clock, std.sys.Stdio } {
+    rslog.log(.Error, why)
     web.Sockets.stop()
     1
 }
 
-priv fn report<E: std.Show>(what: str, result: Result<(), E>) needs { std.sys.Stdio } {
-    if result is .Err(e) { std.sys.Stdio.eprintln("$what error: $e") }
+priv fn report<E: std.Show>(what: str, result: Result<(), E>) needs { std.sys.Clock, std.sys.Stdio } {
+    if result is .Err(e) { rslog.log(.Error, "$what error: $e") }
 }
 
 /// Waits until the descriptor of the signals held back by the main thread has one.
@@ -299,10 +301,10 @@ priv fn run_ticks(
         if now >= next {
             next = next_due(next, now, w.tick_ms.to_u64())
             if (try w.cycle(d)) is .Err(e) {
-                std.sys.Stdio.eprintln("eep eep cabbage! An unhandled error occurred during the cycle: ${e.why}")
+                rslog.log(.Error, "eep eep cabbage! An unhandled error occurred during the cycle: ${e.why}")
                 w.abandon(d)
                 send_orders(mut w, login_orders, friend_orders, logger_orders)
-                std.sys.Stdio.eprintln("Closing the server.")
+                rslog.log(.Error, "Closing the server.")
                 return 1
             }
             next += w.tick_ms.to_u64()
@@ -310,7 +312,7 @@ priv fn run_ticks(
             w.note_for_web(window)
             if w.is_done() {
                 send_orders(mut w, login_orders, friend_orders, logger_orders)
-                std.sys.Stdio.eprintln("Server shutdown complete")
+                rslog.log(.Info, "Server shutdown complete")
                 return 0
             }
         }
@@ -332,10 +334,10 @@ priv fn send_orders(
     for order in move logger { let _ = logger_orders.send(move order) }
 }
 
-priv fn take_pack_news(mut w: engine.World, d: engine.GameData, news: app.PackNews) needs { std.sys.Stdio } {
+priv fn take_pack_news(mut w: engine.World, d: engine.GameData, news: app.PackNews) needs { std.sys.Clock, std.sys.Stdio } {
     match news {
         .Started => {
-            std.sys.Stdio.eprintln("Packing changes")
+            rslog.log(.Debug, "Packing changes")
             w.broadcast(d, "Packing changes")
         }
         .Done => {
