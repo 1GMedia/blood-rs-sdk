@@ -103,11 +103,16 @@ priv fn crc_page(checksums: [i32]) -> Vec<u8> {
 
 priv fn crc_of(bytes: [u8]) -> i32 { std.hash.crc32(bytes).to_i32() }
 
-/// Serves a tiny game whose first archive has this checksum, which clients repeat but never check.
-priv fn Server.publish(mut s: Server, first: i32) -> Vec<i32> fails { zip.Error } {
+/// The `config` and `interface` archives of a game with nothing in it.
+priv fn tiny_game() -> (Vec<u8>, Vec<u8>) {
     let none = counted(0)
     let config = jag([("obj.dat", none.clone()), ("npc.dat", none.clone()), ("loc.dat", none.clone()), ("seq.dat", none.clone()), ("spotanim.dat", none.clone()), ("varbit.dat", none.clone())])
-    let interface = jag([("data", none.clone())])
+    (move config, jag([("data", none)]))
+}
+
+/// Serves a tiny game whose first archive has this checksum, which clients repeat but never check.
+priv fn Server.publish(mut s: Server, first: i32) -> Vec<i32> fails { zip.Error } {
+    let (config, interface) = tiny_game()
     let zero: Vec<u8> = [0, 0, 0, 0]
     let words = jag([("badenc.txt", zero.clone()), ("domainenc.txt", zero.clone()), ("fragmentsenc.txt", zero.clone()), ("tldlist.txt", zero.clone())])
     // One map square, 50_50, whose land is file 1 and whose locs are file 2.
@@ -135,6 +140,25 @@ priv fn Server.publish(mut s: Server, first: i32) -> Vec<i32> fails { zip.Error 
 }
 
 priv fn options() -> SessionOptions { SessionOptions { host: "localhost:1", username: "crctest", password: "x", quiet: true } }
+
+test "chat is masked by the browser client's rules, which let more through than the server's" {
+    let bad = rsio.Packet.new()
+    bad.p4(2)
+    for word in ["noob", "swine"] {
+        bad.p1(word.len().to_i32())
+        for i in 0..word.len() { bad.p1(word.byte(i).to_i32()) }
+        bad.p1(0)
+    }
+    let zero: Vec<u8> = [0, 0, 0, 0]
+    let words = jag([("badenc.txt", bad.written().to_vec()), ("domainenc.txt", zero.clone()), ("fragmentsenc.txt", zero.clone()), ("tldlist.txt", zero)])
+    let (config, interface) = tiny_game()
+    let game = Game.load(rsio.Jagfile.parse(config)?, rsio.Jagfile.parse(interface)?, rsio.Jagfile.parse(words)?, LocIndex.new(), true)?
+    let sent = rsio.Packet.new()
+    rscache.pack_words(mut sent, "you noob? you swine", MAX_CHAT_CHARS)
+    let length = sent.pos
+    sent.pos = 0
+    assert read_chat(mut sent, length, game).trim() == "You noob? You *****"
+}
 
 test "the login block matches the original's" {
     let login = Login { url: "", username: "botone", password: "secret 1", checksums: [i.to_i32() for i in 1u64..10] }

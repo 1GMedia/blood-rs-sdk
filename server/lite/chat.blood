@@ -11,46 +11,11 @@ pub struct ChatLine {
     pub number: i64 = 0
 }
 
-/// Words the client's filter lets through besides the server's own list.
-priv const ALSO_ALLOWED: [str; 3] = ["woop", "faq", "noob"]
-
 /// Reads `length` bytes of packed chat as another player sees it.
-pub fn read_chat(mut p: rsio.Packet, length: u64, game: Game) -> str {
-    // The server starts sentences after `.` and `!`, and a client after `?` too.
-    let start = false
-    let out = std.bytes.Bytes.new()
-    for c: u32 in rscache.unpack_words(mut p, length, MAX_CHAT_CHARS).chars() {
-        let shown = c
-        if start && c >= 'a' && c <= 'z' { shown = c - 32 }
-        if shown >= 'A' && shown <= 'Z' { start = false }
-        if c == '?' { start = true }
-        let _ = out.push_scalar(shown)
-    }
-    game.censored(std.bytes.Bytes.into_str_lossy(move out))
-}
+pub fn read_chat(mut p: rsio.Packet, length: u64, game: Game) -> str { game.censored(rscache.unpack_words(mut p, length, MAX_CHAT_CHARS)) }
 
 /// `text` as the client shows it, with bad words masked.
-pub fn Game.censored(game: Game, text: str) -> str {
-    let .Some(words) = game.words else { return text.clone() }
-    let out = words.filter(text)
-    if !out.contains("*") { return out }
-    let chars: Vec<u32> = []
-    for c: u32 in out.chars() { chars.push(c) }
-    let plain: Vec<u32> = []
-    for c: u32 in bridge.single_spaced(text).lower().chars() { plain.push(c) }
-    if plain.len() != chars.len() { return out }
-    for word in ALSO_ALLOWED {
-        if plain.len() < word.len() { continue }
-        for at in 0..=plain.len() - word.len() {
-            let same = true
-            for i in 0..word.len() { same = same && plain[at + i] == word.byte(i).to_u32() }
-            if same { for i in 0..word.len() { if chars[at + i] == '*' { chars[at + i] = plain[at + i] } } }
-        }
-    }
-    let fixed = std.bytes.Bytes.new()
-    for c in chars { let _ = fixed.push_scalar(c) }
-    std.bytes.Bytes.into_str_lossy(move fixed)
-}
+pub fn Game.censored(game: Game, text: str) -> str { if game.words is .Some(w) { w.filter(text) } else { text.clone() } }
 
 /// The display name for a packed user name.
 pub fn screen_name(hash: i64) -> str { rsio.to_title_case(rsio.from_base37(hash).replace("_", " ")) }
