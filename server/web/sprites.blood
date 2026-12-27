@@ -55,7 +55,7 @@ priv const MAX_SPRITE: i64 = 256
 
 pub fn SpriteCache.new(max: u64) -> SpriteCache { SpriteCache { max } }
 
-pub fn SpriteCache.get(mut c: SpriteCache, key: str, draw: () -> Drawing) -> Option<Vec<u8>> {
+pub fn SpriteCache.get(mut c: SpriteCache, key: str, draw: () -> Drawing) -> Option<Vec<u8>> needs { std.sys.Stdio } {
     c.turn += 1
     let turn = c.turn
     let png: Option<Vec<u8>> = .None
@@ -70,7 +70,10 @@ pub fn SpriteCache.get(mut c: SpriteCache, key: str, draw: () -> Drawing) -> Opt
             png = .Some(made)
         }
         .Nothing => {}
-        .Failed(_) => return .None
+        .Failed(why) => {
+            std.sys.Stdio.eprintln("[sprites] render $key failed: $why")
+            return .None
+        }
     }
     c.entries.insert(key.clone(), SpriteEntry { used: turn, png: png.clone() })
     if c.entries.len() > c.max { drop_oldest(mut c) }
