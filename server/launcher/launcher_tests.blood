@@ -27,7 +27,7 @@ priv fn hold(text: str) -> std.sync.Mutex<str> { std.sync.Mutex.new(text.clone()
 priv fn forget(move rest: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move rest) }
 
 /// A server folder with a compiler that only notes how it was called. Returns those notes: the folder
-/// and the arguments of every call.
+/// and the arguments of every call that had the launcher's environment.
 priv fn calls_after(typed: str, has_settings: bool = true) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     let base = "/tmp/launcher-test-${std.os.current_pid()}-${std.sys.Clock.now()}"
     defer { let _ = (try std.sys.Fs.remove_tree(base)) }
@@ -35,9 +35,9 @@ priv fn calls_after(typed: str, has_settings: bool = true) -> Vec<str> needs { s
     std.sys.Fs.make_dir_all("$base/webclient")?
     if has_settings { std.sys.Fs.write("$base/engine/.env", std.bytes.of_str(""))? }
     let compiler = "$base/blood"
-    std.sys.Fs.write(compiler, std.bytes.of_str("#!/bin/sh\necho \"$$(basename $$(pwd)): $$*\" >> $base/calls\n[ \"$$2\" != packer.main ] || [ \"$$4\" != build ]\n"))?
+    std.sys.Fs.write(compiler, std.bytes.of_str("#!/bin/sh\n[ \"$$TOLD\" = yes ] && echo \"$$(basename $$(pwd)): $$*\" >> $base/calls\n[ \"$$2\" != packer.main ] || [ \"$$4\" != build ]\n"))?
     let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "+x", compiler.clone()]))?
-    let env = std.sys.EnvMap.from([("BLOOD", compiler), ("PATH", "/usr/bin:/bin")])?
+    let env = std.sys.EnvMap.from([("BLOOD", compiler), ("PATH", "/usr/bin:/bin"), ("TOLD", "yes")])?
     provide { std.sys.Env.Fixed(move env), Typist(typed) } { run(base) }
     let notes: Option<str> = try std.sys.Fs.read_text("$base/calls")
     std.text.split((notes ?? "").trim(), "\n").filter({ l => !l.is_empty() })

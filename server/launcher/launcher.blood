@@ -9,7 +9,11 @@ priv const JAVA_BRANCH: str = "274"
 
 priv const PLAY_URL: str = "http://localhost:8888/rs2.cgi"
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, dotenv.Live } { start() }
+}
+
+priv fn start() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let server = find_server() ?? {
         std.sys.Stdio.eprintln("This folder is not in the repository")
         return 1
@@ -129,7 +133,7 @@ priv fn has(folder: str, name: str) -> bool needs { std.sys.Fs } {
     there ?? false
 }
 
-priv fn get_java(server: str) needs { std.sys.Fs, std.sys.Process } fails { Ended } {
+priv fn get_java(server: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Ended } {
     if has(server, "javaclient") { return }
     command(["git", "clone", JAVA_REPOSITORY, "--single-branch", "-b", JAVA_BRANCH, "javaclient"], server)?
 }
@@ -179,12 +183,13 @@ priv fn ask(menu: [Choice], mut input: Input) -> Task needs { std.sys.Stdio } fa
 
 // --- Doing ---
 
-priv fn plain_command(words: Vec<str>, folder: str) -> std.sys.Command {
+priv fn plain_command(words: Vec<str>, folder: str) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command(words[0])
     cmd.args = words[1..words.len()].to_vec()
     cmd.cwd = folder.clone()
     cmd.stdout = .Inherit
     cmd.stderr = .Inherit
+    cmd.env = .Some(dotenv.for_child())
     cmd
 }
 
@@ -192,7 +197,7 @@ priv fn plain_command(words: Vec<str>, folder: str) -> std.sys.Command {
 priv const SHARED: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
 
 /// Runs a command to its end. Its failure ends the launcher.
-priv fn command(words: Vec<str>, folder: str) needs { std.sys.Process } fails { Ended } {
+priv fn command(words: Vec<str>, folder: str) needs { std.sys.Env, std.sys.Process } fails { Ended } {
     let shown = std.text.join(words, " ")
     let exit: Option<std.sys.Exit> = try {
         let child = std.sys.spawn_io(plain_command(words, folder), SHARED)?
@@ -209,7 +214,7 @@ priv fn command(words: Vec<str>, folder: str) needs { std.sys.Process } fails { 
 priv const LOOK_MS: i64 = 1000
 
 /// Runs a command, and starts it again whenever a `.blood` file under `sources` changes.
-priv fn watch(words: Vec<str>, folder: str, sources: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+priv fn watch(words: Vec<str>, folder: str, sources: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
     loop {
         let seen = newest_change(sources)
         let started = try std.sys.spawn_io(plain_command(words, folder), SHARED)

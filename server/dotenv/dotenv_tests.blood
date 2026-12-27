@@ -1,0 +1,75 @@
+namespace dotenv
+
+priv fn read(texts: [str]) -> Map<str, str> {
+    let set: Map<str, str> = Map.new()
+    set.insert("HOME", "/root")
+    set.insert("EMPTY", "")
+    let out: Map<str, str> = Map.new()
+    for (name, value) in variables(set, texts) { out.insert(name.clone(), value.clone()) }
+    out
+}
+
+priv fn one(value: str) -> str { read(["A=deep\nV=$value\n"]).get_cloned("V") ?? "nothing" }
+
+// What stands here is what Bun 1.4.5 makes of the same files.
+test "lines of a .env file" {
+    let v = read(["# old\n\n  LEAD = lead \nexport E=1\nYAML: word\nNOT:word\nno sign\nTWO WORDS=x\na.b=3\nCR=cr\r\nDOUBLE==x\nLAST=1\nLAST=2\nHOME=/other\nEMPTY=full"])
+    assert v.get_cloned("LEAD") == .Some("lead")
+    assert v.get_cloned("E") == .Some("1")
+    assert v.get_cloned("YAML") == .Some("word")
+    assert !v.contains("NOT") && !v.contains("TWO") && !v.contains("WORDS")
+    assert v.get_cloned("a.b") == .Some("3")
+    assert v.get_cloned("CR") == .Some("cr")
+    assert v.get_cloned("DOUBLE") == .Some("=x")
+    assert v.get_cloned("LAST") == .Some("2")
+    // A variable that is set wins, also when it is empty.
+    assert !v.contains("HOME") && !v.contains("EMPTY")
+}
+
+test "values of a .env file" {
+    for (written, meant) in [
+        ("", ""), ("a b # c", "a b"), ("a#b", "a"), ("\" sp \" # c", " sp "), ("'x'#y", "x"), ("`it's`", "it's"),
+        ("\"a\\nb\"", "a\nb"), ("'a\\nb'", "a\\nb"), ("a\\nb", "a\\nb"), ("\"two\nlines\"", "two\nlines"), ("\"q\\\"r\"", "q\\\"r"),
+        ("ab'c", "ab'c"), ("\"open", "\"open"), ("\n\"next\"", "next"), ("\nW=1", ""), ("'a\rb'", "a\nb"),
+        ("$$A/x", "deep/x"), ("'$$A'", "deep"), ("$${A}x", "deepx"), ("$$UN", ""), ("$${UN:-b c}", "b c"), ("$${UN:-$${A}}", "deep"),
+        ("\\$$A", "$$A"), ("pa$$$$w", "pa$$"), ("a $$ b", "a $$ b"), ("$${UN", "$${UN"), ("$${A.b}", "$${A.b}"), ("$${EMPTY:-b}", ""),
+    ] { assert one(written) == meant }
+}
+
+test "a stronger file wins, and only its own names and stronger ones are known to it" {
+    let v = read(["A=$$B\nC=over\n", "B=low\nC=under\nD=$$C\n"])
+    assert v.get_cloned("A") == .Some("")
+    assert v.get_cloned("B") == .Some("low")
+    assert v.get_cloned("C") == .Some("over")
+    assert v.get_cloned("D") == .Some("over")
+    assert file_names("") == [".env.development.local", ".env.local", ".env.development", ".env"]
+}
+
+test "a file cannot make the program hang or fill the memory" {
+    let text = "V0=$${V0}xxxxxxxx\n"
+    for i in 1..64 { text.push("V$i=$$V${i - 1}$$V${i - 1}\n") }
+    let v = read([text])
+    assert (v.get_cloned("V63") ?? "").len() < 8 * LONGEST
+    let deep = std.text.repeat("$${U:-", 5000)
+    assert one("$deep${std.text.repeat("}", 5000)}").len() > 0
+    assert one(deep) == deep
+}
+
+test "the files of a folder go under the environment" {
+    provide { std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.new_in("/tmp", "dotenv")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = temp.path()
+        std.sys.Fs.write("$folder/.env", std.bytes.of_str("\u{feff}A=file\nB=file\nC=file\nD=a\0b"))?
+        std.sys.Fs.write("$folder/.env.local", std.bytes.of_str("B=local\n"))?
+        std.sys.Fs.make_dir_all("$folder/.env.development")?
+        let set = std.sys.EnvMap.from([("A", "set")])?
+        provide { std.sys.Env.Fixed(set) } {
+            let all = with_files(folder)
+            assert all.get("A") == .Some("set") && all.get("B") == .Some("local") && all.get("C") == .Some("file")
+            assert all.get("D").is_none()
+            provide { std.sys.Env.Fixed(all) } { assert for_child() == ["A=set", "B=local", "C=file"] }
+            assert with_files("$folder/none").len() == 1
+        }
+    }
+}
