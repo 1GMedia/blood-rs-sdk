@@ -1,0 +1,402 @@
+namespace engine
+
+/// How an entity may walk. One that may not has none.
+@derive(Copy)
+pub struct Gait {
+    pub terrain: routefinder.Terrain = .Normal
+    /// What stops it besides walls and locs.
+    pub block: u32 = routefinder.flag.EVERYONE
+    /// Whether nothing stops it at all.
+    pub free: bool = false
+}
+
+/// Whose zone lists and collision change when it moves, by slot or id.
+@derive(Copy)
+pub enum Who { Player(i32), Npc(i32) }
+
+pub fn Player.gait(p: Player) -> Option<Gait> { .Some(Gait { free: p.mob.strategy == .Fly }) }
+
+/// How an npc that is now a `kind` walks.
+pub fn Npc.gait(n: Npc, kind: rscache.NpcType) -> Option<Gait> {
+    let terrain: routefinder.Terrain = match kind.moverestrict {
+        rscache.move_restrict.NORMAL | rscache.move_restrict.PASSTHRU => .Normal
+        rscache.move_restrict.BLOCKED => .Blocked
+        rscache.move_restrict.BLOCKED_NORMAL => .Sight
+        rscache.move_restrict.INDOORS => .Indoors
+        rscache.move_restrict.OUTDOORS => .Outdoors
+        _ => return .None
+    }
+    let passes = kind.moverestrict == rscache.move_restrict.PASSTHRU
+    let block = routefinder.flag.EVERYONE
+    // One that blocks nobody is not blocked by npcs either.
+    if n.mob.block_walk != .None { block |= routefinder.flag.NPC }
+    if !passes { block |= routefinder.flag.PLAYER }
+    if terrain == .Blocked { block = routefinder.flag.OPEN }
+    // An npc that passes players and blocks nobody goes wherever its script sends it. That is only the
+    // skullball, which rolls through goals that are solid to everyone else.
+    .Some(Gait { terrain, block, free: n.mob.strategy == .Fly || passes && n.mob.block_walk == .None })
+}
+
+// ---- standing somewhere ----
+
+/// Marks the tiles an entity stands on for others, or clears them.
+pub fn Ground.block_mob(mut g: Ground, m: Mob, at: Coord, edit: routefinder.Edit) {
+    let flags = match m.block_walk {
+        .None => return
+        .Npc => routefinder.flag.NPC
+        .All => routefinder.flag.NPC | routefinder.flag.EVERYONE
+        // A player leaves neither mark behind, and makes only its own.
+        .Player => if edit == .Add { routefinder.flag.PLAYER } else { routefinder.flag.PLAYER | routefinder.flag.NPC }
+    }
+    g.collision.change_area(at.x, at.z, at.level, m.size, m.size, flags, edit)
+}
+
+/// Moves an entity, with its place in the zones and in the collision.
+priv fn Ground.move_mob(mut g: Ground, mut m: Mob, to: Coord, who: Who) {
+    let from = m.at
+    m.at = to
+    g.block_mob(m, from, .Remove)
+    g.block_mob(m, to, .Add)
+    m.last_step_x = from.x
+    m.last_step_z = from.z
+    if zone_index(from) == zone_index(to) { return }
+    match who {
+        .Player(slot) => {
+            g.leave_player(from, slot)
+            g.enter_player(to, slot)
+        }
+        .Npc(nid) => {
+            g.leave_npc(from, nid)
+            g.enter_npc(to, nid)
+        }
+    }
+}
+
+/// Moves an entity to a tile without walking. False when there is no such place, unless `anywhere`.
+@overflow(wrap)
+pub fn Ground.teleport(mut g: Ground, mut m: Mob, to: Coord, who: Who, anywhere: bool) -> bool {
+    let level = std.num.clamp(to.level, 0, 3)
+    if !anywhere && !g.collision.is_allocated(to.x, to.z, level) { return false }
+    let from = m.at
+    let dir = direction(from.x, from.z, to.x, to.z)
+    g.move_mob(mut m, Coord { level, x: to.x, z: to.z }, who)
+    m.face(fine(to.x + delta_x(dir), m.size), fine(to.z + delta_z(dir), m.size))
+    m.last_step_x = to.x - 1
+    m.last_step_z = to.z
+    m.tele = true
+    if from.level != level {
+        m.speed = .Instant
+        m.jump = true
+    }
+    true
+}
+
+// ---- walking ----
+
+/// Whether an entity can take one step. A free world ends where its map does.
+@overflow(wrap)
+pub fn Ground.can_travel(g: Ground, at: Coord, dx: i32, dz: i32, size: i32, gait: Gait) -> bool {
+    if !g.rules.members && !g.is_free(at.x + dx, at.z + dz) { return false }
+    g.collision.can_step(at.level, at.x, at.z, dx, dz, size, gait.block, gait.terrain)
+}
+
+/// The next step towards a tile: diagonal if it can be, then along x, then along z.
+priv fn Ground.next_step(g: Ground, m: Mob, gait: Gait, goal: Coord) -> (i32, i32) {
+    let dir = direction(m.at.x, m.at.z, goal.x, goal.z)
+    let dx = delta_x(dir)
+    let dz = delta_z(dir)
+    if gait.free { return (dx, dz) }
+    if m.size == 1 && g.can_travel(m.at, dx, dz, m.size, gait) { return (dx, dz) }
+    if dx != 0 && g.can_travel(m.at, dx, 0, m.size, gait) { return (dx, 0) }
+    if dz != 0 && g.can_travel(m.at, 0, dz, m.size, gait) { return (0, dz) }
+    (0, 0)
+}
+
+/// Takes a step along the path, and returns its direction, or -1 when it took none. Something in the
+/// way does not end the path.
+@overflow(wrap)
+priv fn Ground.advance(mut g: Ground, mut m: Mob, gait: Option<Gait>, who: Who) -> i32 {
+    let .Some(how) = gait else {
+        m.waypoint = -1
+        return -1
+    }
+    if m.waypoint == -1 { return -1 }
+    let goal = Coord.unpack(m.waypoints[m.waypoint.to_u64()])
+    let from = m.at
+    let (dx, dz) = g.next_step(m, how, goal)
+    g.move_mob(mut m, Coord { level: from.level, x: from.x + dx, z: from.z + dz }, who)
+    if m.at.x == goal.x && m.at.z == goal.z { m.waypoint -= 1 }
+    if dx == 0 && dz == 0 { return -1 }
+    m.face(fine(m.at.x + dx, m.size), fine(m.at.z + dz, m.size))
+    m.steps_taken += 1
+    direction(from.x, from.z, m.at.x, m.at.z)
+}
+
+/// Walks an entity as far as it gets in one tick. False when it has nowhere to go.
+pub fn Ground.walk(mut g: Ground, mut m: Mob, gait: Option<Gait>, who: Who) -> bool {
+    if !m.has_waypoints() || m.speed == .Stationary || m.speed == .Instant { return false }
+    if m.speed == .Crawl {
+        m.last_crawl = !m.last_crawl
+        if m.last_crawl && m.walk_dir == -1 { m.walk_dir = g.advance(mut m, gait, who) }
+    } else if m.walk_dir == -1 {
+        m.walk_dir = g.advance(mut m, gait, who)
+        if m.speed == .Run && m.walk_dir != -1 && m.run_dir == -1 { m.run_dir = g.advance(mut m, gait, who) }
+    }
+    true
+}
+
+/// Makes a tile the whole path.
+pub fn Mob.queue_waypoint(mut m: Mob, x: i32, z: i32) {
+    m.waypoints[0] = Coord { level: 0, x, z }.pack()
+    m.waypoint = 0
+}
+
+/// Makes `path` the path, its first corner first. Only the last 25 corners count.
+pub fn Mob.queue_path(mut m: Mob, path: [routefinder.Tile]) {
+    let count = std.num.min(path.len(), MAX_WAYPOINTS)
+    for i in 0..count {
+        let tile = path[path.len() - 1 - i]
+        m.waypoints[i] = Coord { level: 0, x: tile.x, z: tile.z }.pack()
+    }
+    m.waypoint = count.to_i32() - 1
+}
+
+pub fn Mob.clear_waypoints(mut m: Mob) { m.waypoint = -1 }
+
+/// One step in any of four directions.
+@overflow(wrap)
+pub fn Mob.random_walk(mut m: Mob, mut dice: Dice) needs { std.sys.Random } {
+    let along_x = dice.unit() < 0.5
+    let by: i32 = if dice.unit() < 0.5 { -1 } else { 1 }
+    if along_x { m.queue_waypoint(m.at.x + by, m.at.z) } else { m.queue_waypoint(m.at.x, m.at.z + by) }
+}
+
+/// Lets clients draw it at its new place when it moved more than two tiles.
+pub fn Mob.jump_if_far(mut m: Mob) {
+    let before = Footprint { x: m.last_tick.x, z: m.last_tick.z, width: m.size, length: m.size }
+    if m.footprint().distance(before) > 2 { m.jump = true }
+}
+
+// ---- facing ----
+
+/// Turns it to a half tile. Clients work out the same from its steps.
+pub fn Mob.face(mut m: Mob, fine_x: i32, fine_z: i32) {
+    m.facing_x = fine_x
+    m.facing_z = fine_z
+}
+
+/// Turns it to a half tile, and tells clients.
+pub fn Mob.face_and_tell(mut m: Mob, fine_x: i32, fine_z: i32) {
+    m.face(fine_x, fine_z)
+    m.face_x = fine_x
+    m.face_z = fine_z
+    m.masks |= m.face_mask
+}
+
+/// Turns it to the middle of a tile.
+pub fn Mob.face_square(mut m: Mob, x: i32, z: i32) { m.face_and_tell(fine(x, 1), fine(z, 1)) }
+
+/// Turns it south, as everyone faces at first.
+@overflow(wrap)
+pub fn Mob.unface(mut m: Mob) { m.face(fine(m.at.x, m.size), fine(m.at.z - 1, m.size)) }
+
+/// Turns it to the player or npc it is after. Those who see it already know, so this is for those who
+/// will see it for the first time.
+pub fn Mob.face_moving(mut m: Mob, target: Option<Spot>) {
+    let .Some(spot) = target else { return }
+    if spot.moves { m.face(fine(spot.area.x, spot.area.width), fine(spot.area.z, spot.area.length)) }
+}
+
+/// Turns it to the loc or item it went to, once it stands still.
+pub fn Mob.face_still(mut m: Mob) {
+    if m.target is .Player(_) || m.target is .Npc(_) || m.target_x == -1 || m.steps_taken != 0 { return }
+    m.face_and_tell(m.target_x, m.target_z)
+    m.target_x = -1
+    m.target_z = -1
+}
+
+/// Tells clients whom to turn it to.
+pub fn Mob.set_face_entity(mut m: Mob) {
+    let old = m.face_entity
+    m.face_entity = match m.target {
+        .Player(r) => r.slot.to_i32() + 32768
+        .Npc(r) => r.slot.to_i32()
+        _ => -1
+    }
+    // The bit is the same for players and npcs.
+    if m.face_entity != old { m.masks |= engine.player_mask.FACE_ENTITY }
+}
+
+// ---- what it is after ----
+
+/// Where a target is and how to reach it.
+@derive(Copy)
+pub struct Spot {
+    pub area: Footprint
+    pub level: i32
+    /// Its type, or -1 for a player.
+    pub kind: i32 = -1
+    pub category: i32 = -1
+    /// Whether it is a player or npc.
+    pub moves: bool = false
+    pub is_obj: bool = false
+    /// As in `routefinder.Target`.
+    pub shape: i32 = routefinder.SHAPE_BESIDE
+    pub angle: i32 = 0
+    pub closed_sides: i32 = 0
+}
+
+priv fn Spot.goal(s: Spot) -> routefinder.Target {
+    routefinder.Target { x: s.area.x, z: s.area.z, width: s.area.width, height: s.area.length, angle: s.angle, shape: s.shape, closed_sides: s.closed_sides }
+}
+
+/// Whether an entity is where it can use the target.
+pub fn Ground.is_operable(g: Ground, m: Mob, s: Spot) -> bool {
+    s.level == m.at.level && g.collision.reaches(m.at.level, m.at.x, m.at.z, m.size, s.goal())
+}
+
+/// The same for a player, who can also take an item from the tiles beside it.
+pub fn Ground.is_operable_by_player(g: Ground, m: Mob, s: Spot) -> bool {
+    if g.is_operable(m, s) { return true }
+    let beside = s
+    beside.shape = routefinder.SHAPE_BESIDE
+    s.is_obj && g.is_operable(m, beside)
+}
+
+/// Whether the target is within `range` tiles and in sight. An npc's sight is drawn from the target.
+pub fn Ground.is_approachable(g: Ground, m: Mob, range: i32, s: Spot, from_target: bool) -> bool {
+    let own = m.footprint()
+    if s.level != m.at.level || s.moves && own.intersects(s.area) || own.distance(s.area) > range { return false }
+    let (from, to) = if from_target { (s.area.area(), own.area()) } else { (own.area(), s.area.area()) }
+    g.collision.has_sight(m.at.level, from, to, routefinder.flag.EVERYONE)
+}
+
+priv fn Footprint.area(f: Footprint) -> routefinder.Area { routefinder.Area { x: f.x, z: f.z, width: f.width, height: f.length } }
+
+/// Sees and walks as a script means it: from tile to tile, whatever stands there.
+pub fn Ground.is_line_of_sight(g: Ground, level: i32, from_x: i32, from_z: i32, to_x: i32, to_z: i32) -> bool {
+    g.collision.has_sight(level, routefinder.Area { x: from_x, z: from_z }, routefinder.Area { x: to_x, z: to_z }, 0)
+}
+
+pub fn Ground.is_line_of_walk(g: Ground, level: i32, from_x: i32, from_z: i32, to_x: i32, to_z: i32) -> bool {
+    g.collision.has_walk(level, routefinder.Area { x: from_x, z: from_z }, routefinder.Area { x: to_x, z: to_z }, 0)
+}
+
+/// The end of the straight way to a target.
+pub fn Ground.naive_end(g: Ground, m: Mob, s: Spot, mut dice: Dice) -> routefinder.Tile needs { std.sys.Random } {
+    let pick = dice.below(4).to_u64()
+    g.collision.naive_path(m.at.level, m.footprint().area(), s.area.area(), 0, .Normal, pick)
+}
+
+/// Sets out for a target, each entity in its own way.
+pub fn Ground.path_to(g: Ground, mut finder: routefinder.PathFinder, mut dice: Dice, mut m: Mob, gait: Option<Gait>, s: Spot) needs { std.sys.Random } {
+    if m.strategy == .Smart {
+        // The search does not set out for the tile it starts from.
+        if s.is_obj && m.at.x == s.area.x && m.at.z == s.area.z {
+            m.queue_waypoint(s.area.x, s.area.z)
+        } else {
+            let size = if s.is_obj { 1 } else { m.size }
+            m.queue_path(finder.find(g.collision, m.at.level, m.at.x, m.at.z, size, s.goal(), true, MAX_WAYPOINTS, .Normal))
+        }
+    } else if gait.is_some() {
+        if m.strategy == .Naive && s.moves {
+            let end = g.naive_end(m, s, mut dice)
+            if end.x != m.at.x || end.z != m.at.z { m.queue_waypoint(end.x, end.z) }
+        } else {
+            m.queue_waypoint(s.area.x, s.area.z)
+        }
+    }
+}
+
+/// The corners of the way from one tile to another, or near it.
+pub fn World.path_between(mut w: World, level: i32, from_x: i32, from_z: i32, to_x: i32, to_z: i32) -> Vec<routefinder.Tile> {
+    w.finder.find(w.ground.collision, level, from_x, from_z, 1, routefinder.Target { x: to_x, z: to_z }, true, MAX_WAYPOINTS, .Normal)
+}
+
+/// Where a target is, or none once it is gone.
+pub fn World.spot(w: World, cache: rscache.Cache, t: Target) -> Option<Spot> {
+    match t {
+        .None => .None
+        .Player(r) => {
+            let mob = w.players[w.player(r)?].mob
+            .Some(Spot { area: mob.footprint(), level: mob.at.level, moves: true })
+        }
+        .Npc(r) => {
+            let n = w.npcs[w.npc(r)?]
+            let category = if cache.npcs.get(n.kind) is .Some(kind) { kind.category } else { -1 }
+            .Some(Spot { area: n.mob.footprint(), level: n.mob.at.level, kind: n.kind, category, moves: true })
+        }
+        .Loc(key) => {
+            let loc = w.ground.loc(key)?
+            let kind = cache.locs.get(loc.look.kind)?
+            let area = Footprint { x: loc.at.x, z: loc.at.z, width: loc.width, length: loc.length }
+            .Some(Spot { area, level: loc.at.level, kind: loc.look.kind, category: kind.category, shape: loc.look.shape, angle: loc.look.angle, closed_sides: kind.forceapproach })
+        }
+        .Obj(key) => {
+            let obj = w.ground.obj(key)?
+            let kind = cache.objs.get(obj.kind)?
+            .Some(Spot { area: Footprint { x: obj.at.x, z: obj.at.z }, level: obj.at.level, kind: obj.kind, category: kind.category, is_obj: true, shape: routefinder.SHAPE_TILE })
+        }
+    }
+}
+
+/// Whether a target is there to act on. `name` is the player who asks, or 0.
+pub fn World.is_target_valid(w: World, t: Target, name: i64) -> bool {
+    match t {
+        .None => false
+        .Player(r) => if w.player(r) is .Some(p) { w.players[p].is_valid() } else { false }
+        .Npc(r) => if w.npc(r) is .Some(n) { w.npcs[n].is_valid() } else { false }
+        .Loc(key) => if w.ground.loc(key) is .Some(loc) { loc.active } else { false }
+        .Obj(key) => if w.ground.obj(key) is .Some(obj) { obj.is_valid_for(name) } else { false }
+    }
+}
+
+/// Makes a valid target what an entity is after. `op` is what to do there, and `com` the component
+/// used on it.
+pub fn Mob.set_target(mut m: Mob, t: Target, s: Spot, op: i32, com: i32) {
+    m.target = t
+    m.target_op = op
+    m.target_kind = s.kind
+    m.target_com = if com == 0 { -1 } else { com }
+    m.ap_range = 10
+    m.ap_range_called = false
+    if !s.moves {
+        m.target_x = fine(s.area.x, s.area.width)
+        m.target_z = fine(s.area.z, s.area.length)
+    }
+}
+
+pub fn Mob.clear_interaction(mut m: Mob) {
+    m.target = .None
+    m.target_op = -1
+    m.target_kind = -1
+    m.target_com = -1
+    m.ap_range = 10
+    m.ap_range_called = false
+}
+
+/// Forgets what it did this tick.
+pub fn Mob.end_tick(mut m: Mob, speed: MoveSpeed) {
+    m.speed = speed
+    m.walk_dir = -1
+    m.run_dir = -1
+    m.jump = false
+    m.tele = false
+    m.last_tick = m.at
+    m.steps_taken = 0
+    m.interacted = false
+    m.ap_range_called = false
+    m.masks = 0
+    m.anim = -1
+    m.anim_delay = -1
+    m.say = .None
+    m.hit = Hit {}
+    m.hit2 = Hit {}
+    m.hits = 0
+    m.spotanim = -1
+    m.spotanim_height = -1
+    m.spotanim_delay = -1
+    m.face_x = -1
+    m.face_z = -1
+    m.set_face_entity()
+}

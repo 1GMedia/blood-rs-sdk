@@ -68,6 +68,16 @@ reference output. Print reference values from the original code and put them in 
   engine's own copy had dropped them, and the SDK always passed false. The bots' long search
   matches the WASM build, and everything else matches the engine's copy.
 - `routefinder` takes the random direction of a naive path as a number, so the caller owns the dice.
+- `engine` waits when a packet's size bytes have not arrived. The original read whatever its buffer held
+  from before, and lost its place in the stream.
+- `engine` cuts a message that is too long for its one-byte size. The original sent a wrong size,
+  which broke everything after it.
+- `engine` frees a loc or item that a script added once it is gone. Its key then finds nothing, so a
+  script that still needs its type keeps a copy.
+- `engine` reports map files that name an unknown item. The original stopped with an error.
+- `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
+  threads are not listed as workers.
+- `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.
 - `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The
