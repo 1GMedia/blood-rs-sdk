@@ -1,0 +1,110 @@
+namespace packer
+
+/// Reads the packed ground of a square. A height or a 0 ends each tile.
+pub fn read_tiles(mut dat: rsio.Packet) -> Vec<Tile> {
+    let out = Vec.filled(SQUARE_TILES, Tile { height: -1 })
+    for i in 0..SQUARE_TILES {
+        while !dat.overrun {
+            let code = dat.g1()
+            if code == 0 { break }
+            if code == 1 {
+                out[i].height = dat.g1()
+                break
+            }
+            if code <= 49 {
+                out[i].overlay = dat.g1b()
+                out[i].shape = (code - 2) / 4
+                out[i].rotation = (code - 2) & 3
+            } else if code <= 81 {
+                out[i].flags = code - 49
+            } else {
+                out[i].underlay = code - 81
+            }
+        }
+    }
+    out
+}
+
+/// The locs of a square, ordered by tile and then by id.
+pub fn read_locs(mut dat: rsio.Packet) -> Vec<MapLoc> {
+    let out: Vec<MapLoc> = []
+    let id: i32 = -1
+    while !dat.overrun {
+        let step = dat.gsmart_unsigned()
+        if step == 0 { break }
+        id += step
+        let tile: i32 = 0
+        while !dat.overrun {
+            let skip = dat.gsmart_unsigned()
+            if skip == 0 { break }
+            tile += skip - 1
+            let info = dat.g1()
+            if tile.to_u64() < SQUARE_TILES { out.push(MapLoc { id, tile, shape: info >> 2, angle: info & 3 }) }
+        }
+    }
+    out.sort_by_key({ loc => loc.tile })
+    out
+}
+
+priv fn tile_name(tile: i32) -> str { "${tile >> 12} ${tile >> 6 & 63} ${tile & 63}" }
+
+/// The `MAP` and `LOC` sections of a `.jm2` file.
+pub fn format_square(land: Vec<Tile>, locs: Vec<MapLoc>) -> str {
+    let out = "==== MAP ====\n"
+    for i in 0..land.len() {
+        let t = land[i]
+        let parts: Vec<str> = []
+        if t.height != -1 { parts.push("h${t.height}") }
+        if t.overlay != -1 {
+            let shape = if t.shape > 0 { ";${t.shape}" } else { "" }
+            let rotation = if t.shape > 0 && t.rotation > 0 { ";${t.rotation}" } else { "" }
+            parts.push("o${t.overlay}$shape$rotation")
+        }
+        if t.flags != -1 { parts.push("f${t.flags}") }
+        if t.underlay != -1 { parts.push("u${t.underlay}") }
+        if !parts.is_empty() { out.push("${tile_name(i.to_i32())}: ${std.text.join(parts, " ")}\n") }
+    }
+    out.push("\n==== LOC ====\n")
+    for loc in locs {
+        out.push("${tile_name(loc.tile)}: ${loc.id} ${loc.shape}${if loc.angle != 0 { " ${loc.angle}" } else { "" }}\n")
+    }
+    out
+}
+
+/// Writes every map square's ground and locs. The npcs and objs of a file that is already there stay.
+pub fn unpack_maps() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let src = Settings.load()?.src
+    let cache = open_client_cache(UNPACK_DIR)?
+    let index = read_entry(read_cache_jag(cache, 5)?, "map_index")?
+    let ids = Ids.new("map")
+    let timer = std.time.Timer.start()
+    for _ in 0..index.available() / 7 {
+        let square = index.g2()
+        let (land_id, locs_id) = (index.g2(), index.g2())
+        let _members = index.gbool()
+        let name = "${square >> 8}_${square & 255}"
+        ids.set(land_id, "m$name")
+        ids.set(locs_id, "l$name")
+        let land = cache.read_unpacked(4, land_id.to_u64())
+        let locs = cache.read_unpacked(4, locs_id.to_u64())
+        if land.is_none() || locs.is_none() {
+            log(.Warn, "Missing map file for $name")
+            continue
+        }
+        let path = "$src/maps/m$name.jm2"
+        let kept: Vec<str> = []
+        if exists(path)? {
+            for line in read_text(path)?.split("\n") {
+                if !kept.is_empty() || line.starts_with("==== NPC ====") || line.starts_with("==== OBJ ====") { kept.push(line.strip_suffix("\r") ?? line.clone()) }
+            }
+        }
+        let land_dat = rsio.Packet.from_vec(land ?? [])
+        let locs_dat = rsio.Packet.from_vec(locs ?? [])
+        let text = format_square(read_tiles(mut land_dat), read_locs(mut locs_dat))
+        if land_dat.overrun || locs_dat.overrun { log(.Warn, "The map file for $name ends early") }
+        if !kept.is_empty() { text.push("\n${std.text.join(kept, "\n")}") }
+        write_bytes(path, text)?
+    }
+    say("maps: ${timer.elapsed_ms()} ms")
+    ids.save(src)?
+}

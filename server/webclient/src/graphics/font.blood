@@ -1,0 +1,244 @@
+namespace client
+
+priv struct Glyph {
+    mask: Vec<u8> = []
+    w: i32 = 0
+    h: i32 = 0
+    xof: i32 = 0
+    yof: i32 = 0
+    advance: i32 = 0
+}
+
+/// A bitmap font with one glyph per Latin-1 character.
+///
+/// The `_tagged` calls read `@red@`-style colour tags out of the text.
+pub struct Font {
+    priv glyphs: Vec<Glyph>
+    pub height: i32
+}
+
+/// `quill` fonts take the width of a space from `I`, the others from `i`.
+pub fn Font.read(jag: rsio.Jagfile, name: str, quill: bool) -> Font fails { BadSprite } {
+    let (dat, index) = sheet(jag, name)?
+    index.skip(4)
+    let colours = index.g1()
+    if colours > 0 { index.skip((colours - 1).to_u64() * 3) }
+    let glyphs: Vec<Glyph> = Vec.with_capacity(256)
+    let height: i32 = 0
+    for c in 0..256 {
+        index.skip(1)
+        let yof = index.g1()
+        let w = index.g2()
+        let h = index.g2()
+        let by_column = index.g1() == 1
+        if index.overrun { fail BadSprite.Truncated }
+        let mask = pixels(mut dat, w.to_u64(), h.to_u64(), by_column)?
+        if c < 128 { height = max(height, h) }
+        let advance = w + 2
+        let xof: i32 = 1
+        if is_open(mask, w, h, 0) {
+            advance -= 1
+            xof = 0
+        }
+        if is_open(mask, w, h, w - 1) { advance -= 1 }
+        glyphs.push(Glyph { mask: move mask, w, h, xof, yof, advance })
+    }
+    let space: u64 = if quill { 'I' } else { 'i' }
+    glyphs[' '].advance = glyphs[space].advance
+    Font { glyphs: move glyphs, height }
+}
+
+/// Whether column `x` is nearly empty below the top seventh of the glyph, so its neighbour may sit closer.
+priv fn is_open(mask: [u8], w: i32, h: i32, x: i32) -> bool {
+    let ink: i32 = 0
+    for y in h / 7..h {
+        let at = (x + y * w).to_u64()
+        if at < mask.len() { ink += mask[at].to_i8().to_i32() }
+    }
+    ink <= h / 7
+}
+
+/// Whether a colour tag starts at `i`.
+priv fn is_tag(s: [u8], i: u64) -> bool { s[i] == '@' && i + 4 < s.len() && s[i + 4] == '@' }
+
+pub fn Font.width(f: Font, text: str) -> i32 {
+    let w: i32 = 0
+    for c in rsio.str_to_latin1(text) { w += f.glyphs[c.to_u64()].advance }
+    w
+}
+
+pub fn Font.width_tagged(f: Font, text: str) -> i32 {
+    let s = rsio.str_to_latin1(text)
+    let w: i32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if is_tag(s, i) {
+            i += 5
+            continue
+        }
+        w += f.glyphs[s[i].to_u64()].advance
+        i += 1
+    }
+    w
+}
+
+/// Draws `text` with its baseline at `y`.
+pub fn Font.draw(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32) {
+    let at = x
+    for ch in rsio.str_to_latin1(text) {
+        f.glyph(mut c, ch, at, y - f.height, rgb)
+        at += f.glyphs[ch.to_u64()].advance
+    }
+}
+
+pub fn Font.centre(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32) {
+    f.draw(mut c, text, x - f.width(text) / 2, y, rgb)
+}
+
+/// Draws `text` ending at `x`, over a shadow.
+pub fn Font.right(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32) {
+    let left = x - f.width(text)
+    f.draw(mut c, text, left + 1, y + 1, BLACK)
+    f.draw(mut c, text, left, y, rgb)
+}
+
+/// Letters that bob up and down as `phase` grows.
+pub fn Font.wave(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32, phase: i32) {
+    f.sway(mut c, text, x, y, rgb) { i => (0, sway_by(i / 2.0 + phase.to_f64() / 5.0, 5.0)) }
+}
+
+/// Letters that also drift sideways.
+pub fn Font.wave2(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32, phase: i32) {
+    let p = phase.to_f64() / 5.0
+    f.sway(mut c, text, x, y, rgb) { i => (sway_by(i / 5.0 + p, 5.0), sway_by(i / 3.0 + p, 5.0)) }
+}
+
+/// Letters that shake, settling as `timer` grows.
+pub fn Font.shake(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32, phase: i32, timer: i32) {
+    let reach = 7.0 - timer.to_f64() / 8.0
+    if reach < 0.0 { reach = 0.0 }
+    f.sway(mut c, text, x, y, rgb) { i => (0, sway_by(i / 1.5 + phase.to_f64(), reach)) }
+}
+
+priv fn sway_by(angle: f64, reach: f64) -> i32 { (std.f64.sin(angle) * reach).to_i32() }
+
+/// Draws centred `text`, moving letter `i` by `by(i)`.
+priv fn Font.sway(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32, by: f64 -> (i32, i32)) {
+    let at = x - f.width(text) / 2
+    let s = rsio.str_to_latin1(text)
+    for i in 0..s.len() {
+        let (dx, dy) = by(i.to_f64())
+        f.glyph(mut c, s[i], at + dx, y - f.height + dy, rgb)
+        at += f.glyphs[s[i].to_u64()].advance
+    }
+}
+
+/// `@str@` strikes the text out in dark red, up to its end, unless `@end@` follows.
+pub fn Font.draw_tagged(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32, shadow: bool) {
+    let s = rsio.str_to_latin1(text)
+    let struck = false
+    let ink = rgb
+    let at = x
+    let top = y - f.height
+    let i: u64 = 0
+    while i < s.len() {
+        if is_tag(s, i) {
+            ink = tag_colour(s.view_of()[i + 1..i + 4], mut struck) ?? ink
+            i += 5
+            continue
+        }
+        if shadow { f.glyph(mut c, s[i], at + 1, top + 1, BLACK) }
+        f.glyph(mut c, s[i], at, top, ink)
+        at += f.glyphs[s[i].to_u64()].advance
+        i += 1
+    }
+    if struck { c.hline(x, top + (f.height.to_f64() * 0.7).to_i32(), at - x, DARKRED) }
+}
+
+pub fn Font.centre_tagged(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32, shadow: bool) {
+    f.draw_tagged(mut c, text, x - f.width_tagged(text) / 2, y, rgb, shadow)
+}
+
+/// Tagged text drawn slightly transparent and unevenly spaced, by `seed`, so macros cannot match it.
+pub fn Font.draw_jittered(f: Font, mut c: Canvas, text: str, x: i32, y: i32, rgb: i32, shadow: bool, seed: i32) {
+    let random = JavaRandom.new(seed.to_i64())
+    let alpha = (random.next() & 0x1f) + 192
+    let s = rsio.str_to_latin1(text)
+    let struck = false
+    let ink = rgb
+    let at = x
+    let top = y - f.height
+    let i: u64 = 0
+    while i < s.len() {
+        if is_tag(s, i) {
+            ink = tag_colour(s.view_of()[i + 1..i + 4], mut struck) ?? ink
+            i += 5
+            continue
+        }
+        if shadow { f.glyph_trans(mut c, s[i], at + 1, top + 1, BLACK, 192) }
+        f.glyph_trans(mut c, s[i], at, top, ink, alpha)
+        at += f.glyphs[s[i].to_u64()].advance
+        if random.next() & 3 == 0 { at += 1 }
+        i += 1
+    }
+}
+
+priv fn tag_colour(tag: [u8], mut struck: bool) -> Option<i32> {
+    match std.bytes.to_str(tag) ?? "" {
+        "red" => .Some(RED)
+        "gre" => .Some(GREEN)
+        "blu" => .Some(BLUE)
+        "yel" => .Some(YELLOW)
+        "cya" => .Some(CYAN)
+        "mag" => .Some(MAGENTA)
+        "whi" => .Some(WHITE)
+        "bla" => .Some(BLACK)
+        "lre" => .Some(0xff9040)
+        "dre" => .Some(DARKRED)
+        "dbl" => .Some(0x80)
+        "or1" => .Some(0xffb000)
+        "or2" => .Some(0xff7000)
+        "or3" => .Some(0xff3000)
+        "gr1" => .Some(0xc0ff00)
+        "gr2" => .Some(0x80ff00)
+        "gr3" => .Some(0x40ff00)
+        "str" => {
+            struck = true
+            .None
+        }
+        "end" => {
+            struck = false
+            .None
+        }
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+priv fn Font.glyph(f: Font, mut c: Canvas, ch: u8, x: i32, y: i32, rgb: i32) {
+    if ch == ' ' { return }
+    let g: view Glyph = f.glyphs[ch.to_u64()]
+    let .Some(b) = blit(c, x + g.xof, y + g.yof, g.w, g.h, 1) else { return }
+    let to = b.to
+    let from = b.from
+    for _ in 0..b.h {
+        for i in 0..b.w { if g.mask[from + i] != 0 { c.px[to + i] = rgb } }
+        to += c.width.to_u64()
+        from += g.w.to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn Font.glyph_trans(f: Font, mut c: Canvas, ch: u8, x: i32, y: i32, rgb: i32, alpha: i32) {
+    if ch == ' ' { return }
+    let g: view Glyph = f.glyphs[ch.to_u64()]
+    let .Some(b) = blit(c, x + g.xof, y + g.yof, g.w, g.h, 1) else { return }
+    let ink = dim(rgb, alpha)
+    let to = b.to
+    let from = b.from
+    for _ in 0..b.h {
+        for i in 0..b.w { if g.mask[from + i] != 0 { c.px[to + i] = ink + dim(c.px[to + i], 256 - alpha) } }
+        to += c.width.to_u64()
+        from += g.w.to_u64()
+    }
+}

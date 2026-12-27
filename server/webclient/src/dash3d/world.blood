@@ -1,0 +1,512 @@
+namespace client
+
+pub const LEVELS: i32 = 4
+
+/// How many props one square holds.
+priv const SQUARE_PROPS: u64 = 5
+
+/// What stands somewhere in the world. All but `Still` look different from frame to frame, and are
+/// looked up in `Actors`.
+pub enum Shape {
+    None
+    Still(Model)
+    /// An animated loc, by its number in `Actors`.
+    Loc(i32)
+    /// A pile of objects: id and count.
+    Obj(i32, i32)
+    Player(i32)
+    Npc(i32)
+    Projectile(i32)
+    SpotAnim(i32)
+}
+
+/// Knows what everything that moves looks like now.
+pub trait Actors {
+    /// The model to draw for `shape`, if it is ready.
+    fn pose(mut a: Self, shape: Shape, r: Raster) -> Option<Model>
+    /// How tall `shape` was when last drawn.
+    fn height(a: Self, shape: Shape) -> i32
+}
+
+/// A square's floor when one colour or texture covers all of it.
+@derive(Copy)
+priv struct Tile {
+    sw: i32
+    se: i32
+    ne: i32
+    nw: i32
+    texture: i32
+    map_rgb: i32
+    flat: bool
+}
+
+pub struct Wall {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    /// Which sides each part covers: 1, 2, 4 and 8 the edges, 16 to 128 the corners.
+    pub angle1: i32 = 0
+    pub angle2: i32 = 0
+    pub shape1: Shape = .None
+    pub shape2: Shape = .None
+    pub code: i32 = 0
+    pub info: i32 = 0
+}
+
+/// Something hung on a wall.
+pub struct Decor {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub sides: i32 = 0
+    pub angle: i32 = 0
+    pub shape: Shape = .None
+    pub code: i32 = 0
+    pub info: i32 = 0
+}
+
+/// Something flat on the ground.
+pub struct GroundDecor {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub shape: Shape = .None
+    pub code: i32 = 0
+    pub info: i32 = 0
+}
+
+/// Up to three piles of objects on a square, raised onto what stands there.
+priv struct GroundObjects {
+    x: i32 = 0
+    y: i32 = 0
+    z: i32 = 0
+    top: Shape = .None
+    middle: Shape = .None
+    bottom: Shape = .None
+    code: i32 = 0
+    height: i32 = 0
+}
+
+/// Something that stands on one or more squares: scenery, a player, an npc or an effect.
+pub struct Prop {
+    pub level: i32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub z: i32 = 0
+    pub shape: Shape = .None
+    pub yaw: i32 = 0
+    pub min_x: i32 = 0
+    pub max_x: i32 = 0
+    pub min_z: i32 = 0
+    pub max_z: i32 = 0
+    pub code: i32 = 0
+    pub info: i32 = 0
+    distance: i32 = 0
+    drawn: i32 = 0
+}
+
+/// One square of one level. The numbers point into the lists of `World`; -1 is nothing.
+priv struct Square {
+    level: i32
+    x: i32
+    z: i32
+    /// The level it was made for, which is where its heights and occlusion are.
+    made_for: i32
+    draw_level: i32 = 0
+    tile: Option<Tile> = .None
+    ground: i32 = -1
+    wall: i32 = -1
+    decor: i32 = -1
+    ground_decor: i32 = -1
+    objects: i32 = -1
+    /// The square under a bridge.
+    under: i32 = -1
+    props: [i32; 5] = [-1; 5]
+    /// On which sides each prop goes on: 1 west, 2 north, 4 east, 8 south.
+    spans: [i32; 5] = [0; 5]
+    prop_count: u64 = 0
+    all_spans: i32 = 0
+    // Drawing state: whether the front, the back and the props are still to be drawn.
+    front: bool = false
+    back: bool = false
+    has_props: bool = false
+    corner_sides: i32 = 0
+    before_corner: i32 = 0
+    after_corner: i32 = 0
+    back_sides: i32 = 0
+    /// Its latest place in the queue.
+    ticket: u32 = 0
+}
+
+/// Everything that is drawn in three dimensions, sorted by square.
+pub struct World {
+    pub size_x: i32
+    pub size_z: i32
+    /// The ground's height at each square's south-west corner, by level, x and z, with one row and
+    /// column more than there are squares. Up is negative.
+    pub heights: Vec<i32>
+    /// Colours instead of textures on the ground.
+    pub low_mem: bool = false
+    priv min_level: i32 = 0
+    /// The number in `pool` of each square, or -1.
+    priv squares: Vec<i32>
+    priv pool: Vec<Square> = []
+    priv grounds: Vec<Ground> = []
+    pub walls: Slab<Wall> = Slab {}
+    pub decors: Slab<Decor> = Slab {}
+    pub ground_decors: Slab<GroundDecor> = Slab {}
+    priv objects: Slab<GroundObjects> = Slab {}
+    pub props: Slab<Prop> = Slab {}
+    /// Props that last one frame.
+    priv passing: Vec<i32> = []
+    priv occlusion: Occlusion
+    pub view: View
+}
+
+pub fn World.new(size_x: i32, size_z: i32) -> World {
+    World {
+        size_x
+        size_z
+        heights: Vec.filled((LEVELS * (size_x + 1) * (size_z + 1)).to_u64(), 0)
+        squares: Vec.filled((LEVELS * size_x * size_z).to_u64(), -1)
+        occlusion: Occlusion.new((LEVELS * (size_x + 1) * (size_z + 1)).to_u64())
+        view: View.new()
+    }
+}
+
+/// Empties the world. Heights stay.
+pub fn World.clear(mut w: World) {
+    for s in mut w.squares { s = -1 }
+    w.pool.clear()
+    w.grounds.clear()
+    w.walls.clear()
+    w.decors.clear()
+    w.ground_decors.clear()
+    w.objects.clear()
+    w.props.clear()
+    w.passing.clear()
+    w.occlusion.forget()
+}
+
+/// Where the corner (`x`, `z`) of `level` is in `heights`, or past the end when there is none.
+@inline
+pub fn World.corner(w: World, level: i32, x: i32, z: i32) -> u64 {
+    if x < 0 || z < 0 || x > w.size_x || z > w.size_z || level < 0 || level >= LEVELS { return w.heights.len() }
+    ((level * (w.size_x + 1) + x) * (w.size_z + 1) + z).to_u64()
+}
+
+@inline
+pub fn World.height(w: World, level: i32, x: i32, z: i32) -> i32 {
+    let at = w.corner(level, x, z)
+    if at < w.heights.len() { w.heights[at] } else { 0 }
+}
+
+pub fn World.set_height(mut w: World, level: i32, x: i32, z: i32, y: i32) {
+    let at = w.corner(level, x, z)
+    if at < w.heights.len() { w.heights[at] = y }
+}
+
+/// Where square (`x`, `z`) of `level` is in `squares`, or past the end when there is none.
+@inline
+pub fn World.slot(w: World, level: i32, x: i32, z: i32) -> u64 {
+    if x < 0 || z < 0 || x >= w.size_x || z >= w.size_z || level < 0 || level >= LEVELS { return w.squares.len() }
+    ((level * w.size_x + x) * w.size_z + z).to_u64()
+}
+
+/// The number of a square in `pool`, if anything is on it.
+@inline
+pub fn World.square(w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    let at = w.slot(level, x, z)
+    if at >= w.squares.len() || w.squares[at] < 0 { return .None }
+    .Some(w.squares[at].to_u64())
+}
+
+/// The square's number, making it first if need be. `.None` outside the world.
+pub fn World.make_square(mut w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    let at = w.slot(level, x, z)
+    if at >= w.squares.len() { return .None }
+    if w.squares[at] < 0 {
+        w.squares[at] = w.pool.len().to_i32()
+        w.pool.push(Square { level, x, z, made_for: level })
+    }
+    .Some(w.squares[at].to_u64())
+}
+
+/// `make_square`, and the ones under it.
+priv fn World.make_column(mut w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    for l in 0..level { let _ = w.make_square(l, x, z) }
+    w.make_square(level, x, z)
+}
+
+/// Draws from `level` up, and makes all its squares.
+pub fn World.start_at(mut w: World, level: i32) {
+    w.min_level = level
+    for x in 0..w.size_x { for z in 0..w.size_z { let _ = w.make_square(level, x, z) } }
+}
+
+/// Lowers everything above a bridge's bottom one level, and hangs the bottom under it.
+pub fn World.push_down(mut w: World, x: i32, z: i32) {
+    if w.slot(0, x, z) >= w.squares.len() { return }
+    let below = w.squares[w.slot(0, x, z)]
+    for level in 0..LEVELS - 1 {
+        let from = w.squares[w.slot(level + 1, x, z)]
+        let at = w.slot(level, x, z)
+        w.squares[at] = from
+        if from < 0 { continue }
+        let s = from.to_u64()
+        w.pool[s].level -= 1
+        for i in 0..w.pool[s].prop_count {
+            let p = w.pool[s].props[i].to_u64()
+            if is_scenery(w.props.items[p].code) && w.props.items[p].min_x == x && w.props.items[p].min_z == z {
+                w.props.items[p].level -= 1
+            }
+        }
+    }
+    let top = w.slot(LEVELS - 1, x, z)
+    w.squares[top] = -1
+    if w.make_square(0, x, z) is .Some(s) { w.pool[s].under = below }
+}
+
+/// Codes hold the kind of thing in the top bits.
+@inline
+priv fn is_scenery(code: i32) -> bool { code >> 29 & 3 == 2 }
+
+/// Draws the square only when the camera shows `draw_level` and up.
+pub fn World.set_draw_level(mut w: World, level: i32, x: i32, z: i32, draw_level: i32) {
+    if w.square(level, x, z) is .Some(s) { w.pool[s].draw_level = draw_level }
+}
+
+/// Lays the floor of a square. `shape` 0 is all underlay and 1 all overlay.
+pub fn World.set_ground(mut w: World, level: i32, x: i32, z: i32, shape: i32, turn: i32, texture: i32, y: Corners, under: Corners, over: Corners, under_rgb: i32, over_rgb: i32) {
+    let .Some(s) = w.make_column(level, x, z) else { return }
+    if shape == 0 {
+        w.pool[s].tile = .Some(Tile { sw: under.sw, se: under.se, ne: under.ne, nw: under.nw, texture: -1, map_rgb: under_rgb, flat: false })
+    } else if shape == 1 {
+        w.pool[s].tile = .Some(Tile { sw: over.sw, se: over.se, ne: over.ne, nw: over.nw, texture, map_rgb: over_rgb, flat: y.level() })
+    } else {
+        w.pool[s].ground = w.grounds.len().to_i32()
+        w.grounds.push(Ground.new(x, z, shape, turn, texture, y, under, over, under_rgb, over_rgb))
+    }
+}
+
+pub fn World.set_ground_decor(mut w: World, move shape: Shape, level: i32, x: i32, z: i32, y: i32, code: i32, info: i32) {
+    if shape is .None { return }
+    let .Some(s) = w.make_square(level, x, z) else { return }
+    w.del_ground_decor(level, x, z)
+    w.pool[s].ground_decor = w.ground_decors.put(GroundDecor { x: x * 128 + 64, y, z: z * 128 + 64, shape: move shape, code, info })
+}
+
+pub fn World.del_ground_decor(mut w: World, level: i32, x: i32, z: i32) {
+    let .Some(s) = w.square(level, x, z) else { return }
+    w.ground_decors.drop(w.pool[s].ground_decor, GroundDecor {})
+    w.pool[s].ground_decor = -1
+}
+
+pub fn World.set_objects(mut w: World, x: i32, z: i32, y: i32, level: i32, code: i32, move top: Shape, move middle: Shape, move bottom: Shape) {
+    let .Some(s) = w.make_square(level, x, z) else { return }
+    let height: i32 = 0
+    for i in 0..w.pool[s].prop_count {
+        if w.props.items[w.pool[s].props[i].to_u64()].shape is .Still(m) { height = max(height, m.obj_raise) }
+    }
+    w.del_objects(level, x, z)
+    w.pool[s].objects = w.objects.put(GroundObjects { x: x * 128 + 64, y, z: z * 128 + 64, top: move top, middle: move middle, bottom: move bottom, code, height })
+}
+
+pub fn World.del_objects(mut w: World, level: i32, x: i32, z: i32) {
+    let .Some(s) = w.square(level, x, z) else { return }
+    w.objects.drop(w.pool[s].objects, GroundObjects {})
+    w.pool[s].objects = -1
+}
+
+pub fn World.set_wall(mut w: World, level: i32, x: i32, z: i32, y: i32, angle1: i32, angle2: i32, move shape1: Shape, move shape2: Shape, code: i32, info: i32) {
+    if shape1 is .None && shape2 is .None { return }
+    let .Some(s) = w.make_column(level, x, z) else { return }
+    w.del_wall(level, x, z)
+    w.pool[s].wall = w.walls.put(Wall { x: x * 128 + 64, y, z: z * 128 + 64, angle1, angle2, shape1: move shape1, shape2: move shape2, code, info })
+}
+
+pub fn World.del_wall(mut w: World, level: i32, x: i32, z: i32) {
+    let .Some(s) = w.square(level, x, z) else { return }
+    w.walls.drop(w.pool[s].wall, Wall {})
+    w.pool[s].wall = -1
+}
+
+pub fn World.set_decor(mut w: World, level: i32, x: i32, z: i32, y: i32, offset_x: i32, offset_z: i32, code: i32, move shape: Shape, info: i32, angle: i32, sides: i32) {
+    if shape is .None { return }
+    let .Some(s) = w.make_column(level, x, z) else { return }
+    w.del_decor(level, x, z)
+    w.pool[s].decor = w.decors.put(Decor { x: x * 128 + offset_x + 64, y, z: z * 128 + offset_z + 64, sides, angle, shape: move shape, code, info })
+}
+
+pub fn World.del_decor(mut w: World, level: i32, x: i32, z: i32) {
+    let .Some(s) = w.square(level, x, z) else { return }
+    w.decors.drop(w.pool[s].decor, Decor {})
+    w.pool[s].decor = -1
+}
+
+/// Moves a wall decoration to where it belongs on a wall `offset` sixteenths as thick as usual.
+pub fn World.move_decor(mut w: World, level: i32, x: i32, z: i32, offset: i32) {
+    let .Some(s) = w.square(level, x, z) else { return }
+    if w.pool[s].decor < 0 { return }
+    let d = w.pool[s].decor.to_u64()
+    let mid_x = x * 128 + 64
+    let mid_z = z * 128 + 64
+    w.decors.items[d].x = mid_x + (w.decors.items[d].x - mid_x) * offset / 16
+    w.decors.items[d].z = mid_z + (w.decors.items[d].z - mid_z) * offset / 16
+}
+
+/// Puts scenery on `width` by `length` squares. Returns false if there is no room.
+pub fn World.add_scenery(mut w: World, level: i32, x: i32, z: i32, y: i32, move shape: Shape, code: i32, info: i32, width: i32, length: i32, yaw: i32) -> bool {
+    if shape is .None { return true }
+    w.add_prop(Prop { level, x: x * 128 + width * 64, y, z: z * 128 + length * 64, shape: move shape, yaw, min_x: x, max_x: x + width - 1, min_z: z, max_z: z + length - 1, code, info }).is_some()
+}
+
+/// Puts something on the squares within `padding` of (`x`, `z`) until `remove_passing`. `ahead`
+/// also takes up the squares it faces.
+pub fn World.add_passing(mut w: World, level: i32, x: i32, y: i32, z: i32, move shape: Shape, code: i32, yaw: i32, padding: i32, ahead: bool) -> bool {
+    let x0 = x - padding
+    let z0 = z - padding
+    let x1 = x + padding
+    let z1 = z + padding
+    if ahead {
+        if yaw > 640 && yaw < 1408 { z1 += 128 }
+        if yaw > 1152 && yaw < 1920 { x1 += 128 }
+        if yaw > 1664 || yaw < 384 { z0 -= 128 }
+        if yaw > 128 && yaw < 896 { x0 -= 128 }
+    }
+    w.add_passing_over(level, x, y, z, x0 / 128, z0 / 128, x1 / 128, z1 / 128, move shape, code, yaw)
+}
+
+/// `add_passing` on the squares given.
+pub fn World.add_passing_over(mut w: World, level: i32, x: i32, y: i32, z: i32, min_x: i32, min_z: i32, max_x: i32, max_z: i32, move shape: Shape, code: i32, yaw: i32) -> bool {
+    if shape is .None { return true }
+    match w.add_prop(Prop { level, x, y, z, shape: move shape, yaw, min_x, max_x, min_z, max_z, code }) {
+        .Some(p) => {
+            w.passing.push(p)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn World.add_prop(mut w: World, move p: Prop) -> Option<i32> {
+    for x in p.min_x..p.max_x + 1 {
+        for z in p.min_z..p.max_z + 1 {
+            if w.slot(p.level, x, z) >= w.squares.len() { return .None }
+            if w.square(p.level, x, z) is .Some(s) && w.pool[s].prop_count >= SQUARE_PROPS { return .None }
+        }
+    }
+    let level = p.level
+    let (min_x, max_x, min_z, max_z) = (p.min_x, p.max_x, p.min_z, p.max_z)
+    let id = w.props.put(move p)
+    for x in min_x..max_x + 1 {
+        for z in min_z..max_z + 1 {
+            let .Some(s) = w.make_column(level, x, z) else { continue }
+            let n = w.pool[s].prop_count
+            let spans = spans_at(x, z, min_x, max_x, min_z, max_z)
+            w.pool[s].props[n] = id
+            w.pool[s].spans[n] = spans
+            w.pool[s].all_spans |= spans
+            w.pool[s].prop_count += 1
+        }
+    }
+    .Some(id)
+}
+
+/// The sides on which something over these squares goes on from (`x`, `z`).
+@inline
+priv fn spans_at(x: i32, z: i32, min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> i32 {
+    (if x > min_x { 1 } else { 0 }) + (if z < max_z { 2 } else { 0 }) + (if x < max_x { 4 } else { 0 }) + if z > min_z { 8 } else { 0 }
+}
+
+priv fn World.del_prop(mut w: World, id: i32) {
+    let p = id.to_u64()
+    let level = w.props.items[p].level
+    for x in w.props.items[p].min_x..w.props.items[p].max_x + 1 {
+        for z in w.props.items[p].min_z..w.props.items[p].max_z + 1 {
+            let .Some(s) = w.square(level, x, z) else { continue }
+            let kept: u64 = 0
+            let all: i32 = 0
+            for i in 0..w.pool[s].prop_count {
+                if w.pool[s].props[i] == id { continue }
+                w.pool[s].props[kept] = w.pool[s].props[i]
+                w.pool[s].spans[kept] = w.pool[s].spans[i]
+                all |= w.pool[s].spans[i]
+                kept += 1
+            }
+            w.pool[s].prop_count = kept
+            w.pool[s].all_spans = all
+        }
+    }
+    w.props.drop(id, Prop {})
+}
+
+/// The scenery whose south-west corner is here.
+pub fn World.scenery(w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    let .Some(s) = w.square(level, x, z) else { return .None }
+    for i in 0..w.pool[s].prop_count {
+        let p = w.pool[s].props[i].to_u64()
+        if is_scenery(w.props.items[p].code) && w.props.items[p].min_x == x && w.props.items[p].min_z == z { return .Some(p) }
+    }
+    .None
+}
+
+pub fn World.del_scenery(mut w: World, level: i32, x: i32, z: i32) {
+    if w.scenery(level, x, z) is .Some(p) { w.del_prop(p.to_i32()) }
+}
+
+/// Removes what lasts one frame.
+pub fn World.remove_passing(mut w: World) {
+    let passing = std.mem.take(mut w.passing)
+    for p in passing { w.del_prop(p) }
+    passing.clear()
+    w.passing = move passing
+}
+
+/// The number in `walls` of the wall here.
+pub fn World.wall(w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    let .Some(s) = w.square(level, x, z) else { return .None }
+    if w.pool[s].wall < 0 { .None } else { .Some(w.pool[s].wall.to_u64()) }
+}
+
+/// The number in `decors` of the wall decoration here.
+pub fn World.decor(w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    let .Some(s) = w.square(level, x, z) else { return .None }
+    if w.pool[s].decor < 0 { .None } else { .Some(w.pool[s].decor.to_u64()) }
+}
+
+/// The number in `ground_decors` of the ground decoration here.
+pub fn World.ground_decor(w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    let .Some(s) = w.square(level, x, z) else { return .None }
+    if w.pool[s].ground_decor < 0 { .None } else { .Some(w.pool[s].ground_decor.to_u64()) }
+}
+
+/// The code of the wall here, or 0.
+pub fn World.wall_code(w: World, level: i32, x: i32, z: i32) -> i32 {
+    if w.wall(level, x, z) is .Some(i) { w.walls.items[i].code } else { 0 }
+}
+
+pub fn World.decor_code(w: World, level: i32, x: i32, z: i32) -> i32 {
+    if w.decor(level, x, z) is .Some(i) { w.decors.items[i].code } else { 0 }
+}
+
+pub fn World.scenery_code(w: World, level: i32, x: i32, z: i32) -> i32 {
+    if w.scenery(level, x, z) is .Some(i) { w.props.items[i].code } else { 0 }
+}
+
+pub fn World.ground_decor_code(w: World, level: i32, x: i32, z: i32) -> i32 {
+    if w.ground_decor(level, x, z) is .Some(i) { w.ground_decors.items[i].code } else { 0 }
+}
+
+/// The shape and angle of the loc with `code` here, packed as the map has them, or -1.
+pub fn World.info_of(w: World, level: i32, x: i32, z: i32, code: i32) -> i32 {
+    if w.wall(level, x, z) is .Some(i) && w.walls.items[i].code == code { return w.walls.items[i].info & 255 }
+    if w.decor(level, x, z) is .Some(i) && w.decors.items[i].code == code { return w.decors.items[i].info & 255 }
+    if w.ground_decor(level, x, z) is .Some(i) && w.ground_decors.items[i].code == code { return w.ground_decors.items[i].info & 255 }
+    let .Some(s) = w.square(level, x, z) else { return -1 }
+    for i in 0..w.pool[s].prop_count {
+        let p = w.pool[s].props[i].to_u64()
+        if w.props.items[p].code == code { return w.props.items[p].info & 255 }
+    }
+    -1
+}

@@ -82,3 +82,17 @@ reference output. Print reference values from the original code and put them in 
 - `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
   are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
   one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
+- `wiki` sorts names like `localeCompare` for ASCII only, which covers every name in the game. The
+  programs run from the repository's root and take an optional output directory.
+- `gateway` counts traffic in UTF-8 bytes. The original counted UTF-16 units.
+- `gateway` refuses more: unmasked WebSocket frames, text that isn't UTF-8, fields of the wrong type,
+  a first message above 1 MiB and request bodies above 1 MiB. It answers a badly encoded path with 400
+  instead of 500, and removes control characters from its log lines.
+- `gateway` keeps no compression window between messages on the public port, so an idle connection costs
+  no memory. Messages compress a little less.
+- `gateway` records the address of IPv4 clients only.
+- `gateway` memory samples have no JavaScript heap, thread or worker fields.
+- `gateway` needs an `http://` address in `ENGINE_MANAGEMENT_URL`. It waits for the name server when it
+  looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
+- `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always
+  has `fromSelf`.

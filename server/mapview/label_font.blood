@@ -1,0 +1,78 @@
+namespace mapview
+
+/// The label fonts' names in the archive, smallest first.
+pub const FONTS: [str; 8] = ["f11", "f12", "f14", "f17", "f19", "f22", "f26", "f30"]
+
+/// The characters a label font holds, in order.
+priv const CHARSET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!\"£$%^&*()-_=+[{]};:'@#~,<.>/?\\| "
+
+/// The glyph other characters are drawn with.
+priv const STRAY: u8 = 74
+
+/// A font for place names.
+///
+/// The data starts with nine bytes for each character: where its pixels start (14, 7 and 7 bits),
+/// width, height, left bearing, ascent, advance, and line height. One byte per pixel follows.
+pub struct LabelFont {
+    priv data: Vec<u8>
+    /// Where each Latin-1 character's nine bytes start.
+    priv info: Vec<u64>
+}
+
+pub fn LabelFont.of(bytes: [u8]) -> LabelFont {
+    let info: Vec<u64> = Vec.filled(256, STRAY.to_u64() * 9)
+    let chars = rsio.str_to_latin1(CHARSET)
+    for i in 0..chars.len() { info[chars[i].to_u64()] = i * 9 }
+    LabelFont { data: std.slice.to_vec(bytes), info: move info }
+}
+
+priv fn LabelFont.byte(f: LabelFont, at: u64) -> i32 { if at < f.data.len() { f.data[at].to_i32() } else { 0 } }
+
+pub fn LabelFont.line_height(f: LabelFont) -> i32 { f.byte(8) - 1 }
+
+/// How far capitals rise above the baseline.
+pub fn LabelFont.ascent(f: LabelFont) -> i32 { f.byte(6) }
+
+/// The width of `text`. Tags such as `@red@` and `~abc~` take none.
+pub fn LabelFont.width(f: LabelFont, text: str) -> i32 {
+    let s = rsio.str_to_latin1(text)
+    let w: i32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if (s[i] == '@' || s[i] == '~') && i + 4 < s.len() && s[i + 4] == s[i] {
+            i += 5
+            continue
+        }
+        w += f.byte(f.info[s[i].to_u64()] + 7)
+        i += 1
+    }
+    w
+}
+
+/// Draws `text` centred on `x` over a shadow, with its baseline at `y`.
+pub fn LabelFont.centre(f: LabelFont, mut c: client.Canvas, text: str, x: i32, y: i32, rgb: i32) {
+    let at = x - f.width(text) / 2
+    for ch in rsio.str_to_latin1(text) {
+        let info = f.info[ch.to_u64()]
+        f.glyph(mut c, info, at + 1, y, 0)
+        f.glyph(mut c, info, at, y + 1, 0)
+        f.glyph(mut c, info, at, y, rgb)
+        at += f.byte(info + 7)
+    }
+}
+
+priv fn LabelFont.glyph(f: LabelFont, mut c: client.Canvas, info: u64, x: i32, y: i32, rgb: i32) {
+    let w = f.byte(info + 3)
+    let left = x + f.byte(info + 5)
+    let top = y - f.byte(info + 6)
+    let from = f.byte(info) << 14 | f.byte(info + 1) << 7 | f.byte(info + 2)
+    for row in 0..f.byte(info + 4) {
+        let py = top + row
+        if py < c.min_y || py >= c.max_y { continue }
+        for col in 0..w {
+            let px = left + col
+            if px < c.min_x || px >= c.max_x { continue }
+            if f.byte((from + row * w + col).to_u64()) != 0 { c.px[(py * c.width + px).to_u64()] = rgb }
+        }
+    }
+}

@@ -1,0 +1,401 @@
+namespace client
+
+// By where the camera is from a square: x less, same or more, then z likewise. Which sides of the
+// square face it, which walls it sees from inside as well, and which it sees only over the props.
+priv const FRONT_SIDES: [i32; 9] = [19, 55, 38, 155, 255, 110, 137, 205, 76]
+priv const SPLIT_SIDES: [i32; 9] = [160, 192, 80, 96, 0, 144, 80, 48, 160]
+priv const BACK_SIDES: [i32; 9] = [76, 8, 137, 4, 0, 1, 38, 2, 19]
+
+// For a corner post in each corner: the sides of props that must be drawn before it.
+priv const BEFORE_16: [i32; 9] = [0, 0, 2, 0, 0, 2, 1, 1, 0]
+priv const BEFORE_32: [i32; 9] = [2, 0, 0, 2, 0, 0, 0, 4, 4]
+priv const BEFORE_64: [i32; 9] = [0, 4, 4, 8, 0, 0, 8, 0, 0]
+priv const BEFORE_128: [i32; 9] = [1, 1, 0, 0, 0, 8, 0, 0, 8]
+
+// How far decorations on a diagonal wall stand off it, by angle.
+priv const DECOR_X: [i32; 4] = [53, -53, -53, 53]
+priv const DECOR_Z: [i32; 4] = [-53, -53, 53, 53]
+priv const DECOR_X2: [i32; 4] = [-45, 45, 45, -45]
+priv const DECOR_Z2: [i32; 4] = [45, 45, -45, -45]
+
+/// Squares waiting to be drawn. One that joins again loses its earlier place.
+priv struct Queue {
+    waiting: Vec<(u32, u32)> = []
+    next: u64 = 0
+    tickets: u32 = 0
+    /// Squares in view whose backs are not yet drawn.
+    left: i32 = 0
+}
+
+/// Draws the world as seen from (`x`, `y`, `z`), showing up to `level`.
+pub fn World.draw<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: A, x: i32, y: i32, z: i32, level: i32, yaw: i32, pitch: i32) {
+    w.view.x = max(min(x, w.size_x * 128 - 1), 0)
+    w.view.y = y
+    w.view.z = max(min(z, w.size_z * 128 - 1), 0)
+    w.view.tile_x = w.view.x / 128
+    w.view.tile_z = w.view.z / 128
+    w.view.cam = Camera { sin_pitch: cell(r.sin, pitch), cos_pitch: cell(r.cos, pitch), sin_yaw: cell(r.sin, yaw), cos_yaw: cell(r.cos, yaw) }
+    w.view.facing = (max(min((pitch - 128) / 32, 7), 0) * 32 + (yaw / 64 & 31)).to_u64() * SPAN * SPAN
+    w.view.min_x = max(w.view.tile_x - REACH, 0)
+    w.view.min_z = max(w.view.tile_z - REACH, 0)
+    w.view.max_x = min(w.view.tile_x + REACH, w.size_x)
+    w.view.max_z = min(w.view.tile_z + REACH, w.size_z)
+    w.occlusion.frame += 1
+    w.aim_occluders(level)
+    let q = Queue { left: w.mark_visible(level) }
+    // Inwards from the edge, first the squares with nothing in front of them, then any that are left.
+    for pass in 0..2 {
+        for l in w.min_level..LEVELS {
+            for dx in -REACH..1 {
+                for dz in -REACH..1 {
+                    for (tx, tz) in [
+                        (w.view.tile_x + dx, w.view.tile_z + dz)
+                        (w.view.tile_x + dx, w.view.tile_z - dz)
+                        (w.view.tile_x - dx, w.view.tile_z + dz)
+                        (w.view.tile_x - dx, w.view.tile_z - dz)
+                    ] {
+                        if tx < w.view.min_x || tx >= w.view.max_x || tz < w.view.min_z || tz >= w.view.max_z { continue }
+                        if w.square(l, tx, tz) is .Some(at) && w.pool[at].front { w.fill(mut r, mut s, mut a, mut q, at, pass == 0) }
+                    }
+                    if q.left == 0 {
+                        w.view.picking = false
+                        return
+                    }
+                }
+            }
+        }
+    }
+    w.view.picking = false
+}
+
+/// Notes what is to be drawn, and counts the squares.
+priv fn World.mark_visible(mut w: World, level: i32) -> i32 {
+    let count: i32 = 0
+    for l in w.min_level..LEVELS {
+        for x in w.view.min_x..w.view.max_x {
+            for z in w.view.min_z..w.view.max_z {
+                let .Some(at) = w.square(l, x, z) else { continue }
+                let seen = w.pool[at].draw_level <= level
+                    && (w.view.may_see(x + REACH - w.view.tile_x, z + REACH - w.view.tile_z) || w.height(l, x, z) - w.view.y >= 2000)
+                w.pool[at].front = seen
+                w.pool[at].back = seen
+                if seen {
+                    w.pool[at].has_props = w.pool[at].prop_count > 0
+                    count += 1
+                } else {
+                    w.pool[at].corner_sides = 0
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn World.join(mut w: World, mut q: Queue, at: u64) {
+    q.tickets += 1
+    w.pool[at].ticket = q.tickets
+    q.waiting.push((at.to_u32(), q.tickets))
+}
+
+priv fn World.next(mut w: World, mut q: Queue) -> Option<u64> {
+    while q.next < q.waiting.len() {
+        let (at, ticket) = q.waiting[q.next]
+        q.next += 1
+        if w.pool[at.to_u64()].ticket == ticket {
+            w.pool[at.to_u64()].ticket = 0
+            return .Some(at.to_u64())
+        }
+    }
+    q.waiting.clear()
+    q.next = 0
+    .None
+}
+
+/// The square here if its back is still to be drawn.
+@inline
+priv fn World.undrawn(w: World, level: i32, x: i32, z: i32) -> Option<u64> {
+    if w.square(level, x, z) is .Some(at) && w.pool[at].back { return .Some(at) }
+    .None
+}
+
+/// Whether a square next to this one, farther from the camera, must be drawn first. With `spans`,
+/// one that is done but for a prop reaching over from here does not count.
+priv fn World.waits_for_neighbour(w: World, level: i32, x: i32, z: i32, front: bool, spans: i32) -> bool {
+    let v: view View = w.view
+    if x <= v.tile_x && x > v.min_x && w.blocks(level, x - 1, z, front, spans & 1) { return true }
+    if x >= v.tile_x && x < v.max_x - 1 && w.blocks(level, x + 1, z, front, spans & 4) { return true }
+    if z <= v.tile_z && z > v.min_z && w.blocks(level, x, z - 1, front, spans & 8) { return true }
+    z >= v.tile_z && z < v.max_z - 1 && w.blocks(level, x, z + 1, front, spans & 2)
+}
+
+@inline
+priv fn World.blocks(w: World, level: i32, x: i32, z: i32, front: bool, span: i32) -> bool {
+    let .Some(at) = w.undrawn(level, x, z) else { return false }
+    !front || w.pool[at].front || span == 0
+}
+
+/// Queues the squares next to this one, nearer to the camera, that are not done. `spans` picks which.
+priv fn World.join_nearer(mut w: World, mut q: Queue, level: i32, x: i32, z: i32, spans: i32) {
+    if x < w.view.tile_x && spans & 4 != 0 { if w.undrawn(level, x + 1, z) is .Some(at) { w.join(mut q, at) } }
+    if z < w.view.tile_z && spans & 2 != 0 { if w.undrawn(level, x, z + 1) is .Some(at) { w.join(mut q, at) } }
+    if x > w.view.tile_x && spans & 1 != 0 { if w.undrawn(level, x - 1, z) is .Some(at) { w.join(mut q, at) } }
+    if z > w.view.tile_z && spans & 8 != 0 { if w.undrawn(level, x, z - 1) is .Some(at) { w.join(mut q, at) } }
+}
+
+/// Draws a square and every one that was waiting for it.
+priv fn World.fill<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: A, mut q: Queue, first: u64, wait: bool) {
+    let wait = wait
+    w.join(mut q, first)
+    while w.next(mut q) is .Some(at) {
+        if !w.pool[at].back { continue }
+        let x = w.pool[at].x
+        let z = w.pool[at].z
+        let level = w.pool[at].level
+        if w.pool[at].front {
+            if wait {
+                if level > 0 && w.undrawn(level - 1, x, z).is_some() { continue }
+                if w.waits_for_neighbour(level, x, z, true, w.pool[at].all_spans) { continue }
+            }
+            wait = true
+            w.pool[at].front = false
+            w.draw_front(mut r, mut s, mut a, at)
+            if w.pool[at].all_spans != 0 { w.join_nearer(mut q, level, x, z, w.pool[at].all_spans) }
+        }
+        if w.pool[at].corner_sides != 0 { w.draw_corner(mut r, mut s, mut a, at) }
+        if w.pool[at].has_props {
+            w.pool[at].has_props = w.draw_props(mut r, mut s, mut a, mut q, at)
+            if w.pool[at].has_props { continue }
+        }
+        if !w.pool[at].back || w.pool[at].corner_sides != 0 || w.waits_for_neighbour(level, x, z, false, 0) { continue }
+        w.pool[at].back = false
+        q.left -= 1
+        w.draw_back(mut r, mut s, mut a, at)
+        if level < LEVELS - 1 { if w.undrawn(level + 1, x, z) is .Some(above) { w.join(mut q, above) } }
+        w.join_nearer(mut q, level, x, z, 15)
+    }
+}
+
+/// Draws one thing at a place in the world.
+@inline
+priv fn show<A: Actors>(shape: Shape, mut r: Raster, mut s: Stage, mut a: A, v: View, yaw: i32, x: i32, y: i32, z: i32, code: i32) {
+    match shape {
+        .None => {}
+        .Still(m) => m.draw_at(mut r, mut s, v.cam, yaw, x - v.x, y - v.y, z - v.z, code)
+        _ => { if a.pose(shape, r) is .Some(m) { m.draw_at(mut r, mut s, v.cam, yaw, x - v.x, y - v.y, z - v.z, code) } }
+    }
+}
+
+@inline
+priv fn tall<A: Actors>(shape: Shape, a: A) -> i32 {
+    match shape {
+        .Still(m) => m.height
+        .None => 0
+        _ => a.height(shape)
+    }
+}
+
+/// Draws the square's floor, the walls on the far side, and what lies on the floor.
+priv fn World.draw_front<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: A, at: u64) {
+    let x = w.pool[at].x
+    let z = w.pool[at].z
+    let level = w.pool[at].made_for
+    if w.pool[at].under >= 0 {
+        let under = w.pool[at].under.to_u64()
+        let _ = w.draw_floor(mut r, under, 0, x, z)
+        if w.pool[under].wall >= 0 {
+            let l: view Wall = w.walls.items[w.pool[under].wall.to_u64()]
+            show(l.shape1, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
+        }
+        for i in 0..w.pool[under].prop_count {
+            let p: view Prop = w.props.items[w.pool[under].props[i].to_u64()]
+            show(p.shape, mut r, mut s, mut a, w.view, p.yaw, p.x, p.y, p.z, p.code)
+        }
+    }
+    let floor = w.draw_floor(mut r, at, level, x, z)
+
+    let from: u64 = 0
+    let front: i32 = 0
+    if w.pool[at].wall >= 0 || w.pool[at].decor >= 0 {
+        from = if w.view.tile_x == x { 1 } else if w.view.tile_x < x { 2 } else { 0 }
+        from += if w.view.tile_z == z { 3 } else if w.view.tile_z > z { 6 } else { 0 }
+        front = FRONT_SIDES[from]
+        w.pool[at].back_sides = BACK_SIDES[from]
+    }
+    if w.pool[at].wall >= 0 {
+        let id = w.pool[at].wall.to_u64()
+        let angle1 = w.walls.items[id].angle1
+        let angle2 = w.walls.items[id].angle2
+        let (sides, before): (i32, i32) = if angle1 & SPLIT_SIDES[from] == 0 {
+            (0, 0)
+        } else {
+            match angle1 {
+                16 => (3, BEFORE_16[from])
+                32 => (6, BEFORE_32[from])
+                64 => (12, BEFORE_64[from])
+                _ => (9, BEFORE_128[from])
+            }
+        }
+        w.pool[at].corner_sides = sides
+        if sides != 0 {
+            w.pool[at].before_corner = before
+            w.pool[at].after_corner = sides - before
+        }
+        if angle1 & front != 0 && !w.wall_hidden(level, x, z, angle1) { w.draw_wall(mut r, mut s, mut a, id, false) }
+        if angle2 & front != 0 && !w.wall_hidden(level, x, z, angle2) { w.draw_wall(mut r, mut s, mut a, id, true) }
+    }
+    if w.pool[at].decor >= 0 { w.draw_decor(mut r, mut s, mut a, at, front, false) }
+    if floor {
+        if w.pool[at].ground_decor >= 0 {
+            let d: view GroundDecor = w.ground_decors.items[w.pool[at].ground_decor.to_u64()]
+            show(d.shape, mut r, mut s, mut a, w.view, 0, d.x, d.y, d.z, d.code)
+        }
+        if w.pool[at].objects >= 0 { w.draw_objects(mut r, mut s, mut a, at, false) }
+    }
+}
+
+priv fn World.draw_wall<A: Actors>(w: World, mut r: Raster, mut s: Stage, mut a: A, id: u64, second: bool) {
+    let l: view Wall = w.walls.items[id]
+    if second {
+        show(l.shape2, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
+    } else {
+        show(l.shape1, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
+    }
+}
+
+/// Draws the wall decoration if it is on one of `sides`. Those on diagonal walls are drawn on
+/// whichever side of the wall faces the camera.
+priv fn World.draw_decor<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: A, at: u64, sides: i32, back: bool) {
+    let id = w.pool[at].decor.to_u64()
+    let high = tall(w.decors.items[id].shape, a)
+    if w.hidden(w.pool[at].made_for, w.pool[at].x, w.pool[at].z, high) { return }
+    let d: view Decor = w.decors.items[id]
+    if d.sides & sides != 0 {
+        show(d.shape, mut r, mut s, mut a, w.view, d.angle, d.x, d.y, d.z, d.code)
+    } else if d.sides & 0x300 != 0 {
+        let angle = (d.angle & 3).to_u64()
+        let near_x = if d.angle == 1 || d.angle == 2 { w.view.x - d.x } else { d.x - w.view.x }
+        let near_z = if d.angle == 2 || d.angle == 3 { w.view.z - d.z } else { d.z - w.view.z }
+        if d.sides & 0x100 != 0 && (if back { near_z >= near_x } else { near_z < near_x }) {
+            show(d.shape, mut r, mut s, mut a, w.view, d.angle * 512 + 256, d.x + DECOR_X[angle], d.y, d.z + DECOR_Z[angle], d.code)
+        }
+        if d.sides & 0x200 != 0 && (if back { near_z <= near_x } else { near_z > near_x }) {
+            show(d.shape, mut r, mut s, mut a, w.view, d.angle * 512 + 1280 & 0x7ff, d.x + DECOR_X2[angle], d.y, d.z + DECOR_Z2[angle], d.code)
+        }
+    }
+}
+
+/// Draws the objects if they are raised, or if they are not, as `raised` says.
+priv fn World.draw_objects<A: Actors>(w: World, mut r: Raster, mut s: Stage, mut a: A, at: u64, raised: bool) {
+    let o: view GroundObjects = w.objects.items[w.pool[at].objects.to_u64()]
+    if (o.height != 0) != raised { return }
+    let y = o.y - o.height
+    show(o.bottom, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
+    show(o.middle, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
+    show(o.top, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
+}
+
+/// Draws a wall between props that go over it, once those behind it are done.
+priv fn World.draw_corner<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: A, at: u64) {
+    for i in 0..w.pool[at].prop_count {
+        let drawn = w.props.items[w.pool[at].props[i].to_u64()].drawn == w.occlusion.frame
+        if !drawn && w.pool[at].spans[i] & w.pool[at].corner_sides == w.pool[at].before_corner { return }
+    }
+    if w.pool[at].wall >= 0 {
+        let id = w.pool[at].wall.to_u64()
+        if !w.wall_hidden(w.pool[at].made_for, w.pool[at].x, w.pool[at].z, w.walls.items[id].angle1) { w.draw_wall(mut r, mut s, mut a, id, false) }
+    }
+    w.pool[at].corner_sides = 0
+}
+
+/// Draws the props on the square, farthest first, but for those that still wait for one of their
+/// other squares. Returns whether there are any such.
+priv fn World.draw_props<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: A, mut q: Queue, at: u64) -> bool {
+    let frame = w.occlusion.frame
+    let level = w.pool[at].level
+    let waiting = false
+    let ready: [u64; 5] = [0; 5]
+    let count: u64 = 0
+    for i in 0..w.pool[at].prop_count {
+        let id = w.pool[at].props[i].to_u64()
+        if w.props.items[id].drawn == frame { continue }
+        let p: view Prop = w.props.items[id]
+        let blocked = false
+        for x in p.min_x..p.max_x + 1 {
+            for z in p.min_z..p.max_z + 1 {
+                let .Some(other) = w.square(level, x, z) else { return false }
+                let o: view Square = w.pool[other]
+                if o.front || (o.corner_sides != 0 && spans_at(x, z, p.min_x, p.max_x, p.min_z, p.max_z) & o.corner_sides == w.pool[at].after_corner) {
+                    blocked = true
+                    break
+                }
+            }
+            if blocked { break }
+        }
+        if blocked {
+            waiting = true
+            continue
+        }
+        let away = max(w.view.tile_x - p.min_x, p.max_x - w.view.tile_x) + max(w.view.tile_z - p.min_z, p.max_z - w.view.tile_z)
+        w.props.items[id].distance = away
+        ready[count] = id
+        count += 1
+    }
+    for _ in 0..count {
+        let id = w.farthest(ready, count)
+        w.props.items[id].drawn = frame
+        let (min_x, max_x) = (w.props.items[id].min_x, w.props.items[id].max_x)
+        let (min_z, max_z) = (w.props.items[id].min_z, w.props.items[id].max_z)
+        let high = tall(w.props.items[id].shape, a)
+        if !w.area_hidden(w.pool[at].made_for, min_x, max_x, min_z, max_z, high) {
+            let p: view Prop = w.props.items[id]
+            show(p.shape, mut r, mut s, mut a, w.view, p.yaw, p.x, p.y, p.z, p.code)
+        }
+        for x in min_x..max_x + 1 {
+            for z in min_z..max_z + 1 {
+                let .Some(other) = w.square(level, x, z) else { return false }
+                if w.pool[other].corner_sides != 0 || (other != at && w.pool[other].back) { w.join(mut q, other) }
+            }
+        }
+    }
+    waiting
+}
+
+/// The prop farthest from the camera among those not yet drawn: by squares, then by exact distance.
+@overflow(wrap)
+priv fn World.farthest(w: World, ready: [u64], count: u64) -> u64 {
+    let best = ready[0]
+    let distance: i32 = -50
+    for i in 0..count {
+        let p: view Prop = w.props.items[ready[i]]
+        if p.drawn == w.occlusion.frame { continue }
+        if p.distance > distance || (p.distance == distance && w.square_distance(ready[i]) > w.square_distance(best)) {
+            best = ready[i]
+            distance = p.distance
+        }
+    }
+    best
+}
+
+@inline
+@overflow(wrap)
+priv fn World.square_distance(w: World, id: u64) -> i32 {
+    let dx = w.props.items[id].x - w.view.x
+    let dz = w.props.items[id].z - w.view.z
+    dx * dx + dz * dz
+}
+
+/// Draws what is in front of the props: raised objects and the walls on the near side.
+priv fn World.draw_back<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: A, at: u64) {
+    if w.pool[at].objects >= 0 { w.draw_objects(mut r, mut s, mut a, at, true) }
+    let sides = w.pool[at].back_sides
+    if sides == 0 { return }
+    if w.pool[at].decor >= 0 { w.draw_decor(mut r, mut s, mut a, at, sides, true) }
+    if w.pool[at].wall >= 0 {
+        let (level, x, z) = (w.pool[at].made_for, w.pool[at].x, w.pool[at].z)
+        let id = w.pool[at].wall.to_u64()
+        let angle1 = w.walls.items[id].angle1
+        let angle2 = w.walls.items[id].angle2
+        if angle2 & sides != 0 && !w.wall_hidden(level, x, z, angle2) { w.draw_wall(mut r, mut s, mut a, id, true) }
+        if angle1 & sides != 0 && !w.wall_hidden(level, x, z, angle1) { w.draw_wall(mut r, mut s, mut a, id, false) }
+    }
+}

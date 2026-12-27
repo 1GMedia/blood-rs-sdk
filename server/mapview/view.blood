@@ -1,0 +1,487 @@
+namespace mapview
+
+/// What each icon means, in the order of the archive's icons. An empty name is a slot without one.
+priv const KEY_NAMES: [str; 55] = [
+    "General Store", "Sword Shop", "Magic Shop", "Axe Shop", "Helmet Shop", "Bank", "Quest Start",
+    "Amulet Shop", "Mining Site", "Furnace", "Anvil", "Combat Training", "Dungeon", "Staff Shop",
+    "Platebody Shop", "Platelegs Shop", "Scimitar Shop", "Archery Shop", "Shield Shop", "Altar",
+    "Herbalist", "Jewelery", "Gem Shop", "Crafting Shop", "Candle Shop", "Fishing Shop",
+    "Fishing Spot", "Clothes Shop", "Apothecary", "Silk Trader", "Kebab Seller", "Pub/Bar",
+    "Mace Shop", "Tannery", "Rare Trees", "Spinning Wheel", "Food Shop", "Cookery Shop",
+    "Mini-Game", "Water Source", "Cooking Range", "Skirt Shop", "Potters Wheel", "Windmill",
+    "Mining Shop", "Chainmail Shop", "Silver Shop", "Fur Trader", "Spice Shop", "Agility Training",
+    "Vegetable Store", "Slayer Master", "Hairdresser", "", "Makeover Mage",
+]
+
+priv const MIN_ZOOM: f64 = 1.5
+priv const MAX_ZOOM: f64 = 16.0
+
+/// The zoom buttons along the bottom.
+priv const PRESETS: [(str, f64); 4] = [("37%", 3.0), ("50%", 4.0), ("75%", 6.0), ("100%", 8.0)]
+
+priv const KEY_X: i32 = 5
+priv const KEY_Y: i32 = 13
+priv const KEY_WIDTH: i32 = 140
+priv const OVERVIEW_HEIGHT: i32 = 180
+
+/// A box's top left edge, face, and bottom right edge.
+@derive(Copy)
+priv struct Bevel { light: i32, face: i32, dark: i32 }
+
+priv const IDLE: Bevel = Bevel { light: 0x887755, face: 0x776644, dark: 0x665533 }
+priv const ACTIVE: Bevel = Bevel { light: 0xaa0000, face: 0x990000, dark: 0x880000 }
+priv const PANEL: Bevel = Bevel { light: 0x999999, face: 0x777777, dark: 0x555555 }
+
+/// A held arrow key.
+@derive(Copy, Eq)
+pub enum Arrow { Left, Right, Up, Down }
+
+/// The map on a canvas: where it looks, what it shows, and what the user is doing to it.
+///
+/// `step` advances it by one turn of 14 ms and `draw` paints it.
+pub struct MapView {
+    pub canvas: client.Canvas
+    pub atlas: Atlas
+    pub layers: Layers = Layers {}
+    pub heat: Option<Heat> = .None
+    pub heat_loading: bool = false
+    pub crowd: Crowd = Crowd {}
+    /// The tile in the middle, counted from the top left of the map.
+    pub focus_x: i32 = 0
+    pub focus_y: i32 = 0
+    /// Two pixels per tile at 2. `zoom` drifts towards `target_zoom`.
+    pub zoom: f64 = 4.0
+    pub target_zoom: f64 = 4.0
+    pub redraw: bool = true
+    /// Milliseconds on the page's clock.
+    pub now: f64 = 0.0
+    /// The user asked for a picture of the whole map.
+    pub export_wanted: bool = false
+    priv overview: client.Pix32 = client.Pix32 {}
+    priv show_overview: bool = false
+    priv show_key: bool = false
+    /// The first icon the key lists, and where it is scrolling to.
+    priv key_first: i32 = 0
+    priv key_target: i32 = 0
+    priv hover: i32 = -1
+    priv flash: Flash = Flash {}
+    priv held: [bool; 4] = [false; 4]
+    priv typed: Vec<u8> = []
+    priv wheel: f64 = 0.0
+    priv mouse: Mouse = Mouse {}
+    priv fingers: Fingers = Fingers {}
+}
+
+/// The pointer. Presses wait in `next_button` until the next step.
+@derive(Copy)
+pub struct Mouse {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    /// The button held now: 0 for none, 1, or 2 for the right one.
+    pub button: i32 = 0
+    /// Where the drag in progress began. `press_x` is -1 when a press must not drag the map.
+    pub press_x: i32 = 0
+    pub press_y: i32 = 0
+    pub next_button: i32 = 0
+    pub dragging: bool = false
+    priv from_x: i32 = -1
+    priv from_y: i32 = -1
+}
+
+/// A touch gesture: how things stood when a finger last came down or left.
+@derive(Copy)
+priv struct Fingers {
+    count: u64 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    apart: f64 = 0.0
+    zoom: f64 = 0.0
+    focus_x: i32 = 0
+    focus_y: i32 = 0
+}
+
+/// Opens on Lumbridge.
+pub fn MapView.new(move atlas: Atlas, width: i32, height: i32) -> MapView {
+    let small = client.Canvas.new(OVERVIEW_HEIGHT * atlas.width / std.num.max(atlas.height, 1), OVERVIEW_HEIGHT)
+    let view = MapView { canvas: client.Canvas.new(width, height), atlas: move atlas }
+    view.focus_x = 50 * 64 - view.atlas.origin_x
+    view.focus_y = view.atlas.origin_z + view.atlas.height - 50 * 64
+    let whole = Viewport { left: 0, top: 0, right: view.atlas.width, bottom: view.atlas.height }
+    view.atlas.paint(mut small, whole, view.zoom, view.layers, view.flash)
+    small.outline(0, 0, small.width, small.height, client.BLACK)
+    small.outline(1, 1, small.width - 2, small.height - 2, IDLE.light)
+    view.overview = client.Pix32.of_canvas(move small)
+    view
+}
+
+pub fn MapView.resize(mut view: MapView, width: i32, height: i32) {
+    view.canvas = client.Canvas.new(width, height)
+    view.redraw = true
+}
+
+/// `n / d` rounded towards zero, for `d` above 0.
+priv fn part(n: f64, d: f64) -> i32 { (n / d).to_i32() }
+
+pub fn MapView.viewport(view: MapView) -> Viewport {
+    let across = part(view.canvas.width.to_f64(), view.zoom)
+    let down = part(view.canvas.height.to_f64(), view.zoom)
+    Viewport {
+        left: view.focus_x - across
+        top: view.focus_y - down
+        right: view.focus_x + across
+        bottom: view.focus_y + down
+    }
+}
+
+priv fn MapView.key_height(view: MapView) -> i32 { view.canvas.height - KEY_Y - 20 }
+
+/// How many icons the key has room for.
+priv fn MapView.key_rows(view: MapView) -> i32 { std.num.max(0, (view.key_height() - 3) / 18) }
+
+priv fn MapView.overview_at(view: MapView) -> (i32, i32) {
+    (view.canvas.width - view.overview.w - 5, view.canvas.height - OVERVIEW_HEIGHT - 20)
+}
+
+pub fn MapView.draw(mut view: MapView) {
+    view.canvas.clear()
+    let v = view.viewport()
+    view.atlas.paint(mut view.canvas, v, view.zoom, view.layers, view.flash)
+    if view.layers.history {
+        if view.heat is .Some(heat) { heat.paint(mut view.canvas, v) }
+        if view.heat_loading && view.atlas.text is .Some(font) {
+            font.draw(mut view.canvas, "loading 7d movement traces...", 11, 27, client.BLACK)
+            font.draw(mut view.canvas, "loading 7d movement traces...", 10, 26, client.CYAN)
+        }
+    }
+    if view.layers.players { view.crowd.paint(mut view.canvas, view.atlas, v, view.now, view.zoom >= 6.0) }
+    if view.show_overview { view.draw_overview(v) }
+    if view.show_key { view.draw_key() }
+
+    let (x, y) = view.overview_at()
+    view.draw_box(x, y + OVERVIEW_HEIGHT, view.overview.w, 18, IDLE, "Overview")
+    view.draw_box(KEY_X, KEY_Y + view.key_height(), KEY_WIDTH, 18, IDLE, "Key")
+    for i in 0..PRESETS.len() {
+        let (name, zoom) = PRESETS[i]
+        view.draw_box(preset_x(i), view.key_height() + 1, 50, 30, if view.target_zoom == zoom { ACTIVE } else { IDLE }, name)
+    }
+}
+
+priv fn preset_x(i: u64) -> i32 { 170 + i.to_i32() * 60 }
+
+priv fn MapView.draw_overview(mut view: MapView, v: Viewport) {
+    let (x, y) = view.overview_at()
+    let a: view Atlas = view.atlas
+    view.overview.stamp(mut view.canvas, x, y)
+    let whole = Viewport { left: 0, top: 0, right: a.width, bottom: a.height }
+    let w = view.overview.w
+    let left = std.num.max(0, v.left)
+    let top = std.num.max(0, v.top)
+    let (box_x, box_y) = whole.place(left, top, w, OVERVIEW_HEIGHT)
+    let (box_w, box_h) = whole.place(std.num.min(a.width, v.right) - left, std.num.min(a.height, v.bottom) - top, w, OVERVIEW_HEIGHT)
+    view.canvas.rect_trans(x + box_x, y + box_y, box_w, box_h, client.RED, 0x80)
+    view.canvas.outline(x + box_x, y + box_y, box_w, box_h, client.RED)
+    if !view.flash.lit() { return }
+    for s in a.spots {
+        if s.icon != view.flash.icon { continue }
+        let (at_x, at_y) = whole.place(s.x, s.y, w, OVERVIEW_HEIGHT)
+        circle(mut view.canvas, x + at_x, y + at_y, 2, client.YELLOW, 256)
+    }
+}
+
+priv fn MapView.draw_key(mut view: MapView) {
+    let h = view.key_height()
+    view.draw_box(KEY_X, KEY_Y, KEY_WIDTH, 18, PANEL, "Prev page")
+    view.draw_box(KEY_X, KEY_Y + 18, KEY_WIDTH, h - 36, PANEL, "")
+    view.draw_box(KEY_X, KEY_Y + h - 18, KEY_WIDTH, 18, PANEL, "Next page")
+    let y = KEY_Y + 21
+    for icon in view.key_first..view.key_first + view.key_rows() {
+        let at = icon.to_u64()
+        let .Some(p) = view.atlas.icons.get_view(at) else { break }
+        if at >= KEY_NAMES.len() { break }
+        let name = KEY_NAMES[at]
+        if name.is_empty() { continue }
+        p.plot(mut view.canvas, KEY_X + 3, y)
+        let rgb = if view.flash.lit() && icon == view.flash.icon {
+            client.YELLOW
+        } else if icon == view.hover {
+            0xbbaaaa
+        } else {
+            client.WHITE
+        }
+        if view.atlas.text is .Some(font) {
+            font.draw(mut view.canvas, name, KEY_X + 21, y + 14, client.BLACK)
+            font.draw(mut view.canvas, name, KEY_X + 20, y + 13, rgb)
+        }
+        y += 17
+    }
+}
+
+/// Draws a raised box with `text` in its middle.
+priv fn MapView.draw_box(mut view: MapView, x: i32, y: i32, w: i32, h: i32, look: Bevel, text: str) {
+    view.canvas.outline(x, y, w, h, client.BLACK)
+    view.canvas.rect(x + 1, y + 1, w - 2, h - 2, look.face)
+    view.canvas.hline(x + 1, y + 1, w - 2, look.light)
+    view.canvas.vline(x + 1, y + 1, h - 2, look.light)
+    view.canvas.hline(x + 1, y + h - 2, w - 2, look.dark)
+    view.canvas.vline(x + w - 2, y + 1, h - 2, look.dark)
+    let .Some(font) = view.atlas.text else { return }
+    let mid_x = x + 1 + (w - 2) / 2
+    let mid_y = y + 5 + (h - 2) / 2
+    font.centre(mut view.canvas, text, mid_x + 1, mid_y + 1, client.BLACK)
+    font.centre(mut view.canvas, text, mid_x, mid_y, client.WHITE)
+}
+
+/// The whole map at two pixels a tile, with the layers on show.
+pub fn MapView.export(view: MapView) -> client.Canvas {
+    let a: view Atlas = view.atlas
+    let c = client.Canvas.new(a.width * 2, a.height * 2)
+    a.paint(mut c, Viewport { left: 0, top: 0, right: a.width, bottom: a.height }, view.zoom, view.layers, view.flash)
+    c
+}
+
+/// Runs one turn. `now` is in milliseconds.
+pub fn MapView.step(mut view: MapView, now: f64) {
+    view.now = now
+    let pace = 16.0 / view.zoom
+    if view.held[0] { view.focus_x = (view.focus_x.to_f64() - pace).to_i32() }
+    if view.held[1] { view.focus_x = (view.focus_x.to_f64() + pace).to_i32() }
+    if view.held[2] { view.focus_y = (view.focus_y.to_f64() - pace).to_i32() }
+    if view.held[3] { view.focus_y = (view.focus_y.to_f64() + pace).to_i32() }
+    if view.held[0] || view.held[1] || view.held[2] || view.held[3] { view.redraw = true }
+
+    let typed = std.mem.take(mut view.typed)
+    for key in typed { view.press(key) }
+    if view.wheel != 0.0 {
+        view.target_zoom = held_zoom(view.target_zoom * std.f64.pow(1.001, -view.wheel))
+        view.wheel = 0.0
+        view.redraw = true
+    }
+    view.crowd.expire(now)
+    view.point()
+    view.drift()
+    view.keep_inside()
+}
+
+priv fn held_zoom(zoom: f64) -> f64 { std.num.max(MIN_ZOOM, std.num.min(MAX_ZOOM, zoom)) }
+
+priv fn MapView.press(mut view: MapView, key: u8) {
+    let l: view Layers = view.layers
+    match key | (if key >= 'A' && key <= 'Z' { 0x20 } else { 0 }) {
+        '1' => view.target_zoom = 3.0
+        '2' => view.target_zoom = 4.0
+        '3' => view.target_zoom = 6.0
+        '4' => view.target_zoom = 8.0
+        'k' => view.show_key = !view.show_key
+        'o' => view.show_overview = !view.show_overview
+        'e' => {
+            view.export_wanted = true
+            return
+        }
+        'n' => view.layers.npcs = !l.npcs
+        'i' => view.layers.items = !l.items
+        'l' => view.layers.labels = !l.labels
+        'b' => view.layers.borders = !l.borders
+        'm' => view.layers.multi = !l.multi
+        'f' => view.layers.free = !l.free
+        'p' => view.layers.players = !l.players
+        'h' => view.layers.history = !l.history
+        _ => return
+    }
+    view.redraw = true
+}
+
+/// Whether `x`, `y` is strictly inside a box.
+priv fn inside(x: i32, y: i32, left: i32, top: i32, w: i32, h: i32) -> bool {
+    x > left && x < left + w && y > top && y < top + h
+}
+
+/// Acts on the click waiting in the queue, then on where the pointer is now.
+priv fn MapView.point(mut view: MapView) {
+    let m = view.mouse
+    let clicked = m.next_button == 1
+    let click_x = m.press_x
+    let click_y = m.press_y
+    view.mouse.next_button = 0
+    let key_h = view.key_height()
+    if clicked {
+        view.mouse.from_x = view.focus_x
+        view.mouse.from_y = view.focus_y
+        view.redraw = true
+        if view.click_button(click_x, click_y) { view.mouse.press_x = -1 }
+        if view.show_key && inside(click_x, click_y, KEY_X, KEY_Y, KEY_WIDTH, key_h) {
+            view.mouse.press_x = -1
+            if click_y < KEY_Y + 18 {
+                view.key_target = 0
+            } else if click_y > KEY_Y + key_h - 18 {
+                view.key_target = std.num.max(0, KEY_NAMES.len().to_i32() - view.key_rows())
+            }
+        }
+    }
+    if view.show_key { view.point_at_key(clicked) }
+
+    let (x, y) = view.overview_at()
+    let (at_x, at_y) = if m.button == 1 { (m.x, m.y) } else { (click_x, click_y) }
+    if (m.button == 1 || clicked) && view.show_overview && inside(at_x, at_y, x, y, view.overview.w, OVERVIEW_HEIGHT) {
+        view.focus_x = (at_x - x) * view.atlas.width / view.overview.w
+        view.focus_y = (at_y - y) * view.atlas.height / OVERVIEW_HEIGHT
+        view.mouse.press_x = -1
+        view.redraw = true
+    }
+    if m.button == 1 && view.mouse.press_x != -1 {
+        view.focus_x = view.mouse.from_x + part((view.mouse.press_x - m.x).to_f64() * 2.0, view.target_zoom)
+        view.focus_y = view.mouse.from_y + part((view.mouse.press_y - m.y).to_f64() * 2.0, view.target_zoom)
+        view.redraw = true
+    }
+}
+
+/// Presses the button under `x`, `y`, if there is one.
+priv fn MapView.click_button(mut view: MapView, x: i32, y: i32) -> bool {
+    let bottom = view.key_height() + 1
+    for i in 0..PRESETS.len() {
+        if x > preset_x(i) && x < preset_x(i) + 50 && y > bottom {
+            view.target_zoom = PRESETS[i].1
+            return true
+        }
+    }
+    let (over_x, over_y) = view.overview_at()
+    if x > KEY_X && x < KEY_X + KEY_WIDTH && y > KEY_Y + view.key_height() {
+        view.show_key = !view.show_key
+        return true
+    }
+    if x > over_x && x < over_x + view.overview.w && y > over_y + OVERVIEW_HEIGHT {
+        view.show_overview = !view.show_overview
+        return true
+    }
+    false
+}
+
+/// Finds the icon under the pointer in the key, and makes it flash when `clicked`.
+priv fn MapView.point_at_key(mut view: MapView, clicked: bool) {
+    let hover: i32 = -1
+    if view.mouse.x > KEY_X && view.mouse.x < KEY_X + KEY_WIDTH {
+        let y = KEY_Y + 26
+        for icon in view.key_first..view.key_first + view.key_rows() {
+            let at = icon.to_u64()
+            if at >= KEY_NAMES.len() || KEY_NAMES[at].is_empty() { continue }
+            if view.mouse.y >= y && view.mouse.y < y + 17 { hover = icon }
+            y += 17
+        }
+    }
+    if hover != -1 && clicked { view.flash = Flash { icon: hover, timer: 50 } }
+    if hover != view.hover {
+        view.hover = hover
+        view.redraw = true
+    }
+}
+
+/// Moves whatever is on its way: the zoom, the key's page, the flash.
+priv fn MapView.drift(mut view: MapView) {
+    if view.zoom != view.target_zoom {
+        if view.zoom < view.target_zoom {
+            view.zoom = std.num.min(view.zoom + view.zoom / 30.0, view.target_zoom)
+        } else {
+            view.zoom = std.num.max(view.zoom - view.zoom / 30.0, view.target_zoom)
+        }
+        view.redraw = true
+    }
+    if view.key_first != view.key_target {
+        view.key_first += if view.key_first < view.key_target { 1 } else { -1 }
+        view.redraw = true
+    }
+    if view.flash.timer > 0 {
+        view.flash.timer -= 1
+        view.redraw = true
+    }
+}
+
+/// Keeps the blank border out of sight, and centres the map when all of it fits.
+priv fn MapView.keep_inside(mut view: MapView) {
+    view.focus_x = within(view.focus_x, part(view.canvas.width.to_f64(), view.zoom), view.atlas.width)
+    view.focus_y = within(view.focus_y, part(view.canvas.height.to_f64(), view.zoom), view.atlas.height)
+}
+
+priv fn within(focus: i32, half: i32, size: i32) -> i32 {
+    if half * 2 >= size - 96 { return size >> 1 }
+    if focus - half < 48 { return half + 48 }
+    if focus + half > size - 48 { return size - 48 - half }
+    focus
+}
+
+/// A key press, by the character it types.
+pub fn MapView.type_key(mut view: MapView, key: u8) { if view.typed.len() < 128 { view.typed.push(key) } }
+
+pub fn MapView.hold(mut view: MapView, arrow: Arrow, down: bool) {
+    let at: u64 = match arrow {
+        .Left => 0
+        .Right => 1
+        .Up => 2
+        .Down => 3
+    }
+    view.held[at] = down
+}
+
+pub fn MapView.release_keys(mut view: MapView) { view.held = [false; 4] }
+
+/// Turns the wheel by `delta` pixels.
+pub fn MapView.turn_wheel(mut view: MapView, delta: f64) { view.wheel = std.num.clamp(view.wheel + delta, -100000.0, 100000.0) }
+
+pub fn MapView.mouse(view: MapView) -> Mouse { view.mouse }
+
+/// `button` is 1, or 2 for the right one.
+pub fn MapView.mouse_down(mut view: MapView, x: i32, y: i32, button: i32) {
+    view.mouse.x = x
+    view.mouse.y = y
+    view.mouse.press_x = x
+    view.mouse.press_y = y
+    view.mouse.next_button = button
+    view.mouse.button = button
+}
+
+/// While `on`, the pointer is followed across the whole page.
+pub fn MapView.drag(mut view: MapView, on: bool) { view.mouse.dragging = on }
+
+/// Ends a drag. A quick click comes and goes between two steps, so a press still waiting stays.
+pub fn MapView.mouse_up(mut view: MapView) {
+    view.mouse.button = 0
+    if view.mouse.next_button != 0 { return }
+    view.mouse.x = -1
+    view.mouse.y = -1
+    view.mouse.press_x = -1
+    view.mouse.press_y = -1
+}
+
+pub fn MapView.mouse_move(mut view: MapView, x: i32, y: i32) {
+    view.mouse.x = x
+    view.mouse.y = y
+}
+
+/// Fingers came down or left; `at` holds the ones still there.
+pub fn MapView.touch(mut view: MapView, at: [(f64, f64)]) {
+    let f = Fingers { count: at.len(), zoom: view.target_zoom, focus_x: view.focus_x, focus_y: view.focus_y }
+    if at.len() > 0 {
+        let (x, y, apart) = middle(at)
+        f.x = x
+        f.y = y
+        f.apart = apart
+    }
+    view.fingers = f
+}
+
+/// Fingers moved: one pans, two also zoom.
+pub fn MapView.touch_move(mut view: MapView, at: [(f64, f64)]) {
+    let f = view.fingers
+    if at.len() == 0 || at.len() != f.count { return }
+    let (x, y, apart) = middle(at)
+    if f.apart > 0.0 { view.target_zoom = held_zoom(f.zoom * (apart / f.apart)) }
+    view.focus_x = (f.focus_x.to_f64() - (x - f.x) * 2.0 / view.zoom).to_i32()
+    view.focus_y = (f.focus_y.to_f64() - (y - f.y) * 2.0 / view.zoom).to_i32()
+    view.redraw = true
+}
+
+/// The point between the first two fingers and how far apart they are, or the only one and 0.
+priv fn middle(at: [(f64, f64)]) -> (f64, f64, f64) {
+    let (x1, y1) = at[0]
+    if at.len() < 2 { return (x1, y1, 0.0) }
+    let (x2, y2) = at[1]
+    ((x1 + x2) / 2.0, (y1 + y2) / 2.0, std.f64.hypot(x2 - x1, y2 - y1))
+}

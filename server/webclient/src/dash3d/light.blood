@@ -1,0 +1,79 @@
+namespace client
+
+/// Lights the model from direction (`x`, `y`, `z`) and measures it.
+///
+/// With `merge`, only the normals are found: `finish_light` must follow, once neighbours have added
+/// theirs.
+@overflow(wrap)
+pub fn Model.light(mut m: Model, ambient: i32, contrast: i32, x: i32, y: i32, z: i32, merge: bool = false) {
+    let scale = (contrast * root((x * x + y * y + z * z).to_f64())) >> 8
+    if m.normals.len() != m.points.len() { m.normals = Vec.filled(m.points.len(), Normal {}) }
+    for f in mut m.faces {
+        let a = m.points[f.a.to_u64()]
+        let b = m.points[f.b.to_u64()]
+        let c = m.points[f.c.to_u64()]
+        let nx = (b.y - a.y) * (c.z - a.z) - (c.y - a.y) * (b.z - a.z)
+        let ny = (b.z - a.z) * (c.x - a.x) - (c.z - a.z) * (b.x - a.x)
+        let nz = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        while nx > 8192 || ny > 8192 || nz > 8192 || nx < -8192 || ny < -8192 || nz < -8192 {
+            nx >>= 1
+            ny >>= 1
+            nz >>= 1
+        }
+        let len = max(root((nx * nx + ny * ny + nz * nz).to_f64()), 1)
+        nx = nx * 256 / len
+        ny = ny * 256 / len
+        nz = nz * 256 / len
+        if f.kind & FLAT == 0 {
+            m.normals[f.a.to_u64()].add(nx, ny, nz)
+            m.normals[f.b.to_u64()].add(nx, ny, nz)
+            m.normals[f.c.to_u64()].add(nx, ny, nz)
+        } else {
+            f.lit_a = shade(f.colour, ambient + div(x * nx + y * ny + z * nz, scale + scale / 2), f.kind)
+        }
+    }
+    if merge {
+        m.own_normals = m.normals.clone()
+        m.measure_box()
+    } else {
+        m.finish_light(ambient, scale, x, y, z)
+        m.measure()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Normal.add(mut n: Normal, x: i32, y: i32, z: i32) {
+    n = Normal { x: n.x + x, y: n.y + y, z: n.z + z, w: n.w + 1 }
+}
+
+/// Shades the corners from the normals. `scale` is the contrast times the light's strength.
+@overflow(wrap)
+pub fn Model.finish_light(mut m: Model, ambient: i32, scale: i32, x: i32, y: i32, z: i32) {
+    if m.normals.len() < m.points.len() { return }
+    let textured = false
+    for f in mut m.faces {
+        if f.kind & TEXTURED != 0 { textured = true }
+        if f.kind & FLAT != 0 { continue }
+        let a = m.normals[f.a.to_u64()]
+        let b = m.normals[f.b.to_u64()]
+        let c = m.normals[f.c.to_u64()]
+        f.lit_a = shade(f.colour, ambient + div(x * a.x + y * a.y + z * a.z, scale * a.w), f.kind)
+        f.lit_b = shade(f.colour, ambient + div(x * b.x + y * b.y + z * b.z, scale * b.w), f.kind)
+        f.lit_c = shade(f.colour, ambient + div(x * c.x + y * c.y + z * c.z, scale * c.w), f.kind)
+    }
+    m.normals = []
+    m.own_normals = []
+    m.point_labels = []
+    m.has_face_labels = false
+    m.coloured = textured
+}
+
+/// The colour `colour` at `light`; for a texture, how dark to draw it.
+@inline
+@overflow(wrap)
+priv fn shade(colour: u16, light: i32, kind: i16) -> u16 {
+    if kind & TEXTURED != 0 { return (127 - max(min(light, 127), 0)).to_u16() }
+    let hsl = colour.to_i32()
+    ((hsl & 0xff80) + max(min((light * (hsl & 0x7f)) >> 7, 126), 2)).to_u16()
+}
