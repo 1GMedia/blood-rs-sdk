@@ -1,0 +1,76 @@
+namespace rscache
+
+/// Everything the server knows about the game's data, read once at the start.
+pub struct Cache {
+    pub categories: Configs<CategoryType>
+    pub params: Configs<ParamType>
+    pub enums: Configs<EnumType>
+    pub structs: Configs<StructType>
+    pub invs: Configs<InvType>
+    pub objs: Configs<ObjType>
+    pub locs: Configs<LocType>
+    pub npcs: Configs<NpcType>
+    pub idks: Configs<IdkType>
+    pub seqs: Configs<SeqType>
+    pub spotanims: Configs<SpotanimType>
+    pub mesanims: Configs<MesanimType>
+    pub hunts: Configs<HuntType>
+    pub varps: Configs<VarPlayerType>
+    pub varbits: Configs<VarBitType>
+    pub varns: Configs<VarNpcType>
+    pub varss: Configs<VarSharedType>
+    pub db_tables: Configs<DbTableType>
+    pub db_rows: Configs<DbRowType>
+    pub db_index: DbIndex
+    pub components: Components
+    pub fonts: Vec<FontType>
+    pub midis: MidiLengths
+    /// The player variable that says whether they run.
+    pub run_varp: i32
+    /// The backpack and worn equipment, which the engine itself uses.
+    pub inv: i32
+    pub worn: i32
+}
+
+/// Reads the packed data in `dir` (normally `data/pack`) and the client cache beside it. A world
+/// that is not for `members` treats members' items as ordinary ones that do nothing.
+pub fn Cache.load(dir: str, files: rsio.FileStream, members: bool) -> Cache needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+    let jag = rscache.load_jag("$dir/client/config")?
+    let params: Configs<ParamType> = rscache.load_configs(dir)?
+    let objs: Configs<ObjType> = rscache.load_split_configs(dir, jag)?
+    rscache.finish_objs(mut objs, params, members)?
+    let seqs: Configs<SeqType> = rscache.load_split_configs(dir, jag)?
+    rscache.finish_seqs(mut seqs, AnimFrames.load(files)?)
+    let invs: Configs<InvType> = rscache.load_configs(dir)?
+    let varps: Configs<VarPlayerType> = rscache.load_split_configs(dir, jag)?
+    let db_tables: Configs<DbTableType> = rscache.load_configs(dir)?
+    let db_rows: Configs<DbRowType> = rscache.load_configs(dir)?
+    Cache {
+        run_varp: rscache.run_varp(varps)
+        inv: invs.id_of("inv")
+        worn: invs.id_of("worn")
+        db_index: DbIndex.new(db_tables, db_rows)
+        categories: rscache.load_configs(dir)?
+        enums: rscache.load_configs(dir)?
+        structs: rscache.load_configs(dir)?
+        locs: rscache.load_split_configs(dir, jag)?
+        npcs: rscache.load_split_configs(dir, jag)?
+        idks: rscache.load_split_configs(dir, jag)?
+        spotanims: rscache.load_split_configs(dir, jag)?
+        mesanims: rscache.load_configs(dir)?
+        hunts: rscache.load_configs(dir)?
+        varbits: rscache.load_split_configs(dir, jag)?
+        varns: rscache.load_configs(dir)?
+        varss: rscache.load_configs(dir)?
+        components: Components.load(dir)?
+        fonts: rscache.load_fonts(dir)?
+        midis: MidiLengths.load(files)
+        params
+        objs
+        seqs
+        invs
+        varps
+        db_tables
+        db_rows
+    }
+}

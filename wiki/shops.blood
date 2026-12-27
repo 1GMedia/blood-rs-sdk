@@ -1,0 +1,232 @@
+namespace wiki.shops
+
+priv struct Shop {
+    name: str
+    source: str
+    temporary: bool = false
+    restocks: bool = false
+    general: bool = false
+    stock: Vec<Stock> = []
+}
+
+priv struct Stock {
+    item: str
+    count: i64
+}
+
+priv struct Owner {
+    npc: str
+    name: str
+    title: str
+    /// Thousandths of an item's cost the shop charges, and pays.
+    charges: i64
+    pays: i64
+    source: str
+}
+
+priv struct Item {
+    name: str
+    cost: i64
+}
+
+priv struct Page {
+    title: str
+    place: str
+    shop: Shop
+    owners: Vec<Owner>
+}
+
+/// Writes a page for every shop: `blood run wiki.shops.main [WIKI_DIR]` from the repository root.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let root = if args.len() > 0 { args[0] } else { wiki.WIKI_DIR }
+        generate(root)?
+    }
+}
+
+priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let content = wiki.CONTENT_DIR
+    wiki.say("Shop Wiki Generator\n===================\n")?
+    wiki.say("Step 1: Parsing shop inventories...")?
+    let files = wiki.files_under("$content/scripts", ".inv")?
+    let shops: Map<str, Shop> = Map.new()
+    for file in files {
+        for shop in move parse_shops(wiki.read_text(file)?, wiki.content_path(file)) {
+            if shop.restocks && !shop.temporary { shops.insert(shop.name.clone(), shop) }
+        }
+    }
+    wiki.say("  Found ${shops.len()} shop inventories from ${files.len()} .inv files")?
+
+    wiki.say("\nStep 2: Parsing shop owner NPCs...")?
+    let owners: Map<str, Vec<Owner>> = Map.new()
+    let owner_count: u64 = 0
+    for file in wiki.files_under("$content/scripts", ".npc")? {
+        for npc in wiki.shop_npcs(wiki.read_text(file)?) {
+            if npc.config_name.is_empty() { continue }
+            owner_count += 1
+            owners.push_entry(npc.shop.clone(), owner(npc, wiki.content_path(file)))
+        }
+    }
+    wiki.say("  Found $owner_count shop owners for ${owners.len()} shops")?
+
+    wiki.say("\nStep 3: Loading item data...")?
+    let items = load_items()?
+    wiki.say("  Loaded ${items.len()} items")?
+
+    wiki.say("\nStep 3b: Loading owner NPC spawn coordinates...")?
+    let spawns = npc_coordinates()?
+    wiki.say("  Map spawns: ${spawns.len()} NPCs with spawn data")?
+
+    wiki.say("\nStep 4: Building shop pages...")?
+    let pages: Vec<Page> = []
+    for (name, shop) in move shops.into_entries() {
+        let owned = owners.take_or(name, [])
+        let title = if owned.is_empty() { wiki.prettify(name) } else { owned[0].title.clone() }
+        let source = if owned.is_empty() { shop.source.clone() } else { owned[0].source.clone() }
+        pages.push(Page { title: wiki.without_full_stop(title), place: place_of(source), shop, owners: owned })
+    }
+    pages.sort_by { a, b => wiki.collate(a.title, b.title) }
+    wiki.say("  Built ${pages.len()} shop pages")?
+
+    wiki.say("\nStep 5: Generating markdown...")?
+    std.sys.Fs.make_dir_all("$root/shops")?
+    let rows: Vec<wiki.IndexRow> = []
+    for page in pages {
+        let file = "${wiki.slugify(page.title)}.md"
+        std.sys.write_text("$root/shops/$file", markdown(page, items, spawns))?
+        rows.push(wiki.IndexRow { name: page.title.clone(), file, detail: page.place.clone() })
+    }
+    wiki.say("  Generated ${rows.len()} shop pages")?
+
+    wiki.say("\nStep 6: Updating README...")?
+    wiki.update_readme(root, wiki.IndexTable {
+        title: "## Shops"
+        folder: "shops"
+        header: ["| Shop | Location |", "|------|----------|"]
+        before: ["## NPCs"]
+        noun: "shop"
+    }, rows)?
+    wiki.say("\nDone!")?
+}
+
+priv fn parse_shops(content: str, source: str) -> Vec<Shop> {
+    let out: Vec<Shop> = []
+    for line in wiki.config_lines(content) {
+        match line {
+            .Section(name) => out.push(Shop { name: name.clone(), source: source.clone() })
+            .Entry { key, value } => {
+                if out.is_empty() { continue }
+                let last = out.len() - 1
+                set_field(mut out[last], key, value)
+            }
+        }
+    }
+    out.retain { shop => !shop.stock.is_empty() }
+    out
+}
+
+priv fn set_field(mut shop: Shop, key: str, value: str) {
+    match key {
+        "scope" => shop.temporary = value == "temp"
+        "restock" => shop.restocks = value == "yes"
+        "allstock" => shop.general = value == "yes"
+        _ => {
+            if !key.starts_with("stock") { return }
+            let parts = value.split(",")
+            if parts.len() < 3 { return }
+            shop.stock.push(Stock { item: parts[0].trim(), count: wiki.leading_int(parts[1]) ?? 0 })
+        }
+    }
+}
+
+priv fn owner(npc: wiki.ShopNpc, move source: str) -> Owner {
+    Owner {
+        npc: npc.config_name.clone()
+        name: npc.name.clone()
+        title: wiki.or_text(npc.param("shop_title"), wiki.prettify(npc.shop))
+        charges: npc.multiplier("shop_sell_multiplier", 1000)
+        pays: npc.multiplier("shop_buy_multiplier", 600)
+        source
+    }
+}
+
+priv fn load_items() -> Map<str, Item> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let out: Map<str, Item> = Map.new()
+    let content = wiki.CONTENT_DIR
+    let files = wiki.files_under("$content/scripts", ".obj")?
+    files.retain { f => !f.contains("_unpack") }
+    let _ = files.insert(0, "$content/${wiki.UNPACKED_OBJ}") ?? ()
+    for file in files {
+        for (config, item) in move parse_items(wiki.read_text(file)?).into_entries() {
+            if out.get_view(config) is .Some(old) && item.cost == 0 { item.cost = old.cost }
+            out.insert(config, item)
+        }
+    }
+    out
+}
+
+/// The items in one config file that have a display name.
+priv fn parse_items(content: str) -> Map<str, Item> {
+    let out: Map<str, Item> = Map.new()
+    let config = ""
+    let item = Item { name: "", cost: 0 }
+    for line in wiki.config_lines(content) {
+        match line {
+            .Section(name) => {
+                let done = std.mem.replace(mut item, Item { name: "", cost: 0 })
+                if !done.name.is_empty() { out.insert(config, done) }
+                config = name.clone()
+            }
+            .Entry { key, value } => {
+                if key == "name" { item.name = value.clone() }
+                if key == "cost" { item.cost = wiki.leading_int(value) ?? 0 }
+            }
+        }
+    }
+    if !config.is_empty() && !item.name.is_empty() { out.insert(config, item) }
+    out
+}
+
+/// Where each NPC stands, as distinct `(x, z)` texts.
+priv fn npc_coordinates() -> Map<str, Set<str>> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let ids = wiki.pack_names(wiki.read_text("${wiki.CONTENT_DIR}/pack/npc.pack")?)
+    let out: Map<str, Set<str>> = Map.new()
+    for e in wiki.map_entries("NPC", 4)? {
+        let .Some(name) = ids.get_cloned(e.id()) else { continue }
+        let i = out.ensure(name, Set.new())
+        out.with_value_mut(i, { mut seen => let _ = seen.insert(wiki.coordinates(e.x(), e.z(), e.level())) })
+    }
+    out
+}
+
+priv fn place_of(source: str) -> str {
+    let .Some(folder) = wiki.script_folder(source) else { return "Unknown" }
+    wiki.folder_area(folder) ?? wiki.prettify(folder)
+}
+
+/// How many exact coordinates one owner lists.
+priv const COORDINATE_SAMPLES: u64 = 6
+
+priv fn markdown(page: Page, items: Map<str, Item>, spawns: Map<str, Set<str>>) -> str {
+    let out = "# ${page.title}\n\n| Detail | |\n|---|---|\n"
+    let links = [("[${o.name}](../npcs/${wiki.slugify(o.name)}.md)") for o in page.owners]
+    out.push("| **Owner** | ${if links.is_empty() { "Unknown" } else { std.text.join(links, ", ") }} |\n")
+    out.push("| **Location** | ${page.place} |\n")
+    let places: Vec<str> = []
+    for o in page.owners {
+        let .Some(all) = spawns.get_view(o.npc) else { continue }
+        let label = if page.owners.len() > 1 { "${o.name}: " } else { "" }
+        places.push("$label${wiki.samples(all, COORDINATE_SAMPLES)}")
+    }
+    if !places.is_empty() { out.push("| **Coordinates** | ${std.text.join(places, "; ")} |\n") }
+    out.push("| **Type** | ${if page.shop.general { "General Store" } else { "Specialty Shop" }} |\n\n")
+    out.push("## Stock\n\n| Item | Stock | Buy Price | Sell Price |\n|------|-------|-----------|------------|\n")
+    let (charges, pays): (i64, i64) = if page.owners.is_empty() { (1000, 600) } else { (page.owners[0].charges, page.owners[0].pays) }
+    for s in page.shop.stock {
+        let item = items.get_cloned(s.item) ?? Item { name: wiki.prettify(s.item), cost: 0 }
+        let buy = std.num.max(1, wiki.price(item.cost, charges))
+        out.push("| [${item.name}](../items/${wiki.slugify(item.name)}.md) | ${s.count} | $buy gp | ${wiki.price(item.cost, pays)} gp |\n")
+    }
+    out
+}
