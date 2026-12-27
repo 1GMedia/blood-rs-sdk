@@ -107,3 +107,87 @@ test "a route from outside the build area is refused" {
     assert find_route(map, 5, 104, Goal { x: 3, z: 3 }) is .None
     assert !flood(map, -5, 0, .None).has(0, 0)
 }
+
+// Whether something counts as reachable has to agree with whether a route to it exists, on every tile.
+
+/// A ring of walls from `low` to `high` with some tiles left open.
+priv fn room(low: i32, high: i32, gaps: [(i32, i32)]) -> CollisionMap {
+    let map = CollisionMap.new()
+    for x in low..high + 1 {
+        for z in low..high + 1 {
+            let edge = x == low || x == high || z == low || z == high
+            if edge && !gaps.any({ g => g.0 == x && g.1 == z }) { map.block_ground(x, z) }
+        }
+    }
+    map
+}
+
+/// How many tiles from `low` to `high` can be reached from a tile, when each is a goal like `goal`.
+/// Fails if the flood and the router disagree about one.
+priv fn reached(map: CollisionMap, from: i32, low: i32, high: i32, goal: Goal) -> i32 {
+    let all = flood(map, from, from, .None)
+    let n: i32 = 0
+    for x in low..high + 1 {
+        for z in low..high + 1 {
+            let here = Goal { x, z, ..goal }
+            let routed = find_route(map, from, from, here) is .Some(_)
+            assert all.reaches(map, here) == routed
+            if routed { n += 1 }
+        }
+    }
+    n
+}
+
+priv const TILE: Goal = Goal { x: 0, z: 0 }
+
+test "a sealed room cannot be entered, and one gap opens all of it" {
+    assert reached(CollisionMap.new(), 50, 40, 60, TILE) == 21 * 21
+    let sealed = room(45, 55, [])
+    assert reached(sealed, 30, 44, 56, TILE) == 13 * 13 - 9 * 9 - 40
+    assert reached(sealed, 30, 46, 54, TILE) == 0
+    assert reached(room(45, 55, [(50, 45)]), 30, 46, 54, TILE) == 9 * 9
+    // From the inside it is the other way round.
+    let inside = flood(sealed, 50, 50, .None)
+    assert inside.has(51, 51) && !inside.has(30, 31)
+}
+
+test "a big npc can be reached from any open side" {
+    let map = CollisionMap.new()
+    for (x, z) in [(49i32, 50i32), (49, 51), (50, 52), (51, 52)] { map.block_ground(x, z) }
+    let _ = reached(map, 40, 48, 53, Goal.entity(0, 0, 2))
+    assert find_route(map, 40, 40, Goal.entity(50, 50, 2)) is .Some(_)
+}
+
+test "a loc that blocks its own tile is used from beside it" {
+    let one = Goal { x: 50, z: 50, width: 1, length: 1 }
+    let map = CollisionMap.new()
+    map.add_loc(50, 50, 1, 1, 0, false)
+    let _ = reached(map, 40, 47, 53, one)
+    assert find_route(map, 40, 40, one) is .Some(_)
+    assert find_route(map, 40, 40, Goal { blocked_sides: 0xf, ..one }) is .None
+    // Leave one side open at a time.
+    let sides = [(49i32, 50i32), (51, 50), (50, 49), (50, 51)]
+    for (open_x, open_z) in sides {
+        let walled = CollisionMap.new()
+        walled.add_loc(50, 50, 1, 1, 0, false)
+        for x in 49i32..52 {
+            for z in 49i32..52 { if !(x == 50 && z == 50) && !(x == open_x && z == open_z) { walled.block_ground(x, z) } }
+        }
+        assert find_route(walled, 40, 40, one) is .Some(_)
+        assert flood(walled, 40, 40, .None).reaches(walled, one)
+        walled.block_ground(open_x, open_z)
+        assert find_route(walled, 40, 40, one) is .None
+        assert !flood(walled, 40, 40, .None).reaches(walled, one)
+    }
+}
+
+test "a gate is used from its own side even if nobody can stand on it" {
+    let wall = Goal { x: 50, z: 50, wall: 1, angle: 0 }
+    let map = CollisionMap.new()
+    map.add_wall(50, 50, 0, 0, false)
+    assert reached(map, 40, 47, 53, wall) == 49
+    map.block_ground(50, 50)
+    assert find_route(map, 40, 40, Goal { x: 50, z: 50 }) is .None
+    assert find_route(map, 40, 40, wall) is .Some(_)
+    assert flood(map, 40, 40, .None).reaches(map, wall)
+}

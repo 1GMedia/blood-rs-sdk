@@ -58,6 +58,7 @@ pub fn World.cycle(mut w: World, d: GameData) needs { CycleServices } fails { Wo
     if d.config.node.production { w.figures.publish(w.player_count(), w.npc_count()) }
     if d.config.node.debug_profile { w.print_profile() }
     w.tick += 1
+    w.ground.tick = w.tick
 }
 
 priv fn World.print_profile(w: World) needs { std.sys.Stdio } {
@@ -273,7 +274,7 @@ priv fn World.clean_up(mut w: World, d: GameData) {
 }
 
 pub fn Player.end_tick(mut p: Player) {
-    p.mob.end_tick(.Instant)
+    p.mob.end_tick(if p.run { .Run } else { .Walk })
     p.mob.repathed = false
     p.protect = false
     p.chat = .None
@@ -285,7 +286,7 @@ pub fn Player.end_tick(mut p: Player) {
 }
 
 /// Moves a shop's stock one step towards what it should be.
-priv fn Inventory.restock(mut v: Inventory, kind: rscache.InvType, objs: rscache.Configs<rscache.ObjType>, tick: i32) {
+pub fn Inventory.restock(mut v: Inventory, kind: rscache.InvType, objs: rscache.Configs<rscache.ObjType>, tick: i32) {
     if !kind.restock || kind.stock.is_empty() { return }
     for i in 0..v.items.len() {
         let .Some(item) = v.items[i] else { continue }

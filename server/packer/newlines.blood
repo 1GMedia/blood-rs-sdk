@@ -1,0 +1,61 @@
+namespace packer
+
+/// Which scripts [[end_lines]] looks at.
+@derive(Copy, Eq, Show)
+pub enum NewlineScope {
+    /// Those in the commit being made. Files it changes are staged again.
+    Staged
+    All
+}
+
+priv const MAX_LISTING: u64 = 64 * 1024 * 1024
+
+/// Ends the last line of every file in the content's `scripts` that lacks its line feed. Returns the
+/// files it changed.
+pub fn end_lines(content: str, scope: NewlineScope) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { PackError } {
+    let dir = "$content/scripts"
+    let paths = match scope {
+        .All => [file.path.clone() for file in Files.scan(dir, "")?.under(dir)]
+        .Staged => staged_files(dir)?
+    }
+    let changed: Vec<str> = []
+    for path in paths {
+        if !is_file(path)? { continue }
+        let bytes = read_bytes(path)?
+        if bytes.view_of().ends_with("\n") { continue }
+        bytes.push('\n')
+        write_bytes(path, bytes)?
+        changed.push(path.clone())
+    }
+    if scope == .Staged {
+        // Many at once would not fit in one command.
+        for path in changed { let _ = git(["add", "--", path.clone()])? }
+    }
+    changed
+}
+
+priv fn staged_files(dir: str) -> Vec<str> needs { std.sys.Process } fails { PackError } {
+    let listing = git(["diff", "--cached", "--name-only", "--diff-filter=ACMR", "--relative", "-z", "--", "$dir/"])?
+    [name.clone() for name in std.text.from_utf8_lossy(listing).split("\u{0}") if !name.is_empty()]
+}
+
+/// What `git` prints. It runs in the current directory, as the index a hook is told of may be relative.
+priv fn git(args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { PackError } {
+    let argv: Vec<str> = ["git"]
+    for arg in args { argv.push(arg.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    // Not kept unless asked for.
+    cmd.stdout = .Capture
+    let out = std.sys.run_bytes(cmd, MAX_LISTING) catch { e => fail io_error(e) }
+    if !(out.status is .Code { code: 0 }) { fail PackError { message: "git ${args[0]}: ${std.text.from_utf8_lossy(out.stderr).trim()}" } }
+    if out.truncated { fail PackError { message: "git ${args[0]} listed too many files" } }
+    out.stdout
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false
+        e => fail io_error(e)
+    }
+    st.kind is .File
+}

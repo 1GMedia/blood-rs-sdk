@@ -1,0 +1,152 @@
+namespace sdk
+
+priv fn sample_state() -> WorldState {
+    WorldState {
+        tick: 100,
+        in_game: true,
+        player: .Some(PlayerState { name: "testbot", world_x: 3222, world_z: 3218, combat_level: 3, life_id: 1 }),
+        skills: [
+            SkillState { name: "Hitpoints", level: 7, base_level: 10, experience: 1300 }
+            SkillState { name: "Woodcutting", level: 5, base_level: 5, experience: 500 }
+        ],
+    }
+}
+
+test "a summary stays short in a busy world" {
+    let s = sample_state()
+    s.nearby_locs = [NearbyLoc { name: "Tree $i", distance: i } for i: i32 in 0..120]
+    s.nearby_npcs = [NearbyNpc { name: "Man $i", index: i, distance: i } for i: i32 in 0..30]
+    s.ground_items = [GroundItem { name: "Item $i", count: 1, distance: i } for i: i32 in 0..20]
+    let out = format_summary(s)
+    assert out.split("\n").len() <= 8
+    for part in ["Pos (3222, 3218)", "HP 7/10", "Objs: Tree 0 (0t)", "+115 more", "+25 more", "+16 more"] {
+        assert out.contains(part)
+    }
+}
+
+test "a summary groups what is nearby by name, nearest first" {
+    let s = sample_state()
+    s.nearby_locs = [
+        NearbyLoc { name: "Oak", distance: 6 }
+        NearbyLoc { name: "Tree", distance: 4 }
+        NearbyLoc { name: "Tree", distance: 2 }
+    ]
+    s.ground_items = [GroundItem { name: "Coins", count: 34, distance: 1 }]
+    s.nearby_players = [NearbyPlayer { name: "Zezima", combat_level: 126, distance: 4 }]
+    let out = format_summary(s)
+    assert out.contains("Objs: Tree x2 (2t), Oak (6t)")
+    assert out.contains("Ground: Coins x34 (1t)")
+    assert out.contains("Players: Zezima (4t)")
+    assert !out.contains("NPCs:")
+}
+
+test "a summary shows the experience gained in each skill" {
+    let before = sample_state().skills
+    assert format_summary(sample_state(), 0, .Some(before.clone())).contains("XP: none gained")
+    before[1].experience = 220
+    assert format_summary(sample_state(), 0, .Some(before)).contains("XP: Woodcutting +280")
+    assert !format_summary(sample_state()).contains("XP:")
+}
+
+test "a summary cuts a long inventory" {
+    let s = sample_state()
+    s.inventory = [InventoryItem { name: "Coins", count: 543 }]
+    for i in 0..10 { s.inventory.push(InventoryItem { name: "Item $i", count: 1 }) }
+    let out = format_summary(s)
+    assert out.contains("Inv 11/28: Coins x543")
+    assert out.contains("+3 more")
+}
+
+test "a summary warns of what is in the way and ends with the last messages" {
+    let s = sample_state()
+    s.dialog = DialogState { is_open: true, options: [DialogOption { index: 1, text: "Yes" }] }
+    s.game_messages = [
+        GameMessage { tick: 1, text: "You get some logs." }
+        GameMessage { tick: 2, text: "I can't reach that!" }
+        GameMessage { tick: 3, text: "@red@I can't reach that!" }
+    ]
+    let out = format_summary(s)
+    assert out.contains("[!] dialog open (1 options)")
+    assert out.ends_with("> I can't reach that! (x2)")
+}
+
+priv fn quiet_state() -> WorldState {
+    let s = sample_state()
+    s.skills = [
+        SkillState { name: "Hitpoints", level: 10, base_level: 10, experience: 1300 }
+        SkillState { name: "Thieving", level: 1, base_level: 1, experience: 40 }
+        SkillState { name: "Fishing", level: 1, base_level: 1 }
+        SkillState { name: "Mining", level: 1, base_level: 1 }
+        SkillState { name: "Stat19", level: 1, base_level: 1 }
+    ]
+    s.nearby_npcs = [NearbyNpc {
+        name: "Man", index: 42, distance: 3, combat_level: 2, reachable: .Some(false), options: ["Talk-to", "Pickpocket"],
+    }]
+    s.nearby_locs = [NearbyLoc { name: "Tree", x: 3200, z: 3210, distance: 2, reachable: .Some(true), options: ["Chop down"] }]
+    s
+}
+
+test "the brief form folds untrained skills and leaves out indexes and options" {
+    let out = format_state(quiet_state(), FormatOptions { brief: true })
+    for part in ["HP: 10 (1,300 xp)", "Thieving: 1 (40 xp)", "(2 other skills at 1, 0 xp)", "- Man (Lvl 2) [UNREACHABLE] - 3 tiles\n", "- Tree at (3200, 3210) - 2 tiles"] {
+        assert out.contains(part)
+    }
+    for part in ["Fishing", "Stat19", "idx: 42", "Pickpocket", "Chop down"] { assert !out.contains(part) }
+}
+
+test "the full form keeps everything" {
+    let out = format_state(quiet_state())
+    for part in ["Fishing: 1 (0 xp)", "(idx: 42) [Talk-to, Pickpocket]", "[Chop down]"] { assert out.contains(part) }
+}
+
+test "messages of players and of the game are told apart" {
+    let s = sample_state()
+    s.game_messages = [
+        GameMessage { kind: 2, sender: "Bob", text: "@blu@hi", tick: 5 }
+        GameMessage { kind: 3, sender: "Eve", text: "psst", tick: 6 }
+        GameMessage { kind: 2, sender: "testbot", text: "me", tick: 7, from_self: true }
+        GameMessage { text: "Welcome", tick: 8 }
+    ]
+    let out = format_state(s)
+    assert out.contains("## Player Chat\n- Bob: hi\n- Eve [PM]: psst\n")
+    assert out.contains("## Recent Messages\n- Welcome")
+    assert !format_state(s, FormatOptions { since_tick: 8 }).contains("Welcome")
+}
+
+test "only whole color codes are removed" {
+    assert strip_colors("@red@a@@b@ c@x") == "a@ c@x"
+    assert strip_colors("a@b @gre@é") == "a@b é"
+    assert strip_colors("") == ""
+}
+
+test "numbers and ages are easy to read" {
+    assert with_commas(0) == "0"
+    assert with_commas(-1234567) == "-1,234,567"
+    assert format_age(999) == "just now"
+    assert format_age(185_000) == "3m 5s ago"
+    assert format_age(3_720_000) == "1h 2m ago"
+}
+
+test "the JSON summary has every key and cuts its lists" {
+    let s = sample_state()
+    s.nearby_locs = [NearbyLoc { name: "Tree $i", distance: i } for i: i32 in 0..70]
+    let brief = summarize_state(s, .Some(7))
+    assert brief.nearby.locs.total == 70
+    assert brief.nearby.locs.items.len() == 10
+    assert summarize_state(s, .None, -1, .Full).nearby.locs.items.len() == 50
+    let empty = std.json.encode(summarize_state(WorldState {}))
+    for key in ["\"player\":null", "\"stateAgeMs\":null", "\"dialog\":null", "\"modal\":null", "\"groundItems\":{\"total\":0,\"items\":[]}", "\"freeSlots\":28"] {
+        assert empty.contains(key)
+    }
+}
+
+test "the JSON summary names the window that is open" {
+    let s = sample_state()
+    s.modal_open = true
+    s.modal_interface = 3559
+    let window = summarize_state(s).modal ?? return assert false
+    assert window.kind == .Interface && window.interface_id == 3559
+    s.shop.is_open = true
+    let shop = summarize_state(s).modal ?? return assert false
+    assert shop.kind == .Shop
+}

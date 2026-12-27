@@ -18,28 +18,460 @@ pub fn at_exchange(at: Coord, x: i32, z: i32) -> bool {
     false
 }
 
+/// A player's visit to the exchange: the screen it is at, and what was chosen on it.
+pub struct ExchangeVisit {
+    /// Where the player opened it.
+    x: i32
+    z: i32
+    /// Tells programs one visit from another.
+    serial: i64
+    /// Counts what is sent to programs, and what the player did.
+    revision: i64 = 0
+    action_revision: i64 = 0
+    /// Why the last thing the player did was refused, or what it came to.
+    error: Option<str> = .None
+    receipt: Option<sdk.GeReceipt> = .None
+    screen: sdk.GeScreen = .Home
+    /// The offers as they were last drawn.
+    shown: Vec<accounts.Offer> = []
+
+    /// The search. `rows` holds the items on this page of what it found, or on the first screen the
+    /// offer in each slot, or 0.
+    query: str = ""
+    sort: accounts.MarketSort = .Relevance
+    matches: u64 = 0
+    page: u64 = 0
+    rows: Vec<i64> = []
+
+    /// The offer that is being made, and the number the player is asked for.
+    side: accounts.Side = .Buy
+    slot: Option<i64> = .None
+    item: i32 = 0
+    quantity: i64 = 1
+    price: i64 = 1
+    input: Option<sdk.GeInput> = .None
+
+    /// The offer that is looked at.
+    offer: i64 = 0
+}
+
+/// What follows something a player did.
+priv enum Then {
+    /// The screen is drawn again, and this is said in the chat box.
+    Draw { notice: str }
+    /// The client asks for a number. Its screen stays.
+    Ask
+    /// The exchange has closed.
+    Leave
+}
+
+priv fn refusal(why: str) -> accounts.MarketError { accounts.MarketError.Refused { why: why.clone() } }
+
+/// What a player is told when something could not be done. A fault of the ledger is the operator's
+/// business too.
+priv fn say_why(e: accounts.MarketError) -> str needs { std.sys.Stdio } {
+    match e {
+        .Refused { why } => why.clone()
+        .Store(fault) => {
+            std.sys.Stdio.eprintln("Grand Exchange: the ledger failed: $fault")
+            "Exchange unavailable."
+        }
+    }
+}
+
 /// Opens the exchange at `x`, `z` for a player.
-pub fn World.open_exchange(mut w: World, d: GameData, p: u64, x: i32, z: i32)
-    needs { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    w.players[p].write(.MessageGame { text: "Grand Exchange is not available on this server." })
+pub fn World.open_exchange(mut w: World, d: GameData, p: u64, x: i32, z: i32) needs { ScriptServices } {
+    if !d.config.extra.exchange {
+        w.players[p].message_game("Grand Exchange is not available on this server.")
+        return
+    }
+    if !at_exchange(w.players[p].mob.at, x, z) {
+        w.players[p].message_game("The Grand Exchange is on the west side of Varrock west bank.")
+        return
+    }
+    w.close_modal(d, p, true)
+    let v = ExchangeVisit { x, z, serial: w.new_serial().to_i64() }
+    w.players[p].set_agent_state(d, "")
+    let uid = w.players[p].uid
+    w.players[p].inv_listen_on_com(d.cache, d.cache.inv, exchange_bag(d), uid)
+    w.players[p].open_main_side_modal(exchange_root(d), exchange_side_root(d))
+    w.show_exchange(d, p, move v, .Draw { notice: "" })
+}
+
+/// Whether a player is using the exchange. It closes for one who walked off or is busy.
+priv fn World.is_at_exchange(mut w: World, d: GameData, p: u64) -> bool needs { ScriptServices } {
+    if !d.config.extra.exchange || w.players[p].modal_main != exchange_root(d) { return false }
+    let at = w.players[p].mob.at
+    let near = if w.players[p].exchange is .Some(v) { at_exchange(at, v.x, v.z) } else { return false }
+    if near && !w.players[p].mob.delayed && !w.players[p].logging_out { return true }
+    w.leave_exchange(d, p)
+    false
+}
+
+priv fn World.leave_exchange(mut w: World, d: GameData, p: u64) needs { ScriptServices } {
+    w.close_modal(d, p, true)
+    w.players[p].exchange = .None
+}
+
+/// Shows a player what came of something they did, and keeps the visit for the next.
+priv fn World.show_exchange(mut w: World, d: GameData, p: u64, move visit: ExchangeVisit, then: Then) needs { ScriptServices } {
+    let v = move visit
+    let shown: Result<(), accounts.MarketError> = match then {
+        .Leave => return w.leave_exchange(d, p)
+        .Draw { notice } => try w.draw_exchange(d, p, mut v, notice)
+        .Ask => match (try ExchangeLedger.offers(w.players[p].username)) {
+            .Ok(offers) => {
+                w.players[p].publish_exchange(d, mut v, offers, "")
+                .Ok(())
+            }
+            .Err(e) => .Err(e)
+        }
+    }
+    if shown is .Err(e) {
+        // Without the ledger there is no screen that is true.
+        w.players[p].message_game(say_why(e))
+        return w.leave_exchange(d, p)
+    }
+    w.players[p].exchange = .Some(move v)
 }
 
 /// Shows a player with the exchange open what changed about their offers. Once a tick.
-pub fn World.tick_exchange(mut w: World, d: GameData, p: u64)
-    needs { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {}
+pub fn World.tick_exchange(mut w: World, d: GameData, p: u64) needs { ScriptServices } {
+    if w.players[p].exchange is .None || !w.is_at_exchange(d, p) { return }
+    let changed = match w.players[p].exchange {
+        // Nobody is disturbed while they search or fill in an offer.
+        .Some(v) if v.screen is .Home | .Offer => match (try ExchangeLedger.offers(w.players[p].username)) {
+            .Ok(offers) => offers != v.shown
+            .Err(_) => true
+        }
+        _ => false
+    }
+    if changed && w.players[p].exchange.take() is .Some(v) { w.show_exchange(d, p, move v, .Draw { notice: "" }) }
+}
 
-/// A click on an item in the backpack beside the exchange. This and the next ones say whether the
-/// exchange took what the client sent.
-pub fn World.exchange_inv_button(mut w: World, d: GameData, p: u64, com: i32, slot: i32, obj: i32, op: i32) -> bool
-    needs { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } { false }
+/// Starts on something the player did: the number the client may still ask for is not wanted any
+/// more, and the last refusal and receipt have been seen.
+priv fn Player.begin_action(mut p: Player, d: GameData, mut v: ExchangeVisit) {
+    v.action_revision += 1
+    if v.input.is_some() { p.write(.IfOpenMainSide { main: exchange_root(d), side: exchange_side_root(d) }) }
+    v.input = .None
+    v.error = .None
+    v.receipt = .None
+}
 
-pub fn World.exchange_button(mut w: World, d: GameData, p: u64, com: i32) -> bool
-    needs { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } { false }
+/// Shows what an action led to, or why it was refused.
+priv fn World.end_action(mut w: World, d: GameData, p: u64, move visit: ExchangeVisit, done: Result<Then, accounts.MarketError>) needs { ScriptServices } {
+    let v = move visit
+    match done {
+        .Ok(then) => w.show_exchange(d, p, move v, then)
+        .Err(e) => {
+            let why = say_why(e)
+            v.error = .Some(why.clone())
+            w.show_exchange(d, p, move v, .Draw { notice: why })
+        }
+    }
+}
+
+/// A click on an item in the backpack beside the exchange. It fills in an offer to sell the item,
+/// which the player has yet to confirm. This and the next ones say whether the exchange took what the
+/// client sent.
+pub fn World.exchange_inv_button(mut w: World, d: GameData, p: u64, com: i32, slot: i32, obj: i32, op: i32) -> bool needs { ScriptServices } {
+    if com != exchange_bag(d) { return false }
+    if !w.is_at_exchange(d, p) || w.players[p].modal_side != exchange_side_root(d) || op != 1 { return true }
+    let there = if w.find_inv(d, p, d.cache.inv) is .Some(at) { w.inv_at(p, at).has_at(slot, obj) } else { false }
+    if !there { return true }
+    let .Some(visit) = w.players[p].exchange.take() else { return true }
+    let v = move visit
+    w.players[p].begin_action(d, mut v)
+    let done = try w.offer_to_sell(d, p, mut v, obj)
+    w.end_action(d, p, move v, done)
+    true
+}
+
+priv fn World.offer_to_sell(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit, obj: i32) -> Then needs { ExchangeLedger } fails { accounts.MarketError } {
+    let .Some(item) = d.items.offered_as(d.cache, obj) else { fail refusal(NOT_TRADED) }
+    let offers = ExchangeLedger.offers(w.players[p].username)?
+    let chosen: Option<i64> = if v.screen is .Catalog | .Draft { v.slot } else { .None }
+    let free: Option<i64> = if chosen is .Some(n) && !offers.any({ o => o.slot == n }) { chosen } else {
+        for n in 0i64..accounts.OFFER_SLOTS { if !offers.any({ o => o.slot == n }) { break .Some(n) } } else { .None }
+    }
+    if free.is_none() { fail refusal("All of your offer slots are full. Collect a finished offer first.") }
+    v.side = .Sell
+    v.slot = free
+    v.query = ""
+    v.page = 0
+    w.start_draft(d, p, mut v, item)?
+    .Draw { notice: "" }
+}
+
+priv const NOT_TRADED: str = "This item cannot be traded on the Grand Exchange."
+
+/// Fills in an offer for an item: all the player has of it, or one, at the last price paid.
+priv fn World.start_draft(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit, item: i32) needs { ExchangeLedger } fails { accounts.MarketError } {
+    if !d.items.trades(item) { fail refusal(NOT_TRADED) }
+    let owned = w.available(d, p, item)
+    if v.side is .Sell && owned == 0 { fail refusal("You no longer have that item in your inventory.") }
+    v.item = item
+    v.quantity = if v.side is .Sell { owned } else { 1 }
+    v.price = guide_price(d, item)?
+    v.screen = .Draft
+}
+
+/// The last price paid for an item, or what shops ask for it.
+priv fn guide_price(d: GameData, item: i32) -> i64 needs { ExchangeLedger } fails { accounts.MarketError } {
+    if ExchangeLedger.last_price(item)? is .Some(price) { return price }
+    if d.cache.objs.get(item) is .Some(kind) { std.num.max(1, kind.cost.to_i64()) } else { 1 }
+}
+
+/// A click on a button in the exchange.
+pub fn World.exchange_button(mut w: World, d: GameData, p: u64, com: i32) -> bool needs { ScriptServices } {
+    let root = exchange_root(d)
+    let .Some(button) = d.cache.components.get(com) else { return false }
+    if root == -1 || button.root_layer != root { return false }
+    if !w.is_at_exchange(d, p) { return true }
+    let .Some(visit) = w.players[p].exchange.take() else { return true }
+    let v = move visit
+    w.players[p].begin_action(d, mut v)
+    let done = try w.press_exchange(d, p, mut v, button.name.strip_prefix("grand_exchange:") ?? "")
+    w.end_action(d, p, move v, done)
+    true
+}
+
+priv fn World.press_exchange(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit, name: str) -> Then needs { ExchangeLedger } fails { accounts.MarketError } {
+    match name {
+        "collect" => return w.collect_all(d, p, mut v)?
+        "close" => return .Leave
+        "home" | "refresh" => {
+            v.screen = .Home
+            return .Draw { notice: "" }
+        }
+        "buy" | "sell" => {
+            v.side = if name == "buy" { .Buy } else { .Sell }
+            v.slot = .None
+            v.screen = .Catalog
+            v.page = 0
+            return .Draw { notice: "" }
+        }
+        "find" => return w.players[p].ask_number(mut v, .Item)
+        _ => {}
+    }
+    match v.screen {
+        .Home => w.press_home(p, mut v, name)?
+        .Catalog => v.press_search(name)
+        .Draft => return w.press_draft(d, p, mut v, name)?
+        .Offer => return w.press_offer(d, p, mut v, name)?
+    }
+    .Draw { notice: "" }
+}
+
+/// Asks the player for a number, which comes to [[World.exchange_count]].
+priv fn Player.ask_number(mut p: Player, mut v: ExchangeVisit, what: sdk.GeInput) -> Then {
+    v.input = .Some(what)
+    p.write(.CountDialog)
+    p.message_game(match what {
+        .Item => "Enter the ID of an item."
+        .Quantity => "How many do you wish to ${v.side.text()}?"
+        .Price => "Enter the price you wish to ${if v.side is .Buy { "pay" } else { "receive" }} for each item."
+    })
+    .Ask
+}
+
+/// What was handed over, and whether something was left for lack of space. `left` are the offers that
+/// were collected from, as they are now.
+priv fn collected_text(got: accounts.Collected, left: [accounts.Offer]) -> str {
+    let parts: Vec<str> = []
+    if got.items != 0 { parts.push("${with_commas(got.items)} item${if got.items == 1 { "" } else { "s" }}") }
+    if got.coins != 0 { parts.push("${with_commas(got.coins)} gp") }
+    let more = left.any({ o => o.items > 0 || o.coins > 0 })
+    if parts.is_empty() { return if more { "You don't have enough inventory space." } else { "You have nothing to collect." } }
+    "You collect ${std.text.join(parts, " and ")}.${if more { " Your inventory is full." } else { "" }}"
+}
+
+/// Collects from every offer at once, items as notes.
+priv fn World.collect_all(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit) -> Then needs { ExchangeLedger } fails { accounts.MarketError } {
+    let owner = w.players[p].username.clone()
+    let offers = ExchangeLedger.offers(owner)?
+    let claims: Vec<accounts.Claim> = [accounts.Claim { id: o.id, item: .Some(d.items.note_for(o.item.to_i32()).to_i64()) } for o in offers]
+    let got = ExchangeLedger.collect(mut w, d, p, claims)?
+    v.receipt = .Some(sdk.GeReceipt { token: w.new_serial().to_i64(), kind: .Collect, items: .Some(got.items), coins: .Some(got.coins) })
+    v.screen = .Home
+    .Draw { notice: collected_text(got, ExchangeLedger.offers(owner)?) }
+}
+
+/// The number at the end of a button's name, such as 3 in `slot3_view`.
+priv fn numbered(name: str, before: str, after: str) -> Option<i64> {
+    let rest: Option<str> = try name.strip_prefix(before)
+    let digits: Option<str> = try rest?.strip_suffix(after)
+    let n: Option<i64> = try std.num.parse_i64(digits?)
+    n
+}
+
+priv fn World.press_home(w: World, p: u64, mut v: ExchangeVisit, name: str) needs { ExchangeLedger } fails { accounts.MarketError } {
+    let offers = ExchangeLedger.offers(w.players[p].username)?
+    if numbered(name, "slot", "_view") is .Some(n) {
+        for o in offers { if o.slot == n { v.offer = o.id; v.screen = .Offer } }
+    }
+    for (side, after) in [(accounts.Side.Buy, "_buy"), (accounts.Side.Sell, "_sell")] {
+        let .Some(n) = numbered(name, "slot", after) else { continue }
+        if offers.any({ o => o.slot == n }) { continue }
+        v.side = side
+        v.slot = .Some(n)
+        v.screen = .Catalog
+        v.query = ""
+        v.sort = .Relevance
+        v.page = 0
+    }
+    if numbered(name, "row", "") is .Some(n) && n >= 0 && n < 8 && n.to_u64() < v.rows.len() && v.rows[n.to_u64()] != 0 {
+        v.offer = v.rows[n.to_u64()]
+        v.screen = .Offer
+    }
+}
+
+/// Results are not chosen here but by item, through [[World.exchange_search]]: what stands in a row
+/// may have changed since the player saw it.
+priv fn ExchangeVisit.press_search(mut v: ExchangeVisit, name: str) {
+    match name {
+        "search_sort" => {
+            v.sort = match v.sort { .Relevance => .Name, .Name => .NameDesc, .NameDesc => .Relevance }
+            v.page = 0
+        }
+        "search_clear" => {
+            v.query = ""
+            v.page = 0
+        }
+        "previous" => if v.page > 0 { v.page -= 1 }
+        "next" => if v.has_next_page() { v.page += 1 }
+        _ => {}
+    }
+}
+
+/// A twentieth of a price, by which the player can raise and lower it.
+priv fn price_step(price: i64) -> i64 { std.num.max(1, price / 20) }
+
+priv fn World.press_draft(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit, name: str) -> Then needs { ExchangeLedger } fails { accounts.MarketError } {
+    let most = if v.side is .Sell { w.available(d, p, v.item) } else { accounts.MAX_GP }
+    let more = match name {
+        "offer_quantity_minus" => -1
+        "offer_quantity_plus" | "offer_qty_one" => 1
+        "offer_qty_ten" => 10
+        "offer_qty_hundred" => 100
+        "offer_qty_thousand" => 1000
+        _ => 0i64
+    }
+    if more != 0 { v.quantity = std.num.max(1, std.num.min(most, v.quantity + more)) }
+    match name {
+        "offer_qty_all" => if v.side is .Sell { v.quantity = std.num.max(1, most) }
+        "offer_price_minus" => v.price = std.num.max(1, v.price - 1)
+        "offer_price_plus" => v.price = std.num.min(accounts.MAX_GP, v.price + 1)
+        "offer_price_guide" => v.price = guide_price(d, v.item)?
+        "offer_price_lower" | "row2" => v.price = std.num.max(1, v.price - price_step(v.price))
+        "offer_price_higher" | "row3" => v.price = std.num.min(accounts.MAX_GP, v.price + price_step(v.price))
+        "offer_quantity" | "row0" => return w.players[p].ask_number(mut v, .Quantity)
+        "offer_price" | "row1" => return w.players[p].ask_number(mut v, .Price)
+        "offer_confirm" | "row5" => {
+            if !d.items.trades(v.item) { fail refusal(NOT_TRADED) }
+            let o = ExchangeLedger.place(mut w, d, p, ExchangeOrder { item: v.item, side: v.side, quantity: v.quantity, price: v.price, slot: v.slot })?
+            v.receipt = .Some(sdk.GeReceipt { token: w.new_serial().to_i64(), kind: .Place, offer_id: .Some(o.id) })
+            v.offer = o.id
+            v.screen = .Offer
+        }
+        "offer_change" | "row6" => v.screen = .Catalog
+        _ => {}
+    }
+    .Draw { notice: "" }
+}
+
+priv fn World.press_offer(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit, name: str) -> Then needs { ExchangeLedger } fails { accounts.MarketError } {
+    let owner = w.players[p].username.clone()
+    match name {
+        "view_collect" | "row3" | "view_notes" | "row4" => {
+            let offers = ExchangeLedger.offers(owner)?
+            let .Some(i) = offers.find_index({ o => o.id == v.offer }) else { fail refusal("Offer not found.") }
+            let item = offers[i].item
+            if name == "view_notes" || name == "row4" { item = d.items.note_for(item.to_i32()).to_i64() }
+            let got = ExchangeLedger.collect(mut w, d, p, [accounts.Claim { id: v.offer, item: .Some(item) }])?
+            v.receipt = .Some(sdk.GeReceipt { token: w.new_serial().to_i64(), kind: .Collect, offer_id: .Some(v.offer), items: .Some(got.items), coins: .Some(got.coins) })
+            let left = ExchangeLedger.offers(owner)?
+            left.retain { o => o.id == v.offer }
+            return .Draw { notice: collected_text(got, left) }
+        }
+        "view_cancel" | "row5" => {
+            ExchangeLedger.cancel(owner, v.offer)?
+            v.receipt = .Some(sdk.GeReceipt { token: w.new_serial().to_i64(), kind: .Cancel, offer_id: .Some(v.offer) })
+        }
+        "row6" => v.screen = .Home
+        _ => {}
+    }
+    .Draw { notice: "" }
+}
 
 /// The number a player entered.
-pub fn World.exchange_count(mut w: World, d: GameData, p: u64, value: i32) -> bool
-    needs { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } { false }
+pub fn World.exchange_count(mut w: World, d: GameData, p: u64, value: i32) -> bool needs { ScriptServices } {
+    if !w.is_at_exchange(d, p) { return false }
+    let asked: Option<sdk.GeInput> = if w.players[p].exchange is .Some(v) { v.input } else { .None }
+    let .Some(what) = asked else { return false }
+    let .Some(visit) = w.players[p].exchange.take() else { return false }
+    let v = move visit
+    v.action_revision += 1
+    v.error = .None
+    v.receipt = .None
+    v.input = .None
+    let done = try w.take_number(d, p, mut v, what, value)
+    w.end_action(d, p, move v, done)
+    true
+}
+
+priv fn World.take_number(mut w: World, d: GameData, p: u64, mut v: ExchangeVisit, what: sdk.GeInput, value: i32) -> Then
+    needs { ExchangeLedger } fails { accounts.MarketError } {
+    if value < 1 { fail refusal("You must enter a number greater than 0.") }
+    match what {
+        .Item => w.start_draft(d, p, mut v, value)?
+        .Quantity => {
+            let owned = w.available(d, p, v.item)
+            if v.side is .Sell && value.to_i64() > owned { fail refusal("You only have ${with_commas(owned)} of that item in your inventory.") }
+            v.quantity = value.to_i64()
+        }
+        .Price => v.price = value.to_i64()
+    }
+    .Draw { notice: "" }
+}
+
+/// Whether a search is one that the client can send.
+priv fn is_query(text: str) -> bool {
+    if text.len() > 48 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        if !plain && c != ' ' && c != '\'' && c != '(' && c != ')' && c != '*' && c != '-' { return false }
+    }
+    true
+}
 
 /// What a player typed in the search box, or with `obj` the result they chose.
-pub fn World.exchange_search(mut w: World, d: GameData, p: u64, query: str, obj: i32) -> bool
-    needs { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } { false }
+pub fn World.exchange_search(mut w: World, d: GameData, p: u64, query: str, obj: i32) -> bool needs { ScriptServices } {
+    if !w.is_at_exchange(d, p) || !is_query(query) { return false }
+    let open = if w.players[p].exchange is .Some(v) { v.screen is .Catalog && v.input.is_none() } else { false }
+    if !open { return false }
+    let .Some(visit) = w.players[p].exchange.take() else { return false }
+    let v = move visit
+    v.action_revision += 1
+    v.error = .None
+    v.receipt = .None
+    if obj == 0 {
+        v.query = query.clone()
+        v.page = 0
+        w.show_exchange(d, p, move v, .Draw { notice: "" })
+        return true
+    }
+    if query != v.query || !v.rows.contains(obj.to_i64()) {
+        // The list has changed since the player saw it.
+        w.players[p].exchange = .Some(move v)
+        return true
+    }
+    let done: Result<Then, accounts.MarketError> = match (try w.start_draft(d, p, mut v, obj)) {
+        .Ok(_) => .Ok(.Draw { notice: "" })
+        .Err(e) => .Err(e)
+    }
+    w.end_action(d, p, move v, done)
+    true
+}

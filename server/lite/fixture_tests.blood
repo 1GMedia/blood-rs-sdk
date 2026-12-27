@@ -1,0 +1,113 @@
+namespace lite
+
+// What the other tests of this package build their worlds from.
+
+/// Where test clients stand: the build area's corner and the player's tile in it.
+pub const TEST_BASE: i32 = 3200
+pub const TEST_TILE: i32 = 50
+
+pub fn children(ids: [i32]) -> Vec<rscache.ComponentChild> { [rscache.ComponentChild { id, x: 0, y: 0 } for id in ids] }
+
+/// Puts a component into the game under its own id.
+pub fn Game.define(mut game: Game, move com: rscache.Component) {
+    let at = com.id.to_u64()
+    while game.components.all.len() <= at { game.components.all.push(rscache.Component {}) }
+    game.components.all[at] = move com
+}
+
+pub fn button(id: i32, text: str, option: str) -> rscache.Component {
+    rscache.Component { id, com_type: rscache.com_type.TEXT, button_type: rscache.com_button.NORMAL, width: 100, height: 20, text: text.clone(), option: option.clone() }
+}
+
+pub fn text_line(id: i32, text: str) -> rscache.Component { rscache.Component { id, com_type: rscache.com_type.TEXT, text: text.clone() } }
+
+pub fn layer_of_buttons(id: i32, inside: [i32]) -> rscache.Component { rscache.Component { id, com_type: rscache.com_type.LAYER, children: children(inside) } }
+
+pub fn inventory(id: i32, width: i32, height: i32) -> rscache.Component { rscache.Component { id, com_type: rscache.com_type.INVENTORY, width, height } }
+
+/// A game with the inventories every player has.
+pub fn test_game() -> Game {
+    let game = Game {}
+    game.define(inventory(BACKPACK, 4, 7))
+    game.define(inventory(EQUIPMENT, 14, 1))
+    game
+}
+
+pub fn Game.define_npc(mut game: Game, move npc: rscache.NpcType) {
+    while game.npcs.all.len() <= npc.id.to_u64() { game.npcs.all.push(rscache.NpcType { id: game.npcs.count() }) }
+    let at = npc.id.to_u64()
+    game.npcs.all[at] = move npc
+}
+
+pub fn Game.define_loc(mut game: Game, id: i32, width: i32 = 1, length: i32 = 1, blocked_sides: i32 = 0) {
+    while game.locs.count() <= id { game.locs.all.push(rscache.LocType.blank(game.locs.count())) }
+    game.locs.all[id.to_u64()].width = width
+    game.locs.all[id.to_u64()].length = length
+    game.locs.all[id.to_u64()].forceapproach = blocked_sides
+}
+
+pub fn Game.define_seq(mut game: Game, move seq: rscache.SeqType) {
+    while game.seqs.all.len() <= seq.id.to_u64() { game.seqs.all.push(rscache.SeqType { id: game.seqs.count() }) }
+    let at = seq.id.to_u64()
+    game.seqs.all[at] = move seq
+}
+
+pub fn Game.define_item(mut game: Game, id: i32, move item: Item) {
+    while game.items.len() <= id.to_u64() { game.items.push(Item {}) }
+    game.items[id.to_u64()] = move item
+}
+
+/// A client in the middle of an empty build area.
+pub fn test_client(game: Game) -> Client {
+    let c = Client.new("bota", 1)
+    c.scene.set_base(game, TEST_BASE, TEST_BASE)
+    c.me.body.tile_x = TEST_TILE
+    c.me.body.tile_z = TEST_TILE
+    c.settle()
+    c
+}
+
+/// Handles a packet with the body `write` puts together.
+pub fn Client.get_packet(mut c: Client, game: Game, opcode: i32, write: |mut rsio.Packet| -> ()) -> bool {
+    let p = rsio.Packet.new()
+    write(mut p)
+    let body = rsio.Packet.of(p.written())
+    c.handle(game, opcode, mut body)
+}
+
+/// Gives the client a whole inventory. `items` pairs slots with item ids.
+pub fn Client.give(mut c: Client, game: Game, inventory: i32, items: [(i32, i32)]) {
+    let slots: Vec<i32> = []
+    for (slot, item) in items {
+        while slots.len() <= slot.to_u64() { slots.push(0) }
+        slots[slot.to_u64()] = item + 1
+    }
+    let ok = c.get_packet(game, lite.server_prot.UPDATE_INV_FULL, { mut p =>
+        p.p2(inventory)
+        p.p2(slots.len().to_i32())
+        for s in slots {
+            p.p2(s)
+            p.p1(if s == 0 { 0 } else { 1 })
+        }
+    })
+    assert ok
+}
+
+/// The bytes of a packet whose body is two-byte values.
+pub fn wire(opcode: i32, values: [i32]) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p1(opcode)
+    for v in values { p.p2(v) }
+    p.written().to_vec()
+}
+
+/// Terrain nobody can stand on, in a ring around the build-area tile.
+pub fn ringed(x: i32, z: i32, radius: i32) -> LocIndex {
+    let b = LocIndexBuilder.new()
+    for dx in -radius..radius + 1 {
+        for dz in -radius..radius + 1 {
+            if std.num.max(dx.abs(), dz.abs()) == radius { b.add_terrain(0, TEST_BASE + x + dx, TEST_BASE + z + dz, MAP_BLOCK) }
+        }
+    }
+    LocIndexBuilder.finish(move b)
+}

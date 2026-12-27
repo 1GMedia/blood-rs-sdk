@@ -1,0 +1,41 @@
+namespace rsio
+
+test "bytes are written as a copy of a part" {
+    let source: Vec<u8> = [i.to_u8() for i in 0..32]
+    for (from, to) in [(0u64, 32u64), (5, 13), (6, 9), (4, 4)] {
+        let p = Packet.zeroed(64)
+        p.pos = 4
+        p.pdata(source[from..to])
+        assert p.pos == 4 + to - from
+        assert p.written()[4..] == source[from..to]
+        let kept = p.written().to_vec()
+        for i in 0..source.len() { source[i] = 99 }
+        assert p.written() == kept
+        for i in 0..source.len() { source[i] = i.to_u8() }
+    }
+}
+
+test "a changed file is read at once, and again after the cache was saved" {
+    provide { std.sys.Fs = std.sys.MemFs() } {
+        let s = FileStream.new()
+        assert s.write(4, 263, [1, 2, 3], 1)
+        assert s.read(4, 263) == .Some([1, 2, 3, 0, 1])
+        assert s.write(4, 263, [4, 5, 6, 7], 1)
+        assert s.read(4, 263) == .Some([4, 5, 6, 7, 0, 1])
+        std.sys.Fs.make_dir_all("/cache")?
+        s.save("/cache")?
+        assert FileStream.open("/cache")?.read(4, 263) == s.read(4, 263)
+    }
+}
+
+test "files around the size of a sector come back whole" {
+    let s = FileStream.new()
+    let sizes: [(u64, u64); 4] = [(1, 511), (2, 512), (3, 513), (4, 5000)]
+    for (file, size) in sizes { assert s.write(4, file, [((i * 31 + file) & 0xff).to_u8() for i in 0..size], 1) }
+    for (file, size) in sizes {
+        let got = s.read(4, file) ?? []
+        // The version follows the file.
+        assert got.len() == size + 2
+        assert got[..size].to_vec() == [((i * 31 + file) & 0xff).to_u8() for i in 0..size]
+    }
+}

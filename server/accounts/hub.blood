@@ -1,15 +1,16 @@
 /// Small text messages over WebSocket between the game world and the login, friend and logger
-/// servers, and the few plain requests they answer. One `Hub` serves every connection of a program from one thread; nothing here waits
-/// except `Hub.wait`.
+/// servers, and the few plain requests they answer. One `Hub` serves every connection of a program
+/// from one thread; nothing here waits except `Hub.wait`.
 namespace accounts
 
 priv const LISTENER: u64 = 0
 
-/// The largest message a peer may send; the same limit the TypeScript servers had.
+/// The largest message a peer may send.
 priv const MAX_MESSAGE: u64 = 104_857_600
 priv const MAX_HEAD: u64 = 16_384
 priv const READ_BYTES: u64 = 65_536
 /// How long a connection may take to finish its handshake.
+priv const ACCEPT_PAUSE_MS: i64 = 100
 priv const HANDSHAKE_MS: i64 = 10_000
 
 priv const TEXT_FRAME: u8 = 1
@@ -58,11 +59,13 @@ pub struct Hub {
     priv peers: Vec<Peer>,
     priv next: u64,
     priv events: Vec<HubEvent>,
+    /// When to accept connections again; 0 while they are accepted.
+    priv accept_at: i64,
 }
 
 /// A hub that only makes connections.
 pub fn Hub.new() -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
-    Hub { poll: std.sys.Poll.open()?, listener: -1, web: false, peers: [], next: 1, events: [] }
+    Hub { poll: std.sys.Poll.open()?, listener: -1, web: false, peers: [], next: 1, events: [], accept_at: 0 }
 }
 
 /// A hub that accepts connections on `port` of every address; port 0 picks a free one.
@@ -146,8 +149,16 @@ pub fn Hub.wait(mut h: Hub, timeout_ms: i64) -> Vec<HubEvent>
         let wants = if p.phase is .Connecting || p.sent < p.tx.len() { interest.with(.Writable) } else { interest }
         std.sys.Poll.modify(mut h.poll, p.fd, std.sys.Token { raw: p.id }, wants)?
     }
+    let wait_ms = if h.events.is_empty() { std.num.max(timeout_ms, 0) } else { 0 }
+    if h.accept_at != 0 {
+        let left = h.accept_at - hub_now_ms()
+        if left <= 0 {
+            std.sys.Poll.register(mut h.poll, h.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+            h.accept_at = 0
+        } else { wait_ms = std.num.min(wait_ms, left) }
+    }
     let ready: Vec<std.sys.PollEvent> = []
-    let wait = if h.events.is_empty() { std.num.max(timeout_ms, 0).to_u64() * 1_000_000 } else { 0 }
+    let wait = wait_ms.to_u64() * 1_000_000
     let _ = std.sys.Poll.wait(mut h.poll, mut ready, .Some(wait))?
     for e in ready {
         if e.token.raw == LISTENER {
@@ -209,10 +220,18 @@ priv fn Hub.adopt(mut h: Hub, raw: i32, phase: Phase, key: Option<str>, host: st
     id
 }
 
-/// Takes every waiting connection. One that fails, or finds no free descriptor, is left out.
+/// Takes every waiting connection. One that fails is left out. When none can be taken, as when the
+/// process has no free descriptor, the listener stays readable and would wake every wait, so it is
+/// left alone for a moment.
 priv fn Hub.accept(mut h: Hub) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     for _ in 0u64..64 {
-        let raw = try { accept_raw(h.listener)? } catch { _ => return }
+        let raw = try { accept_raw(h.listener)? } catch {
+            std.sys.IoError { path: _, kind } => {
+                if kind is .WouldBlock { return }
+                if (try std.sys.Poll.deregister(mut h.poll, h.listener)) is .Ok(_) { h.accept_at = hub_now_ms() + ACCEPT_PAUSE_MS }
+                return
+            }
+        }
         let _ = try h.adopt(raw, .Handshake, .None, "")
     }
 }

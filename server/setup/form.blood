@@ -1,0 +1,54 @@
+namespace setup
+
+/// Settings the page leaves out, as they only matter to MySQL, which this server cannot use. Saving
+/// keeps what the file has.
+priv const HIDDEN: [str; 6] = ["db.backend", "db.host", "db.port", "db.user", "db.pass", "db.name"]
+
+/// Every setting as the file has it.
+pub fn config_json(c: engine.WorldConfig) -> std.json.Value { std.json.Value.parse(c.to_json()) ?? .Null }
+
+/// The value of a posted form's field.
+priv fn posted(form: [(str, str)], path: str) -> Option<str> { http.Form.get_cloned(form, path) }
+
+/// `value` with what `form` has for it and everything in it. A box without a tick is not in the form.
+priv fn with_form(value: std.json.Value, path: str, form: [(str, str)]) -> std.json.Value {
+    for hidden in HIDDEN { if hidden == path { return value.clone() } }
+    match value {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { o.push(keys[i], with_form(values[i], if path.is_empty() { keys[i].clone() } else { "$path.${keys[i]}" }, form)) }
+            (move o).finish()
+        }
+        .Bool { .. } => .Bool { value: posted(form, path).is_some() }
+        .Number { .. } => std.json.Value.from_f64(std.num.parse_f64((posted(form, path) ?? "").trim()) ?? 0.0)
+        _ => .Str { value: posted(form, path) ?? "" }
+    }
+}
+
+/// The settings a submitted page asks for.
+pub fn config_from_form(now: engine.WorldConfig, body: str) -> engine.WorldConfig {
+    let c = engine.WorldConfig.from_json(with_form(config_json(now), "", http.Form.parse(body)).encode()) ?? now.clone()
+    c.db.backend = "sqlite"
+    c
+}
+
+/// The inputs for everything in `value`. `skip` is a section to leave out.
+priv fn put_fields(mut out: str, value: std.json.Value, path: str, skip: str) {
+    let .Object { keys, values } = value else { return }
+    for i in 0..keys.len() {
+        let at = if path.is_empty() { keys[i].clone() } else { "$path.${keys[i]}" }
+        if at == skip || HIDDEN.any({ hidden => hidden == at }) { continue }
+        let name = html.escape_attr(at)
+        match values[i] {
+            .Object { .. } => {
+                out.push("<fieldset><legend>$name</legend>\n")
+                put_fields(mut out, values[i], at, skip)
+                out.push("</fieldset>\n")
+            }
+            .Bool { value: on } => out.push("<div class=\"row\"><label class=\"boolean\"><input type=\"checkbox\" name=\"$name\"${if on { " checked" } else { "" }}><span>$name</span></label></div>\n")
+            .Number { .. } => out.push("<div class=\"row\"><label class=\"label\" for=\"$name\">$name</label><input type=\"number\" step=\"1\" id=\"$name\" name=\"$name\" value=\"${values[i].encode()}\"></div>\n")
+            .Str { value: text } => out.push("<div class=\"row\"><label class=\"label\" for=\"$name\">$name</label><input type=\"text\" id=\"$name\" name=\"$name\" value=\"${html.escape_attr(text)}\"></div>\n")
+            _ => {}
+        }
+    }
+}

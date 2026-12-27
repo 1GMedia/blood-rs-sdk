@@ -1,0 +1,120 @@
+/// The hiscores for programs, and everything the hiscore pages answer.
+namespace web
+
+/// The most experience from fighting players and the most coins saved in shops that an iron man may
+/// have, as the engine enforces them.
+priv const PVP_XP_LIMIT: i64 = 10_000
+priv const SHOP_ADVANTAGE_LIMIT: i64 = 1000
+
+/// How an online player stands as an iron man. The database only knows what the last save said.
+pub struct LiveIronman {
+    pub username: str
+    pub staff_level: i32
+    pub ironman: bool
+    pub reason: str
+    pub pvp_xp_tenths: i64
+    pub shop_advantage_gp: i64
+}
+
+/// The players who are online, for questions about one of them.
+pub shareable service OnlinePlayers default OnlinePlayers.None {
+    fn ironman(safe_name: str) -> Option<LiveIronman>;
+}
+
+pub layer OnlinePlayers.None: OnlinePlayers { fn ironman(_safe_name: str) -> Option<LiveIronman> { .None } }
+
+pub layer Mounts.Hiscores(b: HiscoreBoards): Mounts needs { OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn respond(ask: Ask) -> Option<http.Response> { hiscore_reply(b, ask) }
+}
+
+/// Answers `/hiscores` and what is under it, `/api/hiscores` and `/api/ironman`.
+pub fn hiscore_reply(b: HiscoreBoards, ask: Ask) -> Option<http.Response>
+    needs { OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    b.inner.with { s => s.reply(ask) }
+}
+
+pub fn BoardState.reply(s: BoardState, ask: Ask) -> Option<http.Response>
+    needs { OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let trouble = plain_reply(500, "The hiscores are unavailable")
+    if ask.path.starts_with("/api/") { return s.api(ask, trouble) }
+    let tail = ask.path.strip_prefix("/hiscores") ?? ask.path.strip_prefix("/highscores") ?? return .None
+    let page: Option<str> = match tail.strip_suffix("/") ?? tail {
+        "" => s.skill_page(ask)
+        "/outfit" => s.outfit_page(ask)
+        "/bank" => s.bank_page(ask)
+        "/runite" => s.runite_page(ask)
+        rest => {
+            let name = rest.strip_prefix("/player/") ?? return .None
+            if name.is_empty() || name.contains("/") { return .None }
+            return .Some(s.player_page(ask, name) ?? trouble)
+        }
+    }
+    let .Some(html) = page else { return .Some(trouble) }
+    if tail.starts_with("/runite") { return .Some(html_reply(html).with_header("Cache-Control", "public, max-age=30")) }
+    .Some(html_reply(html))
+}
+
+pub fn BoardState.api(s: BoardState, ask: Ask, trouble: http.Response) -> Option<http.Response>
+    needs { OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if ask.is_at("/api/hiscores") || ask.is_at("/api/highscores") { return .Some(s.board_json(ask) ?? trouble) }
+    let name = if ask.is_at("/api/ironman") {
+        let player = query_text(ask.query, "player")
+        if player.is_empty() { query_text(ask.query, "username") } else { player }
+    } else {
+        let tail = ask.path.strip_prefix("/api/ironman/") ?? return .None
+        let name = tail.strip_suffix("/") ?? tail
+        if name.is_empty() || name.contains("/") { return .None }
+        decode_form(name.replace("+", "%2B"))
+    }
+    .Some((s.ironman_json(ask, name.trim()) ?? trouble).with_header("Cache-Control", "no-store"))
+}
+
+pub fn BoardState.ironman_json(s: BoardState, ask: Ask, typed: str) -> Option<http.Response>
+    needs { OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if typed.is_empty() { return .Some(json_reply(400, "{\"error\":\"Missing player parameter\"}")) }
+    let unknown = json_reply(404, "{\"error\":\"Player not found\"}")
+    let profile = plain_profile(ask.query, s.config.profile)
+    let safe = rsio.to_safe_name(typed)
+    if s.config.hidden.contains(safe) { return .Some(unknown) }
+    if profile == s.config.profile && OnlinePlayers.ironman(safe) is .Some(p) {
+        if p.staff_level > 1 { return .Some(unknown) }
+        return .Some(ironman_status(p, profile, "live"))
+    }
+    let found = told(Mutex.with(s.db, { mut db => try accounts.ironman_record(mut db, typed, safe, profile) }))?
+    let .Some(r) = found else { return .Some(unknown) }
+    if r.staff_level > 1 || s.config.hidden.contains(r.username.lower()) { return .Some(unknown) }
+    let p = LiveIronman { username: r.username, staff_level: 0, ironman: false, reason: "legacy", pvp_xp_tenths: 0, shop_advantage_gp: 0 }
+    if r.status is .Some(i) {
+        p.ironman = i.ironman
+        p.reason = i.reason
+        p.pvp_xp_tenths = i.pvp_xp_tenths
+        p.shop_advantage_gp = i.shop_advantage_gp
+    }
+    .Some(ironman_status(p, profile, "database"))
+}
+
+priv fn ironman_status(p: LiveIronman, profile: str, source: str) -> http.Response {
+    let xp = if p.pvp_xp_tenths % 10 == 0 { "${p.pvp_xp_tenths / 10}" } else { "${p.pvp_xp_tenths / 10}.${(p.pvp_xp_tenths % 10).abs()}" }
+    json_reply(200, "{\"username\":${accounts.json_quote(p.username)},\"profile\":\"$profile\",\"ironman\":${p.ironman},\"reason\":${accounts.json_quote(p.reason)},\"pvpXp\":$xp,\"pvpXpLimit\":$PVP_XP_LIMIT,\"shopAdvantageGp\":${p.shop_advantage_gp},\"shopAdvantageGpLimit\":$SHOP_ADVANTAGE_LIMIT,\"source\":\"$source\"}")
+}
+
+/// One board as JSON: `limit` rows from `offset` on, and the row of `player` when one is asked for.
+pub fn BoardState.board_json(s: BoardState, ask: Ask) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let a = BoardAsk.read(ask.query)
+    let category = parse_int(query_text(ask.query, "category")) ?? 0
+    let known = category == 0 || category == accounts.QUEST_POINTS_TYPE
+    for (kind, _) in SKILLS { known = known || kind == category }
+    if !known { return .Some(json_reply(400, "{\"error\":\"Unknown category\"}")) }
+    let limit = std.num.clamp(parse_int(query_text(ask.query, "limit")) ?? 50, 1, 200)
+    let offset = std.num.max(0, parse_int(query_text(ask.query, "offset")) ?? 0)
+    let player = query_text(ask.query, "player").lower().trim()
+    let from = offset.to_u64()
+    let part = s.board(a, category, from, limit.to_u64(), player)?
+    let rows = [ranked_json(part.rows[i], from + i + 1) for i in 0..part.rows.len()]
+    let one = if player.is_empty() { "" } else if part.player is .Some((rank, r)) { ",\"player\":${ranked_json(r, rank)}" } else { ",\"player\":null" }
+    .Some(json_reply(200, "{\"profile\":\"${a.profile}\",\"category\":$category,\"ironman\":${a.ironman},\"total\":${part.total},\"offset\":$offset,\"limit\":$limit,\"rows\":[${std.text.join(rows, ",")}]$one}"))
+}
+
+priv fn ranked_json(r: accounts.RankedRow, rank: u64) -> str {
+    "{\"rank\":$rank,\"username\":${accounts.json_quote(r.username)},\"level\":${r.level},\"playtime\":${r.playtime}}"
+}
