@@ -1,0 +1,427 @@
+namespace engine
+
+/// A ledger in memory, which can be too busy to take saves or fail for good.
+pub struct Book {
+    saves: Map<str, Vec<u8>> = Map.new()
+    busy: bool = false
+    broken: bool = false
+    /// How often it was given saves, and took them.
+    asked: i32 = 0
+    taken: i32 = 0
+}
+
+pub layer Keeping(book: std.sync.Shared<std.sync.Mutex<Book>>): ExchangeLedger {
+    fn offers(_owner: str) -> Vec<accounts.Offer> fails { accounts.MarketError } { fail closed() }
+    fn last_price(_item: i32) -> Option<i64> fails { accounts.MarketError } { fail closed() }
+    fn place(mut _w: World, _d: GameData, _p: u64, _order: ExchangeOrder) -> accounts.Offer fails { accounts.MarketError } { fail closed() }
+    fn collect(mut _w: World, _d: GameData, _p: u64, _claims: [accounts.Claim]) -> accounts.Collected fails { accounts.MarketError } { fail closed() }
+    fn cancel(_owner: str, _offer: i64) fails { accounts.MarketError } { fail closed() }
+    fn checkpoint(saves: [accounts.PlayerSave]) fails { accounts.MarketError } {
+        let state = std.sync.Shared.with_mutex(book, { mut b =>
+            b.asked += 1
+            if !b.busy && !b.broken {
+                b.taken += 1
+                for save in saves { let _ = b.saves.insert(save.owner.clone(), save.bytes.clone()) }
+            }
+            (b.busy, b.broken)
+        })
+        if state.0 { fail accounts.MarketError.Store(.Busy) }
+        if state.1 { fail closed() }
+    }
+    fn saved(owner: str) -> Option<Vec<u8>> fails { accounts.MarketError } { std.sync.Shared.with_mutex(book, { mut b => b.saves.get_cloned(owner) }) }
+}
+
+/// Connections that did nothing but end, in this order.
+pub layer Wire(ended: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): web.Sockets {
+    fn game_event() -> Option<web.SocketEvent> {
+        std.sync.Shared.with_mutex(ended, { mut ids => if ids.is_empty() { .None } else { .Some(web.SocketEvent.Closed { id: ids.pop() ?? 0 }) } })
+    }
+    fn feed_event() -> Option<web.SocketEvent> { .None }
+    fn wait(_ms: u64) {}
+    fn available(_id: u64) -> u64 { 0 }
+    fn read(_id: u64, _count: u64) -> Option<Vec<u8>> { .None }
+    fn send(_id: u64, _bytes: [u8]) {}
+    fn begin_batch() {}
+    fn end_batch() {}
+    fn close(_id: u64) {}
+    fn terminate(_id: u64) {}
+    fn to_ondemand(_id: u64) {}
+    fn send_text(_id: u64, _text: str) {}
+    fn buffered(_id: u64) -> u64 { 0 }
+    fn pressure() -> web.Pressure { web.Pressure {} }
+    fn expect(_terms: web.Terms) -> u64 { 0 }
+    fn join(_flight: u64, _fd: i32, _peer: str, _early: [u8]) -> bool { false }
+    fn viewers() -> u64 { 0 }
+    fn trade(mut _turn: web.Turn) {}
+    fn attach(move waker: Option<std.sys.Waker>) { if move waker is .Some(w) { w.release() } }
+    fn stop() {}
+}
+
+priv fn change(book: std.sync.Shared<std.sync.Mutex<Book>>, busy: bool, broken: bool) {
+    std.sync.Shared.with_mutex(book, { mut b =>
+        b.busy = busy
+        b.broken = broken
+    })
+}
+
+priv fn kept(book: std.sync.Shared<std.sync.Mutex<Book>>, owner: str) -> Option<Vec<u8>> { std.sync.Shared.with_mutex(book, { mut b => b.saves.get_cloned(owner) }) }
+
+priv fn times_asked(book: std.sync.Shared<std.sync.Mutex<Book>>) -> i32 { std.sync.Shared.with_mutex(book, { mut b => b.asked }) }
+
+/// Players in the world with clients at connections from 1 on, for each of whom another client is
+/// there to take over, at connections from 1001 on.
+priv fn Play.returning(mut g: Play, count: u64) {
+    for i in 0..count {
+        let p = g.join("budget$i", 3200, 3200)
+        g.connect(p)
+        g.w.players[p].client = .Some(Client { socket: i + 1, reader: PacketReader.new(), writer: PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0])) })
+        g.w.players[p].session = "session ${i + 1}"
+        g.w.players[p].address = "127.0.0.1"
+        g.arrive("budget$i", 1001 + i, true)
+    }
+}
+
+priv fn Play.socket_of(g: Play, p: u64) -> u64 { if g.w.players[p].client is .Some(c) { c.socket } else { 0 } }
+
+/// The first bytes that a client of a player was sent.
+priv fn Play.greeting(g: Play, p: u64, count: u64) -> Vec<u8> { if g.w.players[p].client is .Some(c) && c.out.len() >= count { c.out[0..count].to_vec() } else { [] } }
+
+/// Everything a client was sent whose player has another now, or was not let in.
+priv fn Play.last_words(g: Play, socket: u64) -> Vec<u8> {
+    for c in g.w.leaving { if c.socket == socket { return c.out.clone() } }
+    [0xff]
+}
+
+priv fn Play.autosaves(g: Play) -> i32 {
+    let n = 0i32
+    for order in g.w.login_orders { if order is .Autosave { .. } { n += 1 } }
+    n
+}
+
+test "sessions: slow reconnects take one tick each, and none is lost" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed } {
+        let g = Play.bare()?
+        g.w.tick_ms = 300
+        g.returning(185)
+        // Every look at the clock takes longer than there is.
+        std.sys.Clock.Test.set_step(std.time.millis(120))
+        for left in 0..185u64 {
+            g.w.process_logins(g.d)
+            assert g.w.arrivals.len() == 184 - left
+        }
+        assert g.autosaves() == 185
+        for p in 1..186u64 {
+            assert g.socket_of(p) == 1000 + p
+            assert g.greeting(p, 1) == [15]
+        }
+    }
+}
+
+test "sessions: ten reconnects fit a tick, and those who hung up are passed over" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.returning(12)
+        g.w.arrivals[0].client = .None
+        g.w.process_logins(g.d)
+        assert g.w.arrivals.len() == 2
+        assert g.autosaves() == 9
+        assert g.socket_of(1) == 1
+        g.w.process_logins(g.d)
+        assert g.w.arrivals.is_empty()
+        assert g.autosaves() == 11
+    }
+}
+
+test "sessions: slow logouts take one tick each, but all at once when the world stops" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed } {
+        let g = Play.bare()?
+        g.w.tick_ms = 300
+        std.sys.Clock.Test.set_step(std.time.millis(120))
+        for i in 0..3u64 {
+            let p = g.join("leaver$i", 3200, 3200)
+            g.w.players[p].logging_out = true
+        }
+        for left in 0..3u64 {
+            g.w.process_logouts(g.d)?
+            assert g.w.online().len() == 2 - left
+            for p in g.w.online() { assert g.w.players[p].logging_out }
+        }
+        for i in 0..3u64 { let _ = g.join("stopped$i", 3200, 3200) }
+        g.w.shutdown_tick = 0
+        g.w.process_logouts(g.d)?
+        assert g.w.online().is_empty()
+        assert g.w.logouts.len() == 6
+    }
+}
+
+test "sessions: a new login takes over a player in the world, even one that is dying" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        // Both come from one address, which is as many as it may have.
+        g.d.config.extra.max_players_per_ip = 2
+        g.returning(2)
+        g.w.arrivals[0].reconnecting = false
+        g.w.arrivals[0].staff_level = 1
+        g.w.players[1].tabs[0] = -1
+        let serial = g.w.players[1].serial
+        let dying = g.start_dying(1)
+        g.w.players[1].logging_out = true
+        g.w.process_logins(g.d)
+
+        assert g.w.players[1].serial == serial
+        assert g.w.online().len() == 2
+        assert g.socket_of(1) == 1001
+        assert g.greeting(1, 3) == [2, 1, 1]
+        assert g.w.players[1].staff_level == 1
+        assert g.w.players[1].mob.delayed && g.waiting_id(1) == dying
+        assert !g.w.players[1].logging_out
+        assert g.w.arrivals.is_empty()
+        assert g.greeting(2, 1) == [15]
+        // It is saved, and only then the old client is told to log out. A bare close would make it
+        // come back for the player.
+        assert g.autosaves() == 2 && g.w.checkpoint_due
+        let writer = PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0]))
+        let bye = writer.write(.Logout)
+        assert g.last_words(1) == bye
+        for c in g.w.leaving { assert c.closing }
+        // Neither the logout nor the login script ran.
+        assert g.w.logouts.is_empty() && g.w.players[1].relogs == 0
+    }
+}
+
+test "sessions: only a full login after the first counts as another" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        for (playtime, relogs) in [(0i32, 0i32), (500, 1)] {
+            g.arrive("relog$playtime", 7, false)
+            g.w.arrivals[0].playtime = playtime
+            g.w.process_logins(g.d)
+            let p = g.w.online()[0]
+            assert g.w.players[p].relogs == relogs
+            g.leave(p)
+        }
+        g.returning(2)
+        g.w.arrivals[0].reconnecting = false
+        for p in 1..3u64 { g.w.players[p].playtime = 500 }
+        g.w.process_logins(g.d)
+        assert g.w.arrivals.is_empty()
+        assert g.w.players[1].relogs == 0 && g.w.players[2].relogs == 0
+    }
+}
+
+/// The packets of a login by number, with the size of each: -1 and -2 for one and two bytes of size.
+priv const SIZES: [(i32, i32); 26] = [
+    (13, 3), (235, 1), (47, -2), (120, 3), (75, 3), (97, 6), (219, 4), (204, 2), (23, 0), (63, 3), (107, -2), (76, -2), (154, 6), (195, 1), (201, 0), (21, -1), (136, 1), (247, 1), (59, -2), (138, 3), (172, 0), (196, -1), (46, 2), (189, 1), (133, 0), (160, 4)
+]
+
+/// The numbers of the packets in `bytes`, which start with the first of a connection.
+@overflow(wrap)
+priv fn packets_in(bytes: [u8]) -> Vec<i32> {
+    let cipher = rsio.Isaac.new([0, 0, 0, 0])
+    let out: Vec<i32> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let opcode = (bytes[at].to_i32() - cipher.next()) & 0xff
+        at += 1
+        out.push(opcode)
+        let size = -9i32
+        for (kind, n) in SIZES { if kind == opcode { size = n } }
+        // One of an unknown size.
+        if size == -9 { return [-opcode] }
+        if size == -1 {
+            size = bytes[at].to_i32()
+            at += 1
+        } else if size == -2 {
+            size = (bytes[at].to_i32() << 8) | bytes[at + 1].to_i32()
+            at += 2
+        }
+        at += size.to_u64()
+    }
+    out
+}
+
+test "sessions: the client of a takeover is told all that a login would have told it" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("takeover", 3200, 3200)
+        g.connect(p)
+        g.show_bag(p)
+        g.w.players[p].player_ops = [.None, .None, .Some(PlayerOp { text: "Attack", primary: 0 }), .Some(PlayerOp { text: "Follow", primary: 0 })]
+        g.w.players[p].minimap_state = 2
+        g.w.players[p].overlay = 123
+        g.w.players[p].last_overlay = 123
+        // On tutorial island there is no combat tab yet, and the script must not hand one out.
+        g.w.players[p].tabs[0] = -1
+        let _ = g.w.ground.multiway.insert(zone_index(Coord { level: 0, x: 3200, z: 3200 }))
+        g.w.on_takeover(g.d, p)
+        let sent = if g.w.players[p].client is .Some(c) { packets_in(c.out) } else { [] }
+        for kind in sent { assert kind >= 0 }
+        // Chat settings, friends, the player's number, tabs, stats, the minimap and the fighting sign.
+        for kind in [13i32, 235, 120, 63, 154, 136, 247] { must(sent.contains(kind), "packet $kind is missing") }
+        assert sent.count({ kind => kind == 21 }) == 2
+        assert (sent.index_of(120) ?? 9999) < (sent.index_of(63) ?? 0)
+        assert g.w.players[p].tabs[0] == -1
+        // Any that is open is sent again this tick.
+        assert g.w.players[p].last_overlay == -1
+        assert complaints() == ""
+    }
+}
+
+test "sessions: whoever logs in while the player leaves has to try again" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.returning(2)
+        g.w.arrivals[0].reconnecting = false
+        g.w.remove_player(g.d, 1)?
+        assert g.w.arrivals.len() == 1 && g.w.arrivals[0].username == "budget1"
+        assert g.last_words(1001) == [5]
+    }
+}
+
+test "sessions: a connection that ends takes its client along, unless the player has another by then" {
+    let wire: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { Quiet, Wire(wire) } {
+        let g = Play.bare()?
+        g.returning(1)
+        g.w.process_logins(g.d)
+        assert g.socket_of(1) == 1001
+        assert g.w.players[1].session == "session 1001"
+        assert g.autosaves() == 1
+        // The end of the old one is heard of only now.
+        std.sync.Shared.with_mutex(wire, { mut ids => ids.push(1) })
+        g.w.meet_clients(g.d)
+        assert g.socket_of(1) == 1001
+        assert !g.w.journal.sessions.any({ e => e.text == "Socket closed" })
+        std.sync.Shared.with_mutex(wire, { mut ids => ids.push(1001) })
+        g.w.meet_clients(g.d)
+        assert !g.w.players[1].is_connected()
+        assert g.w.players[1].slot == 1
+        assert g.w.journal.sessions.count({ e => e.text == "Socket closed" && e.session == "session 1001" }) == 1
+    }
+}
+
+test "sessions: a world that fails takes everyone out, also when saving them fails" {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(Book {})
+    defer std.sync.Shared.release_mutex(move book)
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, Keeping(book) } {
+        let g = Play.bare()?
+        for name in ["one", "two"] { let _ = g.join(name, 3200, 3200) }
+        change(book, false, true)
+        assert (try g.w.checkpoint(g.d, .None)) is .Err(_)
+        let before = times_asked(book)
+        g.w.abandon(g.d)
+        assert times_asked(book) == before + 2
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("Failed to remove one") && said.contains("Failed to remove two")
+    }
+}
+
+test "sessions: what a busy ledger does not take is owed, and comes before older saves" {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(Book {})
+    defer std.sync.Shared.release_mutex(move book)
+    let wire: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, Keeping(book), Wire(wire) } {
+        let g = Play.bare()?
+        let stayer = g.join("stayer", 3200, 3200)
+        let leaver = g.join("leaver", 3200, 3200)
+        g.w.checkpoint(g.d, .None)?
+        let before = kept(book, "leaver")
+        assert before is .Some(_)
+
+        g.w.players[leaver].mob.at = Coord { level: 0, x: 3210, z: 3200 }
+        let last = g.w.players[leaver].save_bytes(g.d.cache)
+        assert before != .Some(last.clone())
+        change(book, true, false)
+        g.w.remove_player(g.d, leaver)?
+        assert kept(book, "leaver") == before
+        assert g.w.owed_saves.get_cloned("leaver") == .Some(last.clone())
+        assert g.w.owed_saves.get_cloned("stayer").is_none()
+
+        // The login server has confirmed the logout. The save is still owed.
+        let _ = g.w.logouts.remove("leaver")
+        g.w.checkpoint(g.d, .None)?
+        assert g.w.owed_saves.get_cloned("leaver") == .Some(last.clone())
+        assert g.w.checkpoint_due
+        // Who comes back meanwhile gets it rather than the older one of the ledger or the login server.
+        g.w.guests.insert(9, Guest { socket: 9, address: "127.0.0.1", session: "nine", reader: PacketReader.new(), asking: true })
+        g.w.take_login_answer(g.d, .Login {
+            socket: "nine", username: "leaver", low_memory: false, reconnecting: false, reply: 2, account_id: 1, staff_level: 0
+            save: before, muted_until: .None, members: true, message_count: 0, remaining: 0
+        })
+        assert g.w.arrivals.len() == 1 && g.w.arrivals[0].mob.at.x == 3210
+        g.w.arrivals.clear()
+
+        change(book, false, false)
+        g.w.players[stayer].mob.at = Coord { level: 0, x: 3205, z: 3200 }
+        g.w.checkpoint(g.d, .None)?
+        assert kept(book, "leaver") == .Some(last)
+        assert kept(book, "stayer") == .Some(g.w.players[stayer].save_bytes(g.d.cache))
+        assert g.w.owed_saves.is_empty()
+        assert !g.w.checkpoint_due
+    }
+}
+
+test "sessions: a tick saves everyone only when that is due" {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(Book {})
+    defer std.sync.Shared.release_mutex(move book)
+    let board = web.Switchboard.new()
+    defer web.Switchboard.release(move board)
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, Keeping(book)
+        web.Sockets.On(board), web.World.None, web.Market.None, web.SpritePainter.None, web.Site.Live(web.Config {})
+    } {
+        let g = Play.bare()?
+        g.set_tick(1)
+        let _ = g.join("stayer", 3200, 3200)
+        g.w.cycle(g.d)?
+        assert times_asked(book) == 0
+        g.w.checkpoint_due = true
+        g.w.cycle(g.d)?
+        assert times_asked(book) == 1
+        assert !g.w.checkpoint_due
+        g.w.cycle(g.d)?
+        assert times_asked(book) == 1
+        assert g.w.tick == 4 && g.w.ground.tick == 4
+    }
+}
+
+test "sessions: a save holds the variables that last and are not zero, in as few bytes as they need" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("varptest", 3200, 3201)
+        let lasting: Vec<u64> = []
+        let passing: Vec<u64> = []
+        for id in 0..g.d.cache.varps.count() {
+            let .Some(kind) = g.d.cache.varps.get(id) else { continue }
+            // Those of other types start at -1.
+            if kind.var_type != rscache.var_type.INT { continue }
+            if kind.scope == rscache.SCOPE_PERM { lasting.push(id.to_u64()) } else { passing.push(id.to_u64()) }
+        }
+        let values = [123i32, 1, 127, 0, 456, 128, 16_384, 789, -1, std.i32.MAX, std.i32.MIN]
+        for id in 0..g.w.players[p].vars.len() { g.w.players[p].vars[id] = 0 }
+        for i in 0..values.len {
+            g.w.players[p].vars[lasting[i]] = values[i]
+            g.w.players[p].vars[passing[i]] = 7
+        }
+        let expected = rsio.Packet.new()
+        expected.p2(10)
+        for i in 0..values.len {
+            if values[i] == 0 { continue }
+            expected.p2(lasting[i].to_i32())
+            expected.pvarint(values[i].to_u32())
+        }
+        let bytes = g.w.players[p].save_bytes(g.d.cache)
+        // After the header, the place, the looks, the energy, the playtime and 21 skills.
+        let at = 4u64 + 5 + 7 + 5 + 1 + 2 + 4 + 21 * 5
+        assert bytes[at..at + expected.pos] == expected.written()
+        assert accounts.save_is_valid(bytes)
+        let back = g.reload(bytes)?
+        assert (back.mob.at.x, back.mob.at.z) == (3200, 3201)
+        for i in 0..values.len {
+            assert back.vars[lasting[i]] == values[i]
+            assert back.vars[passing[i]] == 0
+        }
+    }
+}

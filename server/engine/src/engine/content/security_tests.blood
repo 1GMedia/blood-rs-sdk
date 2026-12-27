@@ -1,0 +1,199 @@
+namespace engine
+
+test "security: items to give back are kept together, however many there are" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let coins = g.obj("coins")
+        let p = g.join("recovtest", 3200, 3200)
+        for _ in 0..6000 { g.w.players[p].recovery.push(Item { id: coins, count: 10 }) }
+        let bytes = g.w.players[p].save_bytes(g.d.cache)
+        assert accounts.save_is_valid(bytes)
+        let saved = accounts.read_save(bytes, g.d.cache.invs, g.d.cache.varps)?
+        assert saved.recovery.len() == 1
+        let back = g.bring("recovback", saved, Coord { level: 0, x: 3200, z: 3200 })
+        g.w.recover_items(g.d, back)
+        assert g.count(back, "coins") == 60_000
+
+        let many = g.join("recovbig", 3200, 3200)
+        for id in 1i32..5501 { g.w.players[many].recovery.push(Item { id, count: 1 }) }
+        let big = g.w.players[many].save_bytes(g.d.cache)
+        assert big.len() > 30_000
+        assert accounts.save_is_valid(big)
+        assert accounts.read_save(big, g.d.cache.invs, g.d.cache.varps)?.recovery.len() == 5500
+    }
+}
+
+test "security: the tabs do not work behind a trade, and leaving a duel gives the stake back" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("menutest", 3200, 3200)
+        let attack = g.com("stats:attack")
+        g.w.players[p].tabs[1] = g.window_of("stats:attack")
+        assert g.w.players[p].sees_component(g.d.cache, attack)
+        g.w.players[p].open_main_side_modal(g.com("trademain"), g.com("tradeside"))
+        assert !g.w.players[p].sees_component(g.d.cache, attack)
+
+        g.close(p)
+        g.give_in(p, "dueloffer", "coins", 500)
+        g.w.players[p].open_main_modal(g.com("duel_confirm"))
+        assert g.w.handle(g.d, p, .IfButton { com: attack })
+        assert g.count_in(p, "dueloffer", "coins") == 0
+        assert g.count(p, "coins") == 500
+        assert complaints() == ""
+    }
+}
+
+test "security: nobody is taken for the one who had the slot before" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        // Names whose numbers end in the same 21 bits.
+        let alice = rsio.to_base37("alice")
+        let other = rsio.from_base37(alice + (1i64 << 21))
+        assert rsio.to_base37(other) & 0x1fffff == alice & 0x1fffff
+        g.arrive(other, 1, false)
+        g.w.process_logins(g.d)
+        let p = g.w.online()[0]
+        let uid = g.w.players[p].uid
+        assert g.w.player_by_uid(uid) == .Some(p)
+        let old = g.w.player_ref(p)
+        g.w.remove_player(g.d, p)?
+        g.arrive("alice", 2, false)
+        g.w.process_logins(g.d)
+        let next = g.w.online()[0]
+        assert next == p
+        assert g.w.players[next].uid != uid
+        assert g.w.player_by_uid(uid).is_none()
+        assert g.w.player(old).is_none()
+    }
+}
+
+test "security: gear stays as it was agreed once a duel is accepted" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("dueltest", 3365, 3275)
+        g.clear_ground(3365, 3275, 0)
+        // Confirmed, and flowers only.
+        g.set_var(p, "duelstatus", 5)
+        g.set_var(p, "dueloptions", 1 << 12)
+        g.put(p, "worn", 3, "flowers_waterfall_quest_red", 1)
+        g.give(p, "abyssal_whip", 1)
+        let flowers = g.obj("flowers_waterfall_quest_red")
+        g.run(p, "[proc,equip]", .None, [.Int(0)])
+        assert g.item_in(p, "worn", 3) == flowers
+        let _ = g.finish(p, 10)
+        g.run(p, "[proc,unequip]", .None, [.Int(3)])
+        assert g.item_in(p, "worn", 3) == flowers
+        let _ = g.finish(p, 10)
+
+        // A walk that claims to belong to a click closes windows, and goes nowhere in a duel without
+        // movement.
+        let still = g.join("duelstill", 3345, 3251)
+        g.set_var(still, "dueloptions", 1 << 1)
+        g.w.players[still].open_main_modal(g.com("skill_guide"))
+        g.w.players[still].mob.walktrigger = g.d.scripts.get(g.script("[walktrigger,duel_arena_no_move]")).id
+        let _ = g.w.handle(g.d, still, .MoveClick { path: [routefinder.Tile { x: 3347, z: 3251 }], ctrl_held: 0, op_click: true })
+        assert !g.w.players[still].has_modal()
+        assert !g.w.players[still].mob.has_waypoints()
+        assert complaints() == ""
+    }
+}
+
+test "security: Castle Wars reaches nobody outside" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        // The catapults aim into the arena.
+        let sara = g.join("cwsara", 2411, 3092)
+        g.set_var(sara, "castlewars_team", 0)
+        g.set_varbit(sara, "castlewars_catapultx", 30)
+        g.set_varbit(sara, "castlewars_catapultz", 0)
+        let at_sara = g.me(sara)
+        assert Coord.unpack(g.answer("[proc,castlewars_catapult_fire_coord]", at_sara, .None, [])).x < 2411
+        let zam = g.join("cwzam", 2424, 3124)
+        g.set_var(zam, "castlewars_team", 1)
+        g.set_varbit(zam, "castlewars_catapultx", 0)
+        g.set_varbit(zam, "castlewars_catapultz", 30)
+        let at_zam = g.me(zam)
+        assert Coord.unpack(g.answer("[proc,castlewars_catapult_fire_coord]", at_zam, .None, [])).z < 3115
+        // Someone on the bridge north-east of it.
+        let bystander = g.join("cwbridge", 2434, 3128)
+        let target = g.me(bystander)
+        assert g.answer("[proc,pvp_is_attackable]", at_zam, target, []) == 0
+        assert complaints() == ""
+    }
+}
+
+test "security: a trawler's net is emptied even when it holds far too much" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("trawlertest", 3200, 3200)
+        g.set_var(p, "trawler", 3)
+        g.set_var(p, "trawler_catch", 99_999)
+        g.set_level(p, 10, 50)
+        g.run(p, "[oploc1,trawlernetland]", .None, [])
+        assert g.is_waiting(p)
+        g.go_on(p)
+        assert g.var(p, "trawler_catch") == 0
+        assert g.var(p, "trawler") == 2
+        assert complaints() == ""
+    }
+}
+
+test "security: an emptied shop pays no more than its usual price" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("shoptest", 3200, 3200)
+        let shop = id_in(g.d.cache.invs, "magicguildshop2")
+        let top = g.obj("mystic_robe_top")
+        let stock = g.count_in(p, "magicguildshop2", "mystic_robe_top")
+        assert stock > 0
+        assert g.w.inv_del(g.d, p, shop, top, stock, -1)? == stock
+        g.set_var(p, "shop", shop)
+        g.set_var(p, "shop_buy", 600)
+        g.set_var(p, "shop_sell", 1000)
+        g.set_var(p, "shop_haggle", 1)
+        let on = g.me(p)
+        assert g.answer("[proc,adjusted_item_cost_selling]", on, .None, [.Int(top), .Int(0)]) == 72_000
+
+        // Should a shop ever pay more all the same, that is no honest ironman's money.
+        assert g.w.players[p].ironman.eligible
+        g.w.players[p].ironman.sell(192_000, 72_000)
+        assert !g.w.players[p].ironman.eligible
+        assert g.w.players[p].ironman.reason == engine.ironman_reason.SHOP_PRICE_MANIPULATION
+        assert complaints() == ""
+    }
+}
+
+test "security: no armour gets into where none is allowed" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let pieces: Vec<(str, str)> = [("slayer_mirror_shield".clone(), "armour_shield".clone())]
+        for look in ["", "_dark", "_light"] {
+            for (piece, kind) in [("hat", "helmet"), ("robe_top", "body"), ("robe_bottom", "legs"), ("gloves", "hands"), ("boots", "feet")] {
+                pieces.push(("mystic_$piece$look", "armour_$kind"))
+            }
+        }
+        for metal in ["bronze", "iron", "steel", "black", "mithril", "adamant", "rune"] { pieces.push(("${metal}_armoured_boots", "armour_feet".clone())) }
+        for (item, category) in pieces {
+            let is = if g.d.cache.objs.by_name(item) is .Some(kind) { kind.category } else { -1 }
+            must(is == id_in(g.d.cache.categories, category), "$item is no $category")
+        }
+
+        // What each answers to those it lets in.
+        for (name, yes) in [("has_entrana_restricted_items", 0i32), ("can_enter_mage_arena", 1), ("can_enter_thorvald_trial", 1), ("waterfall_can_enter_glarials_tomb", 1)] {
+            let p = g.join("bare", 3200, 3200)
+            let on = g.me(p)
+            must(g.answer("[proc,$name]", on, .None, []) == yes, "$name refuses those with nothing")
+            g.leave(p)
+            for item in ["adamant_armoured_boots", "mystic_boots", "mystic_robe_top", "mystic_hat_dark", "mystic_gloves_light", "slayer_mirror_shield"] {
+                for inv in ["inv", "worn"] {
+                    let bearer = g.join("bearer", 3200, 3200)
+                    g.give_in(bearer, inv, item, 1)
+                    let who = g.me(bearer)
+                    must(g.answer("[proc,$name]", who, .None, []) != yes, "$name lets $item in $inv through")
+                    g.leave(bearer)
+                }
+            }
+        }
+        assert complaints() == ""
+    }
+}
