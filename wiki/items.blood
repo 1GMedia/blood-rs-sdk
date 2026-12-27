@@ -1,0 +1,534 @@
+namespace wiki.items
+
+priv struct Item {
+    config_name: str
+    name: str = ""
+    desc: str = ""
+    cost: i64 = 0
+    weight: str = ""
+    members: bool = false
+    stackable: bool = false
+    tradeable: str = ""
+    category: str = ""
+    worn_at: str = ""
+    dummy: str = ""
+    /// What the first inventory option does.
+    first_option: str = ""
+    /// The items this one looks like in larger stacks.
+    stack_looks: Vec<str> = []
+    params: Map<str, str>
+    source: str
+}
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Weapon
+    Armour
+    Ammunition
+    Rune
+    Food
+    Potion
+    Tool
+    QuestItem
+    Other
+}
+
+priv fn Kind.label(k: Kind) -> str {
+    match k {
+        .Weapon => "Weapon"
+        .Armour => "Armour"
+        .Ammunition => "Ammunition"
+        .Rune => "Rune"
+        .Food => "Food"
+        .Potion => "Potion"
+        .Tool => "Tool"
+        .QuestItem => "Quest Item"
+        .Other => "Other"
+    }
+}
+
+priv struct ShopSale {
+    title: str
+    price: i64
+}
+
+/// What one shop stocks and charges, in thousandths of the item's cost.
+priv struct ShopStock {
+    title: str
+    charges: i64
+}
+
+priv struct NpcDrop {
+    npc: str
+    file: str
+    rarity: str
+}
+
+priv struct Spawn {
+    square: str
+    level: i64
+    count: i64
+}
+
+priv struct Page {
+    item: Item
+    kind: Kind
+    slot: Option<str>
+    sales: Vec<ShopSale>
+    drops: Vec<NpcDrop>
+    spawns: Vec<Spawn>
+}
+
+priv const SLOTS: [(str, str); 14] = [
+    ("hat", "Head"),
+    ("back", "Back"),
+    ("front", "Front"),
+    ("righthand", "Weapon"),
+    ("torso", "Body"),
+    ("lefthand", "Shield"),
+    ("arms", "Arms"),
+    ("legs", "Legs"),
+    ("head", "Head"),
+    ("hands", "Hands"),
+    ("feet", "Feet"),
+    ("jaw", "Jaw"),
+    ("ring", "Ring"),
+    ("quiver", "Ammo"),
+]
+
+/// Combat parameters and their labels: attack, then defence, then other bonuses.
+priv const STATS: [(str, str); 13] = [
+    ("stabattack", "Stab Attack"),
+    ("slashattack", "Slash Attack"),
+    ("crushattack", "Crush Attack"),
+    ("magicattack", "Magic Attack"),
+    ("rangeattack", "Range Attack"),
+    ("stabdefence", "Stab Defence"),
+    ("slashdefence", "Slash Defence"),
+    ("crushdefence", "Crush Defence"),
+    ("magicdefence", "Magic Defence"),
+    ("rangedefence", "Range Defence"),
+    ("strengthbonus", "Strength Bonus"),
+    ("rangebonus", "Range Bonus"),
+    ("prayerbonus", "Prayer Bonus"),
+]
+
+priv const ATTACK_STATS: u64 = 5
+priv const DEFENCE_STATS: u64 = 10
+
+/// Writes a page for every item: `blood run wiki.items.main [WIKI_DIR]` from the repository root.
+/// Drops come from the pages `wiki.npcs.main` wrote, so run that first.
+pub fn main() fails { std.sys.IoError, regex.Refused } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let root = if args.len() > 0 { args[0] } else { wiki.WIKI_DIR }
+        generate(root)?
+    }
+}
+
+priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, regex.Refused } {
+    let content = wiki.CONTENT_DIR
+    wiki.say("Item Wiki Generator\n===================\n")?
+    wiki.say("Step 1: Parsing item configs...")?
+    let items = load_items()?
+    let looks: Set<str> = Set.new()
+    items.for_each { _, item => for look in item.stack_looks { let _ = looks.insert(look.clone()) } }
+    wiki.say("  Count variant refs: ${looks.len()}")?
+
+    wiki.say("\nStep 2: Loading pack file...")?
+    let ids = wiki.pack_names(wiki.read_text("$content/pack/obj.pack")?)
+    let notes: Set<str> = Set.new()
+    for name in ids.values_view() {
+        if name.starts_with("cert_") { let _ = notes.insert(name.clone()) }
+    }
+    wiki.say("  Pack entries: ${ids.len()}, cert names: ${notes.len()}")?
+    let tutorial_file = "$content/scripts/tutorial/configs/tutorial.obj"
+    let tutorial = if std.sys.Fs.exists(tutorial_file)? { parse_items(wiki.read_text(tutorial_file)?, "tutorial") } else { Map.new() }
+    wiki.say("  Tutorial items: ${tutorial.len()}")?
+
+    wiki.say("\nStep 3: Filtering items...")?
+    let groups: Map<str, Vec<Item>> = Map.new()
+    let reasons: Map<str, u64> = Map.new()
+    let kept: u64 = 0
+    let dropped: u64 = 0
+    for (config, item) in move items.into_entries() {
+        let reason = if item.name.is_empty() {
+            "no name"
+        } else if notes.contains(config) {
+            "cert"
+        } else if config.starts_with("cert_") {
+            "cert prefix"
+        } else if tutorial.contains(config) {
+            "tutorial"
+        } else if looks.contains(config) {
+            "count variant"
+        } else if item.dummy == "inv_only" {
+            "dummyitem"
+        } else if config == "template_for_cert" {
+            "cert template"
+        } else {
+            kept += 1
+            groups.push_entry(item.name.clone(), item)
+            continue
+        }
+        dropped += 1
+        count_up(mut reasons, reason)
+    }
+    wiki.say("  Filtered out $dropped items:")?
+    say_counts(move reasons)?
+    wiki.say("  Remaining: $kept items")?
+
+    wiki.say("\nStep 4: Deduplicating by display name...")?
+    wiki.say("  Deduplicated to ${groups.len()} unique items")?
+
+    wiki.say("\nStep 5: Parsing shop and NPC drop data...")?
+    let stock = shop_stock()?
+    wiki.say("  Items sold in shops: ${stock.len()}")?
+    let drops = npc_drops("$root/npcs")?
+    wiki.say("  Items dropped by NPCs: ${drops.len()}")?
+    let spawns = item_spawns(ids)?
+    wiki.say("  Items with ground spawns: ${spawns.len()}")?
+
+    wiki.say("\nStep 6: Building item pages...")?
+    let pages: Vec<Page> = []
+    for (name, variants) in move groups.into_entries() {
+        let found = drops.get_cloned(name) ?? []
+        pages.push(build(variants, stock, found, spawns))
+    }
+    pages.sort_by { a, b => wiki.collate(a.item.name, b.item.name) }
+    wiki.say("  Built ${pages.len()} item pages")?
+    let kinds: Map<str, u64> = Map.new()
+    for page in pages { count_up(mut kinds, page.kind.label()) }
+    say_counts(move kinds)?
+
+    wiki.say("\nStep 7: Generating markdown...")?
+    std.sys.Fs.make_dir_all("$root/items")?
+    let rows: Vec<wiki.IndexRow> = []
+    for page in pages {
+        let file = "${wiki.slugify(page.item.name)}.md"
+        std.sys.write_text("$root/items/$file", markdown(page))?
+        rows.push(wiki.IndexRow { name: page.item.name.clone(), file, detail: page.kind.label() })
+    }
+    wiki.say("  Generated ${rows.len()} item pages")?
+
+    wiki.say("\nStep 8: Updating README...")?
+    wiki.update_readme(root, wiki.IndexTable {
+        title: "## Items"
+        folder: "items"
+        header: ["| Item | Type |", "|------|------|"]
+        before: ["## Shops", "## NPCs"]
+        noun: "item"
+    }, rows)?
+    wiki.say("\nDone!")?
+}
+
+priv fn count_up(mut counts: Map<str, u64>, move key: str) {
+    let i = counts.ensure(key, 0)
+    counts.with_value_mut(i, { mut n => n += 1 })
+}
+
+/// Prints counts, largest first.
+priv fn say_counts(move counts: Map<str, u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sorted = counts.into_entries()
+    sorted.sort_by { a, b => b.1.cmp(a.1) }
+    for (name, n) in sorted { wiki.say("    $name: $n")? }
+}
+
+priv fn load_items() -> Map<str, Item> needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let content = wiki.CONTENT_DIR
+    let out = parse_items(wiki.read_text("$content/${wiki.UNPACKED_OBJ}")?, wiki.UNPACKED_OBJ)
+    wiki.say("  all.obj: ${out.len()} configs")?
+    let files = wiki.files_under("$content/scripts", ".obj")?
+    let extra: u64 = 0
+    for file in files {
+        if file.contains("_unpack") { continue }
+        for (name, item) in move parse_items(wiki.read_text(file)?, wiki.content_path(file)).into_entries() {
+            extra += 1
+            if out.contains(name) {
+                let _ = out.modify(name, { mut old => merge(mut old, item) })
+            } else {
+                out.insert(name, item)
+            }
+        }
+    }
+    wiki.say("  Extra .obj files: $extra configs from ${files.len().to_i64() - 1} files")?
+    wiki.say("  Total configs: ${out.len()}")?
+    out
+}
+
+priv fn parse_items(content: str, source: str) -> Map<str, Item> {
+    let out: Map<str, Item> = Map.new()
+    let item: Option<Item> = .None
+    for line in wiki.config_lines(content) {
+        match line {
+            .Section(name) => {
+                let made = Item { config_name: name.clone(), params: Map.new(), source: source.clone() }
+                if std.mem.replace(mut item, .Some(made)) is .Some(done) { out.insert(done.config_name.clone(), done) }
+            }
+            .Entry { key, value } => {
+                let .Some(i) = std.mem.take(mut item) else { continue }
+                set_field(mut i, key, value)
+                item = .Some(i)
+            }
+        }
+    }
+    if item is .Some(done) { out.insert(done.config_name.clone(), done.clone()) }
+    out
+}
+
+priv fn set_field(mut item: Item, key: str, value: str) {
+    match key {
+        "name" => item.name = value.clone()
+        "desc" => item.desc = value.clone()
+        "cost" => item.cost = wiki.leading_int(value) ?? 0
+        "weight" => item.weight = value.clone()
+        "members" => item.members = value == "yes"
+        "stackable" => item.stackable = value == "yes"
+        "tradeable" => item.tradeable = value.clone()
+        "category" => item.category = value.clone()
+        "wearpos" => item.worn_at = value.clone()
+        "dummyitem" => item.dummy = value.clone()
+        "iop1" => item.first_option = value.clone()
+        "param" => if wiki.cut(value, ",") is .Some((name, v)) { item.params.insert(name, v) }
+        _ => if is_count(key) { item.stack_looks.push(value.split(",")[0].clone()) }
+    }
+}
+
+/// `count1` to `count10`.
+priv fn is_count(key: str) -> bool {
+    key.len() > 5 && key.starts_with("count") && std.bytes.of_str(key[5..]).all({ b => std.text.is_ascii_digit(b) })
+}
+
+priv fn take_text(mut into: str, from: str) { if !from.is_empty() { into = from.clone() } }
+
+/// Lays the fields `extra` sets over `item`.
+priv fn merge(mut item: Item, extra: Item) {
+    take_text(mut item.name, extra.name)
+    take_text(mut item.desc, extra.desc)
+    if extra.cost != 0 { item.cost = extra.cost }
+    take_text(mut item.weight, extra.weight)
+    item.members = item.members || extra.members
+    item.stackable = item.stackable || extra.stackable
+    take_text(mut item.tradeable, extra.tradeable)
+    take_text(mut item.category, extra.category)
+    take_text(mut item.worn_at, extra.worn_at)
+    take_text(mut item.dummy, extra.dummy)
+    take_text(mut item.first_option, extra.first_option)
+    extra.params.for_each { k, v => item.params.insert(k.clone(), v.clone()) }
+    item.source = extra.source.clone()
+}
+
+/// What every shop stocks, by item config.
+priv fn shop_stock() -> Map<str, Vec<ShopStock>> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let scripts = "${wiki.CONTENT_DIR}/scripts"
+    let shops: Map<str, ShopStock> = Map.new()
+    for file in wiki.files_under(scripts, ".npc")? {
+        for npc in wiki.shop_npcs(wiki.read_text(file)?) {
+            if shops.contains(npc.shop) { continue }
+            let title = wiki.without_full_stop(wiki.or_text(npc.param("shop_title"), wiki.prettify(npc.shop)))
+            shops.insert(npc.shop.clone(), ShopStock { title, charges: npc.multiplier("shop_sell_multiplier", 1000) })
+        }
+    }
+    let out: Map<str, Vec<ShopStock>> = Map.new()
+    for file in wiki.files_under(scripts, ".inv")? {
+        let shop = ""
+        let open = false
+        for line in wiki.config_lines(wiki.read_text(file)?) {
+            match line {
+                .Section(name) => {
+                    shop = name.clone()
+                    open = false
+                }
+                .Entry { key, value } => {
+                    if key == "restock" && value == "yes" { open = true }
+                    if key == "scope" && value == "temp" { open = false }
+                    let parts = value.split(",")
+                    if !open || !key.starts_with("stock") || parts.len() < 2 { continue }
+                    let sold = shops.get_cloned(shop) ?? ShopStock { title: wiki.prettify(shop), charges: 1000 }
+                    out.push_entry(parts[0].trim(), sold)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Which NPC pages name each item, by display name.
+priv fn npc_drops(dir: str) -> Map<str, Vec<NpcDrop>> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, regex.Refused } {
+    let out: Map<str, Vec<NpcDrop>> = Map.new()
+    if !std.sys.Fs.exists(dir)? { return out }
+    let always = regex.Matcher.compile(r"^Always drops: (.+?)(?:\s*\(x\d+\))?$", regex.CompileOptions {})?
+    let row = regex.Matcher.compile(r"^\| (.+?) \| (\d+/\d+(?:\s*\(members\))?) \|$", regex.CompileOptions {})?
+    for entry in wiki.dir_names(dir)? {
+        if !entry.name.ends_with(".md") { continue }
+        let lines = wiki.read_text("$dir/${entry.name}")?.split("\n")
+        let .Some(title) = lines.find_index({ line => line.starts_with("# ") && line.len() > 2 }) else { continue }
+        let npc = lines[title][2..].clone()
+        let file = entry.name.strip_suffix(".md") ?? ""
+        for line in lines {
+            if !line.starts_with("A") { continue }
+            let .Some(c) = always.captures(line) else { continue }
+            let item = (c.text(line, 1) ?? "").trim()
+            out.push_entry(item, NpcDrop { npc: npc.clone(), file: file.clone(), rarity: "Always" })
+        }
+        for line in lines {
+            if !line.starts_with("|") { continue }
+            let .Some(c) = row.captures(line) else { continue }
+            let item = without_count((c.text(line, 1) ?? "").trim())
+            let known = out.get_view(item) is .Some(drops) && drops.any({ d => d.file == file })
+            if known { continue }
+            let rarity = (c.text(line, 2) ?? "").trim()
+            out.push_entry(item, NpcDrop { npc: npc.clone(), file: file.clone(), rarity })
+        }
+    }
+    out
+}
+
+/// `Coins (x2-12)` as `Coins`.
+priv fn without_count(text: str) -> str {
+    if !text.ends_with(")") { return text.clone() }
+    let at = text.rfind("(x") ?? return text.clone()
+    let count: str = text[at + 2..text.len() - 1]
+    if count.is_empty() || !std.bytes.of_str(count).all({ b => std.text.is_ascii_digit(b) || b == '-' }) { return text.clone() }
+    text[..at].trim_end()
+}
+
+priv fn item_spawns(ids: Map<i64, str>) -> Map<str, Vec<Spawn>> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let out: Map<str, Vec<Spawn>> = Map.new()
+    for e in wiki.map_entries("OBJ", 5)? {
+        let .Some(name) = ids.get_cloned(e.id()) else { continue }
+        out.push_entry(name, Spawn { square: e.square(), level: e.level(), count: e.numbers[4] })
+    }
+    out
+}
+
+priv fn has_attack(item: Item) -> bool { STATS[..ATTACK_STATS].any({ s => item.params.contains(s.0) }) }
+
+priv fn has_defence(item: Item) -> bool { STATS[ATTACK_STATS..DEFENCE_STATS].any({ s => item.params.contains(s.0) }) }
+
+priv fn has_stats(item: Item) -> bool { STATS.any({ s => item.params.contains(s.0) }) }
+
+priv fn is_ammunition(item: Item) -> bool {
+    if item.worn_at == "quiver" { return true }
+    if !item.stackable || !has_attack(item) { return false }
+    for word in ["arrow", "bolt", "dart", "javelin", "throwing"] {
+        if item.category.contains(word) { return true }
+    }
+    false
+}
+
+/// What an item is, and the equipment slot it goes in.
+priv fn classify(item: Item) -> (Kind, Option<str>) {
+    if is_ammunition(item) { return (.Ammunition, .Some("Ammo")) }
+    let slot: Option<str> = if item.worn_at.is_empty() { .None } else { .Some(slot_name(item.worn_at)) }
+    let held = item.worn_at == "righthand"
+    if held && has_attack(item) { return (.Weapon, slot) }
+    if slot.is_some() && !held && (has_defence(item) || has_attack(item)) { return (.Armour, slot) }
+    if item.category.contains("rune") || item.source.contains("runes") { return (.Rune, .None) }
+    if item.first_option == "Eat" { return (.Food, .None) }
+    if item.first_option == "Drink" { return (.Potion, .None) }
+    if item.source.contains("quest") && item.tradeable == "no" { return (.QuestItem, .None) }
+    if held { return (.Tool, slot) }
+    if slot.is_some() { return (.Armour, slot) }
+    (.Other, .None)
+}
+
+priv fn slot_name(worn_at: str) -> str {
+    for s in SLOTS {
+        if s.0 == worn_at { return s.1.clone() }
+    }
+    worn_at.clone()
+}
+
+/// Puts the config a page should describe first: not from a quest, tradeable, with combat stats,
+/// wearable, then the most expensive.
+priv fn better(a: Item, b: Item) -> Ordering {
+    yes_first(!a.source.contains("quest"), !b.source.contains("quest"))
+        .then(yes_first(a.tradeable != "no", b.tradeable != "no"))
+        .then(yes_first(has_stats(a), has_stats(b)))
+        .then(yes_first(!a.worn_at.is_empty(), !b.worn_at.is_empty()))
+        .then(b.cost.cmp(a.cost))
+}
+
+priv fn yes_first(a: bool, b: bool) -> Ordering { b.cmp(a) }
+
+/// The page for the items that share one display name.
+priv fn build(move variants: Vec<Item>, stock: Map<str, Vec<ShopStock>>, move drops: Vec<NpcDrop>, all_spawns: Map<str, Vec<Spawn>>) -> Page {
+    variants.sort_by { a, b => better(a, b) }
+    let sales: Vec<ShopSale> = []
+    let shops_seen: Set<str> = Set.new()
+    let spawns: Vec<Spawn> = []
+    let squares_seen: Set<str> = Set.new()
+    for v in variants {
+        if stock.get_view(v.config_name) is .Some(shops) {
+            for shop in shops.view_of() {
+                if !shops_seen.insert(wiki.slugify(shop.title)) { continue }
+                let price = std.num.max(1, wiki.price(variants[0].cost, shop.charges))
+                sales.push(ShopSale { title: shop.title.clone(), price })
+            }
+        }
+        if all_spawns.get_view(v.config_name) is .Some(found) {
+            for s in found.view_of() {
+                if squares_seen.insert("${s.square}_${s.level}") { spawns.push(s.clone()) }
+            }
+        }
+    }
+    let (kind, slot) = classify(variants[0])
+    Page { item: variants[0].clone(), kind, slot, sales, drops, spawns }
+}
+
+priv fn markdown(page: Page) -> str {
+    let item = page.item
+    let out = "# ${item.name}\n\n"
+    if !item.desc.is_empty() { out.push("*${item.desc}*\n\n") }
+    out.push("| Detail | |\n|---|---|\n")
+    out.push("| **Type** | ${page.kind.label()} |\n")
+    out.push("| **Members** | ${if item.members { "Yes" } else { "No" }} |\n")
+    if !item.weight.is_empty() { out.push("| **Weight** | ${item.weight} |\n") }
+    out.push("| **Value** | ${item.cost} gp |\n")
+    if page.slot is .Some(slot) { out.push("| **Equipable** | Yes — $slot |\n") }
+    if item.stackable { out.push("| **Stackable** | Yes |\n") }
+    if item.tradeable == "no" { out.push("| **Tradeable** | No |\n") }
+    out.push("\n")
+    if page.slot.is_some() && has_stats(item) { push_stats(mut out, item) }
+    if !page.spawns.is_empty() { push_spawns(mut out, page.spawns) }
+    if !page.sales.is_empty() || !page.drops.is_empty() {
+        out.push("## Sources\n\n")
+        for s in page.sales { out.push("- Sold by: [${s.title}](../shops/${wiki.slugify(s.title)}.md) for ${s.price} gp\n") }
+        for d in page.drops { out.push("- Dropped by: [${d.npc}](../npcs/${d.file}.md) (${d.rarity})\n") }
+        out.push("\n")
+    }
+    // Each section ends with a blank line and the file with one newline.
+    out[..out.len() - 1].clone()
+}
+
+priv fn push_stats(mut out: str, item: Item) {
+    out.push("## Combat Stats\n\n| Stat | Value |\n|------|-------|\n")
+    for s in STATS {
+        let .Some(value) = item.params.get_view(s.0) else { continue }
+        let sign = if (wiki.leading_int(value) ?? 0) > 0 { "+" } else { "" }
+        out.push("| ${s.1} | $sign$value |\n")
+    }
+    let level = item.params.get_cloned("levelrequire") ?? ""
+    if !level.is_empty() && level != "0" { out.push("| Level Requirement | $level |\n") }
+    let speed = item.params.get_cloned("attackrate") ?? ""
+    if !speed.is_empty() { out.push("| Attack Speed | $speed |\n") }
+    out.push("\n")
+}
+
+@overflow(wrap)
+priv fn push_spawns(mut out: str, spawns: Vec<Spawn>) {
+    out.push("## Spawn Locations\n\n| Area | Floor | Quantity |\n|------|-------|----------|\n")
+    let totals: Map<(str, i64), i64> = Map.new()
+    for s in spawns {
+        let i = totals.ensure((wiki.square_area(s.square), s.level), 0)
+        totals.with_value_mut(i, { mut n => n += s.count })
+    }
+    let sorted = totals.into_entries()
+    sorted.sort_by { a, b => wiki.collate(a.0.0, b.0.0) }
+    for (place, total) in sorted {
+        let floor = if place.1 == 0 { "Ground" } else { "Floor ${place.1}" }
+        out.push("| ${place.0} | $floor | $total |\n")
+    }
+    out.push("\n")
+}

@@ -1,0 +1,29 @@
+namespace webhost
+
+test "query values are decoded, and the first match wins" {
+    assert webhost.query_value("?bot=a%20b&password=x%2By&bot=z", "bot") == Option.Some("a b")
+    assert webhost.query_value("?bot=a%20b&password=x%2By", "password") == Option.Some("x+y")
+    assert webhost.query_value("a+b=1+2", "a b") == Option.Some("1 2")
+    assert webhost.query_value("?flag&x=%zz%4", "flag") == Option.Some("")
+    assert webhost.query_value("?flag&x=%zz%4", "x") == Option.Some("%zz%4")
+    assert webhost.query_value("", "bot") == Option<str>.None
+}
+
+test "event kinds follow the loader's numbers" {
+    assert webhost.EventKind.of(0) == Option.Some(webhost.EventKind.MouseDown)
+    assert webhost.EventKind.of(9) == Option.Some(webhost.EventKind.KeyDown)
+    assert webhost.EventKind.of(21) == Option.Some(webhost.EventKind.Dom)
+    assert webhost.EventKind.of(22) == Option<webhost.EventKind>.None
+    assert webhost.EventKind.of(-1) == Option<webhost.EventKind>.None
+}
+
+test "pointer positions scale to the canvas and stay inside it" {
+    let page = webhost.Bounds { left: 10.0, top: 20.0, width: 1530.0, height: 1006.0, window_width: 1600.0, window_height: 1100.0 }
+    assert page.to_canvas(210.0, 120.0, 765, 503) == (100, 50)
+    assert page.to_canvas(0.0, 5000.0, 765, 503) == (0, 503)
+    // 765 by 503 on a wide screen: bars left and right.
+    let full = webhost.Bounds { window_width: 2000.0, window_height: 1006.0, fullscreen: true }
+    assert full.to_canvas(235.0, 0.0, 765, 503) == (0, 0)
+    assert full.to_canvas(1000.0, 503.0, 765, 503) == (382, 251)
+    assert webhost.Bounds.of([1, 2, 3]).to_canvas(5.0, 5.0, 10, 10) == (10, 10)
+}

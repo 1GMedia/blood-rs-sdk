@@ -1,0 +1,91 @@
+namespace rscache
+
+/// What an npc looks for around itself, and what it does on finding it.
+@derive(Show)
+pub struct HuntType {
+    pub id: i32
+    pub debugname: str = ""
+    /// What it hunts, one of `rscache.hunt.OFF` to `SCENERY`.
+    pub target: i32 = rscache.hunt.OFF
+    /// One of `rscache.hunt.VIS_*`.
+    pub check_vis: i32 = rscache.hunt.VIS_OFF
+    /// One of `rscache.hunt.TOO_STRONG_*`.
+    pub check_not_too_strong: i32 = rscache.hunt.TOO_STRONG_OFF
+    pub check_not_busy: bool = false
+    pub find_keep_hunting: bool = false
+    /// The `rscache.npc_mode` it switches to.
+    pub find_new_mode: i32 = rscache.npc_mode.NONE
+    /// One of `rscache.hunt.NOBODY_NEAR_*`.
+    pub nobody_near: i32 = rscache.hunt.NOBODY_NEAR_PAUSEHUNT
+    pub check_not_combat: i32 = -1
+    pub check_not_combat_self: i32 = -1
+    pub check_afk: bool = true
+    pub rate: i32 = 1
+    pub check_category: i32 = -1
+    pub check_npc: i32 = -1
+    pub check_obj: i32 = -1
+    pub check_loc: i32 = -1
+    pub check_inv: i32 = -1
+    pub check_obj_param: i32 = -1
+    pub check_obj_cat: i32 = -1
+    pub check_inv_condition: str = ""
+    pub check_inv_val: i32 = -1
+    pub check_vars: Vec<HuntVarCheck> = []
+}
+
+@derive(Show)
+pub struct HuntVarCheck {
+    pub varp: i32
+    pub condition: str
+    pub val: i32
+}
+
+impl Config for HuntType {
+    fn kind(c: Self) -> str { "hunt" }
+    fn blank(id: i32) -> Self { HuntType { id } }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool {
+        match code {
+            1 => c.target = dat.g1()
+            2 => c.check_vis = dat.g1()
+            3 => c.check_not_too_strong = dat.g1()
+            4 => c.check_not_busy = true
+            5 => c.find_keep_hunting = true
+            6 => c.find_new_mode = dat.g1()
+            7 => c.nobody_near = dat.g1()
+            8 => c.check_not_combat = dat.g2()
+            9 => c.check_not_combat_self = dat.g2()
+            10 => c.check_afk = false
+            11 => c.rate = dat.g2()
+            12 => c.check_category = dat.g2()
+            13 => c.check_npc = dat.g2()
+            14 => c.check_obj = dat.g2()
+            15 => c.check_loc = dat.g2()
+            16 | 17 | 18 => {
+                c.check_inv = dat.g2()
+                let what = dat.g2()
+                if code == 16 { c.check_obj = what }
+                if code == 17 { c.check_obj_param = what }
+                if code == 18 { c.check_obj_cat = what }
+                c.check_inv_condition = dat.gjstr()
+                c.check_inv_val = dat.g4s()
+            }
+            19 | 20 | 21 => c.check_vars.push(HuntVarCheck { varp: dat.g2(), condition: dat.gjstr(), val: dat.g4s() })
+            250 => c.debugname = dat.gjstr()
+            _ => return false
+        }
+        true
+    }
+    fn script_name(c: Self) -> str { c.debugname.clone() }
+}
+
+/// Whether `value` meets a hunt's `condition` against `limit`.
+pub fn hunt_condition(value: i32, condition: str, limit: i32) -> bool {
+    match condition {
+        ">" => value > limit
+        "<" => value < limit
+        "=" => value == limit
+        "!" => value != limit
+        "&" => value & limit == 0
+        _ => false
+    }
+}

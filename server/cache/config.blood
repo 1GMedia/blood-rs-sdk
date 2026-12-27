@@ -1,0 +1,185 @@
+namespace rscache
+
+/// Why a packed file could not be read.
+@derive(Eq, Show)
+pub enum CacheError {
+    /// The file ends inside a record.
+    Truncated { kind: str }
+    /// A record holds an opcode this version does not know, so the packed data is out of date.
+    BadCode { kind: str, id: i32, code: i32 }
+    /// The archive has no such file.
+    Missing { name: str }
+    BadArchive(rsio.JagfileError)
+}
+
+/// A record stored as opcodes that each set a field, ended by opcode 0.
+pub trait Config {
+    /// The name its files and errors use, such as `obj`.
+    fn kind(c: Self) -> str;
+    /// The record with every field at its default.
+    fn blank(id: i32) -> Self from {};
+    /// Reads the operands of `code`. False when the code is unknown.
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool;
+    /// Fills in the fields that depend on others, once every opcode is read.
+    fn finish(mut c: Self) {}
+    /// The script name, or an empty string.
+    fn script_name(c: Self) -> str;
+}
+
+/// Every record of one type, by id and by script name.
+pub struct Configs<T> {
+    pub all: Vec<T> = []
+    pub ids: Map<str, i32> = Map.new()
+}
+
+pub fn Configs.new<T>() -> Configs<T> { Configs<T> { all: [], ids: Map.new() } }
+
+pub fn Configs.count<T>(c: Configs<T>) -> i32 { c.all.len().to_i32() }
+
+pub fn Configs.get<T>(c: Configs<T>, id: i32) -> Option<view T> {
+    if id < 0 { return .None }
+    c.all.get_view(id.to_u64())
+}
+
+/// The id of the record called `name`, or -1.
+pub fn Configs.id_of<T>(c: Configs<T>, name: str) -> i32 { c.ids.get_cloned(name) ?? -1 }
+
+pub fn Configs.by_name<T>(c: Configs<T>, name: str) -> Option<view T> { c.get(c.id_of(name)) }
+
+pub fn Configs.push<T: Config>(mut c: Configs<T>, move record: T) {
+    let name = record.script_name()
+    if !name.is_empty() { c.ids.insert(name, c.count()) }
+    c.all.push(record)
+}
+
+priv fn read_codes<T: Config>(mut c: T, id: i32, mut dat: rsio.Packet) fails { CacheError } {
+    while dat.available() > 0 {
+        let code = dat.g1()
+        if code == 0 { return }
+        if !c.decode(code, mut dat) { fail CacheError.BadCode { kind: c.kind(), id, code } }
+    }
+    if dat.overrun { fail CacheError.Truncated { kind: c.kind() } }
+}
+
+/// Reads a count and that many records.
+pub fn parse_configs<T: Config>(move dat: rsio.Packet) -> Configs<T> fails { CacheError } {
+    let out = Configs.new<T>()
+    for id in 0..dat.g2() {
+        let c: T = Config.blank(id)
+        read_codes(mut c, id, mut dat)?
+        c.finish()
+        out.push(move c)
+    }
+    out
+}
+
+/// Reads records whose fields are split between a server file and the client's copy of the same
+/// records. The server file's count decides how many there are.
+pub fn parse_split_configs<T: Config>(move server: rsio.Packet, move client: rsio.Packet) -> Configs<T> fails { CacheError } {
+    let out = Configs.new<T>()
+    let _ = client.g2()
+    for id in 0..server.g2() {
+        let c: T = Config.blank(id)
+        read_codes(mut c, id, mut server)?
+        read_codes(mut c, id, mut client)?
+        c.finish()
+        out.push(move c)
+    }
+    out
+}
+
+/// Reads the records in `dir/server`. A missing file gives none.
+pub fn load_configs<T: Config>(dir: str) -> Configs<T> needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+    let kind = blank_kind<T>()
+    let path = "$dir/server/$kind.dat"
+    if !std.sys.Fs.exists(path)? { return Configs.new<T>() }
+    parse_configs(rsio.Packet.load(path)?)?
+}
+
+/// Reads the records in `dir/server` together with their client halves in `jag`, the client's
+/// `config` archive. A missing server file gives none.
+pub fn load_split_configs<T: Config>(dir: str, jag: rsio.Jagfile) -> Configs<T> needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+    let kind = blank_kind<T>()
+    let path = "$dir/server/$kind.dat"
+    if !std.sys.Fs.exists(path)? { return Configs.new<T>() }
+    let server = rsio.Packet.load(path)?
+    parse_split_configs(move server, read_jag(jag, "$kind.dat")?)?
+}
+
+priv fn blank_kind<T: Config>() -> str {
+    let c: T = Config.blank(0)
+    c.kind()
+}
+
+/// The unpacked file `name` in `jag`.
+pub fn read_jag(jag: rsio.Jagfile, name: str) -> rsio.Packet fails { CacheError } {
+    jag.read(name) catch {
+        NotFound {} => fail CacheError.Missing { name: name.clone() }
+        e => fail CacheError.BadArchive(e)
+    }
+}
+
+pub fn load_jag(path: str) -> rsio.Jagfile needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+    let bytes = std.sys.Fs.read(path)?
+    rsio.Jagfile.parse(bytes) catch { e => fail CacheError.BadArchive(e) }
+}
+
+/// A script value: a param, an enum entry or a table cell.
+@derive(Eq, Hash, Show)
+pub enum Value {
+    Int(i32)
+    Str(str)
+}
+
+/// The integer param `id`, or `other` when it is absent or a string.
+pub fn int_param(params: Map<i32, Value>, id: i32, other: i32) -> i32 {
+    match params.get_view(id) {
+        .Some(.Int(n)) => n
+        _ => other
+    }
+}
+
+/// The string param `id`, or `other` when it is absent or an integer.
+pub fn str_param(params: Map<i32, Value>, id: i32, other: Option<str>) -> str {
+    if params.get_view(id) is .Some(.Str(s)) { return s.clone() }
+    if other is .Some(s) { s.clone() } else { "null" }
+}
+
+pub fn read_params(mut dat: rsio.Packet) -> Map<i32, Value> {
+    let out: Map<i32, Value> = Map.new()
+    for _ in 0..dat.g1() {
+        let key = dat.g3()
+        let value: Value = if dat.gbool() { .Str(dat.gjstr()) } else { .Int(dat.g4s()) }
+        out.insert(key, move value)
+    }
+    out
+}
+
+/// One value of the script type `var_type`.
+priv fn read_value(mut dat: rsio.Packet, var_type: i32) -> Value {
+    if var_type == rscache.var_type.STRING { .Str(dat.gjstr()) } else { .Int(dat.g4s()) }
+}
+
+/// An id where 65535 stands for none.
+priv fn read_id(mut dat: rsio.Packet) -> i32 {
+    let id = dat.g2()
+    if id == 65535 { -1 } else { id }
+}
+
+/// A one-byte count and that many ids.
+priv fn read_ids(mut dat: rsio.Packet) -> Vec<i32> { [dat.g2() for _ in 0..dat.g1()] }
+
+/// The pairs that swap one palette colour for another.
+priv fn read_recolours(mut dat: rsio.Packet, mut from: Vec<i32>, mut to: Vec<i32>) {
+    from.clear()
+    to.clear()
+    for _ in 0..dat.g1() {
+        from.push(dat.g2())
+        to.push(dat.g2())
+    }
+}
+
+/// Stores `x` at `i`. An index past the end is ignored, as the opcode ranges are wider than the lists.
+priv fn put<T>(mut xs: [T], i: i32, move x: T) {
+    if i >= 0 && i.to_u64() < xs.len() { xs[i.to_u64()] = move x }
+}

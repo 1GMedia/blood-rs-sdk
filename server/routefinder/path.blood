@@ -1,0 +1,146 @@
+namespace routefinder
+
+/// Breadth-first search over a square of tiles around the walker. It keeps its tables between
+/// searches, so make one and reuse it.
+pub struct PathFinder {
+    /// The side of the square in tiles, a power of two.
+    size: i32
+    /// Whether the approach to an unreachable target may end anywhere, or only near it.
+    anywhere: bool
+    /// The search that last visited each tile. The other tables hold leftovers where it is not `now`.
+    visits: Vec<u32>
+    now: u32 = 0
+    /// The way back towards the walker, as the bits 1 for north, 2 east, 4 south and 8 west.
+    back: Vec<u8>
+    distances: Vec<i32>
+    queue: Vec<u32>
+    read: u64 = 0
+    write: u64 = 0
+}
+
+/// The server's pathfinder. It sees 64 tiles each way, and approaches a target it cannot reach only
+/// up to ten tiles off and in fewer than 100 steps.
+pub fn PathFinder.new() -> PathFinder { sized(128, 4096, false) }
+
+/// The pathfinder of the bots. It sees 1024 tiles each way, and goes as near to a target it cannot
+/// reach as there is a way to.
+pub fn PathFinder.long() -> PathFinder { sized(2048, 524288, true) }
+
+priv fn sized(size: i32, queue: u64, anywhere: bool) -> PathFinder {
+    let tiles = (size * size).to_u64()
+    PathFinder { size, anywhere, visits: Vec.filled(tiles, 0), back: Vec.filled(tiles, 0), distances: Vec.filled(tiles, 0), queue: Vec.filled(queue, 0) }
+}
+
+priv const START: u8 = 99
+priv const NEAR_TILES: i32 = 10
+priv const NEAR_STEPS: i32 = 100
+priv const NEAR_COST: i32 = 1000
+
+/// Steps in the order the search takes them, each with the way back.
+priv const STEPS: [(i32, i32, u8); 8] = [
+    (-1, 0, 2), (1, 0, 8), (0, -1, 1), (0, 1, 4), (-1, -1, 3), (1, -1, 9), (-1, 1, 6), (1, 1, 12),
+]
+
+/// The corners of the shortest walk from `x`, `z` to where the target is in reach, ending there.
+/// Only the first `max_corners` are given, and at least one.
+///
+/// Without a way, `approach` gives the walk that ends nearest to the target. Otherwise the answer is
+/// empty, as it is when the walker is there already.
+@overflow(wrap)
+pub fn PathFinder.find(mut f: PathFinder, c: Collision, level: i32, x: i32, z: i32, size: i32, target: Target, approach: bool, max_corners: u64, terrain: Terrain) -> Vec<Tile> {
+    begin(mut f)
+    let half = f.size / 2
+    let west = x - half
+    let south = z - half
+    visit(mut f, half, half, START, 0)
+    let end = search(mut f, c, level, west, south, size, target, terrain)
+    if end.is_none() && approach { end = nearest_visited(f, target, west, south) }
+    let (at_x, at_z) = end ?? return []
+
+    let corners: Vec<Tile> = []
+    let heading: u8 = 0
+    // Each step goes back to a tile visited earlier, so this always ends at the start.
+    while at_x != half || at_z != half {
+        let back = f.back[place_of(f, at_x, at_z)]
+        if back != heading { corners.push(tile_at(west + at_x, south + at_z)) }
+        heading = back
+        if back & 2 != 0 { at_x += 1 } else if back & 8 != 0 { at_x -= 1 }
+        if back & 1 != 0 { at_z += 1 } else if back & 4 != 0 { at_z -= 1 }
+    }
+    let count = std.num.min(corners.len(), std.num.max(max_corners, 1))
+    [corners[corners.len() - 1 - i] for i in 0..count]
+}
+
+priv fn begin(mut f: PathFinder) {
+    f.read = 0
+    f.write = 0
+    if f.now == 0xffff_ffff {
+        for v in mut f.visits { v = 0 }
+        f.now = 0
+    }
+    f.now += 1
+}
+
+priv fn place_of(f: PathFinder, x: i32, z: i32) -> u64 { (x * f.size + z).to_u64() }
+
+priv fn visit(mut f: PathFinder, x: i32, z: i32, back: u8, distance: i32) {
+    let i = place_of(f, x, z)
+    f.visits[i] = f.now
+    f.back[i] = back
+    f.distances[i] = distance
+    f.queue[f.write] = i.to_u32()
+    f.write = (f.write + 1) % f.queue.len()
+}
+
+/// Visits tiles nearest first until the target is in reach, and returns that tile.
+@overflow(wrap)
+priv fn search(mut f: PathFinder, c: Collision, level: i32, west: i32, south: i32, size: i32, target: Target, terrain: Terrain) -> Option<(i32, i32)> {
+    while f.read != f.write {
+        let at = f.queue[f.read].to_i32()
+        f.read = (f.read + 1) % f.queue.len()
+        let x = at / f.size
+        let z = at % f.size
+        if c.reaches(level, west + x, south + z, size, target) { return .Some((x, z)) }
+        let distance = f.distances[at.to_u64()] + 1
+        for (dx, dz, back) in STEPS {
+            let to_x = x + dx
+            let to_z = z + dz
+            if to_x < 0 || to_z < 0 || to_x > f.size - size || to_z > f.size - size { continue }
+            if f.visits[place_of(f, to_x, to_z)] == f.now { continue }
+            if c.can_step(level, west + x, south + z, dx, dz, size, 0, terrain) { visit(mut f, to_x, to_z, back, distance) }
+        }
+    }
+    .None
+}
+
+/// The visited tile nearest to the target, by the shortest walk among equals.
+@overflow(wrap)
+priv fn nearest_visited(f: PathFinder, t: Target, west: i32, south: i32) -> Option<(i32, i32)> {
+    let (width, height) = extent(t)
+    let min_x = t.x - west
+    let min_z = t.z - south
+    let best: Option<(i32, i32)> = .None
+    let best_cost = if f.anywhere { 0x7fff_ffff } else { NEAR_COST }
+    let best_steps = if f.anywhere { 0x7fff_ffff } else { NEAR_STEPS }
+    let from_x = if f.anywhere { 0 } else { std.num.max(min_x - NEAR_TILES, 0) }
+    let from_z = if f.anywhere { 0 } else { std.num.max(min_z - NEAR_TILES, 0) }
+    let to_x = if f.anywhere { f.size } else { std.num.min(min_x + NEAR_TILES + 1, f.size) }
+    let to_z = if f.anywhere { f.size } else { std.num.min(min_z + NEAR_TILES + 1, f.size) }
+    for x in from_x..to_x {
+        for z in from_z..to_z {
+            let i = place_of(f, x, z)
+            if f.visits[i] != f.now { continue }
+            let steps = f.distances[i]
+            if !f.anywhere && steps >= NEAR_STEPS { continue }
+            let dx = std.num.max(std.num.max(min_x - x, x - (min_x + width - 1)), 0)
+            let dz = std.num.max(std.num.max(min_z - z, z - (min_z + height - 1)), 0)
+            let cost = dx * dx + dz * dz
+            if cost < best_cost || (cost == best_cost && steps < best_steps) {
+                best = .Some((x, z))
+                best_cost = cost
+                best_steps = steps
+            }
+        }
+    }
+    best
+}
