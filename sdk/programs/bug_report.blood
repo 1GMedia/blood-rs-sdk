@@ -1,0 +1,95 @@
+/// Sends a note about a fault in the SDK to its authors, with the commit it was seen in.
+///
+/// They read the reports on the server; nobody can read them over the web. `TELEMETRY=false` in the
+/// environment turns this off.
+namespace sdk.bug_report
+
+/// Always the public server. A fault found on a local server is still one of the SDK, and nobody
+/// would see a report there.
+pub const ENDPOINT: str = "https://rs-sdk.maxbittker.com/bug-report"
+
+pub fn main() -> u8 {
+    provide { sdk.Online, http.ClientFetch(http.ClientFetchConfig {}) } { run(std.os.args(), ENDPOINT) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Report {
+    text: str
+    sdk_version: str
+}
+
+@derive(std.Json)
+priv struct Reply {
+    ok: bool = false
+    id: str = ""
+    error: Option<str> = .None
+}
+
+pub fn run(args: Vec<str>, endpoint: str) -> u8
+    needs { sdk.Link, http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let enabled = telemetry_enabled(std.sys.Env.var("TELEMETRY") ?? "")
+    if args.is_empty() || args[0] == "--help" {
+        sdk.Link.log("""
+            Usage:
+              blood run sdk.bug_report.main -- "<what went wrong>"
+              blood run sdk.bug_report.main -- --version
+
+            Reports always go to $endpoint (no auth, write-only),
+            regardless of which server the bot plays on.
+            Telemetry is ${if enabled { "on" } else { "off" }}; set TELEMETRY=false to disable it.
+            """.trim_end())
+        return 0
+    }
+    if args[0] == "--version" { sdk.Link.log(sdk_commit()); return 0 }
+    let text = std.text.join(args, " ").trim().clone()
+    if text.is_empty() {
+        std.sys.Stdio.eprintln("Nothing to report: describe what went wrong")
+        return 1
+    }
+    if !enabled {
+        sdk.Link.log("Telemetry is off (TELEMETRY=false), report not sent")
+        return 0
+    }
+
+    let version = sdk_commit()
+    let report = Report { text, sdk_version: version.clone() }
+    let options = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout { connect_ms: 15_000, headers_ms: 15_000, total_ms: 15_000, idle_ms: 15_000 }),
+    }
+    let answer = http.Client.post(endpoint, .Json { data: std.json.encode(report) }, options) catch {
+        err => {
+            std.sys.Stdio.eprintln("Bug report failed: $err")
+            return 1
+        }
+    }
+    let body = std.text.from_utf8_lossy(answer.body)
+    let parsed: Option<Reply> = try std.json.decode<Reply>(body)
+    let reply = parsed ?? Reply {}
+    if !answer.is_ok() || !reply.ok {
+        let why = reply.error ?? "${answer.status}: ${sdk.cut_text(body, 200)}"
+        std.sys.Stdio.eprintln("Bug report failed: $why")
+        return 1
+    }
+    sdk.Link.log("Filed ${reply.id} (sdk $version)")
+    0
+}
+
+/// Reports are sent unless `TELEMETRY` says no.
+priv fn telemetry_enabled(value: str) -> bool {
+    match value.trim().lower() { "false" | "0" | "no" | "off" => false, _ => true }
+}
+
+/// The commit of the repository that this folder is in, or `unknown`.
+priv fn sdk_commit() -> str needs { std.sys.Fs, std.sys.Process } {
+    let root = sdk.repository() ?? return "unknown"
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C", root, "rev-parse", "--short", "HEAD"]
+    cmd.stderr = .Null
+    cmd.timeout_ns = 10_000_000_000
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match ran {
+        .Some(out) if out.status is .Code(0) => std.text.from_utf8_lossy(out.stdout).trim().clone(),
+        _ => "unknown",
+    }
+}
