@@ -47,7 +47,8 @@ pub struct HeldLoc {
 }
 
 pub struct HeldObj {
-    pub key: ObjKey
+    /// None for an item that joined a pile, which is an item of its own.
+    pub key: Option<ObjKey>
     pub last: Obj
 }
 
@@ -109,6 +110,11 @@ pub struct ScriptState {
     pub pages: Vec<Vec<str>> = []
     pub page_anim: i32 = -1
     pub search: RowSearch = RowSearch {}
+    /// What `huntall`, `npc_findall`, `loc_findallzone`, `obj_findallzone` and their like look for.
+    pub player_search: Option<Search> = .None
+    pub npc_search: Option<Search> = .None
+    pub loc_search: Option<Search> = .None
+    pub obj_search: Option<Search> = .None
     /// When `timespent` ran.
     pub stopwatch: u64 = 0
 }
@@ -159,7 +165,7 @@ priv fn World.involve(w: World, mut s: ScriptState, x: Target) {
         }
         .Obj(key) => if w.ground.obj(key) is .Some(last) {
             let side: u64 = if s.objs[0].is_none() { 0 } else { 1 }
-            s.objs[side] = .Some(HeldObj { key, last })
+            s.objs[side] = .Some(HeldObj { key: .Some(key), last })
             s.pointers |= engine.pointer.OBJ << side.to_u32()
         }
     }
@@ -319,12 +325,13 @@ pub fn World.active_npc(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
 /// The active loc as it is, or as it last was if it is gone.
 pub fn World.active_loc(w: World, s: ScriptState) -> HeldLoc fails { ScriptFault } {
     let .Some(held) = s.locs[s.side()] else { fail ScriptFault { why: "Attempt to access null active_loc" } }
-    HeldLoc { key: held.key, last: w.ground.loc(held.key) ?? held.last }
+    HeldLoc { key: held.key, last: w.ground.loc(held.key) ?? Loc { active: false, ..held.last } }
 }
 
 pub fn World.active_obj(w: World, s: ScriptState) -> HeldObj fails { ScriptFault } {
     let .Some(held) = s.objs[s.side()] else { fail ScriptFault { why: "Attempt to access null active_obj" } }
-    HeldObj { key: held.key, last: w.ground.obj(held.key) ?? held.last }
+    let now: Option<Obj> = if held.key is .Some(key) { w.ground.obj(key) } else { .None }
+    HeldObj { key: held.key, last: now ?? Obj { active: false, ..held.last } }
 }
 
 /// Makes a player active for the commands on the side of the one that runs, and so on.
@@ -345,7 +352,10 @@ pub fn World.hold_loc(w: World, mut s: ScriptState, key: LocKey) {
 }
 
 pub fn World.hold_obj(w: World, mut s: ScriptState, key: ObjKey) {
-    let .Some(last) = w.ground.obj(key) else { return }
+    if w.ground.obj(key) is .Some(last) { s.hold_obj_as(.Some(key), last) }
+}
+
+pub fn ScriptState.hold_obj_as(mut s: ScriptState, key: Option<ObjKey>, last: Obj) {
     s.objs[s.side()] = .Some(HeldObj { key, last })
     s.pointers |= engine.pointer.OBJ << s.side().to_u32()
 }

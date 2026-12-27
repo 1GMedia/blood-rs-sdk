@@ -363,12 +363,53 @@ test "viewers are counted, get their messages in order, and long ones from them 
                 }
             }
             assert heard == "ping"
-            Sockets.terminate(one)
-            assert first.next().first == 0
+            Sockets.dismiss(one, 1001, "World feed idle timeout")
+            assert Sockets.viewers() == 0
+            let goodbye = first.next()
+            assert goodbye.first == 0x88
+            assert (try std.bytes.to_str(goodbye.payload[2..])) is .Ok(why) && why == "World feed idle timeout"
+            assert goodbye.payload[..2].to_vec() == [3, 233]
+            let (two, second) = connect_client(Terms { kind: .Feed, max_viewers: 1 })?
+            Sockets.terminate(two)
+            assert second.next().first == 0
+            close_fd(second.fd)
             for _ in 0..50 { if Sockets.viewers() > 0 { Sockets.wait(20) } }
             assert Sockets.viewers() == 0
             close_fd(first.fd)
             close_fd(refused.fd)
+        }
+    }
+}
+
+test "WebSocket clients get no files when those are off, but raw ones do" {
+    let board = Switchboard.new()
+    defer board.release()
+    let config = Config { agent_port: 1, ws_ondemand: false }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(config)
+    } {
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (web_id, web_far) = connect_client(Terms {})?
+            let (raw_id, raw_far) = connect_client(Terms { raw: true })?
+            for id in [web_id, raw_id] {
+                Sockets.send(id, [0])
+                Sockets.to_ondemand(id)
+            }
+            assert web_far.next().payload == [0u8].to_vec()
+            assert raw_far.more()
+            web_far.send_frame(0x82, [0, 0, 0, 0])
+            assert web_far.next().first == 0
+            // There is no such file, so it gets an empty answer.
+            raw_far.write([0, 0, 0, 0])
+            assert raw_far.more()
+            close_fd(web_far.fd)
+            close_fd(raw_far.fd)
         }
     }
 }
@@ -447,5 +488,22 @@ test "the board keeps to its terms" {
         let handed = bring(id, [7])
         assert handed.orders[0].1 is .Files(left) && left == [9u8, 9].to_vec()
         assert bring(id, [8]).orders[0].1 is .Files(_)
+    }
+}
+
+/// The status a viewer is refused with, or 0.
+priv fn feed_status(feed: FeedConfig, at: str) -> i32 needs { Sockets } { if refuse_viewer(feed, fetch(at)) is .Some(r) { r.status.to_i32() } else { 0 } }
+
+test "the world feed is for those with its token, while there is room" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide { Sockets.On(board) } {
+        assert feed_status(FeedConfig {}, "/worldfeed") == 404
+        let open = FeedConfig { enabled: true, max_clients: 1 }
+        assert feed_status(open, "/worldfeed") == 0
+        let closed = FeedConfig { enabled: true, max_clients: 1, token: "secret" }
+        assert feed_status(closed, "/worldfeed") == 403 && feed_status(closed, "/worldfeed?token=wrong") == 403 && feed_status(closed, "/worldfeed?token=secret") == 0
+        assert Sockets.join(Sockets.expect(Terms { kind: .Feed, max_viewers: 1 }), 3, "127.0.0.1", [])
+        assert Sockets.viewers() == 1 && feed_status(open, "/worldfeed") == 503
     }
 }

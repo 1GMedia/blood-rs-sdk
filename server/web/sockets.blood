@@ -33,6 +33,8 @@ pub shareable service Sockets {
 
     /// Sends a text message to a viewer of the world feed.
     fn send_text(id: u64, text: str);
+    /// Closes a viewer's connection with a WebSocket close code. Its place is free at once.
+    fn dismiss(id: u64, code: u16, reason: str);
     /// How many bytes wait for a slow connection to take them.
     fn buffered(id: u64) -> u64;
     /// The state of all queues, for the memory report.
@@ -102,6 +104,7 @@ pub enum Order {
     Bytes(Vec<u8>)
     Text(str)
     Close
+    Goodbye { code: u16, reason: str }
     Drop
     /// Requests for the file service.
     Files(Vec<u8>)
@@ -241,6 +244,17 @@ pub layer Sockets.On(x: Switchboard): Sockets {
         }
     }
     fn send_text(id: u64, text: str) { with_board(x) { mut b => give_order(mut b, id, .Text(text.clone())) } }
+    fn dismiss(id: u64, code: u16, reason: str) {
+        with_board(x) { mut b =>
+            let left = false
+            let _ = b.lines.modify(id) { mut l =>
+                left = l.kind == .Feed && !l.released
+                l.released = true
+            }
+            if left { b.viewers -= 1 }
+            give_order(mut b, id, .Goodbye { code, reason: reason.clone() })
+        }
+    }
     fn buffered(id: u64) -> u64 {
         with_board(x) { b => if b.lines.get_view(id) is .Some(l) { l.queued + l.pending.len() } else { 0 } }
     }
@@ -341,13 +355,14 @@ priv fn settle(mut b: Board, mut turn: Turn) -> bool {
         }
     }
     for (id, text) in turn.messages {
+        if b.lines.get_view(id) is .Some(l) && l.released { continue }
         b.feed.push_back(.Message { id, text: text.clone() })
         news = true
     }
     for (id, queued) in turn.queues { let _ = b.lines.modify(id) { mut l => l.queued = queued } }
     for id in turn.gone {
         let .Some(line) = b.lines.remove(id) else { continue }
-        if line.kind == .Feed { b.viewers -= 1 }
+        if line.kind == .Feed && !line.released { b.viewers -= 1 }
         put_event(mut b, line.kind, .Closed { id })
         news = true
     }

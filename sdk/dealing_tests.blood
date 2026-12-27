@@ -147,6 +147,126 @@ priv fn ask_from(name: str, tick: i32) -> str {
     "$COOK,\"gameMessages\":[{\"type\":4,\"tick\":$tick,\"observationId\":$tick,\"sender\":\"$name\",\"text\":\"wishes to trade with you.\"}]"
 }
 
+priv const LOG: str = r#"{"slot":0,"id":1511,"name":"Logs","count":1}"#
+priv const DECLINED: str = r#","gameMessages":[{"type":0,"tick":4,"text":"Other player declined trade."}]"#
+
+/// A trade in which the bot offers its log for `theirs`.
+priv fn log_trade(screen: str, theirs: str, accepted: bool = false) -> str {
+    trade_on(screen, theirs, accepted).replace("\"myOffer\":[]", "\"myOffer\":[$LOG]")
+}
+
+/// The same state on several ticks in a row.
+priv fn for_ticks(first: i32, count: i32, items: str, more: str) -> Vec<str> { [holding(first + i, items, more) for i in 0..count] }
+
+test "a trade opens with the right player or not at all" {
+    let busy = "$COOK,\"gameMessages\":[{\"type\":0,\"tick\":2,\"text\":\"Cook is busy at the moment.\"}]"
+    let old_name = trade_on("offer", "", false, "Acct 74e9ad")
+    let cases = [
+        // What is open first, whom to trade with, what a request brings, how it ends, and the requests and closes.
+        (COOK, "cook", busy, "busy", 1u64, 0u64),
+        (COOK, "nobody", "", "player_not_found", 0, 0),
+        (trade_on("offer", "", false, "Impostor"), "cook", "", "no_response", 1, 1),
+        (trade_on("offer", ""), "cook", "", "", 0, 0),
+        (old_name, "acct_74e9ad", "", "", 0, 0),
+    ]
+    for (before, whom, after, reason, requests, closes) in cases {
+        let rules = [rule_start(holding(1, "", before)), rule_on("closeModal", for_ticks(2, 5, "", COOK))].to_vec()
+        rules.push(if after.is_empty() { Rule { on: "interactPlayer", say: [says_ok()] } } else { rule_on("interactPlayer", [holding(2, "", after)]) })
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            let how = b.trade_with(whom, 6_000)?
+            assert (how.success, how.reason) == (reason.is_empty(), reason.clone())
+            assert (count_sent("interactPlayer"), count_sent("closeModal")) == (requests, closes)
+        }
+    }
+}
+
+test "how a trade ended shows in the inventory when the message was missed" {
+    let coins_too = "$LOBSTERS,{\"slot\":1,\"id\":995,\"name\":\"Coins\",\"count\":50}"
+    let late = for_ticks(5, 2, "", COOK)
+    late.append_cloned(for_ticks(7, 5, LOG, COOK))
+    let cases = [
+        (for_ticks(5, 7, "", COOK), LOBSTERS, "", "inferred from inventory"),
+        // The log comes back two ticks after the screen closed.
+        (late, LOBSTERS, "declined", "Trade screen closed before completion"),
+        (for_ticks(9, 7, LOBSTERS, "$COOK$SAID_ACCEPTED"), coins_too, "", "Coins x50 shown in their final offer did not reach your inventory"),
+    ]
+    for (after, theirs, reason, words) in cases {
+        let rules = [
+            rule_start(holding(1, LOG, COOK)), rule_on("interactPlayer", [holding(2, LOG, trade_on("offer", theirs))]),
+            rule_on("3322", [holding(3, "", log_trade("offer", theirs))]),
+            rule_on("3420", [holding(4, "", log_trade("confirm", theirs))]), rule_on("3546", after),
+        ].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            let how = b.trade("cook", TradePlan { give: [TradeSpec { item: "logs", amount: -1 }] })?
+            assert (how.success, how.reason) == (reason.is_empty(), reason.clone())
+            assert how.message.contains(words)
+            assert how.gave.len() == (if reason.is_empty() { 1u64 } else { 0 })
+        }
+    }
+}
+
+test "a trade that completes while the bot calls it off counts" {
+    let rules = [
+        rule_start(holding(1, LOG, COOK)), rule_on("interactPlayer", [holding(2, LOG, trade_on("offer", LOBSTERS))]),
+        rule_on("3322", [holding(3, "", log_trade("offer", LOBSTERS))]),
+        // The other side never accepts the second screen, until the bot gives up.
+        rule_on("3420", [holding(4, "", log_trade("confirm", LOBSTERS, true))]),
+        rule_on("closeModal", for_ticks(9, 6, LOBSTERS, "$COOK$SAID_ACCEPTED")),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.trade("cook", TradePlan { give: [TradeSpec { item: "logs", amount: -1 }], want: [TradeSpec { item: "lobster", amount: 5 }], timeout_ms: 3_000 })?
+        assert how.success && how.message.contains("completed as the decline landed")
+        assert (how.gave.len(), how.received.len()) == (1, 1)
+    }
+}
+
+test "the moment between the two screens is no end" {
+    let rules = [
+        rule_start(holding(1, "", trade_on("offer", ""))),
+        rule_on("3420", [holding(2, "", COOK), holding(3, "", trade_on("confirm", "")), holding(4, "", trade_on("confirm", ""))]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.accept_trade()?
+        assert (how.success, how.message) == (true, "Advanced to confirm screen")
+    }
+}
+
+test "a trade that fell through doesn't count, and a poor offer is turned down in time" {
+    let ask_again = ask_from("Cook", 9)
+    let first = [holding(3, "", trade_on("offer", ""))].to_vec()
+    first.append_cloned(for_ticks(4, 4, "", "$COOK$DECLINED"))
+    first.push(holding(9, "", ask_again))
+    let rules = [
+        rule_start(holding(1, "", COOK)), rule_on("interactPlayer", first),
+        rule_on("interactPlayer", [holding(10, "", trade_on("offer", LOBSTERS))]),
+        rule_on("3420", [holding(11, "", trade_on("confirm", LOBSTERS))]),
+        rule_on("3546", for_ticks(12, 5, LOBSTERS, "$COOK${SAID_ACCEPTED.replace("\"tick\":9", "\"tick\":12")}")),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        FakeCtl.say([says_state(holding(2, "", ask_from("Cook", 2)))])
+        let served = b.serve_trades(ServePlan { from: "cook", max_trades: .Some(1), plan: TradePlan { want: [TradeSpec { item: "lobster" }] }, timeout_ms: 90_000 })?
+        assert served.reason == "max_trades"
+        assert served.trades.map({ t => t.success }) == [false, true]
+    }
+
+    let stingy = [
+        rule_start(holding(1, "", COOK)), rule_on("interactPlayer", [holding(3, "", trade_on("offer", ""))]),
+        rule_on("closeModal", for_ticks(4, 6, "", COOK)),
+    ].to_vec()
+    provide { Link.Fake(stingy, "") } {
+        let b = connect(test_config())?
+        FakeCtl.say([says_state(holding(2, "", ask_from("Cook", 2)))])
+        let plan = TradePlan { want: [TradeSpec { item: "coins", amount: 100 }], reject_after_ms: .Some(5_000) }
+        let served = b.serve_trades(ServePlan { from: "cook", plan, timeout_ms: 20_000 })?
+        assert served.trades.map({ t => t.reason.clone() }) == ["want_not_met"]
+    }
+}
+
 test "sums of items count each id once" {
     let a = [TradeItem { id: 1, name: "Pot", count: 2 }, TradeItem { id: 1, name: "Pot", count: 3 }, TradeItem { id: 2, name: "Jug", count: 1 }]
     let left = surplus(a, [TradeItem { id: 1, name: "Pot", count: 4 }])

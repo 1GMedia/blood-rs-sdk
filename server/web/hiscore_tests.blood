@@ -1,0 +1,231 @@
+namespace web
+
+/// An account database in `dir` that `sql` filled.
+priv fn boards_with(dir: str, sql: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, accounts.MigrateError } {
+    let path = std.path.join(dir, "db.sqlite")
+    let db = accounts.open_account_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = accounts.apply_migrations(mut db, accounts.migrations(), { _ => {} })?
+    accounts.db_script(mut db, sql)?
+    path
+}
+
+priv fn change(path: str, sql: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = accounts.open_account_db(path)?
+    defer bsqlite.Database.close(move db)
+    accounts.db_script(mut db, sql)?
+}
+
+priv fn page(b: HiscoreBoards, path: str) -> str needs { OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(r) = hiscore_reply(b, fetch(path)) else { return "nothing" }
+    body_of(r)
+}
+
+/// The rank in the first row of a player's page.
+priv fn first_rank(html: str) -> str {
+    let after = html.split(">Maxed</a></td>")
+    if after.len() < 2 { return "" }
+    after[1].split("<td align=\"right\">")[1].split("<")[0].clone()
+}
+
+test "hiscores: a bank search matches plain text in any case, sums whole stacks and skips damage" {
+    
+    let banks = stored_banks([
+        stored_row("wealthy", 1000, [("Lobster", 1000000), ("Shrimps", 20)]), stored_row("shrimp-holder", 1100, [("Raw shrimps", 400), ("Shrimps", 600), ("Lobster", 100)])
+        stored_row("literal", 7, [("100%_rare [fish]", 7)]), stored_row("ordinary", 8, [("Rare fish", 8)])
+    ])
+    let found = matching_banks(banks, "  ShRiMp  ")
+    assert [(b.username.clone(), b.value) for b in found] == [("shrimp-holder", 1000.0), ("wealthy", 20.0)]
+    assert [i.name.clone() for i in found[0].items] == ["Shrimps", "Raw shrimps"]
+    assert matching_banks(banks, "nonexistent").is_empty()
+    assert [b.username.clone() for b in matching_banks(banks, "%_")] == ["literal"]
+    assert [b.username.clone() for b in matching_banks(banks, "[fish]")] == ["literal"]
+
+    let many: Vec<accounts.WealthRow> = [stored_row("user-${(59 - i) / 10}${(59 - i) % 10}", 0, [("Shrimps", 10), ("Shrimp paste", 5)]) for i in 0i64..60]
+    let best = matching_banks(stored_banks(many), "shrimp")
+    assert best.len() == 50 && best[0].username == "user-00" && best[49].username == "user-49" && best[0].value == 15.0
+
+    let damaged = stored_banks([
+        accounts.WealthRow { username: "broken", value: 0, items: "{broken", appearance: .None }, accounts.WealthRow { username: "not-array", value: 0, items: "{}", appearance: .None }
+        accounts.WealthRow { username: "mixed", value: 0, items: "[null,\"shrimp\",{\"name\":\"Shrimp\",\"value\":\"bad\",\"count\":1},{\"name\":\"Shrimp\",\"value\":0,\"count\":1}]", appearance: .None }
+    ])
+    assert [(b.username.clone(), b.value) for b in matching_banks(damaged, "shrimp")] == [("mixed", 0.0)]
+}
+
+priv fn stored_row(username: str, value: i64, items: [(str, i64)]) -> accounts.WealthRow {
+    let list = [ "{\"name\":\"$name\",\"value\":$v,\"count\":100}" for (name, v) in items ]
+    accounts.WealthRow { username: username.clone(), value, items: "[${std.text.join(list, ",")}]", appearance: .None }
+}
+
+test "hiscores: the bank page searches every shown bank, keeps the profile, and escapes the search" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Test, OnlinePlayers.None } {
+        let temp = std.r#test.TempDir.with_prefix("banks")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let rich = [ "INSERT INTO account (id, username, password) VALUES (${i + 1}, 'rich${i / 10}${i % 10}', 'x');" for i in 0i64..50 ]
+        let path = boards_with(temp.path(), "${std.text.join(rich, "")}${"""
+            INSERT INTO hiscore_bank (profile, account_id, value, items) SELECT 'main', id, 1000000, '[{"name":"Lobster","value":999980,"count":100},{"name":"Shrimps","value":20,"count":100}]' FROM account;
+            INSERT INTO account (id, username, password, staffmodlevel) VALUES (51, 'shrimp-holder', 'x', 0), (52, 'Private', 'x', 0), (53, 'staff', 'x', 2), (54, 'other-profile', 'x', 0), (55, 'literal', 'x', 0);
+            INSERT INTO hiscore_bank (profile, account_id, value, items) VALUES
+                ('main', 51, 1100, '[{"name":"Raw shrimps","value":400,"count":100},{"name":"Shrimps","value":600,"count":100},{"name":"Lobster","value":100,"count":100}]'),
+                ('main', 52, 2000000, '[{"name":"Shrimps","value":2000000,"count":100}]'), ('main', 53, 3000000, '[{"name":"Shrimps","value":3000000,"count":100}]'),
+                ('iron', 54, 4000000, '[{"name":"Shrimps","value":4000000,"count":100}]'), ('main', 55, 7, '[{"name":"100%_rare [fish]","value":7,"count":100}]');
+        """}")?
+        let b = HiscoreBoards.open(path, HiscoreConfig { hidden: ["private"], cache_ms: 60_000 })?
+        defer b.release()
+
+        let all = page(b, "/hiscores/bank")
+        assert all.contains("name=\"q\"") && all.contains("placeholder=\"e.g. shrimp\"") && all.contains("rich00")
+        assert !all.contains("shrimp-holder") && !all.contains(">Private</a>") && !all.contains(">staff</a>")
+
+        let found = page(b, "/hiscores/bank?q=%20ShRiMp%20")
+        assert found.contains("value=\"ShRiMp\"") && found.contains("<b>Matching Items</b>")
+        assert found.split(">shrimp-holder</a>")[0].contains(">rich00</a>") == false && found.contains(">rich00</a>")
+        assert found.contains("title=\"1,000 gp\">1,000</td>") && found.contains("Raw shrimps") && !found.contains("Lobster")
+        assert !found.contains(">Private</a>") && !found.contains(">staff</a>") && !found.contains(">other-profile</a>")
+
+        let iron = page(b, "/highscores/bank/?q=shrimp&profile=iron")
+        assert iron.contains(">other-profile</a>") && !iron.contains(">shrimp-holder</a>")
+        assert iron.contains("name=\"profile\" value=\"iron\"") && iron.contains("href=\"/hiscores/bank?profile=iron\"")
+
+        assert page(b, "/hiscores/bank?q=no-such-item").contains("No banked items match &ldquo;no-such-item&rdquo;")
+        assert page(b, "/hiscores/bank?q=%25_").contains(">literal</a>")
+        assert page(b, "/hiscores/bank?q=%20%20").contains("<b>Top Items</b>")
+        let escaped = page(b, "/hiscores/bank?q=%3Cscript%3Ealert(%22x%22)%3C%2Fscript%3E")
+        assert !escaped.contains("<script>alert(\"x\")</script>") && escaped.contains("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;")
+
+        change(path, "UPDATE hiscore_bank SET items = '[{\"name\":\"Raw shrimps\",\"value\":5000,\"count\":1}]' WHERE account_id = 51")?
+        assert page(b, "/hiscores/bank?q=raw%20shrimp").contains("title=\"400 gp\">400</td>")
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert page(b, "/hiscores/bank?q=raw%20shrimp").contains("title=\"5,000 gp\">5,000</td>")
+    }
+}
+
+test "hiscores: ranks are kept for a while, then read again, and survive a database that cannot be read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Test, OnlinePlayers.None } {
+        let temp = std.r#test.TempDir.with_prefix("ranks")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = boards_with(temp.path(), """
+            INSERT INTO account (id, username, password, staffmodlevel) VALUES (1, 'Alice', 'x', 0), (2, 'Bob', 'x', 0), (3, 'hidden', 'x', 0), (4, 'staff', 'x', 2);
+            INSERT INTO hiscore_large (profile, account_id, type, level, value, playtime) VALUES
+                ('main', 1, 0, 100, 1, 200), ('main', 2, 0, 100, 1, 100), ('main', 3, 0, 999, 1, 1), ('main', 4, 0, 999, 1, 1), ('iron', 1, 0, 200, 1, 1), ('iron', 2, 0, 100, 1, 1);
+            INSERT INTO hiscore (profile, account_id, type, level, value, playtime) SELECT profile, account_id, 1, level, value, playtime FROM hiscore_large;
+            INSERT INTO hiscore (profile, account_id, type, level, value, playtime) SELECT profile, account_id, 100, level, value, playtime FROM hiscore_large;
+        """)?
+        let b = HiscoreBoards.open(path, HiscoreConfig { hidden: ["hidden"], cache_ms: 60_000 })?
+        defer b.release()
+        let alice = page(b, "/hiscores/player/Alice")
+        assert first_rank(alice) == "2" && alice.contains("1m 20s")
+        // The total, the skill and the quests each say it.
+        assert alice.split("200 ticks normalized to 400 ms per tick").len() == 4
+        assert first_rank(page(b, "/hiscores/player/Bob")) == "1"
+        let iron = page(b, "/hiscores/player/Alice?profile=iron")
+        assert first_rank(iron) == "1" && iron.contains("1 ticks normalized to 400 ms per tick")
+        for name in ["hidden", "staff"] {
+            assert hiscore_reply(b, fetch("/hiscores/player/$name")) is .Some(r) && r.status == 404
+        }
+        for at in ["/hiscores", "/hiscores?category=1", "/hiscores?category=100", "/hiscores?player=alice"] {
+            let html = page(b, at)
+            assert html.contains("1m 20s") && html.contains("200 ticks normalized to 400 ms per tick")
+        }
+
+        change(path, "UPDATE hiscore_large SET level = 300, playtime_ms = 60000 WHERE account_id = 1 AND profile = 'main'")?
+        assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert first_rank(page(b, "/hiscores/player/Alice")) == "1"
+        assert first_rank(page(b, "/hiscores/player/Bob")) == "2"
+        change(path, "DROP TABLE hiscore_large")?
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        let kept = page(b, "/hiscores").split(">Alice</a>")
+        assert kept.len() == 2 && !kept[0].contains(">Bob</a>") && kept[1].contains(">Bob</a>")
+        assert hiscore_reply(b, fetch("/hiscores?profile=other")) is .Some(r) && r.status == 500
+    }
+}
+
+/// Whether a ranking is waiting to be read again.
+priv fn HiscoreBoards.rereading(b: HiscoreBoards) -> bool { b.inner.with { s => Mutex.with(s.kept) { k => k.rankings.kept.any({ r => r.pending }) } } }
+
+test "hiscores: nobody waits while old ranks are read again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Test, OnlinePlayers.None } {
+        let temp = std.r#test.TempDir.with_prefix("fresh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = boards_with(temp.path(), """
+            INSERT INTO account (id, username, password, staffmodlevel) VALUES (1, 'Alice', 'x', 0), (2, 'Bob', 'x', 0);
+            INSERT INTO hiscore_large (profile, account_id, type, level, value, playtime) VALUES ('main', 1, 0, 100, 1, 200), ('main', 2, 0, 100, 1, 100);
+        """)?
+        let b = HiscoreBoards.open(path, HiscoreConfig { cache_ms: 60_000 })?
+        defer b.release()
+        assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
+        change(path, "UPDATE hiscore_large SET level = 300 WHERE account_id = 1")?
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        // As if the thread that reads were busy.
+        b.inner.with { s => s.refreshing.store(true, .SeqCst) }
+        for _ in 0..3 { assert first_rank(page(b, "/hiscores/player/Alice")) == "2" }
+        assert b.rereading()
+        let rounds: i32 = 0
+        b.refresh({ =>
+            rounds += 1
+            rounds > 1
+        })
+        assert first_rank(page(b, "/hiscores/player/Alice")) == "1"
+        assert !b.rereading()
+    }
+}
+
+priv layer OneOnline: OnlinePlayers {
+    fn ironman(safe_name: str) -> Option<LiveIronman> {
+        if safe_name != "live_one" { return .None }
+        .Some(LiveIronman { username: "live_one", staff_level: 0, ironman: false, reason: "grand_exchange", pvp_xp_tenths: 4000, shop_advantage_gp: 500 })
+    }
+}
+
+test "hiscores: the iron man boards and the JSON answers" {
+    provide { std.sys.Host, OneOnline } {
+        let temp = std.r#test.TempDir.with_prefix("iron")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = boards_with(temp.path(), """
+            INSERT INTO account (id, username, password, staffmodlevel) VALUES (1, 'IronHero', 'x', 0), (2, 'NormalMain', 'x', 0), (3, 'LegacyOld', 'x', 0), (4, 'StaffMod', 'x', 2), (5, 'RelogHero', 'x', 0), (6, 'live_one', 'x', 0);
+            INSERT INTO hiscore_large (profile, account_id, type, level, value, playtime) VALUES ('main', 1, 0, 800, 1000, 200), ('main', 2, 0, 1500, 5000, 100), ('main', 3, 0, 1200, 3000, 150), ('main', 4, 0, 2000, 9000, 10);
+            INSERT INTO hiscore (profile, account_id, type, level, value, playtime, relogs) VALUES ('main', 1, 1, 70, 100, 200, 0), ('main', 2, 1, 99, 500, 100, 0), ('main', 1, 2, 50, 1, 200, 1), ('main', 5, 2, 50, 1, 190, 3);
+            INSERT INTO hiscore_outfit (profile, account_id, value, items) VALUES ('main', 1, 50000, '[{"name":"Rune platebody","value":50000}]'), ('main', 2, 500000, '[{"name":"Dragon chain","value":500000}]');
+            INSERT INTO hiscore_bank (profile, account_id, value, items) VALUES ('main', 1, 100000, '[{"name":"Shrimps","value":100000,"count":100}]'), ('main', 2, 900000, '[{"name":"Shrimps","value":900000,"count":900}]');
+            INSERT INTO runite_mine (timestamp, profile, username) VALUES (datetime('now'), 'main', 'IronHero'), (datetime('now'), 'main', 'NormalMain'), (datetime('now'), 'main', 'NormalMain');
+            INSERT INTO account_ironman (account_id, profile, ironman, disqualified_reason, pvp_xp, shop_advantage_gp) VALUES (1, 'main', 1, 'none', 2505, 150), (2, 'main', 0, 'trade', 0, 0), (5, 'main', 1, 'none', 0, 0);
+        """)?
+        let b = HiscoreBoards.open(path, HiscoreConfig {})?
+        defer b.release()
+        let all = page(b, "/hiscores")
+        assert all.contains("NormalMain") && all.contains("LegacyOld") && all.contains("IronHero") && all.contains("ironman=1")
+        for at in ["", "/outfit", "/bank", "/runite"] {
+            let html = page(b, "/hiscores$at?ironman=1&q=shrimp")
+            assert html.contains("IronHero") && !html.contains("NormalMain") && !html.contains("LegacyOld")
+        }
+        assert page(b, "/hiscores?ironman=1").contains("name=\"ironman\" value=\"1\"")
+
+        assert first_rank(page(b, "/hiscores/player/IronHero")) == "3"
+        assert first_rank(page(b, "/hiscores/player/IronHero?ironman=1")) == "1"
+        assert first_rank(page(b, "/hiscores/player/NormalMain?ironman=1")) == "-"
+        for at in ["", "?ironman=1"] { assert page(b, "/hiscores/player/RelogHero$at").contains("208 ticks normalized") }
+
+        let rows = "\"rows\":[{\"rank\":1,\"username\":\"IronHero\",\"level\":50,\"playtime\":206},{\"rank\":2,\"username\":\"RelogHero\",\"level\":50,\"playtime\":208}]"
+        for at in ["", "&ironman=1"] { assert page(b, "/api/hiscores?category=2$at").contains(rows) }
+        assert page(b, "/api/hiscores?ironman=1&category=0&player=ironhero") == "{\"profile\":\"main\",\"category\":0,\"ironman\":true,\"total\":1,\"offset\":0,\"limit\":50,\"rows\":[{\"rank\":1,\"username\":\"IronHero\",\"level\":800,\"playtime\":200}],\"player\":{\"rank\":1,\"username\":\"IronHero\",\"level\":800,\"playtime\":200}}"
+        for bad in ["999", "-1", "101"] { assert hiscore_reply(b, fetch("/api/hiscores?category=$bad")) is .Some(r) && r.status == 400 }
+
+        assert page(b, "/api/ironman/IronHero") == "{\"username\":\"IronHero\",\"profile\":\"main\",\"ironman\":true,\"reason\":\"none\",\"pvpXp\":250.5,\"pvpXpLimit\":10000,\"shopAdvantageGp\":150,\"shopAdvantageGpLimit\":1000,\"source\":\"database\"}"
+        assert page(b, "/api/ironman?player=NormalMain").contains("\"ironman\":false,\"reason\":\"trade\"")
+        assert page(b, "/api/ironman/LegacyOld").contains("\"ironman\":false,\"reason\":\"legacy\"")
+        assert page(b, "/api/ironman/live_one").contains("\"reason\":\"grand_exchange\",\"pvpXp\":400,") && page(b, "/api/ironman/live_one").contains("\"source\":\"live\"")
+        assert hiscore_reply(b, fetch("/api/ironman/StaffMod")) is .Some(r) && r.status == 404
+        assert hiscore_reply(b, fetch("/hiscores/nothing")) is .None
+    }
+}
+
+test "hiscores: a time is shown at today's pace, whatever it was at" {
+    for (tick_ms, hours) in [(300i64, 3i64), (400, 4), (600, 6)] {
+        let html = played(36_000, tick_ms)
+        assert html.contains("${hours}h 00m 00s") && html.contains("36,000 ticks normalized to $tick_ms ms per tick")
+    }
+    assert played(0, 400).contains(">0s<") && played(155, 400).contains(">1m 02s<")
+    // A damaged row is no reason to stop.
+    assert played(i64.MAX, 400).contains("ticks normalized")
+}

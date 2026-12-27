@@ -1,0 +1,695 @@
+// The world as it happens, for viewers such as a live map. They only watch: nothing here changes the
+// game.
+//
+// A viewer asks for a rectangle of tiles. Every tick it gets the players and npcs in it: all about
+// one it has not seen, then only what changed. It may also ask for a list of everyone online. The
+// feed runs after clients were sent the tick and before the tick is cleaned up, while the masks still
+// say what each entity did. Each record is written once and shared by the viewers.
+//
+// The messages are JSON text:
+//   client -> {t:'sub', x, z, w, h}     asks for the tiles [x, x+w) by [z, z+h) on all levels. None with
+//                                       w = h = 0. Heeded every other tick at most.
+//             {t:'roster', on}          asks for the list of players, or no longer
+//             {t:'ping'}                says it is still there
+//   server -> {t:'hello', v, rev, tick, tickMs, players}
+//             {t:'tick', k, ms, reset?, p?, n?, rp?, rn?, w?}  every tick while it asks for tiles
+//             {t:'roster', k, p: [[slot, name, x, z, level, combat], ...], npcs}  the first list
+//             {t:'roster', k, d:1, j, lv, m, npcs}  afterwards, what changed since the list before:
+//                j  [[slot, name, x, z, level, combat], ...] came, or took over a slot
+//                lv [slot, ...] left      m  [[slot, x, z, level, combat?], ...] moved (combat if changed)
+//
+// Players p and npcs n, where rp and rn are those gone:
+//   i     player slot or npc id           f   1 at first sight: this replaces any entity in the slot
+//   t     npc type (first sight and changes)
+//   x,z,l tile: at first sight, on a teleport, or when the steps start from a tile the viewer does
+//         not have. Without it the steps in m start where the entity was last tick.
+//   m     [walkDir, runDir?] steps of this tick (0..7, NW=0 .. SE=7)
+//   tp    1 = moved without stepping, 2 = and must not be drawn as moving
+//   ap    a player's looks, base64, as in the client's player info
+//   an    [seq, delay]          sp  [spotanim, height, delay]
+//   fe    whom it faces (npc id, or 32768 + player slot; -1 for nobody)
+//   fs    the point it faces [x, z] in half tiles
+//   hm    [[damage, type], ...] with hp [current, max]
+//   sy    text said overhead    ch  public chat of a player, with cc [colour, effect]
+//   em    [startX, startZ, endX, endZ, startCycle, endCycle, facing] of an exact move
+//
+// Changes to the scenery w, which leave out items on the ground. Tiles are absolute; apply in order:
+//   za    {x, z, w, h, r?} the tiles held now, whole zones on all levels. First when it changes: zones
+//         that are new start as the map has them, and those outside are to be forgotten. With r all
+//         start again. How the new zones differ from the map follows.
+//   la    {x, z, l, id, s, r} loc added or changed    ld  {x, z, l, s, r} loc removed
+//   an    {x, z, l, s, r, q} loc anim                 lm  {x, z, l, id, s, r, sc, ec, p, bx} loc merge
+//   ma    {x, z, l, id, h, d} map anim
+//   pj    {x, z, l, dx, dz, tg, id, sh, dh, sd, ed, pk, ar} projectile to dx, dz
+//   Nothing is said of locs in the wilderness, where doors and rocks would give players away.
+
+namespace engine
+
+priv const FEED_VERSION: i32 = 2
+/// The longest side of a rectangle.
+priv const MAX_SIDE: i32 = 384
+/// A viewer with more than this on its way misses ticks and starts afresh later.
+priv const MAX_BEHIND: u64 = 1 << 20
+priv const ROSTER_TICKS: i32 = 10
+/// How long the feed may take before the log says so.
+priv const SLOW_FEED_MS: i64 = 20
+/// Another rectangle costs a full record of everything in it, so quick panning is spread out.
+priv const AREA_TICKS: i32 = 2
+/// Rectangles start within this of the origin, which is far outside the world.
+priv const FAR_OUT: i32 = 1 << 30
+priv const HITPOINTS: u64 = 3
+
+@derive(Copy, Eq)
+priv struct Rect {
+    x0: i32 = 0
+    z0: i32 = 0
+    x1: i32 = 0
+    z1: i32 = 0
+}
+
+priv fn Rect.holds(r: Rect, x: i32, z: i32) -> bool { x >= r.x0 && x < r.x1 && z >= r.z0 && z < r.z1 }
+
+/// What a viewer knows of an entity.
+@derive(Copy)
+priv struct Sighting {
+    serial: u64
+    at: Coord
+    tick: i32
+}
+
+priv struct Viewer {
+    /// When it last sent something, in milliseconds since 1970.
+    heard: i64
+    rect: Rect = Rect {}
+    subscribed: bool = false
+    /// The rectangle it asked for last, until that is heeded, and when one last was.
+    pending: Option<Rect> = .None
+    area_tick: Option<i32> = .None
+    roster: bool = false
+    /// The tick of the last list it got.
+    roster_tick: Option<i32> = .None
+    /// Whether it must start afresh.
+    resync: bool = false
+    players: std.OrderedMap<i32, Sighting> = std.OrderedMap.new()
+    npcs: std.OrderedMap<i32, Sighting> = std.OrderedMap.new()
+    /// The zones it holds, in zones rather than tiles.
+    zones: Option<Rect> = .None
+    zones_due: bool = false
+}
+
+@derive(Eq)
+priv struct RosterEntry {
+    name: str
+    x: i32
+    z: i32
+    level: i32
+    combat: i32
+}
+
+pub struct WorldFeed {
+    priv viewers: std.OrderedMap<u64, Viewer> = std.OrderedMap.new()
+    /// When the feed last ran with viewers.
+    priv last_at: i64 = 0
+    /// Everyone who was online at the tick of the last list.
+    priv roster: std.OrderedMap<i32, RosterEntry> = std.OrderedMap.new()
+    priv roster_tick: Option<i32> = .None
+    /// How each zone that differs from the map does, as records.
+    priv changed: std.OrderedMap<i32, str> = std.OrderedMap.new()
+}
+
+/// What happened in a zone this tick, as records: everything, and only what leaves no trace.
+priv struct ZoneNews {
+    index: i32
+    x: i32
+    z: i32
+    all: str = ""
+    passing: str = ""
+}
+
+/// Records of this tick that viewers share, by slot. An empty one says there is nothing to send.
+priv struct Shelf {
+    full: Map<i32, str> = Map.new()
+    delta: Map<i32, str> = Map.new()
+}
+
+/// Everything viewers may be told about this tick.
+priv struct Scene {
+    /// Who is in each map square, by slot.
+    players: Map<i32, Vec<u64>> = Map.new()
+    npcs: Map<i32, Vec<u64>> = Map.new()
+    npc_count: i32 = 0
+    zones: Vec<ZoneNews> = []
+    player_shelf: Shelf = Shelf {}
+    npc_shelf: Shelf = Shelf {}
+}
+
+/// Takes in what viewers sent. Between ticks too, so that a new one is greeted at once.
+pub fn World.hear_viewers(mut w: World, d: GameData) needs { web.Sockets, std.sys.Clock } {
+    while web.Sockets.feed_event() is .Some(e) {
+        match e {
+            .Opened { id, .. } => {
+                w.feed.viewers.insert(id, Viewer { heard: wall_ms() })
+                web.Sockets.send_text(id, "{\"t\":\"hello\",\"v\":$FEED_VERSION,\"rev\":${d.config.engine.revision},\"tick\":${w.tick},\"tickMs\":${w.tick_ms},\"players\":${w.player_count()}}")
+            }
+            .Message { id, text } => if w.feed.viewers.contains(id) && (try std.json.Value.parse(text)) is .Ok(message) { w.feed.take_message(id, message) }
+            .Closed { id } => { let _ = w.feed.viewers.remove(id) }
+            .Data { .. } => {}
+        }
+    }
+}
+
+priv fn WorldFeed.take_message(mut f: WorldFeed, id: u64, message: std.json.Value) needs { std.sys.Clock } {
+    let now = wall_ms()
+    f.edit(id) { mut v =>
+        v.heard = now
+        let .Ok(.Str { value: what }) = (try message.get("t")) else { return }
+        if what == "sub" {
+            let x = whole(message, "x")
+            let z = whole(message, "z")
+            let width = std.num.clamp(whole(message, "w"), 0, MAX_SIDE)
+            let length = std.num.clamp(whole(message, "h"), 0, MAX_SIDE)
+            v.pending = .Some(Rect { x0: x, z0: z, x1: x + width, z1: z + length })
+        } else if what == "roster" {
+            v.roster = (try message.get("on")) is .Ok(.Bool { value: true })
+            if !v.roster { v.roster_tick = .None }
+        }
+    }
+}
+
+priv fn WorldFeed.edit(mut f: WorldFeed, id: u64, change: (mut Viewer) -> ()) {
+    f.viewers.for_each_mut { key, mut v => if key == id { change(mut v) } }
+}
+
+/// A number in a message without its fraction, or 0 for anything else.
+priv fn whole(message: std.json.Value, key: str) -> i32 {
+    let .Ok(.Number { value }) = (try message.get(key)) else { return 0 }
+    let n: Option<f64> = try std.json.decode(value.text)
+    std.num.clamp(n ?? 0.0, -FAR_OUT.to_f64(), FAR_OUT.to_f64()).to_i32()
+}
+
+/// Sends viewers the tick.
+pub fn World.run_feed(mut w: World, d: GameData) needs { web.Sockets, std.sys.Clock, std.sys.Stdio } {
+    if !d.config.extra.world_feed { return }
+    w.hear_viewers(d)
+    let feed = std.mem.replace(mut w.feed, WorldFeed {})
+    feed.note_changes(w.ground)
+    feed.run(w, d)
+    w.feed = feed
+}
+
+priv fn WorldFeed.run(mut f: WorldFeed, w: World, d: GameData) needs { web.Sockets, std.sys.Clock, std.sys.Stdio } {
+    let start = wall_ms()
+    f.drop_idle(start, d.config.extra.world_feed_idle_timeout_ms.to_i64())
+    if f.viewers.is_empty() { return }
+    let tick_ms = if f.last_at > 0 { start - f.last_at } else { w.tick_ms.to_i64() }
+    f.last_at = start
+
+    let roster_due = w.tick % ROSTER_TICKS == 0
+    let busy = false
+    f.viewers.for_each_mut { _, mut v =>
+        v.heed(w.tick)
+        if v.subscribed || roster_due && v.roster { busy = true }
+    }
+    if !busy { return }
+
+    let scene = Scene.of(w)
+    if roster_due { f.send_rosters(w, scene.npc_count) }
+    let changed = std.mem.replace(mut f.changed, std.OrderedMap.new())
+    f.viewers.for_each_mut { id, mut v =>
+        if v.subscribed {
+            // One that is too far behind skips ticks rather than queue them.
+            if web.Sockets.buffered(id) > MAX_BEHIND {
+                v.resync = true
+            } else { web.Sockets.send_text(id, v.tell(w, d, mut scene, changed, tick_ms)) }
+        }
+    }
+    f.changed = changed
+
+    let took = wall_ms() - start
+    if took >= SLOW_FEED_MS { std.sys.Stdio.eprintln("World feed took ${took}ms for ${f.viewers.len()} subscriber(s)") }
+}
+
+priv fn WorldFeed.drop_idle(mut f: WorldFeed, now: i64, timeout: i64) needs { web.Sockets } {
+    let idle: Vec<u64> = []
+    f.viewers.for_each { id, v => if now - v.heard >= timeout { idle.push(id) } }
+    for id in idle {
+        let _ = f.viewers.remove(id)
+        web.Sockets.dismiss(id, 1001, "World feed idle timeout")
+    }
+}
+
+/// Turns to the rectangle asked for last, unless the one before is too recent.
+@overflow(wrap)
+priv fn Viewer.heed(mut v: Viewer, tick: i32) {
+    let .Some(rect) = v.pending else { return }
+    if v.area_tick is .Some(last) { if tick - last < AREA_TICKS { return } }
+    v.pending = .None
+    if rect == v.rect && v.subscribed { return }
+    v.area_tick = .Some(tick)
+    let subscribed = rect.x1 > rect.x0 && rect.z1 > rect.z0
+    if subscribed && !v.subscribed {
+        // It was told nothing for a while, so what it knows is old.
+        v.resync = true
+    } else if !subscribed {
+        v.players.clear()
+        v.npcs.clear()
+        v.zones = .None
+    }
+    v.rect = rect
+    v.subscribed = subscribed
+    v.zones_due = true
+}
+
+// ---- players and npcs ----
+
+/// The number of the map square of a tile.
+priv fn feed_square(x: i32, z: i32) -> i32 { (x >> 6 & 0xff) << 8 | z >> 6 & 0xff }
+
+priv fn put_in_square(mut squares: Map<i32, Vec<u64>>, at: Coord, slot: u64) {
+    let i = squares.ensure(feed_square(at.x, at.z), [])
+    squares.with_value_mut(i) { mut list => list.push(slot) }
+}
+
+/// Whether anyone may be told that a player is there.
+priv fn Player.is_public(p: Player) -> bool { p.mob.active && p.visibility == .Default }
+
+priv fn Scene.of(w: World) -> Scene {
+    let s = Scene {}
+    for p in w.online() { if w.players[p].is_public() { put_in_square(mut s.players, w.players[p].mob.at, p) } }
+    for n in 0..w.npcs.len() {
+        if !w.npcs[n].listed || !w.npcs[n].mob.active { continue }
+        s.npc_count += 1
+        put_in_square(mut s.npcs, w.npcs[n].mob.at, n)
+    }
+    for index in w.ground.tracked_zones() {
+        if w.ground.zone(index) is .Some(z) {
+            let news = z.news(index)
+            if !news.all.is_empty() { s.zones.push(news) }
+        }
+    }
+    s
+}
+
+/// The message for this tick.
+priv fn Viewer.tell(mut v: Viewer, w: World, d: GameData, mut scene: Scene, changed: std.OrderedMap<i32, str>, tick_ms: i64) -> str {
+    let reset = v.resync
+    if reset {
+        v.players.clear()
+        v.npcs.clear()
+        v.resync = false
+    }
+    let players: Vec<str> = []
+    let npcs: Vec<str> = []
+    for sx in v.rect.x0 >> 6..(v.rect.x1 - 1 >> 6) + 1 {
+        for sz in v.rect.z0 >> 6..(v.rect.z1 - 1 >> 6) + 1 {
+            let square = feed_square(sx << 6, sz << 6)
+            if scene.players.get_view(square) is .Some(list) {
+                for p in list[..] {
+                    let who = w.players[p]
+                    if !v.rect.holds(who.mob.at.x, who.mob.at.z) { continue }
+                    let news = visit(mut v.players, who.slot, who.serial, who.mob, w.tick, mut scene.player_shelf) { known, exact => player_record(d, who, known, exact) }
+                    if !news.is_empty() { players.push(news) }
+                }
+            }
+            if scene.npcs.get_view(square) is .Some(list) {
+                for n in list[..] {
+                    let who = w.npcs[n]
+                    if !v.rect.holds(who.mob.at.x, who.mob.at.z) { continue }
+                    let news = visit(mut v.npcs, who.nid, who.serial, who.mob, w.tick, mut scene.npc_shelf) { known, exact => npc_record(who, known, exact) }
+                    if !news.is_empty() { npcs.push(news) }
+                }
+            }
+        }
+    }
+    let message = "{\"t\":\"tick\",\"k\":${w.tick},\"ms\":$tick_ms"
+    if reset { message.push(",\"reset\":1") }
+    push_list(mut message, "p", players)
+    push_list(mut message, "n", npcs)
+    push_list(mut message, "rp", forget_unseen(mut v.players, w.tick))
+    push_list(mut message, "rn", forget_unseen(mut v.npcs, w.tick))
+    push_list(mut message, "w", v.zone_news(scene.zones, changed, reset))
+    message.push("}")
+    message
+}
+
+priv fn push_list(mut message: str, key: str, items: Vec<str>) { if !items.is_empty() { message.push(",\"$key\":[${std.text.join(items, ",")}]") } }
+
+/// The record of an entity for a viewer that knows `known`, which is then brought up to date.
+/// `write` makes it from the tile the viewer has for the entity, if any, and whether the entity was
+/// there last tick. Empty when there is nothing to say.
+priv fn visit(
+    mut known: std.OrderedMap<i32, Sighting>, id: i32, serial: u64, m: Mob, tick: i32, mut shelf: Shelf, write: (Option<Coord>, bool) -> str
+) -> str {
+    let old = known.get_cloned(id)
+    let news = ""
+    if old is .Some(o) && o.serial == serial {
+        if o.at == m.last_tick {
+            // Whoever saw it last tick gets the same.
+            if shelf.delta.get_cloned(id) is .Some(made) { news = made } else {
+                news = write(.Some(o.at), true)
+                shelf.delta.insert(id, news.clone())
+            }
+        } else { news = write(.Some(o.at), false) }
+    } else {
+        if shelf.full.get_cloned(id) is .Some(made) { news = made } else {
+            news = write(.None, false)
+            shelf.full.insert(id, news.clone())
+        }
+        // A player without looks cannot be drawn. It will have some soon.
+        if news.is_empty() { return news }
+    }
+    known.insert(id, Sighting { serial, at: m.at, tick })
+    news
+}
+
+/// Forgets whom a viewer did not see this tick, and returns their slots.
+priv fn forget_unseen(mut known: std.OrderedMap<i32, Sighting>, tick: i32) -> Vec<str> {
+    let gone: Vec<i32> = []
+    known.for_each { id, s => if s.tick != tick { gone.push(id) } }
+    for id in gone { let _ = known.remove(id) }
+    ["$id" for id in gone]
+}
+
+/// A JSON object in the making.
+priv struct Record {
+    text: str
+    /// Whether it says more than whom it is about.
+    news: bool = false
+}
+
+priv fn Record.put(mut r: Record, key: str, value: str) {
+    r.text.push(",\"$key\":$value")
+    r.news = true
+}
+
+priv fn Record.number(mut r: Record, key: str, n: i32) { r.put(key, "$n") }
+priv fn Record.numbers(mut r: Record, key: str, list: [i32]) { r.put(key, number_list(list)) }
+
+priv fn Record.tile(mut r: Record, at: Coord) {
+    r.number("x", at.x)
+    r.number("z", at.z)
+    r.number("l", at.level)
+}
+
+priv fn Record.finish(move r: Record) -> str { if r.news { "${r.text}}" } else { "" } }
+
+priv fn number_list(list: [i32]) -> str { "[${std.text.join(["$n" for n in list], ",")}]" }
+
+priv fn player_record(d: GameData, p: Player, known: Option<Coord>, exact: bool) -> str {
+    let m = p.mob
+    let r = Record { text: "{\"i\":${p.slot}" }
+    if known is .Some(from) {
+        r.add_movement(m, from, exact)
+        if m.masks & engine.player_mask.APPEARANCE != 0 && !p.look.is_empty() { r.put("ap", quoted_looks(p)) }
+        r.add_turn(m, engine.player_mask.FACE_ENTITY, engine.player_mask.FACE_COORD)
+    } else {
+        if p.look.is_empty() { return "" }
+        r.number("f", 1)
+        r.tile(m.at)
+        r.put("ap", quoted_looks(p))
+        r.add_facing(m)
+    }
+    r.add_effects(m, engine.player_mask.ANIM, engine.player_mask.SPOT_ANIM)
+    r.add_hits(m, engine.player_mask.DAMAGE, engine.player_mask.DAMAGE2, p.levels[HITPOINTS], p.base_levels[HITPOINTS])
+    if m.masks & engine.player_mask.SAY != 0 { r.add_say(m) }
+    if m.masks & engine.player_mask.CHAT != 0 && p.chat is .Some(line) {
+        let packed = rsio.Packet.from_vec(line.text.clone())
+        r.put("ch", std.json.encode(rscache.unpack_heard_words(mut packed, line.text.len(), most_chars(d))))
+        r.numbers("cc", [line.colour, line.effect])
+    }
+    if m.masks & engine.player_mask.EXACT_MOVE != 0 && p.exact_move is .Some(e) {
+        r.numbers("em", [e.start_x, e.start_z, e.end_x, e.end_z, e.begin, e.finish, e.dir])
+    }
+    r.finish()
+}
+
+priv fn quoted_looks(p: Player) -> str { "\"${std.enc.base64_str(p.look, .Standard)}\"" }
+
+priv fn npc_record(n: Npc, known: Option<Coord>, exact: bool) -> str {
+    let m = n.mob
+    let r = Record { text: "{\"i\":${n.nid}" }
+    if known is .Some(from) {
+        r.add_movement(m, from, exact)
+        if m.masks & engine.npc_mask.CHANGE_TYPE != 0 { r.number("t", n.kind) }
+        r.add_turn(m, engine.npc_mask.FACE_ENTITY, engine.npc_mask.FACE_COORD)
+    } else {
+        r.number("f", 1)
+        r.number("t", n.kind)
+        r.tile(m.at)
+        r.add_facing(m)
+    }
+    r.add_effects(m, engine.npc_mask.ANIM, engine.npc_mask.SPOT_ANIM)
+    r.add_hits(m, engine.npc_mask.DAMAGE, engine.npc_mask.DAMAGE2, n.levels[HITPOINTS], n.base_levels[HITPOINTS])
+    if m.masks & engine.npc_mask.SAY != 0 { r.add_say(m) }
+    r.finish()
+}
+
+/// How it came to where it is. With steps a viewer can draw the way it went, and needs the tile only
+/// when they do not lead there from the one it has.
+priv fn Record.add_movement(mut r: Record, m: Mob, from: Coord, exact: bool) {
+    if m.at == from { return }
+    if m.tele || m.walk_dir == -1 || m.at.level != from.level {
+        r.tile(m.at)
+        r.number("tp", if m.jump || m.at.level != from.level { 2 } else { 1 })
+        return
+    }
+    let x = from.x + delta_x(m.walk_dir)
+    let z = from.z + delta_z(m.walk_dir)
+    if m.run_dir != -1 {
+        x += delta_x(m.run_dir)
+        z += delta_z(m.run_dir)
+    }
+    if !exact || x != m.at.x || z != m.at.z { r.tile(m.at) }
+    if m.run_dir == -1 { r.numbers("m", [m.walk_dir]) } else { r.numbers("m", [m.walk_dir, m.run_dir]) }
+}
+
+/// Which way it turned this tick.
+priv fn Record.add_turn(mut r: Record, m: Mob, entity_bit: u32, tile_bit: u32) {
+    if m.masks & entity_bit != 0 { r.number("fe", m.face_entity) }
+    if m.masks & tile_bit != 0 { r.numbers("fs", [m.face_x, m.face_z]) }
+}
+
+/// Which way it faces, for a viewer that has not seen it before.
+priv fn Record.add_facing(mut r: Record, m: Mob) {
+    if m.face_entity != -1 { r.number("fe", m.face_entity) }
+    if m.facing_x != -1 { r.numbers("fs", [m.facing_x, m.facing_z]) }
+}
+
+priv fn Record.add_effects(mut r: Record, m: Mob, anim_bit: u32, spotanim_bit: u32) {
+    if m.masks & anim_bit != 0 { r.numbers("an", [m.anim, m.anim_delay]) }
+    if m.masks & spotanim_bit != 0 { r.numbers("sp", [m.spotanim, m.spotanim_height, m.spotanim_delay]) }
+}
+
+priv fn Record.add_hits(mut r: Record, m: Mob, first_bit: u32, second_bit: u32, hitpoints: i32, base: i32) {
+    let marks: Vec<str> = []
+    if m.masks & first_bit != 0 { marks.push(number_list([m.hit.damage, m.hit.kind])) }
+    if m.masks & second_bit != 0 { marks.push(number_list([m.hit2.damage, m.hit2.kind])) }
+    if marks.is_empty() { return }
+    r.put("hm", "[${std.text.join(marks, ",")}]")
+    r.numbers("hp", [hitpoints, base])
+}
+
+priv fn Record.add_say(mut r: Record, m: Mob) { if m.say is .Some(text) && !text.is_empty() { r.put("sy", std.json.encode(text.clone())) } }
+
+// ---- the list of players ----
+
+priv fn roster_row(slot: i32, e: RosterEntry) -> str { "[$slot,${std.json.encode(e.name)},${e.x},${e.z},${e.level},${e.combat}]" }
+
+/// Sends who is online: everyone to a viewer that did not get the list before this one, and to the
+/// others what changed since.
+priv fn WorldFeed.send_rosters(mut f: WorldFeed, w: World, npc_count: i32) needs { web.Sockets } {
+    let wanted = false
+    f.viewers.for_each { _, v => if v.roster { wanted = true } }
+    if !wanted { return }
+    let now: std.OrderedMap<i32, RosterEntry> = std.OrderedMap.new()
+    for p in w.online() {
+        let who = w.players[p]
+        if !who.is_public() { continue }
+        now.insert(who.slot, RosterEntry { name: who.display_name.clone(), x: who.mob.at.x, z: who.mob.at.z, level: who.mob.at.level, combat: who.combat_level })
+    }
+    let full = ""
+    let delta = ""
+    let before = f.roster_tick
+    let old = std.mem.replace(mut f.roster, std.OrderedMap.new())
+    f.viewers.for_each_mut { id, mut v =>
+        if v.roster {
+            if before.is_some() && v.roster_tick == before {
+                if delta.is_empty() { delta = roster_changes(old, now, w.tick, npc_count) }
+                web.Sockets.send_text(id, delta)
+            } else {
+                if full.is_empty() {
+                    let rows: Vec<str> = []
+                    now.for_each { slot, e => rows.push(roster_row(slot, e)) }
+                    full = "{\"t\":\"roster\",\"k\":${w.tick},\"p\":[${std.text.join(rows, ",")}],\"npcs\":$npc_count}"
+                }
+                web.Sockets.send_text(id, full)
+            }
+            v.roster_tick = .Some(w.tick)
+        }
+    }
+    f.roster = now
+    f.roster_tick = .Some(w.tick)
+}
+
+priv fn roster_changes(old: std.OrderedMap<i32, RosterEntry>, now: std.OrderedMap<i32, RosterEntry>, tick: i32, npc_count: i32) -> str {
+    let joined: Vec<str> = []
+    let moved: Vec<str> = []
+    now.for_each { slot, e =>
+        if old.get_view(slot) is .Some(o) && o.name == e.name {
+            if o != e { moved.push(if o.combat == e.combat { number_list([slot, e.x, e.z, e.level]) } else { number_list([slot, e.x, e.z, e.level, e.combat]) }) }
+        } else { joined.push(roster_row(slot, e)) }
+    }
+    let left: Vec<str> = []
+    old.for_each { slot, _ => if !now.contains(slot) { left.push("$slot") } }
+    "{\"t\":\"roster\",\"k\":$tick,\"d\":1,\"j\":[${std.text.join(joined, ",")}],\"lv\":[${std.text.join(left, ",")}],\"m\":[${std.text.join(moved, ",")}],\"npcs\":$npc_count}"
+}
+
+// ---- scenery ----
+
+/// Whether nothing is said of the locs of a zone, for it is in the wilderness.
+priv fn Zone.hides_locs(z: Zone) -> bool {
+    let x = z.x << 3
+    let south = z.z << 3
+    x >= 2944 && x < 3392 && (south >= 3520 && south < 6400 || south >= 9920 && south < 12800)
+}
+
+/// Keeps up with how zones differ from the map, viewers or not. One that comes later is told from this.
+priv fn WorldFeed.note_changes(mut f: WorldFeed, g: Ground) {
+    for index in g.tracked_zones() {
+        let .Some(z) = g.zone(index) else { continue }
+        if z.hides_locs() || !z.events.any({ e => e.message is .LocAddChange { .. } || e.message is .LocDel { .. } }) { continue }
+        let now = z.loc_records(g)
+        if now.is_empty() { let _ = f.changed.remove(index) } else { f.changed.insert(index, now) }
+    }
+}
+
+/// Records of the locs in a zone that are not as the map has them.
+priv fn Zone.loc_records(z: Zone, g: Ground) -> str {
+    let out: Vec<str> = []
+    for id in z.locs {
+        let .Some(l) = g.loc(id) else { continue }
+        if l.active {
+            if l.life == .Despawn || l.life == .Respawn && l.is_changed() { out.push(loc_added(l.at, l.look)) }
+        } else if l.life == .Respawn { out.push(loc_removed(l.at, l.look.shape, l.look.angle)) }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn loc_added(at: Coord, look: LocLook) -> str {
+    let r = Record { text: "{\"e\":\"la\"" }
+    r.tile(at)
+    r.number("id", look.kind)
+    r.number("s", look.shape)
+    r.number("r", look.angle)
+    r.finish()
+}
+
+priv fn loc_removed(at: Coord, shape: i32, angle: i32) -> str {
+    let r = Record { text: "{\"e\":\"ld\"" }
+    r.tile(at)
+    r.number("s", shape)
+    r.number("r", angle)
+    r.finish()
+}
+
+/// What everyone near a zone was told this tick, in the order clients apply it.
+priv fn Zone.news(z: Zone, index: i32) -> ZoneNews {
+    let all: Vec<str> = []
+    let passing: Vec<str> = []
+    for together in [true, false] {
+        for e in z.events {
+            if e.shared != together || !e.shared && e.receiver != NOBODY { continue }
+            let text = z.event_record(e.message)
+            if text.is_empty() { continue }
+            if e.message is .LocAnim { .. } || e.message is .MapAnim { .. } || e.message is .MapProjAnim { .. } { passing.push(text.clone()) }
+            all.push(text)
+        }
+    }
+    ZoneNews { index, x: z.x, z: z.z, all: std.text.join(all, ","), passing: std.text.join(passing, ",") }
+}
+
+priv fn Zone.tile_of(z: Zone, coord: i32) -> Coord { Coord { level: z.level, x: z.x << 3 | coord >> 4 & 7, z: z.z << 3 | coord & 7 } }
+
+/// A record of an event, or nothing when viewers may not know of it.
+priv fn Zone.event_record(z: Zone, message: ZoneMessage) -> str {
+    let hidden = z.hides_locs()
+    match message {
+        .LocAddChange { coord, loc, shape, angle } => if hidden { "" } else { loc_added(z.tile_of(coord), LocLook { kind: loc, shape, angle }) }
+        .LocDel { coord, shape, angle } => if hidden { "" } else { loc_removed(z.tile_of(coord), shape, angle) }
+        .LocMerge { x, z: north_z, shape, angle, loc, start_cycle, end_cycle, player_slot, east, south, west, north } => {
+            if hidden { return "" }
+            let r = Record { text: "{\"e\":\"lm\"" }
+            r.tile(Coord { level: z.level, x, z: north_z })
+            for (key, n) in [("id", loc), ("s", shape), ("r", angle), ("sc", start_cycle), ("ec", end_cycle), ("p", player_slot)] { r.number(key, n) }
+            r.numbers("bx", [east, south, west, north])
+            r.finish()
+        }
+        .LocAnim { coord, shape, angle, seq } => {
+            if hidden { return "" }
+            let r = Record { text: "{\"e\":\"an\"" }
+            r.tile(z.tile_of(coord))
+            for (key, n) in [("s", shape), ("r", angle), ("q", seq)] { r.number(key, n) }
+            r.finish()
+        }
+        .MapAnim { coord, spotanim, height, delay } => {
+            let r = Record { text: "{\"e\":\"ma\"" }
+            r.tile(z.tile_of(coord))
+            for (key, n) in [("id", spotanim), ("h", height), ("d", delay)] { r.number(key, n) }
+            r.finish()
+        }
+        .MapProjAnim { x, z: from_z, to_x, to_z, target, spotanim, from_height, to_height, start_delay, end_delay, peak, arc } => {
+            let r = Record { text: "{\"e\":\"pj\"" }
+            r.tile(Coord { level: z.level, x, z: from_z })
+            for (key, n) in [
+                ("dx", to_x), ("dz", to_z), ("tg", target), ("id", spotanim), ("sh", from_height), ("dh", to_height),
+                ("sd", start_delay), ("ed", end_delay), ("pk", peak), ("ar", arc),
+            ] { r.number(key, n) }
+            r.finish()
+        }
+        .ObjAdd { .. } | .ObjDel { .. } | .ObjCount { .. } | .ObjReveal { .. } => ""
+    }
+}
+
+/// The zones that a rectangle of tiles touches.
+priv fn zones_of(r: Rect) -> Rect {
+    let x0 = std.num.max(r.x0, 0) >> 3
+    let z0 = std.num.max(r.z0, 0) >> 3
+    Rect { x0, z0, x1: std.num.max((std.num.min(r.x1 - 1, 0x3fff) >> 3) + 1, x0), z1: std.num.max((std.num.min(r.z1 - 1, 0x3fff) >> 3) + 1, z0) }
+}
+
+/// Records of what happened in the zones a viewer holds, and of how the zones new to it differ from
+/// the map.
+priv fn Viewer.zone_news(mut v: Viewer, news: [ZoneNews], changed: std.OrderedMap<i32, str>, reset: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let gained = false
+    let before = v.zones
+    if v.zones_due || reset {
+        v.zones_due = false
+        let next = zones_of(v.rect)
+        if reset || before != .Some(next) {
+            let again = if reset { ",\"r\":1" } else { "" }
+            out.push("{\"e\":\"za\",\"x\":${next.x0 << 3},\"z\":${next.z0 << 3},\"w\":${next.x1 - next.x0 << 3},\"h\":${next.z1 - next.z0 << 3}$again}")
+            gained = true
+            if reset { before = .None }
+            v.zones = .Some(next)
+        }
+    }
+    let .Some(held) = v.zones else { return out }
+    let had = before ?? Rect {}
+    for n in news {
+        if !held.holds(n.x, n.z) { continue }
+        if !gained || had.holds(n.x, n.z) {
+            out.push(n.all.clone())
+        } else if !n.passing.is_empty() && !changed.contains(n.index) { out.push(n.passing.clone()) }
+    }
+    if gained {
+        changed.for_each { index, records =>
+            let corner = zone_corner(index)
+            if held.holds(corner.x >> 3, corner.z >> 3) && !had.holds(corner.x >> 3, corner.z >> 3) {
+                out.push(records.clone())
+                for n in news { if n.index == index && !n.passing.is_empty() { out.push(n.passing.clone()) } }
+            }
+        }
+    }
+    out
+}

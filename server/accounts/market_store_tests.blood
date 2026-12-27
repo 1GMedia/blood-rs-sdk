@@ -18,23 +18,23 @@ priv fn wallet(name: str, coins: i64, items: i64) -> Wallet { Wallet { name: nam
 /// Marks the point a failed transfer goes back to, as opening the exchange does in the game.
 priv fn ready(mut w: Wallet) { w.before = (w.coins, w.items) }
 
-impl MarketAccount for Wallet {
+impl MarketAccount<()> for Wallet {
     fn owner(a: Self) -> str { a.name.clone() }
 
-    fn take(mut a: Self, item: i64, quantity: i64) fails { MarketError } {
+    fn take(mut a: Self, _about: (), item: i64, quantity: i64) fails { MarketError } {
         let have = if item == COINS { a.coins } else { a.items }
         if have < quantity { fail MarketError.Refused { why: "Insufficient inventory" } }
         if item == COINS { a.coins -= quantity } else { a.items -= quantity }
     }
 
-    fn give(mut a: Self, item: i64, quantity: i64) -> i64 {
+    fn give(mut a: Self, _about: (), item: i64, quantity: i64) -> i64 {
         let have = if item == COINS { a.coins } else { a.items }
         let added = std.num.min(quantity, std.num.max(0, a.capacity - have))
         if item == COINS { a.coins += added } else { a.items += added }
         added
     }
 
-    fn saves(mut a: Self) -> Vec<PlayerSave> fails { MarketError } {
+    fn saves(mut a: Self, _about: ()) -> Vec<PlayerSave> fails { MarketError } {
         if a.fail_save { fail MarketError.Refused { why: "Disk failure" } }
         [PlayerSave { owner: a.name.clone(), bytes: std.bytes.of_str("${a.coins} ${a.items}") }]
     }
@@ -47,18 +47,18 @@ impl MarketAccount for Wallet {
 
 priv fn buy(mut s: MarketStore, mut w: Wallet, quantity: i64, price: i64) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
     ready(mut w)
-    s.place(mut w, ITEM, .Buy, quantity, price, COINS, .None)?
+    s.place(mut w, (), ITEM, .Buy, quantity, price, COINS, .None)?
 }
 
 priv fn sell(mut s: MarketStore, mut w: Wallet, quantity: i64, price: i64) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
     ready(mut w)
-    s.place(mut w, ITEM, .Sell, quantity, price, COINS, .None)?
+    s.place(mut w, (), ITEM, .Sell, quantity, price, COINS, .None)?
 }
 
 priv fn collect(mut s: MarketStore, mut w: Wallet, ids: [i64]) -> Collected needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
     ready(mut w)
     let claims: Vec<Claim> = [Claim { id } for id in ids]
-    s.collect(mut w, claims, COINS)?
+    s.collect(mut w, (), claims, COINS)?
 }
 
 priv fn why<T>(ran: Result<T, MarketError>) -> str {
@@ -224,9 +224,9 @@ test "market: a chosen slot must be free and exist" {
         let s = MarketStore.open(":memory:")?
         defer MarketStore.close(move s)
         let a = wallet("a", 1000, 0)
-        assert s.place(mut a, ITEM, .Buy, 1, 1, COINS, .Some(5))?.slot == 5
+        assert s.place(mut a, (), ITEM, .Buy, 1, 1, COINS, .Some(5))?.slot == 5
         for slot in [5i64, -1, 12] {
-            assert why(try s.place(mut a, ITEM, .Buy, 1, 1, COINS, .Some(slot))) == "That offer slot is already in use."
+            assert why(try s.place(mut a, (), ITEM, .Buy, 1, 1, COINS, .Some(slot))) == "That offer slot is already in use."
         }
         assert s.offers("a")?.len() == 1
     }

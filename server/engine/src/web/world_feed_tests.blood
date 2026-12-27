@@ -1,0 +1,423 @@
+namespace engine
+
+/// A sequence of numbers that a test makes its choices with.
+@derive(Copy)
+priv struct Choices { seed: i32 }
+
+@overflow(wrap)
+priv fn Choices.next(mut c: Choices, n: i32) -> i32 {
+    c.seed = c.seed * 1103515245 + 12345 & 0x7fff_ffff
+    (c.seed >> 8) % n
+}
+
+priv fn Choices.spot(mut c: Choices) -> Coord {
+    let x = 3196 + c.next(80)
+    Coord { level: 0, x, z: 3196 + c.next(80) }
+}
+
+/// What the test world runs with, open to viewers.
+priv fn show_data() -> GameData {
+    let config = WorldConfig {}
+    config.extra.world_feed = true
+    config.extra.world_feed_idle_timeout_ms = 120_000
+    GameData { cache: small_cache(), scripts: Scripts.new(), config }
+}
+
+/// A viewer's connection.
+priv fn join_feed() -> u64 needs { web.Sockets } {
+    let id = web.Sockets.expect(web.Terms { kind: .Feed, max_viewers: 100 })
+    assert web.Sockets.join(id, 3, "127.0.0.1", [])
+    id
+}
+
+priv fn tell_feed(id: u64, text: str) needs { web.Sockets } {
+    let turn = web.Turn {}
+    turn.messages.push((id, text.clone()))
+    web.Sockets.trade(mut turn)
+    assert turn.orders.is_empty()
+}
+
+/// What each of the viewers was sent since the last time.
+priv fn sent_to(ids: [u64]) -> Vec<Vec<str>> needs { web.Sockets } {
+    let turn = web.Turn {}
+    web.Sockets.trade(mut turn)
+    let out: Vec<Vec<str>> = [[] for _ in ids]
+    for (id, order) in turn.orders {
+        let .Some(i) = ids.find_index({ other => other == id }) else { continue }
+        match order {
+            .Text(text) => out[i].push(text.clone())
+            .Goodbye { code, reason } => out[i].push("close $code $reason")
+            _ => assert false
+        }
+    }
+    out
+}
+
+/// A player as others see it, in the place of the one with that slot.
+pub fn World.show_player(mut w: World, d: GameData, slot: u64, at: Coord) {
+    let p = Player.new(d.cache, "feed$slot", MoveStrategy.of_players(d.config))
+    p.slot = slot.to_i32()
+    p.serial = w.new_serial()
+    p.mob.at = at
+    p.mob.active = true
+    p.levels[3] = 10
+    p.base_levels[3] = 20
+    w.players[slot] = move p
+}
+
+/// Ends the tick for everyone, as the world does after the feed.
+priv fn World.end_show(mut w: World) {
+    w.ground.end_tick()
+    for p in w.online() { settle_mob(mut w.players[p].mob) }
+    for n in 1u64..9 { settle_mob(mut w.npcs[n].mob) }
+    w.tick += 1
+}
+
+priv fn settle_mob(mut m: Mob) {
+    m.last_tick = m.at
+    m.walk_dir = -1
+    m.run_dir = -1
+    m.tele = false
+    m.jump = false
+    m.masks = 0
+}
+
+/// Gives an entity something to do for a tick.
+priv fn act(mut m: Mob, mut c: Choices, bits: [u32]) {
+    let what = c.next(9)
+    let dir = c.next(8)
+    let run = c.next(8)
+    let level = c.next(3)
+    let jump = c.next(2) == 1
+    let to = c.spot()
+    if what == 4 || what == 5 || what == 7 {
+        m.at = Coord { level: m.at.level, x: m.at.x + delta_x(dir), z: m.at.z + delta_z(dir) }
+        m.walk_dir = dir
+    }
+    if what == 5 {
+        m.at = Coord { level: m.at.level, x: m.at.x + delta_x(run), z: m.at.z + delta_z(run) }
+        m.run_dir = run
+    }
+    if what == 6 {
+        m.at = Coord { level: if level == 2 { 1 } else { 0 }, x: to.x, z: to.z }
+        m.tele = true
+        m.jump = jump
+    }
+    if what == 7 { m.at.x += 3 }
+    let news = c.next(3) == 0
+    m.masks = 0
+    for bit in bits { if c.next(3) == 0 && news { m.masks |= bit } }
+    m.anim = c.next(500)
+    m.anim_delay = c.next(9)
+    m.spotanim = c.next(300)
+    m.spotanim_height = c.next(100)
+    m.spotanim_delay = c.next(30)
+    m.hit.damage = c.next(9)
+    m.hit.kind = c.next(2)
+    m.hit2.damage = c.next(9)
+    m.hit2.kind = c.next(2)
+    m.face_entity = if c.next(3) == 0 { -1 } else { 32768 + c.next(9) }
+    m.face_x = c.next(7000)
+    m.face_z = c.next(7000)
+    if c.next(4) == 0 {
+        m.facing_x = m.face_x
+        m.facing_z = m.face_z
+    }
+    m.say = .Some(["", "Hi \"you\"", "a\\b £\t"][c.next(3).to_u64()].clone())
+}
+
+/// Changes something about the scenery.
+priv fn World.shift_scenery(mut w: World, d: GameData, mut c: Choices, mut locs: Vec<LocKey>) {
+    let op = c.next(8)
+    let id = locs[c.next(locs.len().to_i32()).to_u64()]
+    let a = c.next(50)
+    let b = c.next(4)
+    let n = c.next(100)
+    let at = c.spot()
+    let there = w.ground.loc(id) is .Some(l) && l.active
+    match op {
+        0 => if there { w.ground.animate_loc(id, a) }
+        1 => w.ground.remove_loc(d.cache, id, 50)
+        2 => if w.ground.loc(id) is .Some(l) && !l.active { w.ground.restore_loc(d.cache, id, -1) }
+        3 => if there { w.ground.change_loc(d.cache, id, LocLook.new(1 + b, 10, b), 50) }
+        4 => if there { w.ground.merge_loc(id, Merge { player_slot: b + 1, start_cycle: a, end_cycle: n, south: 1, east: 2, north: 3, west: 4 }) }
+        5 => w.ground.animate_tile(if n == 0 { Coord { level: 0, x: 3100, z: 3900 } } else { at }, a, b, n)
+        6 => w.ground.shoot(at, .MapProjAnim {
+            x: at.x, z: at.z, to_x: at.x + b, to_z: at.z - b, target: a - 20, spotanim: n
+            from_height: 1, to_height: 2, start_delay: 3, end_delay: 4, peak: 5, arc: 6
+        })
+        _ => locs.push(w.ground.add_loc(d.cache, Loc.new(at, 1, 1, .Despawn, 1 + b, 10, b), 50))
+    }
+}
+
+@overflow(wrap)
+priv fn add_to_hash(mut hash: i32, text: str) { for b in std.bytes.of_str(text) { hash = hash * 31 + b.to_i32() } }
+
+test "viewers are sent what they always were" {
+    let d = show_data()
+    let w = World.new(d)
+    w.tick_ms = 400
+    let c = Choices { seed: 11 }
+    let board = web.Switchboard.new()
+    defer board.release()
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        for slot in 1u64..7 {
+            w.show_player(d, slot, c.spot())
+            w.turns[0].push(slot)
+        }
+        for id in 1u64..9 {
+            let at = c.spot()
+            let n = Npc.blank()
+            n.mob.at = at
+            n.mob.active = true
+            n.listed = true
+            n.nid = id.to_i32()
+            n.serial = w.new_serial()
+            n.kind = id.to_i32()
+            n.levels[3] = 7
+            n.base_levels[3] = 9
+            w.npcs[id] = move n
+        }
+        let locs: Vec<LocKey> = []
+        for i in 0i32..8 {
+            let at = if i < 6 { c.spot() } else { Coord { level: 0, x: 3100 + i, z: 3900 } }
+            locs.push(w.ground.place_loc(Loc.new(at, 1, 1, .Respawn, 1, 10, 0)))
+        }
+        let ids = [join_feed() for _ in 0..4]
+        tell_feed(ids[3], "{\"t\":\"sub\",\"x\":3200,\"z\":3200.9,\"w\":900,\"h\":64}")
+        w.hear_viewers(d)
+
+        let hash: i32 = 0
+        let greetings = sent_to(ids)
+        for v in 0u64..4 { for text in greetings[v] { add_to_hash(mut hash, "$v:$text\n") } }
+        let hashes: Vec<i32> = []
+        for t in 0i32..400 {
+            std.sys.Clock.sleep(std.time.millis(600))
+            for slot in 1u64..7 {
+                if c.next(50) == 0 { w.show_player(d, slot, c.spot()) }
+                act(mut w.players[slot].mob, mut c, [1, 2, 4, 8, 0x10, 0x20, 0x40, 0x100, 0x200, 0x400])
+                let text = [c.next(256).to_u8() for _ in 0..5]
+                let colour = c.next(12)
+                w.players[slot].chat = .Some(ChatLine { text, colour, effect: c.next(6), staff_level: 0 })
+                if c.next(30) == 0 { w.players[slot].combat_level = 3 + c.next(100) }
+                let v = [c.next(4000), c.next(4000), c.next(4000), c.next(4000), c.next(50), c.next(50), c.next(4)]
+                w.players[slot].exact_move = .Some(ExactMove { start_x: v[0], start_z: v[1], end_x: v[2], end_z: v[3], begin: v[4], finish: v[5], dir: v[6] })
+                if c.next(30) == 0 {
+                    w.players[slot].visibility = if w.players[slot].visibility != .Default { .Default } else if c.next(2) == 0 { .Soft } else { .Hard }
+                }
+                let fresh = c.next(12)
+                let b = c.next(256)
+                if fresh == 0 { w.players[slot].look = [b.to_u8(), 1, 2, 2 + slot.to_u8()] }
+            }
+            for n in 1u64..9 {
+                act(mut w.npcs[n].mob, mut c, [1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80])
+                if c.next(20) == 0 { w.npcs[n].kind = c.next(3000) }
+                if c.next(30) == 0 { w.npcs[n].mob.active = !w.npcs[n].mob.active }
+            }
+            for _ in 0..c.next(4) { w.shift_scenery(d, mut c, mut locs) }
+            for v in 0u64..3 {
+                let what = c.next(24)
+                let x = 3150 + c.next(120)
+                let z = 3150 + c.next(120)
+                let width = c.next(120)
+                let length = c.next(100)
+                let tall = if width < 20 { -1 } else { length }
+                let slow = c.next(40) == 0
+                let turn = web.Turn {}
+                if what == 0 {
+                    turn.gone.push(ids[v])
+                    web.Sockets.trade(mut turn)
+                    ids[v] = join_feed()
+                }
+                if what > 0 && what < 5 { tell_feed(ids[v], "{\"t\":\"sub\",\"x\":$x,\"z\":$z,\"w\":$width,\"h\":$tall}") }
+                if what == 5 { tell_feed(ids[v], "{\"t\":\"sub\",\"x\":3072,\"z\":3880,\"w\":64,\"h\":64}") }
+                if what == 6 || what == 7 { tell_feed(ids[v], "{\"t\":\"roster\",\"on\":true}") }
+                if what == 8 { tell_feed(ids[v], "{\"t\":\"roster\",\"on\":1}") }
+                if what == 9 { tell_feed(ids[v], "{\"t\":\"ping\"") }
+                turn.queues.push((ids[v], if slow { 2_000_000 } else { 0 }))
+                web.Sockets.trade(mut turn)
+            }
+            w.run_feed(d)
+            let news = sent_to(ids)
+            for v in 0u64..4 {
+                for text in news[v] { add_to_hash(mut hash, "$v:$text\n") }
+            }
+            w.end_show()
+            if t % 100 == 99 { hashes.push(hash) }
+        }
+        assert hashes == [-1215255131, -1876992869, 1021149668, 1987972134]
+    }
+}
+
+// ---- one thing at a time ----
+
+priv const TOWN: str = "{\"t\":\"sub\",\"x\":3200,\"z\":3200,\"w\":64,\"h\":64}"
+priv const TOWN_ZONES: str = "{\"e\":\"za\",\"x\":3200,\"z\":3200,\"w\":64,\"h\":64,\"r\":1}"
+
+/// A viewer that has asked for something.
+priv fn watch_feed(text: str) -> u64 needs { web.Sockets } {
+    let id = join_feed()
+    tell_feed(id, text)
+    id
+}
+
+/// Runs the feed for one tick and returns what each viewer was sent, one message to a line.
+priv fn World.show_tick(mut w: World, d: GameData, ids: [u64]) -> Vec<str> needs { web.Sockets, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Clock.sleep(std.time.millis(600))
+    w.run_feed(d)
+    let news = [std.text.join(list, "\n") for list in sent_to(ids)]
+    w.end_show()
+    news
+}
+
+priv fn World.add_shown(mut w: World, d: GameData, slot: u64, x: i32, z: i32) {
+    w.show_player(d, slot, Coord { level: 0, x, z })
+    w.players[slot].look = [0, 0, 1, 2, 3]
+    if !w.turns[0].contains(slot) { w.turns[0].push(slot) }
+}
+
+/// The message of a tick with what is in `rest`.
+priv fn tick_text(tick: i32, rest: str) -> str { "{\"t\":\"tick\",\"k\":$tick,\"ms\":600$rest}" }
+
+priv fn hello_text(tick: i32, players: i32) -> str { "{\"t\":\"hello\",\"v\":2,\"rev\":${WorldConfig {}.engine.revision},\"tick\":$tick,\"tickMs\":600,\"players\":$players}" }
+
+priv fn first_sight(slot: u64, x: i32, z: i32) -> str { "{\"i\":$slot,\"f\":1,\"x\":$x,\"z\":$z,\"l\":0,\"ap\":\"AAABAgM=\"}" }
+
+priv fn World.for_show(d: GameData, tick: i32) -> World {
+    let w = World.new(d)
+    w.tick_ms = 600
+    w.tick = tick
+    w
+}
+
+test "viewers see players come, step, teleport and leave" {
+    let d = show_data()
+    let w = World.for_show(d, 1)
+    let board = web.Switchboard.new()
+    defer board.release()
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let ids: Vec<u64> = [watch_feed(TOWN), watch_feed(TOWN), watch_feed("{\"t\":\"sub\",\"x\":0,\"z\":0,\"w\":8,\"h\":8}")]
+        w.add_shown(d, 5, 3210, 3210)
+        w.add_shown(d, 6, 3211, 3211)
+        w.players[6].visibility = .Hard
+        let news = w.show_tick(d, ids)
+        assert news[0] == "${hello_text(1, 2)}\n${tick_text(1, ",\"reset\":1,\"p\":[${first_sight(5, 3210, 3210)}],\"w\":[$TOWN_ZONES]")}"
+        assert news[2] == "${hello_text(1, 2)}\n${tick_text(1, ",\"reset\":1,\"w\":[{\"e\":\"za\",\"x\":0,\"z\":0,\"w\":8,\"h\":8,\"r\":1}]")}"
+
+        assert w.show_tick(d, ids)[0] == tick_text(2, "")
+
+        w.players[5].mob.at = Coord { level: 0, x: 3212, z: 3211 }
+        w.players[5].mob.walk_dir = 4
+        w.players[5].mob.run_dir = 2
+        let news = w.show_tick(d, ids)
+        assert news[0] == tick_text(3, ",\"p\":[{\"i\":5,\"m\":[4,2]}]")
+        assert news[1] == news[0]
+
+        w.players[5].mob.at.x = 3230
+        w.players[5].mob.tele = true
+        assert w.show_tick(d, ids)[0] == tick_text(4, ",\"p\":[{\"i\":5,\"x\":3230,\"z\":3211,\"l\":0,\"tp\":1}]")
+
+        w.players[5].mob.at.x = 3300
+        w.players[5].mob.tele = true
+        assert w.show_tick(d, ids)[0] == tick_text(5, ",\"rp\":[5]")
+    }
+}
+
+test "the list of players comes every ten ticks, and then only what changed" {
+    let d = show_data()
+    let w = World.for_show(d, 29)
+    let board = web.Switchboard.new()
+    defer board.release()
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let ids: Vec<u64> = [watch_feed("{\"t\":\"roster\",\"on\":true}")]
+        w.add_shown(d, 30, 3222, 3218)
+        w.add_shown(d, 31, 3230, 3230)
+        w.add_shown(d, 32, 3240, 3240)
+        assert w.show_tick(d, ids) == [hello_text(29, 3)]
+        assert w.show_tick(d, ids)[0] == "{\"t\":\"roster\",\"k\":30,\"p\":[[30,\"Feed30\",3222,3218,0,3],[31,\"Feed31\",3230,3230,0,3],[32,\"Feed32\",3240,3240,0,3]],\"npcs\":0}"
+
+        w.tick = 40
+        w.players[30].mob.at.x = 3225
+        w.turns[0].retain({ p => p != 32 })
+        w.add_shown(d, 33, 3250, 3250)
+        assert w.show_tick(d, ids)[0] == "{\"t\":\"roster\",\"k\":40,\"d\":1,\"j\":[[33,\"Feed33\",3250,3250,0,3]],\"lv\":[32],\"m\":[[30,3225,3218,0]],\"npcs\":0}"
+
+        // One that did not get the list before starts from a full one.
+        ids.push(watch_feed("{\"t\":\"roster\",\"on\":true}"))
+        w.tick = 50
+        let news = w.show_tick(d, ids)
+        assert news[0] == "{\"t\":\"roster\",\"k\":50,\"d\":1,\"j\":[],\"lv\":[],\"m\":[],\"npcs\":0}"
+        assert news[1].contains("\"k\":50,\"p\":[[30,\"Feed30\",3225,3218,0,3],[31,")
+    }
+}
+
+test "viewers hear of locs that change, and late ones how the map differs" {
+    let d = show_data()
+    let w = World.for_show(d, 201)
+    let tree = w.ground.place_loc(Loc.new(Coord { level: 0, x: 3205, z: 3206 }, 1, 1, .Respawn, 1, 10, 0))
+    let corner = "{\"t\":\"sub\",\"x\":3200,\"z\":3200,\"w\":16,\"h\":16}"
+    let corner_zones = "{\"e\":\"za\",\"x\":3200,\"z\":3200,\"w\":16,\"h\":16,\"r\":1}"
+    let felled = "{\"e\":\"ld\",\"x\":3205,\"z\":3206,\"l\":0,\"s\":10,\"r\":0}"
+    let board = web.Switchboard.new()
+    defer board.release()
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let ids: Vec<u64> = [watch_feed(TOWN)]
+        assert w.show_tick(d, ids)[0].ends_with(",\"w\":[$TOWN_ZONES]}")
+
+        w.ground.remove_loc(d.cache, tree, 50)
+        assert w.show_tick(d, ids)[0] == tick_text(202, ",\"w\":[$felled]")
+
+        ids.push(watch_feed(corner))
+        let news = w.show_tick(d, ids)
+        assert news[0] == tick_text(203, "")
+        assert news[1].ends_with(",\"w\":[$corner_zones,$felled]}")
+
+        w.ground.restore_loc(d.cache, tree, -1)
+        assert w.show_tick(d, ids)[0] == tick_text(204, ",\"w\":[{\"e\":\"la\",\"x\":3205,\"z\":3206,\"l\":0,\"id\":1,\"s\":10,\"r\":0}]")
+        ids.push(watch_feed(corner))
+        assert w.show_tick(d, ids)[2].ends_with(",\"w\":[$corner_zones]}")
+    }
+}
+
+test "nothing is said of locs in the wilderness" {
+    let d = show_data()
+    let w = World.for_show(d, 301)
+    let wild = "{\"t\":\"sub\",\"x\":3072,\"z\":3880,\"w\":64,\"h\":64}"
+    let at = Coord { level: 0, x: 3100, z: 3900 }
+    let door = w.ground.place_loc(Loc.new(at, 1, 1, .Respawn, 1, 10, 0))
+    let other = w.ground.place_loc(Loc.new(Coord { level: 0, x: 3101, z: 3900 }, 1, 1, .Respawn, 1, 10, 0))
+    let board = web.Switchboard.new()
+    defer board.release()
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let ids: Vec<u64> = [watch_feed(wild)]
+        let _ = w.show_tick(d, ids)
+        w.ground.remove_loc(d.cache, door, 50)
+        w.ground.animate_loc(other, 5)
+        w.ground.animate_tile(at, 1, 0, 0)
+        assert w.show_tick(d, ids)[0] == tick_text(302, ",\"w\":[{\"e\":\"ma\",\"x\":3100,\"z\":3900,\"l\":0,\"id\":1,\"h\":0,\"d\":0}]")
+        ids.push(watch_feed(wild))
+        assert w.show_tick(d, ids)[1].ends_with(",\"w\":[{\"e\":\"za\",\"x\":3072,\"z\":3880,\"w\":64,\"h\":64,\"r\":1}]}")
+    }
+}
+
+test "a viewer changes its area every other tick at most, and starts afresh after a pause" {
+    let d = show_data()
+    let w = World.for_show(d, 401)
+    let elsewhere = "{\"t\":\"sub\",\"x\":3280,\"z\":3280,\"w\":64,\"h\":64}"
+    let board = web.Switchboard.new()
+    defer board.release()
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let ids: Vec<u64> = [watch_feed(TOWN)]
+        w.add_shown(d, 50, 3210, 3210)
+        w.add_shown(d, 51, 3300, 3300)
+        assert w.show_tick(d, ids)[0].contains("\"p\":[${first_sight(50, 3210, 3210)}]")
+        tell_feed(ids[0], elsewhere)
+        assert w.show_tick(d, ids)[0] == tick_text(402, "")
+        assert w.show_tick(d, ids)[0] == tick_text(403, ",\"p\":[${first_sight(51, 3300, 3300)}],\"rp\":[50],\"w\":[{\"e\":\"za\",\"x\":3280,\"z\":3280,\"w\":64,\"h\":64}]")
+        w.tick = 405
+        tell_feed(ids[0], "{\"t\":\"sub\",\"x\":0,\"z\":0,\"w\":0,\"h\":0}")
+        for _ in 0..3 { assert w.show_tick(d, ids)[0].is_empty() }
+        tell_feed(ids[0], elsewhere)
+        assert w.show_tick(d, ids)[0].starts_with("{\"t\":\"tick\",\"k\":408,\"ms\":600,\"reset\":1,\"p\":[${first_sight(51, 3300, 3300)}]")
+    }
+}

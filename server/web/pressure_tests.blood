@@ -1,0 +1,64 @@
+namespace web
+
+/// A connection that has `queued` bytes to send. There is no socket behind it.
+priv fn add_slow(mut h: Hub, id: u64, queued: u64) {
+    let l = Link { fd: -1, kind: .Game, heard: 0 }
+    l.tx.push_bytes(many(queued, 1))
+    h.links.insert(id, l)
+}
+
+test "when all queues together are too long, the longest go first" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let h = Hub { poller: std.sys.Poll.open()?, gateway_port: 0, ws_files: false }
+        defer { let _ = (try std.sys.Poll.close(mut h.poller)) }
+        // Short ones, long ones and one that is up to date: 64 MiB is just not too much.
+        for id in 1u64..=32 { add_slow(mut h, id, 1024 * 1024) }
+        for id in 33u64..=48 { add_slow(mut h, id, 2 * 1024 * 1024) }
+        add_slow(mut h, 49, 0)
+        relieve(mut h)
+        assert h.links.len() == 49
+        assert h.turn.pressure.buffered_bytes == MAX_QUEUED_TOTAL
+        assert h.turn.pressure.closed_for_pressure == 0
+
+        add_slow(mut h, 50, 1)
+        relieve(mut h)
+        // Nine of the long ones, and nobody else: with eight gone a byte is still too much.
+        assert h.turn.pressure.closed_for_pressure == 9
+        assert h.links.len() == 41
+        for id in 1u64..=32 { assert h.links.contains(id) }
+        assert h.links.contains(49) && h.links.contains(50)
+        assert h.turn.pressure.buffered_bytes <= QUEUED_AFTER
+        assert h.turn.pressure.connections == 41
+        assert h.turn.gone.len() == 9
+    }
+}
+
+test "what was sent in the meantime does not count" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let h = Hub { poller: std.sys.Poll.open()?, gateway_port: 0, ws_files: false }
+        defer { let _ = (try std.sys.Poll.close(mut h.poller)) }
+        for id in 1u64..=32 { add_slow(mut h, id, 2 * 1024 * 1024) }
+        relieve(mut h)
+        for id in 1u64..=16 { let _ = h.links.modify(id) { mut l => l.sent = l.tx.len() } }
+        for id in 33u64..=48 { add_slow(mut h, id, 2 * 1024 * 1024) }
+        relieve(mut h)
+        assert h.links.len() == 48 && h.turn.pressure.closed_for_pressure == 0
+        assert h.turn.pressure.buffered_bytes == 64 * 1024 * 1024
+    }
+}
+
+test "a client may send a full buffer again once the world has read the last" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide { Sockets.On(board) } {
+        let id = Sockets.expect(Terms {})
+        assert Sockets.join(id, 3, "1.2.3.4", [])
+        for _ in 0..3 {
+            assert bring(id, many(65535, 7)).orders.is_empty()
+            assert Sockets.read(id, 65536).is_none()
+            assert Sockets.read(id, 0) == .Some([])
+            assert Sockets.read(id, 65535) == .Some(many(65535, 7))
+            assert Sockets.available(id) == 0
+        }
+    }
+}

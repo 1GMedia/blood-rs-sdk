@@ -1,0 +1,96 @@
+// Commands about items on the ground.
+
+namespace engine
+
+/// Runs the item command `op`. False when it is none.
+pub fn World.run_obj_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    let cache = d.cache
+    match op {
+        engine.op.OBJ_ADD => w.add_obj_for(d, mut s, false)?
+        engine.op.OBJ_ADDALL => w.add_obj_for(d, mut s, true)?
+        engine.op.OBJ_PARAM => {
+            let param = check_param(cache, s.pop_int())?
+            push_param(mut s, check_obj(cache, w.active_obj(s)?.last.kind)?.params, param)
+        }
+        engine.op.OBJ_NAME => {
+            let kind = check_obj(cache, w.active_obj(s)?.last.kind)?
+            s.push_text(shown_name(kind.name, kind.debugname))
+        }
+        engine.op.OBJ_TYPE => s.push_int(check_obj(cache, w.active_obj(s)?.last.kind)?.id)
+        engine.op.OBJ_COORD => s.push_int(w.active_obj(s)?.last.at.pack())
+        engine.op.OBJ_COUNT => {
+            let obj = w.active_obj(s)?.last
+            s.push_int(if obj.is_valid_for(w.players[w.active_player(s)?].name37) { obj.count } else { 0 })
+        }
+        engine.op.OBJ_DEL => {
+            let held = w.active_obj(s)?
+            if held.key is .Some(key) { w.ground.remove_obj(key, check_obj(cache, held.last.kind)?.respawnrate) }
+        }
+        engine.op.OBJ_TAKEITEM => w.take_obj(d, mut s)?
+        engine.op.OBJ_FIND => {
+            let (coord, id) = s.pop2()
+            let kind = check_obj(cache, id)?.id
+            let at = check_coord(coord)?
+            let found = w.ground.find_obj(at, kind, w.players[w.active_player(s)?].name37)
+            if found is .Some(key) { w.hold_obj(mut s, key) }
+            s.push_bool(found.is_some())
+        }
+        engine.op.OBJ_FINDALLZONE => s.obj_search = .Some(w.search_zone(check_coord(s.pop_int())?))
+        engine.op.OBJ_FINDNEXT => {
+            let found = w.go_on(cache, mut s.obj_search, .Obj)?
+            if found is .Some(.Obj(key)) { w.hold_obj(mut s, key) }
+            s.push_bool(found.is_some())
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Drops an item for `ticks`, and makes it the active one. One that joins a pile is no longer an item
+/// of its own, which scripts can tell.
+pub fn World.drop_obj(mut w: World, cache: rscache.Cache, mut s: ScriptState, obj: Obj, receiver: i64, ticks: i32) {
+    let pile = w.ground.find_obj_of(obj.at, obj.kind, receiver)
+    let key = w.ground.add_obj(cache, obj, receiver, ticks)
+    if pile == .Some(key) { s.hold_obj_as(.None, obj) } else { w.hold_obj(mut s, key) }
+}
+
+/// The same for `count` of an item: one pile, or each by itself when they do not stack.
+pub fn World.drop_objs(mut w: World, cache: rscache.Cache, mut s: ScriptState, obj: Obj, receiver: i64, ticks: i32) {
+    if obj.count == 1 || cache.objs.get(obj.kind) is .Some(kind) && kind.stackable { return w.drop_obj(cache, mut s, obj, receiver, ticks) }
+    for _ in 0..obj.count { w.drop_obj(cache, mut s, Obj { count: 1, ..obj }, receiver, ticks) }
+}
+
+/// Drops an item from nowhere, for the active player to see first or for everyone.
+priv fn World.add_obj_for(mut w: World, d: GameData, mut s: ScriptState, everyone: bool) fails { ScriptFault } {
+    let (coord, id, count, ticks) = s.pop4()
+    if id == -1 || count == -1 { return }
+    let kind = check_obj(d.cache, id)?
+    let _ = check_duration(ticks)?
+    let at = check_coord(coord)?
+    let _ = check_stack(count)?
+    if kind.dummyitem != 0 { fail ScriptFault { why: "attempted to add dummy item: ${kind.debugname}" } }
+    if kind.members && !d.config.node.members { return }
+    let receiver = if everyone { NOBODY } else { w.players[w.active_player(s)?].name37 }
+    w.drop_objs(d.cache, mut s, Obj.new(at, .Despawn, id, count), receiver, ticks)
+}
+
+/// Lets the active player pick the active item up.
+priv fn World.take_obj(mut w: World, d: GameData, mut s: ScriptState) fails { ScriptFault } {
+    let inv = check_inv(d.cache, s.pop_int())?.id
+    let held = w.active_obj(s)?
+    let obj = held.last
+    let kind = check_obj(d.cache, obj.kind)?
+    let p = w.active_player(s)?
+    if !obj.is_valid_for(w.players[p].name37) { return }
+    w.players[p].ironman.disqualify(obj.ironman_reason(d.cache, w.players[p].name37))
+    let _ = w.inv_add(d, p, inv, obj.kind, obj.count)?
+    w.log_wealth(d, p, wealth_of(engine.wealth.PICKUP, [wealth_item(kind, obj.count)], obj.count.to_i64() * kind.cost.to_i64()))
+    if held.key is .Some(key) { w.ground.remove_obj(key, if obj.life == .Respawn { kind.respawnrate } else { 0 }) }
+}
+
+priv fn wealth_item(kind: rscache.ObjType, count: i32) -> accounts.WealthItem { accounts.WealthItem { id: .Some(kind.id), name: .Some(kind.debugname.clone()), count: count.to_i64() } }
+
+/// An event of the wealth log. The log fills in whose it is, where and when.
+priv fn wealth_of(kind: i32, move items: Vec<accounts.WealthItem>, value: i64) -> accounts.WealthEvent {
+    accounts.WealthEvent { at: 0, session: "", coord: 0, kind, items, value }
+}

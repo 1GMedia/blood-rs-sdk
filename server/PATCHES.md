@@ -197,7 +197,7 @@ next sync.
       would otherwise resolve from stale `last_com`, silently re-picking the player's last
       clicked option — bots re-declined the Al Kharid toll forever);
       `handler/IfButtonHandler.ts` clears `resumeButtons` when a registered option resumes
-      the script. Verify: `HEADLESS=true bun sdk/test/alkharid-gate-choice-resume.ts`.
+      the script. Verify: `blood run sdk.live.main -- alkharid-gate-choice`.
 
 
 ### Grand Exchange (rs-sdk)
@@ -231,7 +231,7 @@ next sync.
 - [ ] **Market web and SDK** — `web/pages/market.ts` registered in `web/index.ts`,
       `public/market.html`, `view/bot.ejs` Market link; `sdk/market.ts` and three
       `BotSDK.getMarket*` methods. API is GET-only and exposes no player identities.
-      Verify: root `bun test server/engine/test/market.test.ts sdk/test/market-client.test.ts`,
+      Verify: root `bun test server/engine/test/market.test.ts` and `blood test sdk/exchange_tests.blood`,
       then `bun run test:market:integration` with built content. Full design/operations:
       `docs/grand-exchange.md`; API: `sdk/MARKET.md`.
 
@@ -254,8 +254,8 @@ Reserved (fixed since 289; upstream `377-wip` tops out at interface 18785 / varp
       `PlayerLoading.load` still moves a value found at **358** (its 274 id) to `pvp_death_mark`;
       safe because 289's varp 358 is temp-scoped and never saved. Keep that shim until no pre-289
       saves remain (prod saves + `market.sqlite` checkpoints).
-- [ ] Numeric reserved ids outside content: `sdk/actions.ts` `NEVER_AUTO_CLOSE` (40000) and
-      `sdk/test/ge-actions.test.ts`. Engine code resolves GE components by name (`Component.getId`).
+- [ ] Numeric reserved ids outside content: `sdk/screens.blood` `KEEP_OPEN` (40000) and
+      `sdk/exchange_tests.blood`. Engine code resolves GE components by name (`Component.getId`).
 
 Tail-appended (renumber at each revision bump):
 - [ ] `loc.pack` `grand_exchange_booth` **5248** (274: 4671). Not reserved high: the engine allocates a

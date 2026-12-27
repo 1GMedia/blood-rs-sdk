@@ -1,0 +1,183 @@
+/// Every scene by name, with where it starts and what the character has.
+namespace sdk.live
+
+pub struct Scene {
+    pub name: str
+    /// `.None` is a character that never played: it starts on Tutorial Island and is taken off it.
+    pub start: Option<Start>
+    pub play: Play
+    /// A second character, for a scene that takes two.
+    pub partner: Option<Start> = .None
+    /// The most it may take, in seconds.
+    pub limit: u64 = 180
+}
+
+pub enum Play { Train(Training), Tell(Story) }
+
+priv const AXE: i32 = 1351
+priv const PICKAXE: i32 = 1265
+priv const TINDERBOX: i32 = 590
+priv const FISHING_NET: i32 = 303
+priv const HAMMER: i32 = 2347
+priv const KNIFE: i32 = 946
+priv const SWORD: i32 = 1277
+priv const DAGGER: i32 = 1205
+priv const SHIELD: i32 = 1171
+priv const SHORTBOW: i32 = 841
+priv const ARROW: i32 = 882
+priv const LOGS: i32 = 1511
+priv const OAK_LOGS: i32 = 1521
+priv const RAW_SHRIMPS: i32 = 317
+priv const COPPER_ORE: i32 = 436
+priv const TIN_ORE: i32 = 438
+/// Bronze, iron, steel, mithril, adamantite and rune.
+priv const BARS: [i32; 6] = [2349, 2351, 2353, 2359, 2361, 2363]
+priv const AIR_RUNE: i32 = 556
+priv const MIND_RUNE: i32 = 558
+priv const FIRE_RUNE: i32 = 554
+priv const NATURE_RUNE: i32 = 561
+priv const LAW_RUNE: i32 = 563
+priv const COSMIC_RUNE: i32 = 564
+priv const LEATHER: i32 = 1741
+priv const HARD_LEATHER: i32 = 1743
+priv const GREEN_DRAGONHIDE: i32 = 1745
+priv const NEEDLE: i32 = 1733
+priv const THREAD: i32 = 1734
+priv const UNFINISHED_GUAM: i32 = 91
+priv const EYE_OF_NEWT: i32 = 221
+priv const RUNE_ESSENCE: i32 = 1436
+priv const AIR_TALISMAN: i32 = 1438
+priv const COINS: i32 = 995
+priv const POT: i32 = 1931
+priv const BREAD: i32 = 2309
+priv const BONES: i32 = 526
+priv const SHEARS: i32 = 1735
+priv const GOLD_BAR: i32 = 2357
+priv const RUBY: i32 = 1603
+priv const AMULET_MOULD: i32 = 1595
+priv const BALL_OF_WOOL: i32 = 1759
+priv const RING_OF_DUELING: i32 = 2552
+priv const SCIMITAR: i32 = 1321
+priv const MACE: i32 = 1422
+priv const TWO_HANDED: i32 = 1307
+
+/// A place, some skills and some items.
+priv fn at(place: (i32, i32), skills: Vec<(str, i32)>, items: Vec<(i32, i32)>) -> Option<Start> {
+    .Some(Start { x: place.0, z: place.1, skills: skills.clone(), items: items.clone() })
+}
+
+priv fn training(name: str, move start: Option<Start>, move t: Training) -> Scene {
+    Scene { name: name.clone(), start, play: .Train(t) }
+}
+
+priv fn story(name: str, move start: Option<Start>, s: Story) -> Scene {
+    Scene { name: name.clone(), start, play: .Tell(s) }
+}
+
+pub fn scenes() -> Vec<Scene> {
+    let castle: (i32, i32) = (3222, 3218)
+    let shop: (i32, i32) = (3212, 3246)
+    let coop: (i32, i32) = (3235, 3295)
+    let bank: (i32, i32) = (3269, 3167)
+    [
+        // Skills that gain experience.
+        // The course begins with a log, but clients don't list what is on a bridge. The net comes next.
+        training("agility", at((2474, 3428), [], []), Training {
+            skill: "Agility", steps: [.Loc { name: "obstacle net", option: "climb" }],
+        })
+        training("alchemy", at(castle, [("Magic", 21)], [(FIRE_RUNE, 3), (NATURE_RUNE, 1), (DAGGER, 1)]), Training {
+            skill: "Magic", steps: [.SpellOnItem { spell: sdk.spell.LOW_ALCHEMY, item: "bronze dagger" }],
+        })
+        training("cooking", at((3273, 3180), [("Cooking", 35)], [(RAW_SHRIMPS, 1)]), Training {
+            skill: "Cooking", steps: [.ItemOnLoc { item: "raw shrimp", loc: "range|stove|fire" }], answer: "cook",
+        })
+        training("crafting-dragonhide", at(castle, [("Crafting", 63)], [(NEEDLE, 1), (THREAD, 1), (GREEN_DRAGONHIDE, 3)]), Training {
+            skill: "Crafting", steps: [.ItemOnItem { item: "needle", on: "dragon" }], answer: "body", button: 2,
+        })
+        training("crafting-hard-leather", at(castle, [("Crafting", 28)], [(NEEDLE, 1), (THREAD, 1), (HARD_LEATHER, 1)]), Training {
+            skill: "Crafting", steps: [.ItemOnItem { item: "needle", on: "hard leather" }], answer: "body|craft|make|leather",
+        })
+        // The scorpions around there leave strong characters alone.
+        training("fishing", at((3267, 3148), [("Hitpoints", 60), ("Attack", 60), ("Strength", 60), ("Defence", 60)], [(FISHING_NET, 1)]), Training {
+            skill: "Fishing", steps: [.Npc { name: "fishing spot", option: "net" }],
+        })
+        training("herblore", at(castle, [("Herblore", 3)], [(UNFINISHED_GUAM, 1), (EYE_OF_NEWT, 1)]), Training {
+            skill: "Herblore", steps: [.ItemOnItem { item: "eye of newt", on: "guam potion|unf" }], answer: "make|potion|yes",
+        })
+        training("magic", at(coop, [], [(AIR_RUNE, 50), (MIND_RUNE, 50)]), Training {
+            skill: "Magic", steps: [.SpellOnNpc { spell: sdk.spell.WIND_STRIKE, npc: "chicken|rat|goblin" }],
+        })
+        training("mining", at((3285, 3365), [], [(PICKAXE, 1)]), Training {
+            skill: "Mining", steps: [.Loc { name: "", option: "mine" }],
+        })
+        training("prayer", at(castle, [], [(BONES, 1)]), Training { skill: "Prayer", steps: [.Item { name: "bones", option: "bury" }] })
+        training("ranged", at(coop, [], [(SHORTBOW, 1), (ARROW, 50)]), Training {
+            skill: "Ranged", steps: [.Npc { name: "chicken|rat", option: "attack" }], wear: ["shortbow", "bronze arrow"],
+        })
+        training("runecrafting", at((2985, 3293), [], [(AIR_TALISMAN, 1), (RUNE_ESSENCE, 1)]), Training {
+            skill: "Runecraft",
+            steps: [.Loc { name: "altar", option: "craft" }, .ItemOnLoc { item: "talisman", loc: "ruins" }],
+        })
+        training("smithing", at((3274, 3184), [], [(COPPER_ORE, 1), (TIN_ORE, 1)]), Training {
+            skill: "Smithing", steps: [.ItemOnLoc { item: "copper ore", loc: "furnace" }], answer: "bronze",
+        })
+        training("thieving", at((3269, 3410), [("Thieving", 5)], []), Training {
+            skill: "Thieving",
+            steps: [.Loc { name: "stall|stand", option: "steal" }, .Npc { name: "^man$$|^woman$$", option: "pickpocket" }],
+        })
+
+        // Everything else.
+        story("alkharid-gate", at((3267, 3228), [], [(COINS, 20)]), .Gate)
+        story("alkharid-gate-choice", at((3267, 3228), [], [(COINS, 20)]), .GateChoice)
+        story("anvil-smithing", at((3190, 3424), [], [(BARS[0], 1), (HAMMER, 1)]), .Anvil)
+        story("attack-out-of-reach", at((3233, 3297), [], []), .OutOfReach)
+        story("bank-state", at((3185, 3436), [], [(SWORD, 1), (LOGS, 1), (LOGS, 1), (LOGS, 1), (LOGS, 1), (LOGS, 1), (COINS, 100)]), .BankShown)
+        story("banking", at(bank, [], [(SWORD, 1), (COINS, 100)]), .Bank)
+        story("banking-unstackable", at(bank, [], [(BONES, 1), (BONES, 1)]), .BankUnstackable)
+        story("banking-withdraw-amount", at(bank, [], [(COINS, 100)]), .BankPartly)
+        story("combat-state", at((3222, 3240), [("Hitpoints", 40)], []), .FightShown)
+        story("combat-style-metadata", at(castle, [("Attack", 20), ("Strength", 20), ("Defence", 20), ("Hitpoints", 20), ("Ranged", 20), ("Magic", 20)],
+            [(SWORD, 1), (SCIMITAR, 1), (MACE, 1), (AXE, 1), (TWO_HANDED, 1), (SHORTBOW, 1)]), .Styles)
+        Scene {
+            name: "combat-training", start: at((3235, 3222), [], [(SWORD, 1), (BREAD, 10)]),
+            play: .Tell(.CombatLevels), limit: 900,
+        }
+        story("crafting", at(castle, [], [(NEEDLE, 1), (THREAD, 1), (LEATHER, 1)]), .CraftGloves)
+        story("damage-detection", at((3230, 3370), [("Hitpoints", 99), ("Attack", 5), ("Strength", 5), ("Defence", 5)], [(BREAD, 10)]), .Hurt)
+        story("door-handling", at((2714, 3471), [], []), .Doors)
+        story("equip-unequip", at(castle, [], [(SWORD, 1), (DAGGER, 1), (SHIELD, 1), (SHORTBOW, 1), (ARROW, 50)]), .Wear)
+        story("fletching", at(castle, [], [(KNIFE, 1), (LOGS, 1), (LOGS, 1)]), .Fletch)
+        story("fletching-oak-bow", at(castle, [("Fletching", 25)], [(KNIFE, 1), (OAK_LOGS, 1), (OAK_LOGS, 1)]), .FletchOak)
+        story("fletching-product-selection", at(castle, [("Fletching", 10)], [(KNIFE, 1), (LOGS, 1), (LOGS, 1)]), .FletchChoice)
+        // The exchange stands in the same bank.
+        story("grand-exchange", at((3181, 3443), [], [(COINS, 1000), (LOGS, 1), (LOGS, 1)]), .Exchange)
+        story("karamja-ferry", at((3029, 3217), [], [(COINS, 100)]), .Ferry)
+        story("lumbridge-stairs", at((3205, 3208), [], []), .Stairs)
+        Scene { name: "pathfinding", start: at((3222, 3240), [("Agility", 99)], []), play: .Tell(.Travel), limit: 900 }
+        story("prayer-activation", at(castle, [("Prayer", 45)], []), .Prayers)
+        story("ring-teleport", at(castle, [], [(RING_OF_DUELING, 1)]), .Ring)
+        story("shop-bulk-buy", at(shop, [], [(COINS, 10_000)]), .ShopAmounts)
+        story("shop-close", at(shop, [], [(DAGGER, 1), (POT, 1)]), .ShopClose)
+        story("shop-inventory-prices", at(shop, [], [(DAGGER, 1)]), .ShopPrices)
+        story("shop-sell-rejection", at((3231, 3203), [], [(DAGGER, 1)]), .ShopRefuses)
+        story("shop-sell-unstackable", at(shop, [], [(SHORTBOW, 1) for _ in 0..5]), .ShopSellFive)
+        Scene {
+            name: "smithing-all-bars"
+            start: .Some(Start { x: 3188, z: 3426, skills: [("Smithing", 99)], items: [(HAMMER, 1)], bank: [(bar, 5) for bar in BARS] })
+            play: .Tell(.AnvilAllBars)
+            limit: 600
+        }
+        story("strength-amulet", at((3225, 3256), [("Crafting", 50), ("Magic", 49)],
+            [(GOLD_BAR, 1), (RUBY, 1), (AMULET_MOULD, 1), (BALL_OF_WOOL, 1), (COSMIC_RUNE, 1), (FIRE_RUNE, 5)]), .Amulet)
+        story("teleport", at(castle, [("Magic", 50)], [(FIRE_RUNE, 10), (AIR_RUNE, 30), (LAW_RUNE, 10)]), .Teleport)
+        Scene {
+            name: "trade", start: at((3222, 3218), [], [(COINS, 100)]), play: .Tell(.Trade),
+            partner: at((3222, 3216), [], [(SWORD, 1), (BREAD, 1)]),
+        }
+        story("tutorial-exit", .None, .Tutorial)
+        story("use-item-on-loc", at((2816, 3439), [("Cooking", 40)], [(RAW_SHRIMPS, 1), (RAW_SHRIMPS, 1)]), .CookInside)
+        story("use-item-on-npc", at((3201, 3268), [], [(SHEARS, 1)]), .Shear)
+        story("woodcutting-firemaking", at((3222, 3240), [], [(AXE, 1), (TINDERBOX, 1)]), .WoodAndFire)
+        story("zanaris-navigation", at((3220, 9592), [], []), .Zanaris)
+    ].to_vec()
+}

@@ -1,0 +1,331 @@
+// The tick: everything that happens in the world happens in one, in this order.
+
+namespace engine
+
+/// How often everyone is saved, noted as being here, and may meet a random event.
+priv const AUTOSAVE_TICKS: i32 = 1500
+priv const CHECK_IN_TICKS: i32 = 50
+priv const AUDIT_TICKS: i32 = 100
+priv const EVENT_ROLL_TICKS: i32 = 500
+/// How often things that a shop does not stock itself become fewer.
+priv const STOCK_TICKS: i32 = 100
+/// How long scripts get to finish once the server stops.
+priv const STOP_TICKS: i32 = 1024
+
+pub bundle CycleServices = { ScriptServices, web.Sockets, web.Site }
+
+/// Runs one tick. A failure means that the world cannot go on.
+@overflow(wrap)
+pub fn World.cycle(mut w: World, d: GameData) needs { CycleServices } fails { WorldFault } {
+    let start = std.sys.Clock.now()
+    w.now = wall_ms()
+    w.figures.now = [0; 13]
+
+    w.run_waiting(d)
+    w.land_objs(d)
+    w.hunt_players(d)
+    let at = w.figures.end_phase(engine.phase.WORLD, start)
+    w.process_clients_in(d)
+    at = w.figures.end_phase(engine.phase.CLIENT_IN, at)
+    w.run_npc_events(d)
+    w.run_npcs(d)
+    at = w.figures.end_phase(engine.phase.NPC, at)
+    for p in w.online() { if w.players[p].slot != -1 { w.player_turn(d, p) } }
+    at = w.figures.end_phase(engine.phase.PLAYER, at)
+    w.process_logouts(d)?
+    if w.tick % AUDIT_TICKS == 0 { w.audit_slots(d)? }
+    at = w.figures.end_phase(engine.phase.LOGOUT, at)
+    // New players get their first packets at the end of this tick, and nothing can hit them before.
+    w.process_logins(d)
+    at = w.figures.end_phase(engine.phase.LOGIN, at)
+    if w.checkpoint_due { w.checkpoint(d, .None)? }
+    w.ground.run_timers(d.cache)
+    w.ground.compute_shared()
+    at = w.figures.end_phase(engine.phase.ZONE, at)
+    w.compute_infos(d)
+    for p in w.online() { if w.players[p].is_connected() { w.update_client(d, p) } }
+    w.flush_clients()
+    let _ = w.figures.end_phase(engine.phase.CLIENT_OUT, at)
+    w.run_feed(d)
+    at = std.sys.Clock.now()
+    w.clean_up(d)
+    let _ = w.figures.end_phase(engine.phase.CLEANUP, at)
+
+    if w.tick % AUTOSAVE_TICKS == 0 && w.tick > 0 { w.autosave(d)? }
+    if w.tick % CHECK_IN_TICKS == 0 && w.tick > 0 { for p in w.online() { w.log_session(p, .Moderator, "Server check in") } }
+    w.send_journal()
+    if w.is_shut_down() { w.process_shutdown(d)? }
+
+    w.figures.end_tick(start)
+    if d.config.node.production { w.figures.publish(w.player_count(), w.npc_count()) }
+    if d.config.node.debug_profile { w.print_profile() }
+    w.tick += 1
+    w.ground.tick = w.tick
+}
+
+priv fn World.print_profile(w: World) needs { std.sys.Stdio } {
+    let n = w.figures.now
+    let (locs, objs) = w.ground.counts()
+    std.sys.Stdio.eprintln("tick ${w.tick}: ${n[engine.phase.CYCLE]}/${w.tick_ms} ms")
+    std.sys.Stdio.eprintln("${w.player_count()}/$LAST_PLAYER_SLOT players | ${w.npc_count()}/$MAX_NPCS npcs | ${w.ground.zone_count()} zones | $locs locs | $objs objs")
+    std.sys.Stdio.eprintln("${n[engine.phase.WORLD]} ms world | ${n[engine.phase.CLIENT_IN]} ms client in | ${n[engine.phase.NPC]} ms npcs | ${n[engine.phase.PLAYER]} ms players | ${n[engine.phase.LOGOUT]} ms logout | ${n[engine.phase.LOGIN]} ms login | ${n[engine.phase.ZONE]} ms zones | ${n[engine.phase.CLIENT_OUT]} ms client out | ${n[engine.phase.CLEANUP]} ms cleanup")
+}
+
+// ---- the world's own ----
+
+/// Goes on with the scripts that waited long enough.
+priv fn World.run_waiting(mut w: World, d: GameData) needs { ScriptServices } {
+    let all = std.mem.replace(mut w.waiting, [])
+    let later: Vec<WaitingScript> = []
+    for one in move all {
+        if w.tick < one.at {
+            later.push(one)
+            continue
+        }
+        let WaitingScript { state, .. } = move one
+        let s = move state
+        w.execute(d, mut s)
+        if s.execution != .Finished && s.execution != .Aborted { let _ = w.keep_waiting(move s) }
+    }
+    // What was postponed just now comes after what waited already.
+    let postponed = std.mem.replace(mut w.waiting, [])
+    for one in move postponed { later.push(one) }
+    w.waiting = later
+}
+
+/// Lets items appear whose time has come.
+priv fn World.land_objs(mut w: World, d: GameData) {
+    let all = std.mem.replace(mut w.delayed_objs, [])
+    for one in move all {
+        let request = move one
+        let due = request.delay <= 0
+        request.delay -= 1
+        if due { let _ = w.ground.add_obj(d.cache, request.obj, request.receiver, request.ticks) } else { w.delayed_objs.push(move request) }
+    }
+}
+
+// ---- clients ----
+
+/// Reads and does what clients ask for.
+priv fn World.process_clients_in(mut w: World, d: GameData) needs { CycleServices } {
+    for p in w.online() {
+        if w.players[p].slot == -1 { continue }
+        w.players[p].advance_playtime(if w.tick_ms > 0 { w.tick_ms } else { d.config.extra.tick_ms })
+        if w.tick % EVENT_ROLL_TICKS == 0 {
+            // Once in an hour or two on average, more often for those who stay in one place.
+            let chance = if w.players[p].is_afk() { 1.0 / 12.0 } else { 1.0 / 24.0 }
+            w.players[p].afk_event_ready = w.dice.unit() < chance
+        }
+        w.players[p].input.cycle()
+        w.send_input_reports(p)
+        if w.read_packets(d, p) && (!w.players[p].user_path.is_empty() || w.players[p].op_called) {
+            if w.players[p].mob.delayed {
+                w.players[p].unset_map_flag()
+                continue
+            }
+            w.players[p].move_click_request = w.players[p].is_busy() || !w.players[p].op_called
+        }
+        if w.players[p].log_message.clone() is .Some(text) { w.log_public_chat(p, text) }
+    }
+}
+
+/// Does a tick's worth of what a player's client sent. False without a client.
+priv fn World.read_packets(mut w: World, d: GameData, p: u64) -> bool needs { CycleServices } {
+    w.players[p].user_path.clear()
+    w.players[p].op_called = false
+    if !w.players[p].is_connected() { return false }
+    w.players[p].last_connected = w.tick
+    let counts = [0u64; 3]
+    let bytes: i64 = 0
+    loop {
+        let limits = [ClientCategory.Client.limit(), ClientCategory.User.limit(), ClientCategory.Restricted.limit()]
+        if counts[0] >= limits[0] || counts[1] >= limits[1] || counts[2] >= limits[2] { break }
+        let Incoming.Packet { opcode, body } = w.players[p].next_packet(mut bytes) else { break }
+        let .Some(message) = ClientMessage.decode(opcode, body) else { continue }
+        let category = message.category()
+        let done = w.handle(d, p, message)
+        match category {
+            .Restricted => counts[2] += 1
+            .User => if done { counts[1] += 1 } else { counts[0] += 1 }
+            .Client => counts[0] += 1
+        }
+    }
+    if bytes > 0 {
+        w.players[p].last_response = w.tick
+        w.figures.now[engine.phase.BYTES_IN] += bytes
+    }
+    true
+}
+
+/// The next packet of a player's client. One that sends nonsense is hung up on.
+priv fn Player.next_packet(mut p: Player, mut bytes: i64) -> Incoming needs { web.Sockets } {
+    let .Some(c) = p.client.take() else { return .Waiting }
+    let client = move c
+    let id = client.socket
+    let news: Incoming = if client.closing { .Waiting } else {
+        client.reader.next({ n =>
+            let got = web.Sockets.read(id, n)
+            if got is .Some(_) { bytes += n.to_i64() }
+            got
+        })
+    }
+    if news is .Broken { client.closing = true }
+    p.client = .Some(move client)
+    news
+}
+
+/// Sends clients what was written to them, and hangs up on those that are done.
+pub fn World.flush_clients(mut w: World) needs { web.Sockets } {
+    web.Sockets.begin_batch()
+    let sent: i64 = 0
+    for p in w.online() {
+        let .Some(c) = w.players[p].client.take() else { continue }
+        let client = move c
+        if client.flush(mut sent) { w.players[p].client = .Some(move client) } else { w.log_session(p, .Engine, "Socket closed") }
+    }
+    let leaving = std.mem.replace(mut w.leaving, [])
+    for c in move leaving {
+        let client = move c
+        let _ = client.flush(mut sent)
+    }
+    web.Sockets.end_batch()
+    w.figures.now[engine.phase.BYTES_OUT] += sent
+}
+
+/// Sends what is there to send. False when that was the last of it.
+priv fn Client.flush(mut c: Client, mut sent: i64) -> bool needs { web.Sockets } {
+    if c.at_once {
+        web.Sockets.terminate(c.socket)
+        return false
+    }
+    if !c.out.is_empty() {
+        web.Sockets.send(c.socket, c.out)
+        sent += c.out.len().to_i64()
+        c.out.clear()
+    }
+    if c.closing { web.Sockets.close(c.socket) }
+    !c.closing
+}
+
+/// Takes in what every player and npc did, for the packets about them.
+priv fn World.compute_infos(mut w: World, d: GameData) {
+    let online = w.online()
+    if online.is_empty() { return }
+    for p in online {
+        w.rebuild_map(p, false)
+        if w.players[p].mob.masks & engine.player_mask.APPEARANCE != 0 || w.players[p].look.is_empty() { w.make_look(d, p) }
+        let me = w.players[p]
+        w.infos.update_player(me.slot, PlayerState {
+            body: me.mob.appearance(me.levels[engine.stat.HITPOINTS], me.base_levels[engine.stat.HITPOINTS])
+            origin_x: me.origin_x
+            origin_z: me.origin_z
+            visibility: me.visibility
+            look: me.look.clone()
+            look_tick: me.look_tick
+            chat: me.chat.clone()
+            exact_move: me.exact_move
+        })
+    }
+    let hitpoints = rscache.npc_stat.HITPOINTS.to_u64()
+    for n in 0..w.npcs.len() {
+        if !w.npcs[n].listed { continue }
+        let npc = w.npcs[n]
+        w.infos.update_npc(npc.nid, npc.kind, npc.mob.appearance(npc.levels[hitpoints], npc.base_levels[hitpoints]))
+    }
+}
+
+priv fn Mob.appearance(m: Mob, hitpoints: i32, base_hitpoints: i32) -> Appearance {
+    Appearance {
+        at: m.at
+        tele: m.tele
+        jump: m.jump
+        walk_dir: m.walk_dir
+        run_dir: m.run_dir
+        active: m.active
+        masks: m.masks
+        face_entity: m.face_entity
+        face_x: m.face_x
+        face_z: m.face_z
+        orientation_x: m.facing_x
+        orientation_z: m.facing_z
+        hit: m.hit
+        hit2: m.hit2
+        hitpoints
+        base_hitpoints
+        anim: m.anim
+        anim_delay: m.anim_delay
+        say: m.say.clone()
+        spotanim: m.spotanim
+        spotanim_height: m.spotanim_height
+        spotanim_delay: m.spotanim_delay
+    }
+}
+
+// ---- the end of a tick ----
+
+/// Forgets what happened this tick, and restocks the shops.
+priv fn World.clean_up(mut w: World, d: GameData) {
+    w.ground.end_tick()
+    for p in w.online() { w.players[p].end_tick() }
+    for n in mut w.npcs { if n.listed { n.mob.end_tick(.Walk) } }
+    for v in mut w.invs {
+        v.end_tick()
+        if d.cache.invs.get(v.inv) is .Some(kind) { v.restock(kind, d.cache.objs, w.tick) }
+    }
+    w.infos.end_tick()
+}
+
+pub fn Player.end_tick(mut p: Player) {
+    p.mob.end_tick(if p.run { .Run } else { .Walk })
+    p.mob.repathed = false
+    p.protect = false
+    p.chat = .None
+    p.exact_move = .None
+    p.log_message = .None
+    p.social_protect = false
+    p.report_protect = false
+    for v in mut p.invs { v.end_tick() }
+}
+
+/// Moves a shop's stock one step towards what it should be.
+pub fn Inventory.restock(mut v: Inventory, kind: rscache.InvType, objs: rscache.Configs<rscache.ObjType>, tick: i32) {
+    if !kind.restock || kind.stock.is_empty() { return }
+    for i in 0..v.items.len() {
+        let .Some(item) = v.items[i] else { continue }
+        let slot = i.to_i32()
+        let listed = i < kind.stock.len()
+        if listed && kind.stock[i].rate > 0 && tick % kind.stock[i].rate == 0 && item.count != kind.stock[i].count {
+            if item.count < kind.stock[i].count { let _ = v.add(objs, item.id, 1, slot) } else { let _ = v.remove(kind, item.id, 1, slot) }
+            continue
+        }
+        // Things players sold to a general store go little by little.
+        if kind.allstock && (!listed || kind.stock[i].count == 0) && tick % STOCK_TICKS == 0 { let _ = v.remove(kind, item.id, 1, slot) }
+    }
+}
+
+/// Sends everyone away once the server stops, and hurries when they had time to hear it.
+priv fn World.process_shutdown(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+    for p in w.online() { w.players[p].hang_up() }
+    let since = w.tick - w.shutdown_tick
+    if since >= STOP_TICKS {
+        for p in w.online() {
+            w.log_session(p, .Engine, "Player force removed!")
+            std.sys.Stdio.eprintln("Player '${w.players[p].username}' force removed!")
+            w.remove_player(d, p)?
+        }
+    }
+    if since > 2 { w.tick_ms = 0 }
+}
+
+/// Whether the server has stopped and everyone's save has arrived.
+pub fn World.is_done(w: World) -> bool { w.is_shut_down() && w.player_count() == 0 && w.logouts.is_empty() }
+
+/// Saves whom it can after a failure.
+pub fn World.abandon(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Removing all players...")
+    for p in w.online() {
+        let name = w.players[p].username.clone()
+        if (try w.remove_player(d, p)) is .Err(e) { std.sys.Stdio.eprintln("Failed to remove $name during fatal shutdown: ${e.why}") }
+    }
+    std.sys.Stdio.eprintln("All players removed.")
+}

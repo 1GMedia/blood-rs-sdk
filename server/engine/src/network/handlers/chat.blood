@@ -1,8 +1,5 @@
 namespace engine
 
-/// Milliseconds since 1970.
-priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
-
 /// Whether a player may say something this tick.
 priv fn World.may_speak(w: World, d: GameData, p: u64, input: [u8]) -> bool needs { std.sys.Clock } {
     let me = w.players[p]
@@ -15,7 +12,7 @@ priv fn most_chars(d: GameData) -> u64 { std.num.max(d.config.node.max_message_l
 pub fn World.say_privately(mut w: World, d: GameData, p: u64, to: i64, input: [u8]) -> bool needs { std.sys.Clock, std.sys.Random } {
     if !w.may_speak(d, p, input) { return false }
     let packed = rsio.Packet.from_vec(input.to_vec())
-    w.send_private_message(d, p, to, rscache.unpack_words(mut packed, input.len(), most_chars(d)))
+    w.send_private_message(d, p, to, rscache.unpack_heard_words(mut packed, input.len(), most_chars(d)))
     w.players[p].social_protect = true
     true
 }
@@ -24,7 +21,7 @@ pub fn World.say_privately(mut w: World, d: GameData, p: u64, to: i64, input: [u
 pub fn World.say_publicly(mut w: World, d: GameData, p: u64, input: [u8], colour: i32, effect: i32) -> bool needs { std.sys.Clock } {
     if colour < 0 || colour > 11 || effect < 0 || effect > 5 || !w.may_speak(d, p, input) { return false }
     let packed = rsio.Packet.from_vec(input.to_vec())
-    let said = rscache.unpack_words(mut packed, input.len(), most_chars(d))
+    let said = rscache.unpack_heard_words(mut packed, input.len(), most_chars(d))
     let out = rsio.Packet.new()
     rscache.pack_words(mut out, d.words.filter(said), most_chars(d))
     let text: Vec<u8> = out.written().to_vec()

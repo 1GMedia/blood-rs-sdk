@@ -4,99 +4,60 @@ Successful patterns for movement and pathfinding.
 
 ## Basic Walking
 
-`bot.walkTo()` performs pathfinding for both short and long routes:
+`bot.walk_to` performs pathfinding for both short and long routes:
 
-```typescript
-const result = await bot.walkTo(3222, 3218);  // Walk to Lumbridge
-if (!result.success) console.warn(result.reason, result.message);
+```blood
+let r = bot.walk_to(3222, 3218)? // Walk to Lumbridge
+if !r.success { log("${r.reason} ${r.message}") }
 ```
 
 ## Long Distance Walking
 
-`walkTo()` supports long routes. Use waypoints when you intentionally need a
+`walk_to` supports long routes. Use waypoints when you intentionally need a
 safer route, want progress checkpoints, or need to avoid a dangerous area:
 
-```typescript
-const WAYPOINTS_TO_BANK = [
-    { x: 3270, z: 3380 },  // Step 1
-    { x: 3250, z: 3395 },  // Step 2
-    { x: 3230, z: 3410 },  // Step 3
-    { x: 3210, z: 3425 },  // Step 4
-    { x: 3185, z: 3436 },  // Final destination
-];
-
-async function walkWaypoints(waypoints) {
-    for (const wp of waypoints) {
-        // Try up to 3 times per waypoint
-        for (let attempt = 0; attempt < 3; attempt++) {
-            await bot.walkTo(wp.x, wp.z);
-            await new Promise(r => setTimeout(r, 500));
-
-            const player = sdk.getState()?.player;
-            const dist = Math.sqrt(
-                Math.pow(player.worldX - wp.x, 2) +
-                Math.pow(player.worldZ - wp.z, 2)
-            );
-
-            if (dist <= 5) break;  // Close enough
-        }
+```blood
+let to_bank: [(i32, i32); 5] = [(3270, 3380), (3250, 3395), (3230, 3410), (3210, 3425), (3185, 3436)]
+for (x, z) in to_bank {
+    // Try up to 3 times per waypoint
+    for _ in 0..3 {
+        let r = bot.walk_to(x, z, 5)?
+        if r.success { break }
+        log(r.message)
     }
 }
 ```
 
 ## Verifying Arrival
 
-Always check if you actually arrived:
+`r.success` says whether the walk ended within its tolerance, 3 tiles unless you give another. To check the place yourself:
 
-```typescript
-const result = await bot.walkTo(targetX, targetZ);
-
-const player = sdk.getState()?.player;
-const dist = Math.sqrt(
-    Math.pow(player.worldX - targetX, 2) +
-    Math.pow(player.worldZ - targetZ, 2)
-);
-
-if (dist > 5) {
-    console.warn(`Walk failed: still ${dist.toFixed(0)} tiles away`);
-}
+```blood
+let (x, z): (i32, i32) = (3185, 3436)
+let r = bot.walk_to(x, z)?
+let left = bot.distance_to(x, z)
+if left > 5 { log("Walk failed: still $left tiles away") }
 ```
 
 ## Known Routes
 
 ### Varrock Mine to Varrock West Bank (~100 tiles)
 
-```typescript
-const MINE_TO_BANK = [
-    { x: 3270, z: 3380 },
-    { x: 3250, z: 3395 },
-    { x: 3230, z: 3410 },
-    { x: 3210, z: 3425 },
-    { x: 3185, z: 3436 },
-];
-
-const BANK_TO_MINE = [
-    { x: 3210, z: 3425 },
-    { x: 3230, z: 3410 },
-    { x: 3250, z: 3395 },
-    { x: 3270, z: 3380 },
-    { x: 3285, z: 3365 },
-];
+```blood
+let mine_to_bank: [(i32, i32); 5] = [(3270, 3380), (3250, 3395), (3230, 3410), (3210, 3425), (3185, 3436)]
+let bank_to_mine: [(i32, i32); 5] = [(3210, 3425), (3230, 3410), (3250, 3395), (3270, 3380), (3285, 3365)]
 ```
 
 ## Opening Obstacles
 
-`bot.walkTo()` attempts to open doors and gates on its route. If a route fails,
+`bot.walk_to` attempts to open doors and gates on its route. If a route fails,
 inspect nearby objects and open the specific obstacle before retrying:
 
-```typescript
-let result = await bot.walkTo(3250, 3260);
-if (!result.success) {
-    const gate = sdk.findNearbyLoc(/^gate$/i);
-    if (gate?.optionsWithIndex.some(option => /^open$/i.test(option.text))) {
-        await bot.openDoor(gate);
-        result = await bot.walkTo(3250, 3260);
-    }
+```blood
+let r = bot.walk_to(3250, 3260)?
+if !r.success && bot.loc("^gate$$", "^open$$") is .Some(gate) {
+    let _ = bot.open_door(gate)?
+    r = bot.walk_to(3250, 3260)?
 }
 ```
 
@@ -112,16 +73,15 @@ Draynor Bank (3092, 3243) is the closest bank to Lumbridge cow field.
 **AVOID** the area around (3220, 3220) - aggressive Dark Wizards here will attack and likely kill characters under combat level 20.
 
 ### Safe Route Strategy
-Stay **north of z=3240** when walking west from cow field to Draynor. Use `walkTo` with intermediate points that curve north around the danger zone rather than walking in a straight line.
+Stay **north of z=3240** when walking west from cow field to Draynor. Use `walk_to` with intermediate points that curve north around the danger zone rather than walking in a straight line.
 
-```typescript
+```blood
 // Safe: curve north around Dark Wizards
-await bot.walkTo(3230, 3270);  // Go west, stay north
-await bot.walkTo(3150, 3250);  // Continue west
-await bot.walkTo(3092, 3243);  // Draynor Bank
+let _ = bot.walk_to(3230, 3270)? // Go west, stay north
+let _ = bot.walk_to(3150, 3250)? // Continue west
+let _ = bot.walk_to(3092, 3243)? // Draynor Bank
 
-// DANGEROUS: straight line cuts through wizard area!
-await bot.walkTo(3092, 3243);  // May path through (3220, 3220)
+// DANGEROUS: walking to the bank in one go may pass (3220, 3220), through the wizards!
 ```
 
 ## Key Coordinates
@@ -154,12 +114,8 @@ await bot.walkTo(3092, 3243);  // May path through (3220, 3220)
 
 ### Al Kharid Detection
 
-```typescript
+```blood
 // Simple check: x >= 3270 means inside Al Kharid
 // BUT note the bank is at x=3269, so use x >= 3267 for safety
-function isInAlKharid() {
-    const player = sdk.getState()?.player;
-    if (!player) return false;
-    return player.worldX >= 3267 && player.worldZ < 3220;
-}
+let is_in_al_kharid = bot.state.player is .Some(p) && p.world_x >= 3267 && p.world_z < 3220
 ```

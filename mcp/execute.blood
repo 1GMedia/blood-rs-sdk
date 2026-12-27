@@ -1,0 +1,342 @@
+/// `execute_code`: one run, from the call to its answer.
+namespace rsmcp
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum ErrorKind {
+    /// The program failed.
+    Exception
+    /// The code isn't valid.
+    CompileError
+    Timeout
+    Superseded
+    Cancelled
+    NotConnected
+    InvalidInput
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RunError {
+    pub kind: ErrorKind
+    pub message: str
+    /// What the run was at: preparing, connecting or the code itself.
+    pub active_actions: Vec<str> = []
+}
+
+/// The structured answer. Every key is always there, so code can use it without looking first.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunResult {
+    pub ok: bool
+    /// What the code handed to `output`, or null.
+    pub result: std.json.Value = .Null
+    pub logs: Vec<str> = []
+    pub error: Option<RunError> = .None
+    pub elapsed_ms: u64 = 0
+    pub world: std.json.Value = .Null
+}
+
+/// What the call asks for.
+pub struct Order {
+    pub bot: str
+    pub source: Source
+    /// JSON for `args`.
+    pub args: str = "null"
+    /// How much of the world to show, or `.None` for nothing.
+    pub world: Option<sdk.WorldDetail> = .Some(.Brief)
+    pub limit_ms: u64 = 120_000
+}
+
+pub struct RunAnswer {
+    pub text: str
+    pub result: RunResult
+}
+
+/// An answer to a call that ran nothing.
+pub fn refuse(kind: ErrorKind, message: str, elapsed_ms: u64 = 0) -> RunAnswer {
+    RunAnswer {
+        text: "Error: $message"
+        result: RunResult { ok: false, error: .Some(RunError { kind, message: message.clone() }), elapsed_ms }
+    }
+}
+
+priv fn stop_answer(reason: StopReason, elapsed_ms: u64) -> RunAnswer {
+    let (kind, message) = stop_error(reason)
+    refuse(kind, message, elapsed_ms)
+}
+
+priv fn stop_error(reason: StopReason) -> (ErrorKind, str) {
+    match reason {
+        .Superseded => (.Superseded, "Superseded by a newer call for this bot"),
+        .Cancelled { why } => (.Cancelled, why.clone()),
+    }
+}
+
+/// How often a waiting run looks whether it should stop.
+priv const LOOK_MS: u64 = 10
+/// The longest a build may take. The very first one compiles the whole SDK.
+priv const BUILD_LIMIT_MS: u64 = 600_000
+/// A program ends itself when its time is over. One that computes without a pause has to be killed.
+priv const KILL_AFTER_MS: u64 = 1_500
+
+/// Runs an order whose `id` came from `Desk.begin`.
+pub fn execute(desk: Desk, shop: Workshop, id: u64, order: Order) -> RunAnswer
+    needs { sdk.Link, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let started = sdk.Link.now()
+    // The earlier run lets go of the bot before this one takes it.
+    while desk.must_wait(id) {
+        if desk.stop_reason(id) is .Some(reason) { return stop_answer(reason, sdk.Link.now() - started) }
+        sdk.Link.sleep(LOOK_MS)
+    }
+    let env = sdk.BotEnv.find(order.bot) ?? {
+        return refuse(.NotConnected, "Bot \"${order.bot}\" not found. Create it first with: blood run bots.create.main -- ${order.bot}", sdk.Link.now() - started)
+    }
+    if env.get("PASSWORD").is_empty() { return refuse(.NotConnected, "No password provided for bot \"${order.bot}\"", sdk.Link.now() - started) }
+
+    let place = shop.place(order.bot)
+    match compile(desk, shop, id, order.bot, order.source) {
+        .Some(end) => return match end {
+            .Stopped(reason) => stop_answer(reason, sdk.Link.now() - started),
+            .Refused(t) => refuse(t.kind, t.message, sdk.Link.now() - started),
+        },
+        .None => (),
+    }
+    let built = sdk.Link.now()
+    std.sys.Stdio.eprintln("[MCP] ${order.bot}: compiled in ${built - started} ms")
+
+    let folder = "$place/run"
+    let ready = try { prepare_run(folder, order.args)? } catch {
+        std.sys.IoError { kind, path } => { return refuse(.Exception, "Could not prepare the run: $path: $kind", built - started) }
+    }
+    let command = std.sys.command("$place/program")
+    command.env = .Some(run_environment(shop.environment, order, env, folder))
+    let logs = Console {}
+    let end = run_command(desk, id, command, order.limit_ms + KILL_AFTER_MS, mut logs)
+    let report = read_report(folder)
+    let username = env.get("BOT_USERNAME")
+    desk.remember(KnownBot { name: order.bot.clone(), username: if username.is_empty() { order.bot.clone() } else { username }, connected: report.connected })
+
+    let error: Option<RunError> = match judge(end, report, order.limit_ms) {
+        .Some((kind, message)) => .Some(RunError {
+            kind, message: sdk.redact_credentials(message),
+            active_actions: [if report.connected { "User code" } else { "Connecting / waiting for fresh state" }],
+        }),
+        .None => .None,
+    }
+    let result: Option<std.json.Value> = if error is .None { read_result(folder) } else { .None }
+    let world: Option<WorldView> = if report.connected { look_around(desk, order, env) } else { .None }
+    describe(order, logs.lines(), error, result, world, sdk.Link.now() - started)
+}
+
+/// Why there is no program.
+priv enum CompileEnd {
+    Stopped(StopReason)
+    Refused(Trouble)
+}
+
+/// Builds `program` in the bot's folder.
+priv fn compile(desk: Desk, shop: Workshop, id: u64, bot: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Fs, std.sys.Process } {
+    let place = shop.place(bot)
+    let main = shop.lay_out(bot, source) catch { Trouble { kind, message } => return .Some(.Refused(Trouble { kind, message })) }
+    let build = std.sys.command(shop.compiler)
+    build.args = ["build", "--dev", main, "-o", "$place/program"]
+    build.cwd = place
+    let console = Console { first_most: 60, last_most: 0 }
+    let end = run_command(desk, id, build, BUILD_LIMIT_MS, mut console)
+    if end is .Stopped(reason) { return .Some(.Stopped(reason.clone())) }
+    let (kind, message): (ErrorKind, str) = match end {
+        .Exited(.Code(0)) => return .None,
+        .Exited(_) => (.CompileError, "The code does not compile:\n${explain_errors(std.text.join(console.lines(), "\n"), source)}"),
+        .OutOfTime => (.Exception, "The compiler took more than ${BUILD_LIMIT_MS / 60_000} minutes"),
+        .Failed(why) => (.Exception, "Could not start the compiler `${shop.compiler}`: $why"),
+        .Stopped(_) => return .None,
+    }
+    .Some(.Refused(Trouble { kind, message }))
+}
+
+/// Compiles the SDK and what most programs use of it.
+pub fn warm_up(desk: Desk, shop: Workshop, id: u64) needs { sdk.Link, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let started = sdk.Link.now()
+    match compile(desk, shop, id, "_ready", .Code { text: COMMON_CODE }) {
+        .None => std.sys.Stdio.eprintln("[MCP Server] The SDK is compiled (${sdk.Link.now() - started} ms)."),
+        .Some(.Refused(t)) => std.sys.Stdio.eprintln("[MCP Server] The SDK can't be compiled: ${t.message}"),
+        .Some(.Stopped(_)) => (),
+    }
+}
+
+/// How a program ended.
+priv enum CommandEnd {
+    Exited(std.sys.Exit)
+    Stopped(StopReason)
+    OutOfTime
+    Failed(str)
+}
+
+/// Runs a program and gathers all it prints. Kills it when the run has to stop or the time is over.
+priv fn run_command(desk: Desk, id: u64, command: std.sys.Command, limit_ms: u64, mut console: Console) -> CommandEnd
+    needs { sdk.Link, std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: false, reset_sigpipe: true }
+    let started = try std.sys.spawn_io(command, options)
+    let child = match move started { .Ok(c) => c, .Err(err) => return .Failed("${err.kind}") }
+    let deadline = sdk.Link.now() + limit_ms
+    let end = follow(desk, id, mut child, deadline, mut console)
+    console.close()
+    // It has exited, or it has to.
+    child.abort()
+    end
+}
+
+priv fn follow(desk: Desk, id: u64, mut child: std.sys.IoChild, deadline: u64, mut console: Console) -> CommandEnd needs { sdk.Link } {
+    let bytes = std.bytes.Bytes.new()
+    let open = true
+    loop {
+        if desk.stop_reason(id) is .Some(reason) { return .Stopped(reason) }
+        if sdk.Link.now() >= deadline { return .OutOfTime }
+        let got: Option<u64> = .None
+        if open {
+            bytes.clear()
+            match try child.read_stdout_within(mut bytes, LOOK_MS * 1_000_000) {
+                .Ok(0) => { open = false }
+                .Ok(n) => {
+                    console.feed(bytes.view_of())
+                    got = .Some(n)
+                }
+                .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+                .Err(_) => { open = false }
+            }
+        } else { sdk.Link.sleep(LOOK_MS) }
+        // Something it started may keep the output open, so its end counts and not that of the output.
+        if got is .None {
+            match try child.try_wait() {
+                .Ok(.Some(exit)) => return .Exited(exit),
+                .Ok(.None) => (),
+                .Err(err) => return .Failed("${err.kind}"),
+            }
+        }
+    }
+}
+
+priv fn prepare_run(folder: str, args: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    clear_folder(folder)?
+    std.sys.Fs.write("$folder/args.json", std.bytes.of_str(args))?
+}
+
+/// The server's environment with the bot's login and what its program has to know.
+pub fn run_environment(inherited: [(str, str)], order: Order, env: sdk.BotEnv, folder: str) -> Vec<str> {
+    let username = env.get("BOT_USERNAME")
+    let own: Vec<(str, str)> = [
+        ("BOT_USERNAME", if username.is_empty() { order.bot.clone() } else { username }),
+        ("PASSWORD", env.get("PASSWORD")),
+        ("SERVER", env.get("SERVER")),
+        ("GATEWAY_URL", env.get("GATEWAY_URL")),
+        ("SHOW_CHAT", env.get("SHOW_CHAT")),
+        (sdk.RUN_FOLDER_VARIABLE, folder.clone()),
+        (sdk.RUN_LIMIT_VARIABLE, "${order.limit_ms}"),
+    ]
+    // The bot's own setting goes before the server's.
+    let browser = env.get("AUTO_LAUNCH_BROWSER")
+    if !browser.is_empty() { own.push(("AUTO_LAUNCH_BROWSER", browser)) }
+    let out: Vec<str> = []
+    for (key, value) in inherited { if !own.any({ o => o.0 == key }) { out.push("$key=$value") } }
+    for (key, value) in own { out.push("$key=$value") }
+    out
+}
+
+priv fn read_report(folder: str) -> sdk.RunReport needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("$folder/report.json")
+    let report: Option<sdk.RunReport> = try std.json.decode<sdk.RunReport>(text ?? "")
+    report ?? sdk.RunReport {}
+}
+
+/// What the code handed over last, without credentials.
+priv fn read_result(folder: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("$folder/result.json")
+    let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(text ?? "")
+    match value { .Some(v) => .Some(redact_value(v)), .None => .None }
+}
+
+/// Why the run failed, if it did.
+priv fn judge(end: CommandEnd, report: sdk.RunReport, limit_ms: u64) -> Option<(ErrorKind, str)> {
+    let late = "Code execution timed out after ${limit_ms.to_f64() / 60_000.0} minute(s)"
+    match end {
+        .Stopped(reason) => .Some(stop_error(reason)),
+        .OutOfTime => .Some((.Timeout, late)),
+        .Failed(why) => .Some((.Exception, "The program could not run: $why")),
+        .Exited(exit) => {
+            if report.timed_out { return .Some((.Timeout, late)) }
+            match report.error {
+                .Some(why) => return .Some((if report.connected { .Exception } else { .NotConnected }, why.clone())),
+                .None => (),
+            }
+            if !report.finished { return .Some((.Exception, "The program stopped before its end ($exit). Its last output says why.")) }
+            if exit is .Code(0) { .None } else { .Some((.Exception, "The program ended with $exit")) }
+        }
+    }
+}
+
+priv struct WorldView {
+    summary: std.json.Value
+    text: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GatewayState {
+    state: Option<sdk.WorldState> = .None
+    state_age: f64 = 0.0
+}
+
+/// Asks the gateway for the bot's newest state. That works after any end of the program.
+priv fn look_around(desk: Desk, order: Order, env: sdk.BotEnv) -> Option<WorldView> needs { sdk.Link } {
+    let detail = order.world ?? return .None
+    let base = sdk.derive_gateway_url(env.get("SERVER"), env.get("GATEWAY_URL"))
+    let url = "http${base[2..base.len()]}"
+    if url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    url.push("/state/")
+    let username = env.get("BOT_USERNAME")
+    std.url.encode_component(mut url, if username.is_empty() { order.bot } else { username })
+    url.push("?password=")
+    std.url.encode_component(mut url, env.get("PASSWORD"))
+    let page: Option<sdk.Fetched> = try sdk.Link.get(url, 5_000)
+    let found: Option<GatewayState> = try std.json.decode<GatewayState>((page ?? return .None).body)
+    let answer = found ?? return .None
+    let s = answer.state ?? return .None
+    if !sdk.shows_chat(env.get("SHOW_CHAT")) { s.game_messages.retain({ m => !sdk.is_player_chat(m.kind) }) }
+
+    let newest: Option<i32> = .None
+    for m in s.game_messages { if m.tick > (newest ?? -1) { newest = .Some(m.tick) } }
+    let since_tick = desk.see_messages(order.bot, newest)
+    let age_ms = answer.state_age.to_i64()
+    let summary: Option<std.json.Value> = try std.json.decode<std.json.Value>(std.json.encode(sdk.summarize_state(s, .Some(age_ms), since_tick, detail)))
+    .Some(WorldView {
+        summary: redact_value(summary ?? .Null)
+        text: sdk.redact_credentials(sdk.format_state(s, sdk.FormatOptions { age_ms: .Some(age_ms), since_tick, brief: detail is .Brief }))
+    })
+}
+
+/// Longer code than this is worth a file.
+priv const LONG_CODE: u64 = 2_000
+
+priv fn describe(order: Order, logs: Vec<str>, error: Option<RunError>, result: Option<std.json.Value>, world: Option<WorldView>, elapsed_ms: u64) -> RunAnswer {
+    let parts: Vec<str> = []
+    if !logs.is_empty() { parts.push("── Console ──\n${std.text.join(logs, "\n")}") }
+    match error {
+        .Some(e) => parts.push("── Error ──\n${e.message}\nElapsed: ${elapsed_ms}ms\nActive action: ${std.text.join(e.active_actions, ", ")}"),
+        .None => (),
+    }
+    match result { .Some(v) => parts.push("── Result ──\n${std.json.encode_pretty(v)}"), .None => () }
+    match world { .Some(w) => parts.push("── World State ──\n${w.text}"), .None => () }
+    match order.source {
+        .Code { text } if text.len() > LONG_CODE => parts.push("── Tip ──\nFor long or reused code, save it as a program under bots/${order.bot}/ (like bots/_template/script.blood) and pass its path as `script`."),
+        _ => (),
+    }
+    let text = std.text.join(parts, "\n\n").trim().clone()
+    RunAnswer {
+        text: if text.is_empty() { "(no output)" } else { text }
+        result: RunResult {
+            ok: error is .None, result: result.clone() ?? .Null, logs: logs.clone(), error: error.clone(), elapsed_ms,
+            world: match world { .Some(w) => w.summary.clone(), .None => .Null },
+        }
+    }
+}

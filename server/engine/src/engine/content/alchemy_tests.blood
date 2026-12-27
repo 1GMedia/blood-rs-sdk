@@ -1,0 +1,31 @@
+namespace engine
+
+/// How many coins an alchemy spell pays for one item.
+priv fn Play.alch(mut g: Play, spell: str, item: str) -> i32 needs { ScriptServices } {
+    let p = g.join("alchtest", 3222, 3222)
+    g.set_level(p, 6, 99)
+    g.show_bag(p)
+    g.put(p, "inv", 0, item, 1)
+    g.put(p, "inv", 1, "naturerune", 10)
+    g.put(p, "inv", 2, "firerune", 10)
+    g.w.players[p].last_item = g.obj(item)
+    g.w.players[p].last_slot = 0
+    let script = g.trigger(engine.trigger.OPHELDT, g.com("magic:$spell"), -1)
+    g.run_ref(p, script, .None, [])
+    assert g.count(p, item) == 0
+    g.count(p, "coins")
+}
+
+test "alchemy: quest items that people hand out again are worth one coin" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        assert g.alch("highlvl_alchemy", "mm_monkey_talisman") == 1
+        assert g.alch("highlvl_alchemy", "dagger_wolfbane") == 1
+        assert g.alch("highlvl_alchemy", "guthixbook_complete") == 1
+        assert g.alch("lowlvl_alchemy", "felinemedal") == 1
+        // Others pay by what they cost, these dentures too although they are free.
+        let cost = if g.d.cache.objs.by_name("rune_platebody") is .Some(kind) { kind.cost } else { 0 }
+        assert cost > 0 && g.alch("highlvl_alchemy", "rune_platebody") == cost * 6 / 10
+        assert g.alch("highlvl_alchemy", "mm_monkey_dentures") == 300
+    }
+}

@@ -1,0 +1,557 @@
+namespace engine
+
+priv const HALL: Coord = Coord { level: 0, x: 3210, z: 3210 }
+/// The components of the test world, by id. The bag is a side tab, and the last two stand on windows
+/// that nobody opened.
+priv const BAG: i32 = 1
+priv const BUTTON: i32 = 2
+priv const SPELL: i32 = 3
+priv const CAPTION: i32 = 4
+priv const HIDDEN_BUTTON: i32 = 6
+priv const HIDDEN_SPELL: i32 = 7
+
+/// A script that sets a player variable.
+priv fn setter(id: i32, move name: str, key: i32, varp: i32, value: i32) -> Script {
+    let ops: Vec<ScriptOp> = [ScriptOp { code: engine.op.PUSH_CONSTANT_INT, operand: value }, ScriptOp { code: engine.op.POP_VARP, operand: varp }, ScriptOp { code: engine.op.RETURN, operand: 0 }]
+    Script { id, name, path: "scripts/hall.rs2", key, ops }
+}
+
+priv fn exactly(trigger: i32, kind: i32) -> i32 { trigger | 0x200 | (kind << 10) }
+
+/// What the test world runs with: a bag, a few buttons and spells, and scripts that set variable 0, or
+/// variable 1 which needs protected access.
+priv fn hall(move node: NodeConfig) -> GameData {
+    let cache = small_cache()
+    cache.invs.push(rscache.InvType { id: 0, debugname: "inv", size: 28, scope: rscache.SCOPE_PERM })
+    cache.inv = 0
+    for (id, name, protect) in [(0i32, "open", false), (1i32, "guarded", true)] { cache.varps.push(rscache.VarPlayerType { id, debugname: name.clone(), protect }) }
+    for part in 0i32..14 { cache.idks.push(rscache.IdkType { id: part, body_part: part }) }
+    cache.idks.push(rscache.IdkType { id: 14, body_part: 0, disable: true })
+    for i in 0..3u64 {
+        cache.objs.all[i].debugname = "obj$i"
+        let _ = cache.objs.ids.insert("obj$i", i.to_i32())
+        cache.objs.all[i].iop = [.Some("Eat"), .None, .None, .None, .Some("Drop")]
+        cache.objs.all[i].op = [.None, .None, .Some("Take"), .Some("hidden"), .None]
+    }
+    cache.locs.all[1].op = [.Some("Open"), .Some("hidden"), .None, .None, .None]
+    cache.npcs.all[0].op = [.Some("Talk-to"), .None, .None, .None, .None]
+    let none = rscache.com_button.NONE
+    let normal = none + 1
+    let every = rscache.com_target.OBJ | rscache.com_target.NPC | rscache.com_target.LOC | rscache.com_target.PLAYER | rscache.com_target.HELD
+    for (id, root, button, target) in [(0i32, 0i32, none, 0i32), (1, 0, none, 0), (2, 0, normal, 0), (3, 0, none, every), (4, 0, none, 0), (5, 5, none, 0), (6, 5, normal, 0), (7, 5, none, every)] {
+        cache.components.all.push(rscache.Component { id, root_layer: root, name: "hall:com$id", button_type: button, action_target: target })
+    }
+    cache.components.all[1].operable = true
+    cache.components.all[1].usable = true
+    cache.components.all[1].draggable = true
+    cache.components.all[1].iop = ["Sell 1", "Sell 5"]
+
+    let scripts = Scripts.new()
+    let all = [
+        setter(0, "[opheld5,_]", engine.trigger.OPHELD1 + 4, 0, 5), setter(1, "[if_button,hall:com2]", exactly(engine.trigger.IF_BUTTON, BUTTON), 0, 2)
+        setter(2, "[opheldu,obj1]", exactly(engine.trigger.OPHELDU, 1), 0, 3), setter(3, "[inv_button1,_]", engine.trigger.INV_BUTTON1, 1, 4)
+        setter(4, "[opheldt,hall:com3]", exactly(engine.trigger.OPHELDT, SPELL), 0, 6), setter(5, "[inv_buttond,_]", engine.trigger.INV_BUTTOND, 0, 7)
+        setter(6, "[tutorial,_]", engine.trigger.TUTORIAL, 0, 8), setter(7, "[debugproc,max]", -1, 0, 9)
+    ]
+    for script in move all {
+        let i = scripts.all.len()
+        let _ = scripts.ids.insert(script.id, i)
+        let _ = scripts.names.insert(script.name.clone(), i)
+        if script.key != -1 { let _ = scripts.keys.insert(script.key, i) }
+        scripts.all.push(move script)
+    }
+    GameData { cache, scripts, config: WorldConfig { node } }
+}
+
+priv fn new_client() -> Client { Client { socket: 1, reader: PacketReader.new(), writer: PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0])) } }
+
+/// Puts a player in the world whose client is shown the bag, with two items.
+priv fn World.invite(mut w: World, d: GameData, p: u64, name: str, at: Coord) {
+    let me = Player.new(d.cache, name, MoveStrategy.of_players(d.config))
+    me.mob.at = at
+    me.mob.active = true
+    me.slot = p.to_i32()
+    me.uid = p.to_i32()
+    me.serial = w.new_serial()
+    me.origin_x = at.x
+    me.origin_z = at.z
+    me.tabs[3] = 0
+    me.client = .Some(new_client())
+    let bag = Inventory.new(0, 28, .Normal)
+    bag.set(0, .Some(Item { id: 0, count: 1 }))
+    bag.set(3, .Some(Item { id: 1, count: 5 }))
+    me.invs.push(move bag)
+    me.inv_listeners.push(InvListener { inv: 0, com: BAG, source: p.to_i32(), first_seen: false })
+    w.players[p] = move me
+    let _ = w.uids.insert(p.to_i32(), w.player_ref(p))
+    w.turns[0].push(p)
+    w.infos.add_player(p.to_i32())
+    w.ground.enter_player(at, p.to_i32())
+    w.ground.collision.allocate(at.x, at.z, at.level)
+}
+
+/// Lets a player's client ask for something at a time in seconds since 1970, and returns whether it
+/// was done. What the client was sent before is forgotten.
+priv fn World.ask_at(mut w: World, d: GameData, p: u64, message: ClientMessage) -> bool needs { std.sys.Clock } {
+    for q in w.online() { w.players[q].client = .Some(new_client()) }
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed } { w.handle(d, p, message) }
+}
+
+priv fn World.ask(mut w: World, d: GameData, p: u64, message: ClientMessage) -> bool {
+    provide { std.sys.Clock.Fixed } { w.ask_at(d, p, message) }
+}
+
+/// Whether a client was sent these messages and nothing else.
+priv fn World.heard(w: World, p: u64, messages: [ServerMessage]) -> bool {
+    let writer = PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0]))
+    let bytes: Vec<u8> = []
+    for m in messages { bytes.push_bytes(writer.write(m)) }
+    if w.players[p].client is .Some(c) { c.out == bytes } else { false }
+}
+
+priv fn World.reads(w: World, p: u64, text: str) -> bool { w.heard(p, [.MessageGame { text: text.clone() }]) }
+
+/// Gives a player a script that waits.
+priv fn World.keep_waiting_for(mut w: World, d: GameData, p: u64, what: Execution) {
+    let s = w.new_script(d, ScriptRef { index: 1 }, .Player(w.player_ref(p)), .None, [])
+    s.execution = what
+    w.players[p].active_script_id = s.id
+    w.players[p].active_script = .Some(move s)
+}
+
+priv fn item(obj: i32, slot: i32, com: i32) -> HeldItem { HeldItem { obj, slot, com } }
+
+test "items are used only as the client can see them" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    // No such component, one that takes no such click, a slot that is not there, another item.
+    for held in [item(0, 0, 99), item(0, 0, CAPTION), item(0, 0, BUTTON), item(0, 28, BAG), item(0, -1, BAG), item(1, 0, BAG), item(0, 1, BAG)] {
+        assert !w.ask(d, 1, .OpHeld { op: 5, item: held })
+        assert !w.ask(d, 1, .InvButton { op: 1, item: held })
+        assert !w.ask(d, 1, .OpHeldT { item: held, spell_com: SPELL })
+        assert !w.ask(d, 1, .OpHeldU { item: held, used: item(1, 3, BAG) })
+        assert !w.ask(d, 1, .OpHeldU { item: item(1, 3, BAG), used: held })
+    }
+    // Options the item, the window or the spell does not have.
+    for op in [-1i32, 0, 2, 6] { assert !w.ask(d, 1, .OpHeld { op, item: item(0, 0, BAG) }) }
+    for op in [-1i32, 0, 3, 6] { assert !w.ask(d, 1, .InvButton { op, item: item(0, 0, BAG) }) }
+    for spell_com in [-1i32, CAPTION, HIDDEN_SPELL, 99] { assert !w.ask(d, 1, .OpHeldT { item: item(0, 0, BAG), spell_com }) }
+    assert w.players[1].vars == [0, 0]
+    assert w.players[1].last_item == -1
+
+    assert w.ask(d, 1, .OpHeld { op: 5, item: item(0, 0, BAG) })
+    assert w.players[1].vars == [5, 0]
+    assert w.players[1].last_item == 0
+    assert w.players[1].last_slot == 0
+    assert w.ask(d, 1, .OpHeldT { item: item(1, 3, BAG), spell_com: SPELL })
+    assert w.players[1].vars == [6, 0]
+    assert w.ask(d, 1, .InvButton { op: 1, item: item(1, 3, BAG) })
+    assert w.players[1].vars == [6, 4]
+
+    // Nothing of it while the player is held up, or when the bag is not shown.
+    w.players[1].vars = [0, 0]
+    w.players[1].mob.delayed = true
+    assert !w.ask(d, 1, .OpHeld { op: 5, item: item(0, 0, BAG) })
+    assert !w.ask(d, 1, .InvButton { op: 1, item: item(0, 0, BAG) })
+    assert !w.ask(d, 1, .OpHeldT { item: item(0, 0, BAG), spell_com: SPELL })
+    assert !w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(1, 3, BAG) })
+    w.players[1].mob.delayed = false
+    w.players[1].tabs[3] = -1
+    assert !w.ask(d, 1, .OpHeld { op: 5, item: item(0, 0, BAG) })
+    assert !w.ask(d, 1, .InvButton { op: 1, item: item(0, 0, BAG) })
+    w.players[1].tabs[3] = 0
+    w.players[1].inv_listeners = []
+    assert !w.ask(d, 1, .OpHeld { op: 5, item: item(0, 0, BAG) })
+    assert w.players[1].vars == [0, 0]
+}
+
+test "the script for two items finds its own as the one clicked last" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    assert w.ask(d, 1, .OpHeldU { item: item(1, 3, BAG), used: item(0, 0, BAG) })
+    assert w.players[1].vars == [3, 0]
+    assert (w.players[1].last_item, w.players[1].last_slot, w.players[1].last_use_item, w.players[1].last_use_slot) == (1, 3, 0, 0)
+    assert w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(1, 3, BAG) })
+    assert (w.players[1].last_item, w.players[1].last_slot, w.players[1].last_use_item, w.players[1].last_use_slot) == (1, 3, 0, 0)
+    // No script is for this item alone.
+    assert w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(0, 0, BAG) })
+    assert w.reads(1, "Nothing interesting happens.")
+    // The item is gone by now: the player stops what they do all the same.
+    w.players[1].mob.target = .Player(w.player_ref(1))
+    assert !w.ask(d, 1, .OpHeldU { item: item(1, 0, BAG), used: item(0, 0, BAG) })
+    assert w.players[1].mob.target == .None
+}
+
+test "members' items stay unused in a free world" {
+    let d = hall(NodeConfig { debug: false, members: false })
+    d.cache.objs.all[1].members = true
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    let _ = w.ground.place_loc(Loc.new(HALL, 1, 1, .Respawn, 1, 10, 0))
+    assert !w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(1, 3, BAG) })
+    assert w.reads(1, "To use this item please login to a members' server.")
+    assert w.players[1].vars == [0, 0]
+    assert !w.ask(d, 1, .OpLocU { x: HALL.x, z: HALL.z, loc: 1, used: item(1, 3, BAG) })
+    assert w.heard(1, [.MessageGame { text: "To use this item please login to a members' server." }, .UnsetMapFlag])
+    assert w.players[1].mob.target == .None
+}
+
+test "buttons are pressed only where they are shown" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    for com in [-1i32, 99, CAPTION, HIDDEN_BUTTON] { assert !w.ask(d, 1, .IfButton { com }) }
+    assert w.players[1].last_com == -1
+    assert w.ask(d, 1, .IfButton { com: BUTTON })
+    assert w.players[1].vars == [2, 0]
+    for tab in [-1i32, 14] { assert !w.ask(d, 1, .TutClickSide { tab }) }
+    assert w.ask(d, 1, .TutClickSide { tab: 13 })
+    assert w.players[1].vars == [8, 0]
+    // Buttons on an overlay give no protected access, so this one cannot set the second variable.
+    d.cache.components.all[0].overlay = true
+    assert w.ask(d, 1, .InvButton { op: 1, item: item(0, 0, BAG) })
+    assert w.players[1].vars == [8, 0]
+}
+
+test "items are dragged between slots that exist" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    for (com, slot, target_slot) in [(BAG, 1i32, 0i32), (BAG, 0, 28), (BAG, -1, 0), (BAG, 28, 0), (CAPTION, 0, 1), (99i32, 0, 1)] {
+        assert !w.ask(d, 1, .InvButtonD { com, slot, target_slot, mode: 0 })
+    }
+    assert w.ask(d, 1, .InvButtonD { com: BAG, slot: 0, target_slot: 3, mode: 0 })
+    assert w.players[1].vars == [7, 0]
+    assert (w.players[1].last_slot, w.players[1].last_target_slot) == (0, 3)
+    // The client shows the move already, so one who cannot do it now is shown the old places.
+    w.players[1].mob.delayed = true
+    assert !w.ask(d, 1, .InvButtonD { com: BAG, slot: 3, target_slot: 1, mode: 0 })
+    assert w.heard(1, [.InvPartial { com: BAG, slots: [(3, .Some(Item { id: 1, count: 5 })), (1, .None)] }])
+}
+
+test "a choice is made with one of its buttons" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    assert !w.ask(d, 1, .ResumePauseButton)
+    w.keep_waiting_for(d, 1, .PauseButton)
+    w.players[1].resume_buttons = [BUTTON]
+    // Going on without a choice would repeat the last one.
+    assert !w.ask(d, 1, .ResumePauseButton)
+    assert w.players[1].vars == [0, 0]
+    assert w.ask(d, 1, .IfButton { com: BUTTON })
+    assert w.players[1].vars == [2, 0]
+    assert w.players[1].resume_buttons.is_empty()
+    assert w.players[1].active_script.is_none()
+    // With no choice to make, the player goes on.
+    w.keep_waiting_for(d, 1, .PauseButton)
+    assert w.ask(d, 1, .ResumePauseButton)
+    assert !w.ask(d, 1, .ResumePauseButton)
+}
+
+test "a typed number answers only the script that still asks" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    assert !w.ask(d, 1, .ResumeCountDialog { input: 7 })
+    w.keep_waiting_for(d, 1, .CountDialog)
+    assert !w.ask(d, 1, .ResumePauseButton)
+    assert w.ask(d, 1, .ResumeCountDialog { input: 7 })
+    assert w.players[1].vars == [2, 0]
+    // Dropping an item cancels the question, though no window is open.
+    w.keep_waiting_for(d, 1, .CountDialog)
+    assert w.players[1].modals == engine.modal.NONE
+    assert w.ask(d, 1, .OpHeld { op: 5, item: item(0, 0, BAG) })
+    assert w.players[1].active_script.is_none()
+    assert !w.ask(d, 1, .ResumeCountDialog { input: 7 })
+}
+
+test "players set out for what they can see" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    w.invite(d, 2, "bob", HALL)
+    let _ = w.ground.place_loc(Loc.new(HALL, 1, 1, .Respawn, 1, 10, 0))
+    let _ = w.ground.place_loc(Loc.new(Coord { level: 0, x: HALL.x + 53, z: HALL.z }, 1, 1, .Respawn, 1, 10, 0))
+    let _ = w.ground.place_obj(Obj.new(HALL, .Respawn, 1, 1))
+    let .Some(npc) = d.cache.npcs.get(0) else {
+        assert false
+        return
+    }
+    let .Some(r) = w.add_npc(d, Npc.new(d.cache, HALL, npc, .Respawn), -1) else {
+        assert false
+        return
+    }
+    let slot = w.npcs[r.slot].nid
+    let used = item(0, 0, BAG)
+
+    // The client was told of neither the npc nor the other player.
+    let bad: Vec<ClientMessage> = [
+        .OpNpc { op: 1, slot }, .OpNpcT { slot, spell_com: SPELL }, .OpNpcU { slot, used }
+        .OpPlayer { op: 1, slot: 2 }, .OpPlayerT { slot: 2, spell_com: SPELL }, .OpPlayerU { slot: 2, used }
+        .OpNpc { op: 1, slot: 16000 }, .OpNpc { op: 1, slot: 65535 }, .OpPlayer { op: 1, slot: 2047 }, .OpPlayer { op: 1, slot: 65535 }
+        .OpLoc { op: 2, x: HALL.x, z: HALL.z, loc: 1 }, .OpLoc { op: 3, x: HALL.x, z: HALL.z, loc: 1 }, .OpLoc { op: 1, x: HALL.x, z: HALL.z, loc: 2 }
+        .OpLoc { op: 1, x: HALL.x + 53, z: HALL.z, loc: 1 }, .OpLocT { x: HALL.x + 53, z: HALL.z, loc: 1, spell_com: SPELL }
+        .OpLocT { x: HALL.x, z: HALL.z, loc: 1, spell_com: HIDDEN_SPELL }, .OpLocT { x: HALL.x, z: HALL.z, loc: 1, spell_com: CAPTION }
+        .OpLocU { x: HALL.x, z: HALL.z, loc: 1, used: item(1, 0, BAG) }, .OpLocU { x: HALL.x + 53, z: HALL.z, loc: 1, used }
+        .OpObj { op: 1, x: HALL.x, z: HALL.z, obj: 1 }, .OpObj { op: 4, x: HALL.x, z: HALL.z, obj: 1 }, .OpObj { op: 3, x: HALL.x, z: HALL.z, obj: 2 }
+        .OpObj { op: 3, x: HALL.x + 1, z: HALL.z, obj: 1 }, .OpObjT { x: HALL.x, z: HALL.z, obj: 1, spell_com: 99 }
+        .OpObjU { x: HALL.x, z: HALL.z, obj: 1, used: item(0, 0, CAPTION) }
+    ]
+    for message in bad {
+        assert !w.ask(d, 1, message)
+        assert w.heard(1, [.UnsetMapFlag])
+        assert w.players[1].mob.target == .None
+        assert !w.players[1].op_called
+    }
+
+    {
+        let area = SeenArea.new()
+        area.npcs.add(slot.to_u64())
+        area.players.add(2)
+        w.infos.areas[1] = .Some(move area)
+    }
+    let good: Vec<(ClientMessage, i32, i32)> = [
+        (.OpNpc { op: 1, slot }, engine.trigger.APNPC1, -1), (.OpNpcT { slot, spell_com: SPELL }, engine.trigger.APNPCT, SPELL), (.OpNpcU { slot, used }, engine.trigger.APNPCU, -1)
+        (.OpPlayer { op: 2, slot: 2 }, engine.trigger.APPLAYER1 + 1, -1), (.OpPlayerT { slot: 2, spell_com: SPELL }, engine.trigger.APPLAYERT, SPELL)
+        (.OpPlayerU { slot: 2, used: item(1, 3, BAG) }, engine.trigger.APPLAYERU, 1)
+        (.OpLoc { op: 1, x: HALL.x, z: HALL.z, loc: 1 }, engine.trigger.APLOC1, -1), (.OpLocT { x: HALL.x, z: HALL.z, loc: 1, spell_com: SPELL }, engine.trigger.APLOCT, SPELL)
+        (.OpLocU { x: HALL.x, z: HALL.z, loc: 1, used }, engine.trigger.APLOCU, -1)
+        (.OpObj { op: 3, x: HALL.x, z: HALL.z, obj: 1 }, engine.trigger.APOBJ1 + 2, -1), (.OpObjT { x: HALL.x, z: HALL.z, obj: 1, spell_com: SPELL }, engine.trigger.APOBJT, SPELL)
+        (.OpObjU { x: HALL.x, z: HALL.z, obj: 1, used }, engine.trigger.APOBJU, -1)
+    ]
+    for (message, trigger, com) in good {
+        w.players[1].op_called = false
+        assert w.ask(d, 1, message)
+        assert w.players[1].mob.target != .None
+        assert (w.players[1].mob.target_op, w.players[1].mob.target_com) == (trigger, com)
+        assert w.players[1].op_called
+    }
+    // Neither who is held up themselves, nor with an npc that is.
+    w.npcs[r.slot].mob.delayed = true
+    assert !w.ask(d, 1, .OpNpc { op: 1, slot })
+    w.players[1].mob.delayed = true
+    assert !w.ask(d, 1, .OpPlayer { op: 1, slot: 2 })
+    assert w.heard(1, [.UnsetMapFlag])
+}
+
+test "a walk starts near the player" {
+    let d = hall(NodeConfig { debug: false, client_routefinder: true })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    let near = [routefinder.Tile { x: HALL.x + 3, z: HALL.z }]
+    for path in [[routefinder.Tile { x: HALL.x + 105, z: HALL.z }], [routefinder.Tile { x: 0, z: 0 }]] {
+        assert !w.ask(d, 1, .MoveClick { path: path.to_vec(), ctrl_held: 0, op_click: false })
+    }
+    assert !w.ask(d, 1, .MoveClick { path: [], ctrl_held: 0, op_click: false })
+    assert !w.ask(d, 1, .MoveClick { path: near.to_vec(), ctrl_held: 2, op_click: false })
+    assert w.players[1].user_path.is_empty()
+
+    // A walk on its own ends what the player was about to do. One to something clicked on does not,
+    // but both close what is open.
+    w.players[1].mob.target = .Player(w.player_ref(1))
+    w.players[1].open_main_modal(5)
+    w.players[1].run_energy = 99
+    assert w.ask(d, 1, .MoveClick { path: near.to_vec(), ctrl_held: 1, op_click: true })
+    assert w.players[1].mob.target != .None
+    assert w.players[1].modal_main == -1
+    assert !w.players[1].temp_run
+    w.players[1].run_energy = 100
+    assert w.ask(d, 1, .MoveClick { path: near.to_vec(), ctrl_held: 1, op_click: false })
+    assert w.players[1].mob.target == .None
+    assert w.players[1].temp_run
+    assert w.players[1].user_path.len() == 1
+    w.players[1].mob.delayed = true
+    assert !w.ask(d, 1, .MoveClick { path: near.to_vec(), ctrl_held: 0, op_click: false })
+    assert w.heard(1, [.UnsetMapFlag])
+}
+
+test "a design has a part and a colour that players may choose for every place" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    let man: Vec<i32> = [0, 1, 2, 3, 4, 5, 6]
+    let plain: Vec<i32> = [11, 15, 15, 5, 7]
+    assert !w.ask(d, 1, .SaveDesign { gender: 0, idkit: man.clone(), colour: plain.clone() })
+    w.players[1].allow_design = true
+    for (gender, idkit, colour) in [
+        (2i32, man.clone(), plain.clone()), (1, man.clone(), plain.clone()), (0, [14, 1, 2, 3, 4, 5, 6], plain.clone()), (0, [0, -1, 2, 3, 4, 5, 6], plain.clone())
+        (0, [0, 1, 2, 3, 4, 5, 99], plain.clone()), (0, man.clone(), [12, 0, 0, 0, 0]), (0, man.clone(), [0, 0, 0, 0, 8]), (0, [0, 1], plain.clone())
+    ] { assert !w.ask(d, 1, .SaveDesign { gender, idkit: idkit.clone(), colour: colour.clone() }) }
+    assert w.ask(d, 1, .SaveDesign { gender: 0, idkit: man, colour: plain.clone() })
+    assert w.players[1].colors == [11, 15, 15, 5, 7]
+    // Women have no beard.
+    assert w.ask(d, 1, .SaveDesign { gender: 1, idkit: [7, -1, 9, 10, 11, 12, 13], colour: plain })
+    assert w.players[1].body == [7, -1, 9, 10, 11, 12, 13]
+}
+
+priv fn packed(text: str) -> Vec<u8> {
+    let out = rsio.Packet.new()
+    rscache.pack_words(mut out, text, 400)
+    out.written().to_vec()
+}
+
+test "far players stop hearing one who has said too much, and the player is told once" {
+    let d = hall(NodeConfig { debug: false })
+    let w = World.new(d)
+    w.invite(d, 1, "spammer", HALL)
+    w.invite(d, 2, "far", Coord { level: 0, x: 2600, z: 3200 })
+    w.invite(d, 3, "near", Coord { level: 0, x: HALL.x + 14, z: HALL.z - 14 })
+    w.invite(d, 4, "above", Coord { level: 1, x: HALL.x, z: HALL.z })
+    let said = ClientMessage.MessagePublic { input: packed("hello there"), colour: 3, effect: 2 }
+    for i in 0..GLOBAL_CHAT_LIMIT + 5 {
+        w.players[1].social_protect = false
+        w.players[1].mob.masks = 0
+        assert w.ask(d, 1, said)
+        // Those nearby always see it.
+        assert w.players[1].mob.masks & engine.player_mask.CHAT != 0
+        assert w.players[1].social_protect
+        assert w.heard(3, [])
+        for other in [2u64, 4] {
+            assert if i < GLOBAL_CHAT_LIMIT { w.heard(other, [.MessagePublic { from: w.players[1].name37, text: packed("Hello there") }]) } else { w.heard(other, []) }
+        }
+        assert if i == GLOBAL_CHAT_LIMIT { w.reads(1, "You've sent a lot of messages today, so only nearby players will see your chat for about 24 hours.") } else { w.heard(1, []) }
+    }
+    // Staff may go on.
+    w.players[1].staff_level = 1
+    w.players[1].social_protect = false
+    assert w.ask(d, 1, said)
+    assert !w.heard(2, [])
+}
+
+test "one may say something that is allowed, once a tick, unless muted" {
+    let d = hall(NodeConfig { debug: false, max_message_length: 20 })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    let words = packed("hello")
+    for (input, colour, effect) in [(words.clone(), -1i32, 0i32), (words.clone(), 12, 0), (words.clone(), 0, -1), (words.clone(), 0, 6), (Vec.filled(21, 0u8), 0, 0)] {
+        assert !w.ask(d, 1, .MessagePublic { input: input.clone(), colour, effect })
+    }
+    assert !w.ask(d, 1, .MessagePrivate { name: 5, input: Vec.filled(21, 0u8) })
+    provide { std.sys.Clock.Test } {
+        w.players[1].muted_until = std.sys.Clock.wall().ns / 1_000_000 + 1000
+        assert !w.ask_at(d, 1, .MessagePublic { input: words.clone(), colour: 0, effect: 0 })
+        assert !w.ask_at(d, 1, .MessagePrivate { name: 5, input: words.clone() })
+        std.sys.Clock.sleep(std.time.millis(1000))
+        assert w.ask_at(d, 1, .MessagePublic { input: words.clone(), colour: 0, effect: 0 })
+    }
+    w.players[1].muted_until = 0
+    assert !w.ask(d, 1, .MessagePublic { input: words.clone(), colour: 0, effect: 0 })
+    assert !w.ask(d, 1, .MessagePrivate { name: 5, input: words.clone() })
+    w.players[1].social_protect = false
+    assert w.ask(d, 1, .MessagePrivate { name: 5, input: words })
+    assert w.friend_orders.len() == 1
+    // The friend and ignore lists count against the same tick.
+    assert !w.ask(d, 1, .FriendAdd { name: rsio.to_base37("bob") })
+    w.players[1].social_protect = false
+    for message in [ClientMessage.FriendAdd { name: 0 }, .FriendDel { name: 0 }, .IgnoreAdd { name: 0 }, .IgnoreDel { name: 0 }] { assert !w.ask(d, 1, message) }
+    assert w.ask(d, 1, .FriendAdd { name: rsio.to_base37("bob") })
+    assert !w.ask(d, 1, .IgnoreAdd { name: rsio.to_base37("bob") })
+    assert w.friend_orders.len() == 2
+}
+
+priv fn World.mutes(w: World) -> u64 {
+    let n: u64 = 0
+    for order in w.login_orders { if order is .Mute { .. } { n += 1 } }
+    n
+}
+
+priv fn World.bans(w: World) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for order in w.login_orders { if order is .Ban { staff, username, .. } { out.push((staff.clone(), username.clone())) } }
+    out
+}
+
+test "reports" {
+    for (production, level, muted) in [(true, 0i32, 0u64), (true, 1, 1), (false, 1, 0)] {
+        let d = hall(NodeConfig { debug: false, production })
+        let w = World.new(d)
+        w.invite(d, 1, "ann", HALL)
+        w.players[1].staff_level = level
+        let bob = rsio.to_base37("bob")
+        for reason in [-1i32, 12] { assert !w.ask(d, 1, .ReportAbuse { offender: bob, reason, moderator_mute: true }) }
+        assert w.ask(d, 1, .ReportAbuse { offender: bob, reason: 11, moderator_mute: true })
+        assert w.reads(1, "Thank-you, your abuse report has been received")
+        assert !w.ask(d, 1, .ReportAbuse { offender: bob, reason: 0, moderator_mute: true })
+        assert w.logger_orders.len() == 1
+        assert w.mutes() == muted
+    }
+}
+
+test "staff kick and ban whether or not the world is live, and nobody else does" {
+    for production in [false, true] {
+        let d = hall(NodeConfig { debug: false, production })
+        let w = World.new(d)
+        w.invite(d, 1, "moderator", HALL)
+        w.invite(d, 2, "target", HALL)
+        for level in [0i32, 1] {
+            w.players[1].staff_level = level
+            assert w.ask(d, 1, .Cheat { input: "kick target" })
+            assert w.ask(d, 1, .Cheat { input: "ban target 60" })
+            assert !w.players[2].logging_out
+            assert w.login_orders.is_empty()
+            assert w.journal.sessions.is_empty()
+            assert w.heard(1, [])
+        }
+        w.players[1].staff_level = 2
+        assert w.ask(d, 1, .Cheat { input: "Kick Target" })
+        assert w.reads(1, "Player 'target' has been kicked from the game.")
+        assert w.players[2].logging_out
+        assert !w.players[2].is_connected() || w.players[2].client is .Some(c) && c.closing
+        assert w.journal.sessions[0].text == "Ran cheat Kick Target"
+        assert !w.ask(d, 1, .Cheat { input: "ban target" })
+        assert w.ask(d, 1, .Cheat { input: "ban target 60" })
+        assert w.reads(1, "Player 'target' has been banned for 60 minutes.")
+        assert w.bans() == [("moderator", "target")]
+        let _ = w.ask(d, 1, .Cheat { input: "mute target 60" })
+        assert w.mutes() == if production { 1 } else { 0 }
+    }
+}
+
+test "commands need the staff level and the kind of world they are for" {
+    // The command, the least level, and whether it works on a live world and on others.
+    let commands: [(str, i32, bool, bool)] = [("give obj1 3", 3, true, true), ("setvar open 7", 3, true, true), ("reboot", 3, true, false), ("setvarother bob open 7", 3, true, false), ("giveother bob obj1", 3, true, false), ("teleother bob", 3, true, false), ("tele 0,50,50,1,2", 2, true, true), ("setvis 2", 2, true, false), ("teleto bob", 2, true, false), ("~max", 4, false, true), ("fly", 4, false, true), ("reload", 4, false, true)]
+    for (command, least, live, other) in commands {
+        for production in [false, true] { for level in 0i32..5 {
+            let d = hall(NodeConfig { debug: false, production })
+            let w = World.new(d)
+            w.invite(d, 1, "ann", HALL)
+            w.invite(d, 2, "bob", Coord { level: 0, x: 3300, z: 3300 })
+            w.ground.collision.allocate(3200, 3200, 0)
+            w.players[1].staff_level = level
+            let _ = w.ask(d, 1, .Cheat { input: command.clone() })
+            let me = w.players[1]
+            let you = w.players[2]
+            let bagged = if me.inv_index(0) is .Some(i) { me.invs[i].count(1) } else { 0 }
+            let given = if you.inv_index(0) is .Some(i) { you.invs[i].count(1) } else { 0 }
+            let changed = me.vars != [0, 0] || you.vars != [0, 0] || bagged != 5 || given != 5 || me.mob.at != HALL || you.mob.at.x != 3300 || me.visibility != .Default || me.mob.strategy != .Naive || w.shutdown_tick != -1 || w.reload_wanted
+            let allowed = level >= least && if production { live } else { other }
+            assert "$command $production $level $changed" == "$command $production $level $allowed"
+        } }
+    }
+}
+
+test "commands with bad arguments change nothing" {
+    let d = hall(NodeConfig { debug: false, production: true })
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    w.players[1].staff_level = 4
+    assert !w.ask(d, 1, .Cheat { input: std.text.repeat("a", 81) })
+    for input in [
+        "", " give", "give", "give nothing", "setvar open", "setvar nothing 1", "getvar", "getvar nothing", "setstat attack", "setstat nothing 5", "setstat attack x", "advancestat attack", "advancestat attack 100"
+        "tele", "tele 0,1", "tele 4,50,50", "tele 0,256,50", "tele 0,50,50,64,0", "tele 0,50,50,0,-1", "teleto", "teleto nobody", "setvis", "setvis 3", "kick", "mute ann", "slowreboot", "npcadd nothing", "locadd nothing"
+        "openmain nothing", "openoverlay", "setvarother ann open", "setvarother nobody open 1", "getvarother ann nothing", "giveother ann nothing", "teleother"
+    ] { assert !w.ask(d, 1, .Cheat { input: input.clone() }) }
+    assert w.players[1].vars == [0, 0]
+    assert w.players[1].mob.at == HALL
+    // Numbers of any size are held to what fits.
+    assert w.ask(d, 1, .Cheat { input: "setvar open 99999999999999" })
+    assert w.players[1].vars[0] == 0x7fff_ffff
+    // A protected variable waits until the player is free.
+    w.players[1].mob.delayed = true
+    assert !w.ask(d, 1, .Cheat { input: "setvar guarded 1" })
+    assert w.reads(1, "Please finish what you are doing first.")
+    assert w.players[1].vars[1] == 0
+}

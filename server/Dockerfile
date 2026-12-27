@@ -1,62 +1,70 @@
 # syntax=docker/dockerfile:1
-FROM oven/bun:debian
 
-# Install system deps with cache mount
+# The program that runs the game world.
+ARG WORLD=app.game.main
+ARG BLOOD_VERSION=0.0.23
+
+# === BUILD ===
+
+FROM debian:trixie-slim AS build
+ARG WORLD
+ARG BLOOD_VERSION
+
+# Blood links its programs with Clang.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt update && apt install -y --no-install-recommends \
-    git ca-certificates bash sqlite3
+    apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates clang curl git lld
+
+RUN curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install.sh && \
+    sh /tmp/install.sh --version "${BLOOD_VERSION}"
+ENV PATH="/root/.blood/bin:${PATH}"
+
+# The folders of the repository keep their places, because the programs look for one another's
+# files with relative paths: ../content, ../webclient/out.
+WORKDIR /opt
+COPY workspace.blood package.lock ./
+COPY bots ./bots
+COPY mcp ./mcp
+COPY sdk ./sdk
+COPY wiki ./wiki
+COPY server ./server
+
+# The compile cache makes a rebuild after a small change quick.
+RUN --mount=type=cache,target=/root/.cache/blood \
+    mkdir -p /opt/bin && \
+    blood build "${WORLD}" -o /opt/bin/world && \
+    blood build gateway.main -o /opt/bin/gateway && \
+    blood build packer.main -o /opt/bin/packer && \
+    blood build packer.admin.main -o /opt/bin/admin && \
+    blood build app.migrate.main -o /opt/bin/migrate
+
+# The web client: out/standard, out/bot and out/viewer. out/ is not shipped from the build context
+# (see .dockerignore), so that the image can't serve a stale client.
+RUN --mount=type=cache,target=/root/.cache/blood \
+    cd /opt/server/webclient && blood run client.build.main
+
+# The settings come from the environment, or from data/config/world.json.
+RUN cd /opt/server/engine && BUILD_VERIFY=false /opt/bin/packer build
+
+# === RUN ===
+
+FROM debian:trixie-slim
+
+# sqlite3 is for operators, who look into the databases by hand.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+    bash ca-certificates sqlite3
 
 WORKDIR /opt/server
+RUN mkdir -p gateway
 
-# === DEPENDENCY LAYER (cached unless package files change) ===
-
-# Copy only package files first
-COPY server/engine/package.json server/engine/bun.lock /opt/server/engine/
-COPY server/gateway/package.json server/gateway/bun.lock /opt/server/gateway/
-COPY server/webclient/package.json server/webclient/bun.lock /opt/server/webclient/
-
-# Install engine deps with bun cache mount
-WORKDIR /opt/server/engine
-RUN --mount=type=cache,target=/root/.bun/install/cache \
-    bun install
-
-# Install gateway deps with bun cache mount
-WORKDIR /opt/server/gateway
-RUN --mount=type=cache,target=/root/.bun/install/cache \
-    bun install
-
-# Install webclient deps with bun cache mount
-WORKDIR /opt/server/webclient
-RUN --mount=type=cache,target=/root/.bun/install/cache \
-    bun install
-
-# === SOURCE LAYER (rebuilds on code changes, but deps cached) ===
-
-WORKDIR /opt/server
-
-# Copy source code
-COPY server/content /opt/server/content
-COPY server/webclient /opt/server/webclient
-COPY server/engine /opt/server/engine
-COPY server/gateway /opt/server/gateway
-COPY sdk /opt/sdk
-
-# Build webclient bundle (out/standard, out/bot, out/viewer). out/ is gitignored and
-# NOT shipped from the local build context (see .dockerignore), so it must be built
-# here — otherwise the engine would serve a stale or missing client. The engine serves
-# this from ../webclient/out relative to its CWD (i.e. /opt/server/webclient/out).
-WORKDIR /opt/server/webclient
-RUN bun run build
-
-# Patch and build engine
-# 274 removed .env.example; runtime config now comes from process.env (overlaid in
-# Environment.ts) / data/config/world.json, so no .env file is needed at build time.
-WORKDIR /opt/server/engine
-RUN sed -i 's/port: Environment.WEB_PORT,/port: Environment.WEB_PORT, hostname: "0.0.0.0",/' src/web/index.ts && \
-    BUILD_VERIFY=false bun run build
-
-WORKDIR /opt/server
+COPY --from=build /opt/bin /opt/bin
+COPY --from=build /opt/server/content ./content
+COPY --from=build /opt/server/webclient/out ./webclient/out
+COPY --from=build /opt/server/engine/public ./engine/public
+COPY --from=build /opt/server/engine/data ./engine/data
 
 EXPOSE 8080/tcp
 EXPOSE 43594/tcp
@@ -76,14 +84,13 @@ fi
 
 # Run migrations (idempotent - only applies pending migrations)
 echo "Running database migrations..."
-cd /opt/server/engine && bun tools/server/backup-playtime-migration.ts /opt/server/data
-# Prisma takes the database in exclusive locking mode, which fails with "database is
-# locked" while a replicator (Litestream) has it open. After a crash nothing is
-# pending, so skip Prisma then, or the container cannot restart on its own.
-if bun tools/server/pending-migrations.ts /opt/server/data/db.sqlite prisma/singleworld/migrations; then
+cd /opt/server/engine && /opt/bin/admin backup-playtime /opt/server/data
+# `pending` only reads, so a container restarts after a crash even while a replicator
+# (Litestream) holds the database open.
+if /opt/bin/migrate pending --database /opt/server/data/db.sqlite; then
     echo "No pending migrations."
 else
-    bun run sqlite:migrate
+    /opt/bin/migrate deploy --database /opt/server/data/db.sqlite
 fi
 
 # === PLAYER SAVES ===
@@ -115,7 +122,7 @@ echo "Starting gateway service on port 7780..."
     while true; do
         # The entrypoint uses set -e: capture failure in a conditional so the
         # supervisor survives a gateway crash and reaches the retry.
-        if bun run gateway.ts; then
+        if /opt/bin/gateway; then
             gateway_exit=0
         else
             gateway_exit=$?
@@ -127,7 +134,7 @@ echo "Starting gateway service on port 7780..."
 
 # === START GAME SERVER ===
 cd /opt/server/engine
-exec bun run src/app.ts
+exec /opt/bin/world
 EOF
 
 CMD ["/opt/server/entrypoint.sh"]

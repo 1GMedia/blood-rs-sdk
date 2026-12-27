@@ -13,20 +13,22 @@ The manor has internal doors that connect rooms. Two key doors form an escape pa
 1. **Door at (3119, 3356) id:1530** — connects the SE room to the warehouse area
 2. **Door at (3123, 3360) id:136** — connects warehouse to the courtyard
 
-The SDK pathfinder can't open these doors automatically because `sendInteractLoc` relies on server-side pathfinding, which blocks on closed doors. Use raw `sendWalk` to get adjacent, then interact:
+The SDK pathfinder can't open these doors automatically because `send_interact_loc` relies on server-side pathfinding, which blocks on closed doors. Use raw `send_walk` to get adjacent, then interact:
 
-```typescript
+```blood
+let (door_x, door_z, door_id): (i32, i32, i32) = (3119, 3356, 1530)
+
 // Step 1: Raw-walk to a tile adjacent to the door
-sdk.sendWalk(doorX, doorZ - 1); // south side
-await sdk.waitForTicks(2);
+let _ = bot.send_walk(door_x, door_z - 1)? // south side
+let _ = bot.wait_ticks(2)?
 
 // Step 2: Interact to open
-sdk.sendInteractLoc(doorX, doorZ, doorId, 1);
-await sdk.waitForTicks(3);
+let _ = bot.send_interact_loc(door_x, door_z, door_id, 1)?
+let _ = bot.wait_ticks(3)?
 
 // Step 3: Walk through
-sdk.sendWalk(doorX, doorZ + 1); // north side
-await sdk.waitForTicks(2);
+let _ = bot.send_walk(door_x, door_z + 1)? // north side
+let _ = bot.wait_ticks(2)?
 ```
 
 ### Avoidance

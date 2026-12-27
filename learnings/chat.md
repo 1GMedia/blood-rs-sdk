@@ -2,60 +2,63 @@
 
 ## Reading chat — use the helpers, not raw state
 
-Don't slice `getState().gameMessages` — that's a 50-message snapshot that churns
+Don't slice `bot.state.game_messages` — that's a 50-message snapshot that churns
 fast under system spam. The SDK accumulates chat across state syncs into a
-**500-deep history** (per SDK instance, since connect), and all helpers read
+**500-deep history** (per connection), and all helpers read
 from it:
 
-```typescript
-sdk.getChat()                        // last 20 player-chat lines (public + PMs), newest last
-sdk.getChat({ limit: 0 })            // full retained history
-sdk.getChat({ types: [0] })          // system/game messages instead
-sdk.getChat({ includeSelf: true })   // include your own lines
-sdk.getChatFrom('partner')           // lines from a specific sender (substring match)
-sdk.getNewChat()                     // only lines since your last getNewChat() call
+```blood
+let last = bot.recent_chat(sdk.ChatFilter {}) // last 20 player-chat lines (public + PMs), newest last
+let all = bot.recent_chat(sdk.ChatFilter {}, 0) // full retained history
+let system = bot.recent_chat(sdk.ChatFilter { kinds: [0] }) // system/game messages instead
+let mine = bot.recent_chat(sdk.ChatFilter { include_self: true }) // include your own lines
+let friend = bot.recent_chat(sdk.ChatFilter { from: "partner" }) // lines from a specific sender (substring match)
+let new = bot.new_chat() // only lines since your last new_chat() call
+for m in friend { log("${m.sender}: ${m.text}") }
 ```
 
-`getNewChat()` keeps an internal cursor — poll it in a loop and you'll see each
+`new_chat()` keeps an internal cursor — poll it in a loop and you'll see each
 message exactly once, even if dozens of lines scrolled past between polls.
 
 ## Waiting for a message
 
-For coordination, prefer `waitForChat` over polling:
+For coordination, prefer `wait_for_chat` over polling:
 
-```typescript
-await sdk.say('meet me at the bank');
-const reply = await sdk.waitForChat({ from: 'partner', timeout: 60_000 });
-if (!reply) console.log('no reply within 60s');       // resolves null on timeout
+```blood
+let _ = bot.say("meet me at the bank")?
+match bot.wait_for_chat(sdk.ChatFilter { from: "partner" }, 60_000)? {
+    .Some(reply) => log(reply.text),
+    .None => log("no reply within 60s"),
+}
 
 // Filter by content too:
-const go = await sdk.waitForChat({ matching: /ready|go/i, timeout: 30_000 });
+let go = bot.wait_for_chat(sdk.ChatFilter { text: "ready|go" }, 30_000)?
 ```
 
 It only matches messages arriving *after* the call, excludes your own messages
-by default, and doesn't disturb the `getNewChat()` cursor.
+by default, and doesn't disturb the `new_chat()` cursor.
 
 ## Sending
 
-- `sdk.sendSay(text)` — one message. The server caps length (default 80 chars,
-  see `sdk.maxMessageLength`); the result's `data` reports
-  `{ truncated, filtered, finalText }` so you know if it was clipped/censored.
-- `sdk.say(longText)` — auto-chunks onto word boundaries and sends in order.
+- `bot.send_say(text)` — one message. The server caps length (default 80 chars,
+  see `bot.max_message_length`); the result's `data` reports
+  `truncated`, `filtered` and `final_text` so you know if it was clipped/censored.
+- `bot.say(text)` — auto-chunks onto word boundaries and sends in order.
   Use this for anything that might exceed the cap.
 
 ## Message anatomy
 
-`GameMessage`: `{ type, text, sender, tick, fromSelf }`.
-Type codes: 0 = system/game, 1/2 = public chat, 3/7 = PM received, 6 = PM sent.
-Player chat = types 1/2/3/6/7 (the default filter). `sender` has colour/crown
+`GameMessage`: `{ kind, text, sender, tick, from_self }`.
+Codes of `kind`: 0 = system/game, 1/2 = public chat, 3/7 = PM received, 6 = PM sent.
+Player chat = kinds 1/2/3/6/7 (the default filter). `sender` has colour/crown
 codes already stripped.
 
 ## Gotchas
 
-- History starts at connect: a fresh SDK/CLI process only backfills the ~50
+- History starts at connect: each `execute_code` call and each program only backfills the ~50
   messages still in the client's snapshot window. For long-running coordination,
   keep one process alive rather than re-running short scripts.
-- Each SDK instance has its own history and cursor — two scripts on the same
-  bot don't share `getNewChat()` state.
-- `showChat: false` in the SDK config strips player chat before it reaches the
-  history, so `getChat()` will only ever return system lines.
+- Each program has its own history and cursor — two calls of `execute_code` for the
+  same bot don't share `new_chat()` state.
+- `show_chat: false` in `sdk.Config` strips player chat before it reaches the
+  history, so `recent_chat` will only ever return system lines.

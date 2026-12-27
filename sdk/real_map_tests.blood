@@ -1,0 +1,57 @@
+namespace sdk
+
+// Ways across the game's own map, in one test because reading the map takes a few seconds.
+
+/// Where the way from one place to another ends, and the doors on it.
+priv fn way(mut m: WorldMap, from: (i32, i32), to: (i32, i32), shut: [Door]) -> (i32, i32, Vec<(i32, i32)>) {
+    let corners = m.path(Waypoint { x: from.0, z: from.1, level: 0 }, to.0, to.1, shut)
+    if corners.is_empty() { return (0, 0, []) }
+    let end = corners[corners.len() - 1]
+    (end.x, end.z, m.doors_along(corners).map({ d => (d.x, d.z) }))
+}
+
+test "the way across the real map" {
+    let file: Option<str> = provide { std.sys.SystemFs } { try std.sys.Fs.read_text(MAP_FILE) }
+    let text = match file { .Some(t) => t, .None => { std.test.skip("no $MAP_FILE here"); return } }
+    let m = WorldMap.parse(text)?
+    let castle: (i32, i32) = (3222, 3218)
+    let falador: (i32, i32) = (2964, 3378)
+    let routes: Vec<(str, (i32, i32), (i32, i32), i32)> = [
+        ("east approach to Falador", (3007, 3360), falador, 5),
+        ("Lumbridge to Falador", castle, falador, 10),
+        ("east Falador to its west bank", (2946, 3368), (2943, 3368), 5),
+        ("north of Falador to its centre", (2965, 3460), falador, 5),
+        ("Lumbridge castle's doors", (3222, 3215), (3205, 3210), 5),
+        ("Varrock's south-east gate", (3270, 3400), (3255, 3400), 5),
+        ("the cow field's gate", (3253, 3275), (3253, 3265), 5),
+        ("Melzar's Maze to Yanille", (2923, 3206), (2605, 3090), 20),
+        ("Lumbridge to Ardougne", castle, (2662, 3305), 20),
+        ("Varrock to Falador", (3210, 3428), falador, 15),
+        ("Lumbridge to Draynor", castle, (3092, 3243), 10),
+        ("the spawn point to Varrock", (3244, 3395), (3213, 3428), 5),
+        ("Wizards' Tower to the Gnome Stronghold", (3109, 3162), (2450, 3420), 35),
+        ("Lumbridge to Yanille", castle, (2605, 3090), 25),
+    ]
+    for (name, from, to, most) in routes {
+        let (x, z, _) = way(mut m, from, to, [])
+        assert "$name ${tiles_between(x, z, to.0, to.1) <= most}" == "$name true"
+    }
+
+    let (_, _, doors) = way(mut m, (3222, 3215), (3205, 3210), [])
+    assert !doors.is_empty()
+    for (x, z) in [(3200i32, 3100i32), (2200, 3000), (2880, 3130), (2700, 2900)] {
+        assert !(m.is_known(0, x, z) && m.is_walkable(0, x, z) && m.is_land(0, x, z))
+    }
+    for (x, z) in [castle, falador, (3220, 3430), (2662, 3305)] { assert m.is_walkable(0, x, z) && m.is_land(0, x, z) }
+
+    // The inner door of the Wizards' Tower stands diagonally. It counts as open: its own tile is free,
+    // and the one it swings onto isn't.
+    let door = m.door_at(0, 3107, 3162) ?? fail std.NotFound {}
+    assert m.is_walkable(0, 3107, 3162) && !m.is_walkable(0, 3106, 3162)
+    let (x, z, passed) = way(mut m, (3109, 3172), (3106, 3161), [])
+    assert (x, z) == (3106, 3161) && passed.contains((3107, 3162))
+    let (shut_x, shut_z, _) = way(mut m, (3109, 3172), (3106, 3161), [door])
+    assert (shut_x, shut_z) != (3106, 3161)
+    let (again_x, again_z, _) = way(mut m, (3109, 3172), (3106, 3161), [])
+    assert (again_x, again_z) == (3106, 3161) && !m.is_walkable(0, 3106, 3162)
+}
