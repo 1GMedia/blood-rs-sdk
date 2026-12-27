@@ -55,21 +55,6 @@ reference output. Print reference values from the original code and put them in 
 ## Differences
 
 - `rsio.gzip` writes different compressed bytes than zlib. The unpacked bytes are the same.
-- `runescript` (replaces the npm package `@lostcityrs/runescript` 0.9.7):
-  - Sources are read in the order of their paths. The original takes the order of the file system,
-    which decides the order of its messages when several files have errors.
-  - Hostile sources are refused with an error where the original runs out of stack, memory or time:
-    nesting deeper than 1000 levels, where each operator in a chain and each `else if` counts; macros
-    that use each other more than 200 deep or expand to more than 16 MB in all; constants that refer to
-    each other more than 400 deep; calls between scripts nested more than 2000 deep in the pointer
-    check; and syntax errors that need too many steps to analyse.
-  - Where the original stops with a JavaScript exception, the compiler reports an error with a place
-    in the source if there is one: an unknown `switch_` type, a jump inside a constant, a character
-    outside the basic plane, string keys in a `switch`, a missing type code or opcode, and a script
-    that is too large for the format.
-  - Code for client scripts, such as hooks, is left out. The original's server compiler never
-    reaches it.
-  - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
 - `server/webhost/host.js` (about 300 lines, 14 KB) is JavaScript. A browser starts WebAssembly only from
   JavaScript and gives it no access to the page, so this file lends it canvas, input, sockets, storage and
   audio. It holds no game logic. It replaces two workers of the original: files now download on the page's
@@ -121,3 +106,38 @@ reference output. Print reference values from the original code and put them in 
   looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
 - `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always
   has `fromSelf`.
+- `runescript` (replaces the npm package `@lostcityrs/runescript` 0.9.7):
+  - Sources are read in the order of their paths. The original takes the order of the file system,
+    which decides the order of its messages when several files have errors.
+  - Hostile sources are refused with an error where the original runs out of stack, memory or time:
+    nesting deeper than 1000 levels, where each operator in a chain and each `else if` counts; macros
+    that use each other more than 200 deep or expand to more than 16 MB in all; constants that refer to
+    each other more than 400 deep; calls between scripts nested more than 2000 deep in the pointer
+    check; and syntax errors that need too many steps to analyse.
+  - Where the original stops with a JavaScript exception, the compiler reports an error with a place
+    in the source if there is one: an unknown `switch_` type, a jump inside a constant, a character
+    outside the basic plane, string keys in a `switch`, a missing type code or opcode, and a script
+    that is too large for the format.
+  - Code for client scripts, such as hooks, is left out. The original's server compiler never
+    reaches it.
+  - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
+- `engine` waits when a packet's size bytes have not arrived. The original read whatever its buffer held
+  from before, and lost its place in the stream.
+- `engine` cuts a message that is too long for its one-byte size. The original sent a wrong size,
+  which broke everything after it.
+- `engine` frees a loc or item that a script added once it is gone. Its key then finds nothing, so a
+  script that still needs its type keeps a copy.
+- `engine` reports map files that name an unknown item. The original stopped with an error.
+- `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
+  threads are not listed as workers.
+- `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.
+- The world map page asks again when the map archive is damaged. The original stopped with a dead page. It
+  also refuses player positions and traces that make no sense, some of which hung the original.
+- The world map keeps time in steps of 14 ms, and one that falls behind skips what it missed. The original
+  guessed its speed from the last ten turns.
+- `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
+  its pictures were never quite the same twice. It always unpacks models on first use.
+- `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
+  server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
+- The world map leaves out place names when the archive has no fonts for them. The original drew them in a
+  system font. The shipped archive has the fonts.

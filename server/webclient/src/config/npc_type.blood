@@ -1,0 +1,84 @@
+namespace client
+
+pub struct NpcType {
+    pub id: i32 = -1
+    pub name: str = ""
+    pub desc: str = ""
+    /// Squares along each side.
+    pub size: i32 = 1
+    pub models: Vec<i32> = []
+    pub heads: Vec<i32> = []
+    pub readyanim: i32 = -1
+    pub walkanim: i32 = -1
+    pub walkanim_b: i32 = -1
+    pub walkanim_r: i32 = -1
+    pub walkanim_l: i32 = -1
+    recolours: Vec<Recolour> = []
+    pub ops: Vec<str> = []
+    pub minimap: bool = true
+    /// The combat level, or -1.
+    pub vislevel: i32 = -1
+    pub resizeh: i32 = 128
+    pub resizev: i32 = 128
+    pub alwaysontop: bool = false
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+    pub headicon: i32 = -1
+    pub turnspeed: i32 = 32
+    pub multi: Multi = Multi {}
+}
+
+pub fn NpcType.table(jag: rsio.Jagfile) -> Table<NpcType> {
+    let p = config_file(jag, "npc.dat")
+    let t = Table { blank: NpcType {} }
+    for at in offsets(jag, "npc") {
+        p.pos = at
+        t.rows.push(NpcType.read(mut p, t.rows.len().to_i32()))
+    }
+    t
+}
+
+priv fn NpcType.read(mut p: rsio.Packet, id: i32) -> NpcType {
+    let n = NpcType { id }
+    while true {
+        let code = p.g1()
+        match code {
+            0 => { break }
+            1 => { n.models = take_ids(mut p) }
+            2 => { n.name = p.gjstr() }
+            3 => { n.desc = p.gjstr() }
+            12 => { n.size = p.g1b() }
+            13 => { n.readyanim = p.g2() }
+            14 => { n.walkanim = p.g2() }
+            17 => {
+                n.walkanim = p.g2()
+                n.walkanim_b = p.g2()
+                n.walkanim_r = p.g2()
+                n.walkanim_l = p.g2()
+            }
+            40 => { n.recolours = take_recolours(mut p) }
+            60 => { n.heads = take_ids(mut p) }
+            90 | 91 | 92 => { p.skip(2) }
+            93 => { n.minimap = false }
+            95 => { n.vislevel = p.g2() }
+            97 => { n.resizeh = p.g2() }
+            98 => { n.resizev = p.g2() }
+            99 => { n.alwaysontop = true }
+            100 => { n.ambient = p.g1b() }
+            101 => { n.contrast = p.g1b() * 5 }
+            102 => { n.headicon = p.g2() }
+            103 => { n.turnspeed = p.g2() }
+            106 => { n.multi = Multi.take(mut p) }
+            _ => { if code >= 30 && code < 40 { set_op(mut n.ops, code - 30, p.gjstr()) } }
+        }
+    }
+    n
+}
+
+/// The talking head, or `.None` while its models are on their way.
+pub fn NpcType.head(n: NpcType, mut files: ModelFiles) -> Option<Model> {
+    if n.heads.is_empty() || !files.all_ready(n.heads) { return .None }
+    let .Some(m) = files.load_joined(n.heads) else { return .None }
+    m.recolour_all(n.recolours)
+    .Some(move m)
+}

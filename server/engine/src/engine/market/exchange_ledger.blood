@@ -1,0 +1,48 @@
+namespace engine
+
+/// Where the grand exchange keeps its offers, what is in its hands and what it trades.
+///
+/// `place` and `collect` change a player's inventory, the ledger and every stored save as one: if any
+/// of them fails, all are as they were.
+pub service ExchangeLedger default ExchangeLedger.Closed {
+    /// Whether players can use the exchange. The ledger may be open without: it also keeps the saves
+    /// that belong together.
+    fn is_trading() -> bool;
+    fn offers(owner: str) -> Vec<accounts.Offer> fails { accounts.MarketError };
+    fn last_price(item: i32) -> Option<i64> fails { accounts.MarketError };
+    fn place(mut w: World, d: GameData, p: u64, order: ExchangeOrder) -> accounts.Offer fails { accounts.MarketError };
+    fn collect(mut w: World, d: GameData, p: u64, claims: [accounts.Claim]) -> accounts.Collected fails { accounts.MarketError };
+    fn cancel(owner: str, offer: i64) fails { accounts.MarketError };
+    /// Stores the saves of everyone in the world together, so that a crash cannot undo one side of a
+    /// trade between them.
+    fn checkpoint(saves: [accounts.PlayerSave]) fails { accounts.MarketError };
+    /// The save a player had at the last checkpoint.
+    fn saved(owner: str) -> Option<Vec<u8>> fails { accounts.MarketError };
+    fn find(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem>;
+    /// The bank note of an item, or the item itself when it has none.
+    fn note_for(item: i32) -> i32;
+}
+
+pub struct ExchangeOrder {
+    pub item: i32
+    pub side: accounts.Side
+    pub quantity: i64
+    pub price: i64
+    pub slot: Option<i64>
+}
+
+priv fn closed() -> accounts.MarketError { accounts.MarketError.Refused { why: "Exchange unavailable." } }
+
+/// No exchange and no ledger.
+pub layer ExchangeLedger.Closed: ExchangeLedger {
+    fn is_trading() -> bool { false }
+    fn offers(_owner: str) -> Vec<accounts.Offer> fails { accounts.MarketError } { fail closed() }
+    fn last_price(_item: i32) -> Option<i64> fails { accounts.MarketError } { fail closed() }
+    fn place(mut _w: World, _d: GameData, _p: u64, _order: ExchangeOrder) -> accounts.Offer fails { accounts.MarketError } { fail closed() }
+    fn collect(mut _w: World, _d: GameData, _p: u64, _claims: [accounts.Claim]) -> accounts.Collected fails { accounts.MarketError } { fail closed() }
+    fn cancel(_owner: str, _offer: i64) fails { accounts.MarketError } { fail closed() }
+    fn checkpoint(_saves: [accounts.PlayerSave]) fails { accounts.MarketError } {}
+    fn saved(_owner: str) -> Option<Vec<u8>> fails { accounts.MarketError } { .None }
+    fn find(_query: str, _sort: accounts.MarketSort) -> Vec<accounts.MarketItem> { [] }
+    fn note_for(item: i32) -> i32 { item }
+}

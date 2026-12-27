@@ -45,6 +45,8 @@ pub service Link default Link.Live {
     fn log(line: str);
     /// Opens an address in the person's web browser. False if no browser could be started.
     fn browse(url: str) -> bool;
+    /// The text of `collision-data.json`, the map that `sdk.fetch_map` downloads.
+    fn map_file() -> str fails { LinkError };
 }
 
 /// The largest message the gateway may send: a full state is about 100 KB, a screenshot a few MB.
@@ -54,7 +56,7 @@ priv const LINK_MAX_MESSAGE: u64 = 32u64 * 1024u64 * 1024u64
 /// usual gateway runs on the same machine.
 pub layer Link.Live: Link needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
-    std.sys.Env, std.sys.Stdio, std.sys.Process
+    std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs
 } {
     let slot: std.sync.Mutex<LinkSlot> = std.sync.Mutex.new(LinkSlot { conn: .None })
     defer link_shutdown(move slot)
@@ -106,6 +108,22 @@ pub layer Link.Live: Link needs {
     fn log(line: str) { link_log(line) }
 
     fn browse(url: str) -> bool { link_browse(url) }
+
+    fn map_file() -> str fails { LinkError } { link_map_file()? }
+}
+
+pub const MAP_FILE: str = "sdk/collision-data.json"
+
+/// Reads the file that `RS_MAP_FILE` names, or else `sdk/collision-data.json` in this folder or the
+/// nearest one above it, so that a bot can start anywhere in the repository.
+priv fn link_map_file() -> str needs { std.sys.Fs, std.sys.Env } fails { LinkError } {
+    let asked = std.sys.Env.var("RS_MAP_FILE") ?? ""
+    let places: Vec<str> = if asked.is_empty() { ["${std.text.repeat("../", up)}$MAP_FILE" for up in 0..6] } else { [asked] }
+    for place in places {
+        let text: Option<str> = try std.sys.Fs.read_text(place)
+        match text { .Some(t) => return t, .None => () }
+    }
+    fail LinkError { why: "no $MAP_FILE here or in the folders above" }
 }
 
 priv linear struct LinkSlot {

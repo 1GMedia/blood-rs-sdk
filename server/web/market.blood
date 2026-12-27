@@ -1,13 +1,5 @@
 namespace web
 
-/// An item the Grand Exchange trades.
-@derive(std.Eq)
-pub struct MarketItem {
-    pub id: i64
-    pub name: str
-    pub base_price: i64
-}
-
 /// The figures for one item: its open offers now, and its trades over some days. A price is none
 /// when nobody asked it or paid it.
 pub struct MarketRow {
@@ -29,19 +21,6 @@ pub struct MarketRow {
     pub reference_price: Option<i64> = .None
 }
 
-/// The trades of one hour or day.
-@derive(Copy)
-pub struct Candle {
-    pub time: i64
-    pub volume: i64
-    pub gross: i64
-    pub tax: i64
-    pub low: i64
-    pub high: i64
-    pub vwap: f64
-    pub trades: i64
-}
-
 pub struct MarketSnapshot {
     pub days: i64
     pub at: i64
@@ -50,24 +29,23 @@ pub struct MarketSnapshot {
 
 /// The market's ledger and its list of items. None means that the ledger cannot be read now.
 pub shareable service Market default Market.None {
-    /// The items that match a search, the best match first, or every item in the order of their names
-    /// when there is nothing to search for.
-    fn catalog(query: str, by_name: bool) -> Vec<MarketItem>;
+    /// The items that match a search, or every item when there is nothing to search for.
+    fn catalog(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem>;
     /// An item the exchange trades.
-    fn item(id: i64) -> Option<MarketItem>;
+    fn item(id: i64) -> Option<accounts.MarketItem>;
     /// Every item with an open offer or a trade, with its trades from `since` up to `now`.
     fn overview(since: i64, now: i64) -> Option<Vec<MarketRow>>;
     /// The figures for an item that nobody ever traded or offered are all zero.
     fn quote(id: i64, since: i64) -> Option<MarketRow>;
-    fn history(id: i64, from: i64, to: i64, interval: i64) -> Option<Vec<Candle>>;
+    fn history(id: i64, from: i64, to: i64, interval: i64) -> Option<Vec<accounts.MarketCandle>>;
 }
 
 pub layer Market.None: Market {
-    fn catalog(_query: str, _by_name: bool) -> Vec<MarketItem> { [] }
-    fn item(_id: i64) -> Option<MarketItem> { .None }
+    fn catalog(_query: str, _sort: accounts.MarketSort) -> Vec<accounts.MarketItem> { [] }
+    fn item(_id: i64) -> Option<accounts.MarketItem> { .None }
     fn overview(_since: i64, _now: i64) -> Option<Vec<MarketRow>> { .None }
     fn quote(_id: i64, _since: i64) -> Option<MarketRow> { .None }
-    fn history(_id: i64, _from: i64, _to: i64, _interval: i64) -> Option<Vec<Candle>> { .None }
+    fn history(_id: i64, _from: i64, _to: i64, _interval: i64) -> Option<Vec<accounts.MarketCandle>> { .None }
 }
 
 priv const DAY_MS: i64 = 86_400_000
@@ -102,7 +80,7 @@ pub fn MarketRow.market_cap(r: MarketRow) -> Option<i64> { .Some(r.last_price?.s
 
 /// An item with its figures, as lists show it.
 priv struct Listing {
-    item: MarketItem
+    item: accounts.MarketItem
     row: MarketRow
     /// The place of its name among all names.
     rank: u64
@@ -131,12 +109,11 @@ priv fn rank_market(query: str, sort: str, days: i64) -> Ranking needs { Site, M
     let .Some(data) = Site.market(days) else { fail MarketRefusal.Unavailable }
     let rows: std.Map<i64, MarketRow> = std.Map.new()
     for r in data.rows { rows.insert(r.item, r.clone()) }
-    let every = Market.catalog("", true)
+    let every = Market.catalog("", .Name)
     let ranks: std.Map<i64, u64> = std.Map.new()
     for i in 0..every.len() { ranks.insert(every[i].id, i) }
 
-    let found = if query.is_empty() && sort == "name" { every.clone() } else { Market.catalog(query, sort == "name" || sort == "name-desc") }
-    if sort == "name-desc" { found.reverse() }
+    let found = if query.is_empty() && sort == "name" { every.clone() } else { Market.catalog(query, accounts.MarketSort.parse(sort) ?? .Relevance) }
     let items: Vec<Listing> = []
     for item in found {
         let l = Listing { item: item.clone(), row: rows.lookup(item.id) ?? MarketRow { item: item.id }, rank: ranks.lookup(item.id) ?? 0 }
@@ -306,7 +283,7 @@ priv fn items_json(query: str) -> str needs { Site, Market } fails { MarketRefus
     (move w).finish()
 }
 
-priv fn item_json(item: MarketItem, row: MarketRow) -> str {
+priv fn item_json(item: accounts.MarketItem, row: MarketRow) -> str {
     let w = std.json.Writer.new()
     put_listing(mut w, Listing { item: item.clone(), row: row.clone(), rank: 0 })
     (move w).finish()
@@ -341,7 +318,7 @@ priv fn put_listing(mut w: std.json.Writer, l: Listing) {
     w.end_object()
 }
 
-priv fn history_json(id: i64, from: i64, to: i64, interval: i64, candles: [Candle]) -> str {
+priv fn history_json(id: i64, from: i64, to: i64, interval: i64, candles: [accounts.MarketCandle]) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     put_int(mut w, "item", id)

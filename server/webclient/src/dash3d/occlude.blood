@@ -1,0 +1,189 @@
+namespace client
+
+/// A big flat thing that hides what is behind it: a wall along x (`kind` 1) or z (2), or a roof (4).
+@derive(Copy)
+priv struct Occluder {
+    kind: i32
+    min_x: i32
+    max_x: i32
+    min_y: i32
+    max_y: i32
+    min_z: i32
+    max_z: i32
+    side: Side = .Off
+    // How fast its shadow widens with distance, in 256ths.
+    min_dx: i32 = 0
+    max_dx: i32 = 0
+    min_dy: i32 = 0
+    max_dy: i32 = 0
+    min_dz: i32 = 0
+    max_dz: i32 = 0
+}
+
+/// Which side of an occluder is hidden from the camera.
+@derive(Copy, Eq)
+priv enum Side { Off, West, East, South, North, Below }
+
+/// What hides what.
+pub struct Occlusion {
+    /// By the level the camera shows.
+    levels: [Vec<Occluder>; 4]
+    /// The hiding ones in this frame, of the level it shows.
+    active: Vec<u32> = []
+    level: u64 = 0
+    /// For each corner in `World.heights`, the frame when its square was last found hidden, or
+    /// minus the frame when it was last found in view.
+    known: Vec<i32>
+    frame: i32 = 0
+}
+
+pub fn Occlusion.new(corners: u64) -> Occlusion { Occlusion { levels: [[], [], [], []], known: Vec.filled(corners, 0) } }
+
+pub fn Occlusion.forget(mut o: Occlusion) {
+    for i in 0..4 { o.levels[i].clear() }
+    o.active.clear()
+}
+
+pub fn World.add_occluder(mut w: World, level: i32, kind: i32, min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) {
+    if level < 0 || level >= LEVELS { return }
+    w.occlusion.levels[level.to_u64()].push(Occluder { kind, min_x, max_x, min_y, max_y, min_z, max_z })
+}
+
+/// Finds the occluders that hide anything from the camera now.
+pub fn World.aim_occluders(mut w: World, level: i32) {
+    w.occlusion.active.clear()
+    w.occlusion.level = min(max(level, 0), LEVELS - 1).to_u64()
+    let l = w.occlusion.level
+    for i in 0..w.occlusion.levels[l].len() {
+        if w.occlusion.levels[l][i].aim(w.view) { w.occlusion.active.push(i.to_u32()) }
+    }
+}
+
+/// Works out what the occluder hides from the camera, and returns whether that is anything.
+@overflow(wrap)
+priv fn Occluder.aim(mut o: Occluder, v: View) -> bool {
+    let x0 = o.min_x / 128 + REACH - v.tile_x
+    let x1 = o.max_x / 128 + REACH - v.tile_x
+    let z0 = o.min_z / 128 + REACH - v.tile_z
+    let z1 = o.max_z / 128 + REACH - v.tile_z
+    let far: i32 = 0
+    if o.kind == 1 {
+        if x0 < 0 || x0 > REACH * 2 || !v.sees(x0, x0, z0, z1) { return false }
+        far = v.x - o.min_x
+        o.side = if far > 0 { .West } else { .East }
+    } else if o.kind == 2 {
+        if z0 < 0 || z0 > REACH * 2 || !v.sees(x0, x1, z0, z0) { return false }
+        far = v.z - o.min_z
+        o.side = if far > 0 { .South } else { .North }
+    } else {
+        far = o.min_y - v.y
+        if far <= 128 || !v.sees(x0, x1, z0, z1) { return false }
+        o.side = .Below
+    }
+    if far < 0 { far = -far }
+    if far <= 32 { return false }
+    o.min_dx = ((o.min_x - v.x) << 8) / far
+    o.max_dx = ((o.max_x - v.x) << 8) / far
+    o.min_dy = ((o.min_y - v.y) << 8) / far
+    o.max_dy = ((o.max_y - v.y) << 8) / far
+    o.min_dz = ((o.min_z - v.z) << 8) / far
+    o.max_dz = ((o.max_z - v.z) << 8) / far
+    true
+}
+
+/// Whether an occluder hides the point.
+@overflow(wrap)
+priv fn Occlusion.hides(all: Occlusion, x: i32, y: i32, z: i32) -> bool {
+    for i in all.active {
+        let o: view Occluder = all.levels[all.level][i.to_u64()]
+        let d = match o.side {
+            .West => o.min_x - x
+            .East => x - o.min_x
+            .South => o.min_z - z
+            .North => z - o.min_z
+            .Below => y - o.min_y
+            .Off => 0
+        }
+        if d <= 0 { continue }
+        let in_x = x >= o.min_x + (o.min_dx * d >> 8) && x <= o.max_x + (o.max_dx * d >> 8)
+        let in_y = y >= o.min_y + (o.min_dy * d >> 8) && y <= o.max_y + (o.max_dy * d >> 8)
+        let in_z = z >= o.min_z + (o.min_dz * d >> 8) && z <= o.max_z + (o.max_dz * d >> 8)
+        let hidden = match o.side {
+            .West | .East => in_y && in_z
+            .South | .North => in_x && in_y
+            _ => in_x && in_z
+        }
+        if hidden { return true }
+    }
+    false
+}
+
+/// Whether the ground of a square is hidden.
+pub fn World.ground_hidden(mut w: World, level: i32, x: i32, z: i32) -> bool {
+    let at = w.corner(level, x, z)
+    if at >= w.occlusion.known.len() { return false }
+    let known = w.occlusion.known[at]
+    if known == w.occlusion.frame { return true }
+    if known == -w.occlusion.frame { return false }
+    let hidden = w.square_hides(level, x, z, 0)
+    w.occlusion.known[at] = if hidden { w.occlusion.frame } else { -w.occlusion.frame }
+    hidden
+}
+
+/// Whether the four corners of a square are hidden, `up` above the ground.
+priv fn World.square_hides(w: World, level: i32, x: i32, z: i32, up: i32) -> bool {
+    let sx = x << 7
+    let sz = z << 7
+    w.occlusion.hides(sx + 1, w.height(level, x, z) - up, sz + 1)
+        && w.occlusion.hides(sx + 127, w.height(level, x + 1, z) - up, sz + 1)
+        && w.occlusion.hides(sx + 127, w.height(level, x + 1, z + 1) - up, sz + 127)
+        && w.occlusion.hides(sx + 1, w.height(level, x, z + 1) - up, sz + 127)
+}
+
+/// Whether something `tall` on the square is hidden.
+pub fn World.hidden(mut w: World, level: i32, x: i32, z: i32, tall: i32) -> bool {
+    w.ground_hidden(level, x, z) && w.square_hides(level, x, z, tall)
+}
+
+/// Whether something `tall` on all these squares is hidden.
+pub fn World.area_hidden(mut w: World, level: i32, min_x: i32, max_x: i32, min_z: i32, max_z: i32, tall: i32) -> bool {
+    if min_x == max_x && min_z == max_z { return w.hidden(level, min_x, min_z, tall) }
+    for x in min_x..max_x + 1 {
+        for z in min_z..max_z + 1 {
+            let at = w.corner(level, x, z)
+            if at < w.occlusion.known.len() && w.occlusion.known[at] == -w.occlusion.frame { return false }
+        }
+    }
+    let x0 = (min_x << 7) + 1
+    let x1 = (max_x << 7) - 1
+    let z0 = (min_z << 7) + 2
+    let z1 = (max_z << 7) - 1
+    let y = w.height(level, min_x, min_z) - tall
+    w.occlusion.hides(x0, y, z0) && w.occlusion.hides(x1, y, z0) && w.occlusion.hides(x0, y, z1) && w.occlusion.hides(x1, y, z1)
+}
+
+/// Whether the wall on side `angle` of the square is hidden.
+pub fn World.wall_hidden(mut w: World, level: i32, x: i32, z: i32, angle: i32) -> bool {
+    if !w.ground_hidden(level, x, z) { return false }
+    let sx = x << 7
+    let sz = z << 7
+    let y = w.height(level, x, z) - 1
+    let (ax, az, bx, bz, faces) = match angle {
+        1 => (sx, sz, sx, sz + 128, sx > w.view.x)
+        2 => (sx, sz + 128, sx + 128, sz + 128, sz < w.view.z)
+        4 => (sx + 128, sz, sx + 128, sz + 128, sx < w.view.x)
+        8 => (sx, sz, sx + 128, sz, sz > w.view.z)
+        _ => {
+            let (cx, cz) = match angle {
+                16 => (sx, sz + 128)
+                32 => (sx + 128, sz + 128)
+                64 => (sx + 128, sz)
+                _ => (sx, sz)
+            }
+            return w.occlusion.hides(sx + 64, y - 238, sz + 64) && w.occlusion.hides(cx, y - 230, cz)
+        }
+    }
+    if faces && !(w.occlusion.hides(ax, y, az) && w.occlusion.hides(bx, y, bz)) { return false }
+    if level > 0 && !(w.occlusion.hides(ax, y - 120, az) && w.occlusion.hides(bx, y - 120, bz)) { return false }
+    w.occlusion.hides(ax, y - 230, az) && w.occlusion.hides(bx, y - 230, bz)
+}

@@ -1,0 +1,424 @@
+namespace client
+
+@derive(Copy)
+pub struct Point {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// One triangle of a model.
+@derive(Copy)
+pub struct Face {
+    pub a: u16
+    pub b: u16
+    pub c: u16
+    /// The low two bits are a `FaceKind`; the rest, for textured faces, an index into
+    /// `Model.planes`. `HIDDEN` draws nothing.
+    pub kind: i16 = 0
+    /// The unlit colour, or the texture's id.
+    pub colour: u16 = 0
+    pub lit_a: u16 = 0
+    pub lit_b: u16 = 0
+    pub lit_c: u16 = 0
+    pub priority: u8 = 0
+    /// 0 is solid.
+    pub alpha: u8 = 0
+    pub label: u8 = 0
+}
+
+pub const HIDDEN: i16 = -1
+
+/// Bits of `Face.kind`.
+priv const FLAT: i16 = 1
+priv const TEXTURED: i16 = 2
+
+/// Three points that say how a texture lies.
+@derive(Copy)
+priv struct TextureAxes { p: u16, m: u16, n: u16 }
+
+/// The faces' normals added up at one point, and how many there are.
+@derive(Copy)
+pub struct Normal { pub x: i32 = 0, pub y: i32 = 0, pub z: i32 = 0, pub w: i32 = 0 }
+
+/// The members of each label, one label after another.
+pub struct Labelled {
+    starts: Vec<u32> = []
+    members: Vec<u16> = []
+}
+
+pub struct Model {
+    pub points: Vec<Point> = []
+    pub faces: Vec<Face> = []
+    planes: Vec<TextureAxes> = []
+    /// Draw by face priority, not depth alone.
+    layered: bool = false
+    /// The priority of all the faces when not `layered`, or -1.
+    priority: i32 = 0
+    /// One for each point until `gather_labels` or `light`; empty when the points have none.
+    point_labels: Vec<u8> = []
+    has_face_labels: bool = false
+    points_by_label: Labelled = Labelled {}
+    faces_by_label: Labelled = Labelled {}
+    /// Whether the faces still need their own colours after lighting.
+    pub coloured: bool = true
+    /// Kept only while a neighbour's light may still have to be merged in.
+    pub normals: Vec<Normal> = []
+    pub own_normals: Vec<Normal> = []
+    /// How far the model reaches above its origin, as a positive number.
+    pub height: i32 = 0
+    pub max_y: i32 = 0
+    pub min_x: i32 = 0
+    pub max_x: i32 = 0
+    pub min_z: i32 = 0
+    pub max_z: i32 = 0
+    pub radius: i32 = 0
+    /// Depth sorting: the distance from the nearest possible point to the origin, and to the farthest.
+    min_depth: i32 = 0
+    max_depth: i32 = 0
+    /// How far objects lying on this are raised.
+    pub obj_raise: i32 = 0
+    /// Pick by the box on screen rather than by face.
+    pub pick_box: bool = false
+}
+
+/// The model files received so far, and the ones asked for.
+pub struct ModelFiles {
+    pub files: Vec<Option<Vec<u8>>> = []
+    /// Models something needed that are not here. The owner takes these and fetches them.
+    pub wanted: Vec<i32> = []
+}
+
+pub fn ModelFiles.new(count: u64) -> ModelFiles {
+    let m = ModelFiles {}
+    for _ in 0..count { m.files.push(.None) }
+    m
+}
+
+/// Files model `id`. An empty file is a model with nothing in it.
+pub fn ModelFiles.put(mut m: ModelFiles, id: u64, move src: Vec<u8>) {
+    if id < m.files.len() { m.files[id] = .Some(move src) }
+}
+
+pub fn ModelFiles.drop(mut m: ModelFiles, id: u64) {
+    if id < m.files.len() { m.files[id] = .None }
+}
+
+/// Whether model `id` is here; asks for it if not.
+pub fn ModelFiles.ready(mut m: ModelFiles, id: i32) -> bool {
+    let at = id.to_u64()
+    if at < m.files.len() && m.files[at].is_some() { return true }
+    m.wanted.push(id)
+    false
+}
+
+/// The model in file `id`, or `.None` after asking for it.
+pub fn ModelFiles.load(mut m: ModelFiles, id: i32) -> Option<Model> {
+    if !m.ready(id) { return .None }
+    match m.files[id.to_u64()] {
+        .Some(src) => .Some(Model.parse(src))
+        .None => .None
+    }
+}
+
+/// Whether all of `ids` are here; asks for every one that is not.
+pub fn ModelFiles.all_ready(mut m: ModelFiles, ids: [i32]) -> bool {
+    let ready = true
+    for id in ids { if id != -1 && !m.ready(id) { ready = false } }
+    ready
+}
+
+/// The models in `ids` as one, leaving out those that are not here.
+pub fn ModelFiles.load_joined(mut m: ModelFiles, ids: [i32]) -> Option<Model> {
+    if ids.len() == 1 { return m.load(ids[0]) }
+    let parts: Vec<Model> = []
+    for id in ids {
+        match move m.load(id) {
+            .Some(part) => { parts.push(move part) }
+            .None => {}
+        }
+    }
+    .Some(Model.join(parts))
+}
+
+@inline
+priv fn take1(src: [u8], mut at: u64) -> i32 {
+    let v: i32 = if at < src.len() { src[at].to_i32() } else { 0 }
+    at += 1
+    v
+}
+
+@inline
+priv fn take2(src: [u8], mut at: u64) -> i32 {
+    let high = take1(src, mut at)
+    high << 8 | take1(src, mut at)
+}
+
+@inline
+priv fn take_smart(src: [u8], mut at: u64) -> i32 {
+    if at < src.len() && src[at] >= 128 { take2(src, mut at) - 0xc000 } else { take1(src, mut at) - 64 }
+}
+
+/// Reads a model file. A damaged one gives a damaged model, but one that is safe to draw.
+pub fn Model.parse(src: [u8]) -> Model {
+    let m = Model {}
+    if src.len() < 18 { return m }
+    let at = src.len() - 18
+    let points = take2(src, mut at).to_u64()
+    let faces = take2(src, mut at).to_u64()
+    let planes = take1(src, mut at).to_u64()
+    let has_kinds = take1(src, mut at) == 1
+    let priority = take1(src, mut at)
+    let has_alpha = take1(src, mut at) == 1
+    let has_face_labels = take1(src, mut at) == 1
+    let has_point_labels = take1(src, mut at) == 1
+    let x_len = take2(src, mut at).to_u64()
+    let y_len = take2(src, mut at).to_u64()
+    let _z_len = take2(src, mut at)
+    let index_len = take2(src, mut at).to_u64()
+
+    let point_flags: u64 = 0
+    let index_kinds = points
+    let priorities = index_kinds + faces
+    let face_labels = priorities + if priority == 255 { faces } else { 0 }
+    let kinds = face_labels + if has_face_labels { faces } else { 0 }
+    let point_labels = kinds + if has_kinds { faces } else { 0 }
+    let alphas = point_labels + if has_point_labels { points } else { 0 }
+    let indexes = alphas + if has_alpha { faces } else { 0 }
+    let colours = indexes + index_len
+    let axes = colours + faces * 2
+    let xs = axes + planes * 6
+    let ys = xs + x_len
+    let zs = ys + y_len
+    // Counts that the file has no room for come from damage.
+    if colours > src.len() { return m }
+
+    let p = Point { x: 0, y: 0, z: 0 }
+    m.points = Vec.with_capacity(points)
+    for _ in 0..points {
+        let flags = take1(src, mut point_flags)
+        if flags & 1 != 0 { p.x += take_smart(src, mut xs) }
+        if flags & 2 != 0 { p.y += take_smart(src, mut ys) }
+        if flags & 4 != 0 { p.z += take_smart(src, mut zs) }
+        m.points.push(p)
+        if has_point_labels { m.point_labels.push(take1(src, mut point_labels).to_u8()) }
+    }
+    if points == 0 { return m }
+
+    m.layered = priority == 255
+    m.priority = if m.layered { 0 } else { priority }
+    m.has_face_labels = has_face_labels
+    m.faces = Vec.with_capacity(faces)
+    let a: i32 = 0
+    let b: i32 = 0
+    let c: i32 = 0
+    for _ in 0..faces {
+        let order = take1(src, mut index_kinds)
+        if order == 1 {
+            a = take_smart(src, mut indexes) + c
+            b = take_smart(src, mut indexes) + a
+            c = take_smart(src, mut indexes) + b
+        } else if order >= 2 && order <= 4 {
+            if order == 2 {
+                b = c
+            } else if order == 3 {
+                a = c
+            } else {
+                std.mem.swap(mut a, mut b)
+            }
+            c += take_smart(src, mut indexes)
+        }
+        m.faces.push(Face {
+            a: point_index(a, points)
+            b: point_index(b, points)
+            c: point_index(c, points)
+            kind: if has_kinds { take1(src, mut kinds).to_i16() } else { 0 }
+            colour: take2(src, mut colours).to_u16()
+            priority: if m.layered { take1(src, mut priorities).to_u8() } else { priority.to_u8() }
+            alpha: if has_alpha { take1(src, mut alphas).to_u8() } else { 0 }
+            label: if has_face_labels { take1(src, mut face_labels).to_u8() } else { 0 }
+        })
+    }
+    for _ in 0..planes {
+        m.planes.push(TextureAxes {
+            p: point_index(take2(src, mut axes), points)
+            m: point_index(take2(src, mut axes), points)
+            n: point_index(take2(src, mut axes), points)
+        })
+    }
+    m
+}
+
+/// Points that do not exist become point 0, so that drawing never has to look.
+@inline
+priv fn point_index(i: i32, points: u64) -> u16 { if i.to_u64() < points { i.to_u16() } else { 0 } }
+
+/// Joins models that are not yet lit, sharing the points they have in common so that they move and
+/// are lit as one.
+pub fn Model.join(parts: [Model]) -> Model {
+    let m = Model.frame(parts)
+    m.has_face_labels = false
+    for part in parts { if part.has_face_labels { m.has_face_labels = true } }
+    for part in parts {
+        let first_plane = m.planes.len()
+        let moved: Vec<i32> = Vec.filled(part.points.len(), -1)
+        for f in part.faces {
+            let face = f
+            face.kind = shift_plane(f.kind, first_plane)
+            face.a = m.adopt(part, mut moved, f.a)
+            face.b = m.adopt(part, mut moved, f.b)
+            face.c = m.adopt(part, mut moved, f.c)
+            m.faces.push(face)
+        }
+        for t in part.planes {
+            m.planes.push(TextureAxes {
+                p: m.adopt(part, mut moved, t.p)
+                m: m.adopt(part, mut moved, t.m)
+                n: m.adopt(part, mut moved, t.n)
+            })
+        }
+    }
+    m
+}
+
+/// Puts lit models together as they are.
+pub fn Model.group(parts: [Model]) -> Model {
+    let m = Model.frame(parts)
+    m.coloured = false
+    for part in parts {
+        if part.coloured { m.coloured = true }
+        let first = m.points.len().to_u16()
+        let first_plane = m.planes.len()
+        for p in part.points { m.points.push(p) }
+        for f in part.faces {
+            m.faces.push(Face { a: f.a + first, b: f.b + first, c: f.c + first, kind: shift_plane(f.kind, first_plane), ..f })
+        }
+        for t in part.planes { m.planes.push(TextureAxes { p: t.p + first, m: t.m + first, n: t.n + first }) }
+    }
+    m.measure()
+    m
+}
+
+/// An empty model with the drawing order that `parts` need together.
+priv fn Model.frame(parts: [Model]) -> Model {
+    let m = Model { priority: -1 }
+    for part in parts {
+        if part.layered {
+            m.layered = true
+        } else {
+            if m.priority == -1 { m.priority = part.priority }
+            if m.priority != part.priority { m.layered = true }
+        }
+    }
+    m
+}
+
+@inline
+priv fn shift_plane(kind: i16, by: u64) -> i16 {
+    if kind & TEXTURED != 0 { kind + (by.to_i16() << 2) } else { kind }
+}
+
+/// The index of point `i` of `part` in `m`, added if `m` has none in the same place. `moved`
+/// remembers the answers.
+priv fn Model.adopt(mut m: Model, part: Model, mut moved: [i32], i: u16) -> u16 {
+    let at = i.to_u64()
+    if moved[at] >= 0 { return moved[at].to_u16() }
+    let p = part.points[at]
+    let found = m.points.len()
+    for j in 0..m.points.len() {
+        let q = m.points[j]
+        if q.x == p.x && q.y == p.y && q.z == p.z {
+            found = j
+            break
+        }
+    }
+    if found == m.points.len() {
+        m.points.push(p)
+        m.point_labels.push(if at < part.point_labels.len() { part.point_labels[at] } else { 0 })
+    }
+    moved[at] = found.to_i32()
+    found.to_u16()
+}
+
+/// Works out the cylinder the model fits in.
+@overflow(wrap)
+pub fn Model.measure(mut m: Model) {
+    let far: i32 = 0
+    for p in m.points { far = max(far, p.x * p.x + p.z * p.z) }
+    m.radius = (std.f64.sqrt(far.to_f64()) + 0.99).to_i32()
+    m.measure_height()
+}
+
+/// Works out the cylinder again after only heights have changed.
+@overflow(wrap)
+pub fn Model.measure_height(mut m: Model) {
+    m.height = 0
+    m.max_y = 0
+    for p in m.points {
+        m.height = max(m.height, -p.y)
+        m.max_y = max(m.max_y, p.y)
+    }
+    let flat = m.radius * m.radius
+    m.min_depth = (std.f64.sqrt((flat + m.height * m.height).to_f64()) + 0.99).to_i32()
+    m.max_depth = m.min_depth + (std.f64.sqrt((flat + m.max_y * m.max_y).to_f64()) + 0.99).to_i32()
+}
+
+/// Works out the box as well as the cylinder.
+@overflow(wrap)
+pub fn Model.measure_box(mut m: Model) {
+    m.height = 0
+    m.max_y = 0
+    m.min_x = 999999
+    m.max_x = -999999
+    m.min_z = 99999
+    m.max_z = -99999
+    let far: i32 = 0
+    for p in m.points {
+        m.min_x = min(m.min_x, p.x)
+        m.max_x = max(m.max_x, p.x)
+        m.min_z = min(m.min_z, p.z)
+        m.max_z = max(m.max_z, p.z)
+        m.height = max(m.height, -p.y)
+        m.max_y = max(m.max_y, p.y)
+        far = max(far, p.x * p.x + p.z * p.z)
+    }
+    m.radius = root(far.to_f64())
+    let flat = m.radius * m.radius
+    m.min_depth = root((flat + m.height * m.height).to_f64())
+    m.max_depth = m.min_depth + root((flat + m.max_y * m.max_y).to_f64())
+}
+
+/// Turns the model a quarter clockwise, seen from above.
+@overflow(wrap)
+pub fn Model.turn(mut m: Model) {
+    for p in mut m.points { p = Point { x: p.z, y: p.y, z: -p.x } }
+}
+
+/// Tips the model about the x axis by `angle`, out of 2048.
+@overflow(wrap)
+pub fn Model.tip(mut m: Model, r: Raster, angle: i32) {
+    let sin = cell(r.sin, angle)
+    let cos = cell(r.cos, angle)
+    for p in mut m.points { p = Point { x: p.x, y: (p.y * cos - p.z * sin) >> 16, z: (p.y * sin + p.z * cos) >> 16 } }
+}
+
+@overflow(wrap)
+pub fn Model.shift(mut m: Model, x: i32, y: i32, z: i32) {
+    for p in mut m.points { p = Point { x: p.x + x, y: p.y + y, z: p.z + z } }
+}
+
+/// Scales the model, 128 being its own size.
+@overflow(wrap)
+pub fn Model.scale(mut m: Model, x: i32, y: i32, z: i32) {
+    for p in mut m.points { p = Point { x: p.x * x / 128, y: p.y * y / 128, z: p.z * z / 128 } }
+}
+
+@overflow(wrap)
+pub fn Model.mirror(mut m: Model) {
+    for p in mut m.points { p.z = -p.z }
+    for f in mut m.faces { f = Face { a: f.c, c: f.a, ..f } }
+}
+
+pub fn Model.recolour(mut m: Model, from: i32, to: i32) {
+    for f in mut m.faces { if f.colour.to_i32() == from { f.colour = to.to_u16() } }
+}

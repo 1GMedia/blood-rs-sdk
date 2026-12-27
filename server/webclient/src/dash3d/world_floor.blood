@@ -1,0 +1,167 @@
+namespace client
+
+/// The colour that stands for each texture in low memory, as hue and saturation; most have none.
+priv fn texture_colour(id: i32) -> i32 {
+    match id {
+        1 => 39248
+        3 => 4643
+        15 => 43086
+        23 => 8602
+        25 => 28992
+        31 => 5056
+        46 => 3131
+        _ => 41
+    }
+}
+
+/// Which quarters of a square's sixteen the overlay covers on the minimap, by ground shape.
+priv const MAP_SHAPES: [u16; 13] = [
+    0b0000_0000_0000_0000
+    0b1111_1111_1111_1111
+    0b1111_0111_0011_0001
+    0b0001_0001_0011_0011
+    0b1000_1000_1100_1100
+    0b1111_1111_1110_1110
+    0b1111_1111_0111_0111
+    0b0011_0011_0011_0011
+    0b0011_0001_0000_0000
+    0b1100_1110_1111_1111
+    0b0001_0001_0011_1111
+    0b1110_1110_1100_0000
+    0b1111_0110_0000_0000
+]
+
+/// The place that quarter `at` of a turned square has in `MAP_SHAPES`.
+priv fn turned_quarter(at: u64, turn: i32) -> u64 {
+    let x = at & 3
+    let y = at >> 2
+    match turn {
+        0 => at
+        1 => (3 - x) * 4 + y
+        2 => 15 - at
+        _ => x * 4 + 3 - y
+    }
+}
+
+/// Paints the square's floor on the minimap, four by four pixels at `at` with `stride` to a row.
+pub fn World.draw_map_floor(w: World, level: i32, x: i32, z: i32, mut px: [i32], at: u64, stride: u64) {
+    let .Some(s) = w.square(level, x, z) else { return }
+    if at + stride * 3 + 4 > px.len() { return }
+    if w.pool[s].tile is .Some(t) {
+        if t.map_rgb == 0 { return }
+        for i in 0..16 { px[at + (i >> 2) * stride + (i & 3)] = t.map_rgb }
+        return
+    }
+    if w.pool[s].ground < 0 { return }
+    let g: view Ground = w.grounds[w.pool[s].ground.to_u64()]
+    let shape = MAP_SHAPES[g.shape.to_u64()]
+    for i in 0..16 {
+        let over = shape >> turned_quarter(i, g.turn).to_u16() & 1 != 0
+        if !over && g.under_rgb == 0 { continue }
+        px[at + (i >> 2) * stride + (i & 3)] = if over { g.over_rgb } else { g.under_rgb }
+    }
+}
+
+/// Draws a square's floor unless it is hidden. Returns whether there was one to draw.
+pub fn World.draw_floor(mut w: World, mut r: Raster, at: u64, level: i32, x: i32, z: i32) -> bool {
+    if w.pool[at].tile is .Some(t) {
+        if w.ground_hidden(level, x, z) { return false }
+        w.draw_tile(mut r, t, level, x, z)
+        return true
+    }
+    if w.pool[at].ground < 0 || w.ground_hidden(level, x, z) { return false }
+    w.draw_ground(mut r, w.pool[at].ground.to_u64(), x, z)
+    true
+}
+
+@overflow(wrap)
+priv fn World.draw_tile(mut w: World, mut r: Raster, t: Tile, level: i32, x: i32, z: i32) {
+    let x0 = (x << 7) - w.view.x
+    let z0 = (z << 7) - w.view.z
+    let sw = w.view.cam.see(x0, w.height(level, x, z) - w.view.y, z0)
+    let se = w.view.cam.see(x0 + 128, w.height(level, x + 1, z) - w.view.y, z0)
+    let ne = w.view.cam.see(x0 + 128, w.height(level, x + 1, z + 1) - w.view.y, z0 + 128)
+    let nw = w.view.cam.see(x0, w.height(level, x, z + 1) - w.view.y, z0 + 128)
+    if sw.z < NEAR || se.z < NEAR || ne.z < NEAR || nw.z < NEAR { return }
+    r.trans = 0
+    let north = Tri { a: t.ne, b: t.nw, c: t.se, ..r.project(ne, nw, se) }
+    w.draw_floor_face(mut r, north, if t.flat { plane(sw, se, nw) } else { plane(ne, nw, se) }, t.texture, x, z)
+    let south = Tri { a: t.sw, b: t.se, c: t.nw, ..r.project(sw, se, nw) }
+    w.draw_floor_face(mut r, south, plane(sw, se, nw), t.texture, x, z)
+}
+
+@overflow(wrap)
+priv fn World.draw_ground(mut w: World, mut r: Raster, id: u64, x: i32, z: i32) {
+    let eye: [Point; 6] = [Point { x: 0, y: 0, z: 0 }; 6]
+    for i in 0..w.grounds[id].points.len() {
+        let p = w.grounds[id].points[i]
+        eye[i] = w.view.cam.see(p.x - w.view.x, p.y - w.view.y, p.z - w.view.z)
+        if eye[i].z < NEAR { return }
+    }
+    r.trans = 0
+    let flat = w.grounds[id].flat
+    for i in 0..w.grounds[id].faces.len() {
+        let f = w.grounds[id].faces[i]
+        let a = eye[f.a.to_u64()]
+        let b = eye[f.b.to_u64()]
+        let c = eye[f.c.to_u64()]
+        let t = Tri { a: f.shade_a, b: f.shade_b, c: f.shade_c, ..r.project(a, b, c) }
+        w.draw_floor_face(mut r, t, if flat { plane(eye[0], eye[1], eye[3]) } else { plane(a, b, c) }, f.texture, x, z)
+    }
+}
+
+/// Where a triangle seen by the camera lies on screen.
+@inline
+@overflow(wrap)
+priv fn Raster.project(r: Raster, a: Point, b: Point, c: Point) -> Tri {
+    Tri {
+        xa: r.origin_x + (a.x << 9) / a.z
+        xb: r.origin_x + (b.x << 9) / b.z
+        xc: r.origin_x + (c.x << 9) / c.z
+        ya: r.origin_y + (a.y << 9) / a.z
+        yb: r.origin_y + (b.y << 9) / b.z
+        yc: r.origin_y + (c.y << 9) / c.z
+    }
+}
+
+@inline
+priv fn plane(a: Point, b: Point, c: Point) -> Plane {
+    Plane { x: a.x, y: a.y, z: a.z, xb: b.x, yb: b.y, zb: b.z, xc: c.x, yc: c.y, zc: c.z }
+}
+
+/// Draws a triangle of square (`x`, `z`) if it faces the camera, and checks it for the mouse.
+@overflow(wrap)
+priv fn World.draw_floor_face(mut w: World, mut r: Raster, t: Tri, p: Plane, texture: i32, x: i32, z: i32) {
+    if (t.xa - t.xb) * (t.yc - t.yb) - (t.ya - t.yb) * (t.xc - t.xb) <= 0 { return }
+    let last = r.to.last_x()
+    r.crosses = t.xa < 0 || t.xb < 0 || t.xc < 0 || t.xa > last || t.xb > last || t.xc > last
+    if w.view.picking && t.holds(w.view.pick_x, w.view.pick_y) {
+        w.view.picked_x = x
+        w.view.picked_z = z
+    }
+    if texture == -1 {
+        if t.a != NO_COLOUR { r.gouraud(t) }
+    } else if w.low_mem {
+        let hue = texture_colour(texture)
+        r.gouraud(Tri { a: lit_texture(hue, t.a), b: lit_texture(hue, t.b), c: lit_texture(hue, t.c), ..t })
+    } else {
+        r.textured(t, p, texture)
+    }
+}
+
+/// Whether (`x`, `y`) is inside.
+@overflow(wrap)
+priv fn Tri.holds(t: Tri, x: i32, y: i32) -> bool {
+    if y < min(min(t.ya, t.yb), t.yc) || y > max(max(t.ya, t.yb), t.yc) { return false }
+    if x < min(min(t.xa, t.xb), t.xc) || x > max(max(t.xa, t.xb), t.xc) { return false }
+    let ab = (y - t.ya) * (t.xb - t.xa) - (x - t.xa) * (t.yb - t.ya)
+    let ca = (y - t.yc) * (t.xa - t.xc) - (x - t.xc) * (t.ya - t.yc)
+    let bc = (y - t.yb) * (t.xc - t.xb) - (x - t.xb) * (t.yc - t.yb)
+    ab * bc > 0 && bc * ca > 0
+}
+
+/// Texture colour `hsl` as dark as a texture shade of `dark`.
+@overflow(wrap)
+priv fn lit_texture(hsl: i32, dark: i32) -> i32 {
+    (hsl & 0xff80) + max(min((127 - dark) * (hsl & 0x7f) / 160, 126), 2)
+}
