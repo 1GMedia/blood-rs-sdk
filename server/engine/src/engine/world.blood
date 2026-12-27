@@ -1,0 +1,234 @@
+namespace engine
+
+/// What the server is run with. It changes only when the packed data is read again.
+pub struct GameData {
+    pub cache: rscache.Cache
+    pub scripts: Scripts
+    pub config: WorldConfig
+}
+
+/// Which service a message of the world is for.
+@derive(Copy, Eq, Show)
+pub enum Service { Login, Friend, Logger }
+
+/// A message for one of the services that keep accounts, as JSON.
+@derive(Eq, Show)
+pub struct Mail {
+    pub to: Service
+    pub text: str
+}
+
+/// A script that waits for the world rather than for someone.
+pub struct WaitingScript {
+    pub state: ScriptState
+    /// The tick it goes on.
+    pub at: i32
+}
+
+/// A script to run because an npc came or went.
+@derive(Copy)
+pub struct NpcEvent {
+    pub script: ScriptRef
+    pub npc: NpcRef
+}
+
+/// An item that is yet to land.
+pub struct DelayedObj {
+    pub obj: Obj
+    pub receiver: i64
+    /// How long it stays once it is there.
+    pub ticks: i32
+    pub delay: i32
+}
+
+/// How many players and npcs there can be. Slot 0 stays empty, and the client has its own use for the
+/// last.
+pub const LAST_PLAYER_SLOT: u64 = 2046
+pub const MAX_NPCS: u64 = 16383
+
+/// The world: everyone and everything in it.
+///
+/// Players are kept by slot and npcs by id, so that code can change one in place, as in
+/// `w.players[p].mob.tele = true`. Such a number is good for the moment only. What is kept for later
+/// is a [[PlayerRef]] or [[NpcRef]].
+pub struct World {
+    pub players: Vec<Player>
+    pub npcs: Vec<Npc>
+    pub ground: Ground
+    pub infos: Infos
+    pub finder: routefinder.PathFinder
+    /// The players in the world by slot, in eight groups by address. This is the order of their turns.
+    pub turns: Vec<Vec<u64>>
+    /// The players that join at the end of this tick.
+    pub arrivals: Vec<Player> = []
+    pub tick: i32 = 0
+    /// The tick the server stops, or -1.
+    pub shutdown_tick: i32 = -1
+
+    pub invs: Vec<Inventory> = []
+    pub vars: Vec<i32> = []
+    pub text_vars: Vec<str> = []
+    pub waiting: Vec<WaitingScript> = []
+    pub npc_events: Vec<NpcEvent> = []
+    pub delayed_objs: Vec<DelayedObj> = []
+
+    /// What the services are to be told.
+    pub mail: Vec<Mail> = []
+
+    /// Players by uid. The last uid given out.
+    pub uids: Map<i32, PlayerRef> = Map.new()
+    pub last_uid: i32 = 0
+    /// The id of the last npc made. The next gets the first free one after it.
+    pub last_npc: u64 = 0
+    /// Never the same twice: for players, npcs and scripts.
+    pub next_serial: u64 = 1
+}
+
+/// A world with nobody in it, as `data` describes it.
+pub fn World.new(data: GameData) -> World {
+    let rules = GroundRules { members: data.config.node.members }
+    let w = World {
+        players: [Player.blank() for _ in 0..PLAYER_SLOTS]
+        npcs: [Npc.blank() for _ in 0..MAX_NPCS]
+        ground: Ground.new(rules)
+        infos: Infos.new()
+        finder: routefinder.PathFinder.new()
+        turns: [[] for _ in 0..8]
+    }
+    for kind in data.cache.invs.all { if kind.scope == rscache.SCOPE_SHARED { w.invs.push(Inventory.of(kind)) } }
+    w.vars = [start_value(v.var_type) for v in data.cache.varss.all]
+    w.text_vars = Vec.filled(w.vars.len(), "")
+    w
+}
+
+pub fn World.new_serial(mut w: World) -> u64 {
+    let n = w.next_serial
+    w.next_serial += 1
+    n
+}
+
+/// The slot of a player, while nobody else has it. The player may have left the world.
+pub fn World.player(w: World, r: PlayerRef) -> Option<u64> { if w.players[r.slot].serial == r.serial { .Some(r.slot) } else { .None } }
+
+/// The id of an npc, likewise.
+pub fn World.npc(w: World, r: NpcRef) -> Option<u64> { if w.npcs[r.slot].serial == r.serial { .Some(r.slot) } else { .None } }
+
+pub fn World.player_ref(w: World, p: u64) -> PlayerRef { PlayerRef { slot: p, serial: w.players[p].serial } }
+
+pub fn World.npc_ref(w: World, n: u64) -> NpcRef { NpcRef { slot: n, serial: w.npcs[n].serial } }
+
+/// The player in the world with a slot that a client sent.
+pub fn World.player_at(w: World, slot: i32) -> Option<u64> {
+    if slot < 1 || slot.to_u64() > LAST_PLAYER_SLOT || w.players[slot.to_u64()].slot == -1 { return .None }
+    .Some(slot.to_u64())
+}
+
+pub fn World.player_by_uid(w: World, uid: i32) -> Option<u64> { w.player(w.uids.get_cloned(uid)?) }
+
+/// The player in the world with a base-37 name.
+pub fn World.player_by_name(w: World, name: i64) -> Option<u64> {
+    for group in w.turns { for p in group { if w.players[p].name37 == name { return .Some(p) } } }
+    .None
+}
+
+/// The npc with an id that a client sent.
+pub fn World.npc_at(w: World, nid: i32) -> Option<u64> {
+    if nid < 0 || nid.to_u64() >= w.npcs.len() || !w.npcs[nid.to_u64()].listed { return .None }
+    .Some(nid.to_u64())
+}
+
+/// The npc with a uid, unless it has another type by now.
+pub fn World.npc_by_uid(w: World, uid: i32) -> Option<u64> {
+    let n = w.npc_at(uid & 0xffff)?
+    if w.npcs[n].kind == (uid >> 16) & 0xffff { .Some(n) } else { .None }
+}
+
+/// The slots of the players in the world, in the order of their turns.
+pub fn World.online(w: World) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for group in w.turns { for p in group { out.push(p) } }
+    out
+}
+
+pub fn World.player_count(w: World) -> i32 {
+    let n = 0i32
+    for i in 1..LAST_PLAYER_SLOT + 1 { if w.players[i].slot != -1 { n += 1 } }
+    n
+}
+
+pub fn World.npc_count(w: World) -> i32 {
+    let n = 0i32
+    for npc in w.npcs { if npc.listed { n += 1 } }
+    n
+}
+
+/// Whether the server is stopping, and nothing is protected any more.
+pub fn World.is_shut_down(w: World) -> bool { w.shutdown_tick != -1 && w.tick >= w.shutdown_tick }
+
+/// Whether it stops within 50 ticks.
+pub fn World.shuts_down_soon(w: World) -> bool { w.shutdown_tick != -1 && w.tick >= w.shutdown_tick - 50 }
+
+/// Whether a script may have protected access to a player now.
+pub fn World.can_access(w: World, p: u64) -> bool { w.is_shut_down() || !w.players[p].protect && !w.players[p].is_busy() }
+
+/// What a target covers, and on which level. None when it is gone.
+pub fn World.place_of(w: World, t: Target) -> Option<(Footprint, i32)> {
+    match t {
+        .None => .None
+        .Player(r) => {
+            let mob = w.players[w.player(r)?].mob
+            .Some((mob.footprint(), mob.at.level))
+        }
+        .Npc(r) => {
+            let mob = w.npcs[w.npc(r)?].mob
+            .Some((mob.footprint(), mob.at.level))
+        }
+        .Loc(key) => {
+            let loc = w.ground.loc(key)?
+            .Some((Footprint { x: loc.at.x, z: loc.at.z, width: loc.width, length: loc.length }, loc.at.level))
+        }
+        .Obj(key) => {
+            let at = w.ground.obj(key)?.at
+            .Some((Footprint { x: at.x, z: at.z }, at.level))
+        }
+    }
+}
+
+/// Sends a message to a player's client, if it has one.
+pub fn Player.write(mut p: Player, message: ServerMessage) {
+    if p.client is .None { return }
+    let client = std.mem.take(mut p.client)
+    match move client {
+        .Some(c) => {
+            let open = move c
+            open.out.push_bytes(open.writer.write(message))
+            p.client = .Some(move open)
+        }
+        .None => {}
+    }
+}
+
+/// Queues a script for a player. One of the engine's own runs as soon as it can.
+pub fn Player.enqueue(mut p: Player, script: ScriptRef, kind: QueueKind, delay: i32, move args: Vec<ScriptArg>) {
+    let ticket = p.next_ticket
+    p.next_ticket += 1
+    let entry = QueuedScript { kind, script, args, delay: if kind == .Engine { 0 } else { delay }, ticket }
+    match kind {
+        .Engine => p.engine_queue.push(move entry)
+        .Weak => p.weak_queue.push(move entry)
+        _ => p.queue.push(move entry)
+    }
+}
+
+/// Lets `script` run every `interval` ticks, in place of the timer it had.
+pub fn World.set_timer(mut w: World, d: GameData, p: u64, move timer: ScriptTimer) {
+    let id = d.scripts.get(timer.script).id
+    let place = w.players[p].timers.find_index({ t => d.scripts.get(t.script).id == id })
+    if place is .Some(i) { w.players[p].timers[i] = move timer } else { w.players[p].timers.push(move timer) }
+}
+
+/// Queues `[ai_queue<queue>]` for an npc.
+pub fn Npc.enqueue(mut n: Npc, queue: i32, delay: i32, move args: Vec<ScriptArg>, last_int: i32) {
+    n.queue.push(QueuedNpcScript { queue, args, delay, last_int, ticket: n.next_ticket })
+    n.next_ticket += 1
+}
