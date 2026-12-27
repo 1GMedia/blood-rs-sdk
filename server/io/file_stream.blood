@@ -1,0 +1,144 @@
+namespace rsio
+
+/// The client cache: five archives of numbered files, stored as 520-byte sectors in one data file
+/// with an index per archive. It is held in memory; `save` writes it back.
+pub struct FileStream {
+    priv dat: std.bytes.Bytes
+    priv idx: Vec<std.bytes.Bytes>
+}
+
+pub const ARCHIVES: u64 = 5
+priv const SECTOR: u64 = 520
+priv const CHUNK: u64 = 512
+priv const MAX_FILE: u64 = 2_000_000
+
+pub fn FileStream.new() -> FileStream {
+    let idx: Vec<std.bytes.Bytes> = []
+    for _ in 0..ARCHIVES { idx.push(std.bytes.Bytes.new()) }
+    FileStream { dat: std.bytes.Bytes.new(), idx }
+}
+
+/// Reads the cache in `dir`. A missing file counts as empty.
+pub fn FileStream.open(dir: str) -> FileStream needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idx: Vec<std.bytes.Bytes> = []
+    for i in 0..ARCHIVES { idx.push(read_or_empty(std.path.join(dir, "main_file_cache.idx${i}"))?) }
+    FileStream { dat: read_or_empty(std.path.join(dir, "main_file_cache.dat"))?, idx }
+}
+
+priv fn read_or_empty(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return std.bytes.Bytes.new() }
+    std.bytes.Bytes.from_vec(std.sys.Fs.read(path)?)
+}
+
+pub fn FileStream.save(s: FileStream, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rsio.write_file(std.path.join(dir, "main_file_cache.dat"), s.dat)?
+    for i in 0..ARCHIVES { rsio.write_file(std.path.join(dir, "main_file_cache.idx${i}"), s.idx[i])? }
+}
+
+/// How many file slots `archive` has, including empty ones.
+pub fn FileStream.count(s: FileStream, archive: u64) -> u64 {
+    if archive >= ARCHIVES { 0 } else { s.idx[archive].len() / 6 }
+}
+
+/// The size and first sector of a file, if its index entry is usable.
+priv fn FileStream.locate(s: FileStream, archive: u64, file: u64) -> Option<(u64, u64)> {
+    if file >= s.count(archive) { return .None }
+    let size = std.bytes.load_u24_be(s.idx[archive], file * 6).to_u64()
+    let sector = std.bytes.load_u24_be(s.idx[archive], file * 6 + 3).to_u64()
+    if size > MAX_FILE || sector == 0 || sector > s.dat.len() / SECTOR { return .None }
+    .Some((size, sector))
+}
+
+pub fn FileStream.has(s: FileStream, archive: u64, file: u64) -> bool { s.locate(archive, file).is_some() }
+
+/// The stored bytes of a file, or `.None` when it is absent or its sector chain is broken.
+pub fn FileStream.read(s: FileStream, archive: u64, file: u64) -> Option<Vec<u8>> {
+    let .Some((size, first)) = s.locate(archive, file) else { return .None }
+    let sector = first
+    let out = Vec.with_capacity<u8>(size)
+    let part: u64 = 0
+    while out.len() < size {
+        if sector == 0 { return .None }
+        let at = sector * SECTOR
+        let count = std.num.min(size - out.len(), CHUNK)
+        if at + 8 + count > s.dat.len() { return .None }
+        let head = s.dat.view_range(at, at + 8)
+        if std.bytes.load_u16_be(head, 0) != file || std.bytes.load_u16_be(head, 2) != part { return .None }
+        if head[7] != archive + 1 { return .None }
+        sector = std.bytes.load_u24_be(head, 4).to_u64()
+        if sector > s.dat.len() / SECTOR { return .None }
+        out.push_bytes(s.dat.view_range(at + 8, at + 8 + count))
+        part += 1
+    }
+    .Some(move out)
+}
+
+/// The unpacked bytes of a file. Archive 0 holds Jagfiles, which are stored as they are.
+pub fn FileStream.read_unpacked(s: FileStream, archive: u64, file: u64) -> Option<Vec<u8>> {
+    let .Some(raw) = s.read(archive, file) else { return .None }
+    if archive == 0 { return .Some(move raw) }
+    rsio.gunzip(raw)
+}
+
+/// Stores a file, followed by its version when that is not 0. Unchanged data is left where it is.
+pub fn FileStream.write(mut s: FileStream, archive: u64, file: u64, bytes: [u8], version: i32 = 0) -> bool {
+    if archive >= ARCHIVES { return false }
+    let data = Vec.with_capacity<u8>(bytes.len() + 2)
+    data.push_bytes(bytes)
+    if version != 0 {
+        data.push((version >> 8).to_u8())
+        data.push(version.to_u8())
+    }
+    if s.read(archive, file) is .Some(old) && std.bytes.eq(old, data) { return true }
+
+    let sector = std.num.max(((s.dat.len() + SECTOR - 1) / SECTOR), 1)
+    let slot = file * 6
+    if s.idx[archive].len() < slot + 6 { s.idx[archive].resize(slot + 6, 0) }
+    s.idx[archive].put_u24_be(slot, data.len().to_u32())
+    s.idx[archive].put_u24_be(slot + 3, sector.to_u32())
+
+    let written: u64 = 0
+    let part: u64 = 0
+    while written < data.len() {
+        let next = std.num.max(((s.dat.len() + SECTOR - 1) / SECTOR), 1)
+        if next == sector { next += 1 }
+        if data.len() - written <= CHUNK { next = 0 }
+        let count = std.num.min(data.len() - written, CHUNK)
+        let at = sector * SECTOR
+        if s.dat.len() < at + 8 + count { s.dat.resize(at + 8 + count, 0) }
+        s.dat.put_u16_be(at, file.to_u16())
+        s.dat.put_u16_be(at + 2, part.to_u16())
+        s.dat.put_u24_be(at + 4, next.to_u32())
+        s.dat.set(at + 7, (archive + 1).to_u8())
+        s.dat.copy_from_slice(at + 8, data, written, count)
+        written += count
+        sector = next
+        part += 1
+    }
+    true
+}
+
+pub fn FileStream.clear_archive(mut s: FileStream, archive: u64) {
+    if archive < ARCHIVES { s.idx[archive].clear() }
+}
+
+/// Gzips `bytes` with a fixed header, so equal input gives equal output on every host.
+pub fn gzip(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0]
+    let body = std.compress.deflate.deflate_level(bytes, 6)
+    out.append_move(move body)
+    let tail = std.bytes.Bytes.new()
+    tail.push_u32_le(std.hash.crc32(bytes))
+    tail.push_u32_le(bytes.len().to_u32())
+    out.push_bytes(tail.view_of())
+    out
+}
+
+/// Unpacks one gzip member of at most 64 MiB. Bytes after it, such as a version, are ignored.
+pub fn gunzip(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 8 || bytes[3] != 0 { return .None }
+    let options = std.compress.deflate.Options { max_out: 67_108_864 }
+    let r = try std.compress.deflate.inflate_consumed(bytes[10..], options, 32768)
+    let .Ok(done) = r else { return .None }
+    .Some(done.bytes.clone())
+}

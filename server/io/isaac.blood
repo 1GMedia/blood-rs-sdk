@@ -1,0 +1,93 @@
+namespace rsio
+
+/// The ISAAC stream that hides packet opcodes. Both ends seed one per direction.
+pub struct Isaac {
+    priv count: u64 = 0
+    priv rsl: Vec<u32>
+    priv mem: Vec<u32>
+    priv a: u32 = 0
+    priv b: u32 = 0
+    priv c: u32 = 0
+}
+
+priv const GOLDEN: u32 = 0x9e37_79b9
+
+@overflow(wrap)
+priv fn mix(mut s: [u32; 8]) {
+    s[0] ^= s[1] << 11
+    s[3] += s[0]
+    s[1] += s[2]
+    s[1] ^= s[2] >> 2
+    s[4] += s[1]
+    s[2] += s[3]
+    s[2] ^= s[3] << 8
+    s[5] += s[2]
+    s[3] += s[4]
+    s[3] ^= s[4] >> 16
+    s[6] += s[3]
+    s[4] += s[5]
+    s[4] ^= s[5] << 10
+    s[7] += s[4]
+    s[5] += s[6]
+    s[5] ^= s[6] >> 4
+    s[0] += s[5]
+    s[6] += s[7]
+    s[6] ^= s[7] << 8
+    s[1] += s[6]
+    s[7] += s[0]
+    s[7] ^= s[0] >> 9
+    s[2] += s[7]
+    s[0] += s[1]
+}
+
+@overflow(wrap)
+pub fn Isaac.new(seed: [i32]) -> Isaac {
+    let rsl = Vec.filled<u32>(256, 0)
+    let mem = Vec.filled<u32>(256, 0)
+    for i in 0..seed.len() { rsl[i] = seed[i].to_u32() }
+    let s: [u32; 8] = [GOLDEN; 8]
+    for _ in 0..4 { mix(mut s) }
+    for pass in 0..2 {
+        let i: u64 = 0
+        while i < 256 {
+            for j in 0..8 { s[j] += if pass == 0 { rsl[i + j] } else { mem[i + j] } }
+            mix(mut s)
+            for j in 0..8 { mem[i + j] = s[j] }
+            i += 8
+        }
+    }
+    let out = Isaac { rsl, mem }
+    refill(mut out)
+    out.count = 256
+    out
+}
+
+@overflow(wrap)
+priv fn refill(mut r: Isaac) {
+    r.c += 1
+    r.b += r.c
+    for i in 0..256 {
+        let x = r.mem[i]
+        r.a ^= match i & 3 {
+            0 => r.a << 13
+            1 => r.a >> 6
+            2 => r.a << 2
+            _ => r.a >> 16
+        }
+        r.a += r.mem[(i + 128) & 0xff]
+        let y = r.mem[((x >> 2) & 0xff).to_u64()] + r.a + r.b
+        r.mem[i] = y
+        r.b = r.mem[((y >> 10) & 0xff).to_u64()] + x
+        r.rsl[i] = r.b
+    }
+}
+
+/// The next 32 bits. Only the low byte is added to an opcode.
+pub fn Isaac.next(mut r: Isaac) -> i32 {
+    if r.count == 0 {
+        refill(mut r)
+        r.count = 256
+    }
+    r.count -= 1
+    r.rsl[r.count].to_i32()
+}

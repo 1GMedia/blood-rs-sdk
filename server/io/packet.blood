@@ -1,0 +1,309 @@
+namespace rsio
+
+/// A game packet: big-endian reads and writes at `pos`, plus a bit cursor.
+///
+/// Reads never trap. One that runs past the end yields zero and sets `overrun`, which stays set, so
+/// a decoder reads every field and then checks `overrun` once. Writes grow the buffer.
+pub struct Packet {
+    pub data: std.bytes.Bytes
+    pub pos: u64 = 0
+    pub bit_pos: u64 = 0
+    pub overrun: bool = false
+}
+
+/// An empty packet to write into.
+pub fn Packet.new() -> Packet { Packet { data: std.bytes.Bytes.new() } }
+
+/// A zero-filled packet of `size` bytes.
+pub fn Packet.zeroed(size: u64) -> Packet { Packet { data: std.bytes.Bytes.zeroed(size) } }
+
+/// A packet over a copy of `src`, positioned at the start.
+pub fn Packet.of(src: [u8]) -> Packet {
+    let data = std.bytes.Bytes.with_capacity(src.len())
+    data.push_bytes(src)
+    Packet { data }
+}
+
+/// A packet that takes over `src`, positioned at the start.
+pub fn Packet.from_vec(move src: Vec<u8>) -> Packet {
+    Packet { data: std.bytes.Bytes.from_vec(move src) }
+}
+
+pub fn Packet.load(path: str) -> Packet needs { std.sys.Fs } fails { std.sys.IoError } {
+    Packet.from_vec(std.sys.Fs.read(path)?)
+}
+
+/// Writes the bytes before `pos` to `path`, creating its directory.
+pub fn Packet.save(p: Packet, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rsio.write_file(path, p.written())?
+}
+
+/// Writes `bytes` to `path`, creating its directory.
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+pub fn Packet.len(p: Packet) -> u64 { p.data.len() }
+
+pub fn Packet.available(p: Packet) -> u64 {
+    if p.pos >= p.data.len() { 0 } else { p.data.len() - p.pos }
+}
+
+/// The bytes written so far.
+pub fn Packet.written(p: Packet) -> [u8] { p.data.view_range(0, p.pos) }
+
+/// Rewinds for reuse and keeps the storage.
+pub fn Packet.reset(mut p: Packet) {
+    p.data.clear()
+    p.pos = 0
+    p.bit_pos = 0
+    p.overrun = false
+}
+
+/// Claims `n` bytes to read and returns where they start, or `.None` (and `overrun`) past the end.
+priv fn take(mut p: Packet, n: u64) -> Option<u64> {
+    let at = p.pos
+    let len = p.data.len()
+    if at > len || n > len - at {
+        p.overrun = true
+        p.pos = len
+        return .None
+    }
+    p.pos = at + n
+    .Some(at)
+}
+
+/// Claims `n` bytes to write and returns where they start.
+priv fn claim(mut p: Packet, n: u64) -> u64 {
+    let at = p.pos
+    if at + n > p.data.len() { p.data.resize(at + n, 0) }
+    p.pos = at + n
+    at
+}
+
+pub fn Packet.g1(mut p: Packet) -> i32 {
+    let .Some(at) = take(mut p, 1) else { return 0 }
+    p.data.byte(at).to_i32()
+}
+
+pub fn Packet.g1b(mut p: Packet) -> i32 {
+    let .Some(at) = take(mut p, 1) else { return 0 }
+    p.data.byte(at).to_i8().to_i32()
+}
+
+pub fn Packet.g2(mut p: Packet) -> i32 {
+    let .Some(at) = take(mut p, 2) else { return 0 }
+    std.bytes.load_u16_be(p.data, at).to_i32()
+}
+
+pub fn Packet.g2s(mut p: Packet) -> i32 {
+    let .Some(at) = take(mut p, 2) else { return 0 }
+    std.bytes.load_i16_be(p.data, at).to_i32()
+}
+
+pub fn Packet.ig2(mut p: Packet) -> i32 {
+    let .Some(at) = take(mut p, 2) else { return 0 }
+    std.bytes.load_u16_le(p.data, at).to_i32()
+}
+
+pub fn Packet.g3(mut p: Packet) -> i32 {
+    let .Some(at) = take(mut p, 3) else { return 0 }
+    std.bytes.load_u24_be(p.data, at).to_i32()
+}
+
+pub fn Packet.g4(mut p: Packet) -> u32 {
+    let .Some(at) = take(mut p, 4) else { return 0 }
+    std.bytes.load_u32_be(p.data, at)
+}
+
+pub fn Packet.g4s(mut p: Packet) -> i32 {
+    let .Some(at) = take(mut p, 4) else { return 0 }
+    std.bytes.load_i32_be(p.data, at)
+}
+
+pub fn Packet.g8(mut p: Packet) -> i64 {
+    let .Some(at) = take(mut p, 8) else { return 0 }
+    std.bytes.load_i64_be(p.data, at)
+}
+
+pub fn Packet.gbool(mut p: Packet) -> bool { p.g1() == 1 }
+
+/// A newline-terminated string.
+pub fn Packet.gjstr(mut p: Packet) -> str { p.gstr_to(10) }
+
+/// A string that ends at `terminator`. Each byte is one Latin-1 character.
+pub fn Packet.gstr_to(mut p: Packet, terminator: u8) -> str {
+    let len = p.data.len()
+    let from = p.pos
+    let end = from
+    while end < len && p.data.byte(end) != terminator { end += 1 }
+    if end >= len {
+        p.overrun = true
+        p.pos = len
+    } else {
+        p.pos = end + 1
+    }
+    if from >= end { return "" }
+    rsio.latin1_to_str(p.data.view_range(from, end))
+}
+
+/// Signed smart: one byte for -64..=63, two for -16384..=16383.
+pub fn Packet.gsmart_signed(mut p: Packet) -> i32 {
+    if p.peek() < 0x80 { p.g1() - 0x40 } else { p.g2() - 0xc000 }
+}
+
+/// Unsigned smart: one byte below 128, two below 32768.
+pub fn Packet.gsmart_unsigned(mut p: Packet) -> i32 {
+    if p.peek() < 0x80 { p.g1() } else { p.g2() - 0x8000 }
+}
+
+/// The byte at `pos` without consuming it, or 0 at the end.
+pub fn Packet.peek(p: Packet) -> i32 {
+    if p.pos < p.data.len() { p.data.byte(p.pos).to_i32() } else { 0 }
+}
+
+/// Reads `n` bytes, or none (and `overrun`) when fewer remain.
+pub fn Packet.gdata(mut p: Packet, n: u64) -> Vec<u8> {
+    let .Some(at) = take(mut p, n) else { return [] }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(p.data.view_range(at, at + n))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Packet.skip(mut p: Packet, n: u64) { let _ = take(mut p, n) }
+
+@overflow(wrap)
+pub fn Packet.gvarint(mut p: Packet) -> u32 {
+    let b = p.g1().to_u32()
+    let out: u32 = 0
+    while b & 0x80 != 0 {
+        out = (out | (b & 0x7f)) << 7
+        b = p.g1().to_u32()
+    }
+    out | b
+}
+
+pub fn Packet.p1(mut p: Packet, v: i32) {
+    let at = claim(mut p, 1)
+    p.data.set(at, v.to_u8())
+}
+
+pub fn Packet.p2(mut p: Packet, v: i32) {
+    let at = claim(mut p, 2)
+    p.data.put_u16_be(at, v.to_u16())
+}
+
+pub fn Packet.ip2(mut p: Packet, v: i32) {
+    let at = claim(mut p, 2)
+    p.data.put_u16_le(at, v.to_u16())
+}
+
+pub fn Packet.p3(mut p: Packet, v: i32) {
+    let at = claim(mut p, 3)
+    p.data.put_u24_be(at, v.to_u32() & 0xffffff)
+}
+
+pub fn Packet.p4(mut p: Packet, v: i32) {
+    let at = claim(mut p, 4)
+    p.data.put_u32_be(at, v.to_u32())
+}
+
+pub fn Packet.ip4(mut p: Packet, v: i32) {
+    let at = claim(mut p, 4)
+    p.data.put_u32_le(at, v.to_u32())
+}
+
+pub fn Packet.p8(mut p: Packet, v: i64) {
+    let at = claim(mut p, 8)
+    p.data.put_u64_be(at, v.to_u64())
+}
+
+pub fn Packet.pbool(mut p: Packet, v: bool) { p.p1(if v { 1 } else { 0 }) }
+
+/// A newline-terminated string, one byte per character.
+pub fn Packet.pjstr(mut p: Packet, s: str) { p.pstr_to(s, 10) }
+
+pub fn Packet.pstr_to(mut p: Packet, s: str, terminator: u8) {
+    for c in s.chars() { p.p1(c.to_i32()) }
+    p.p1(terminator.to_i32())
+}
+
+pub fn Packet.pdata(mut p: Packet, src: [u8]) {
+    let at = claim(mut p, src.len())
+    p.data.copy_from_slice(at, src, 0, src.len())
+}
+
+/// Fills in a size reserved before the last `size` bytes.
+pub fn Packet.psize4(mut p: Packet, size: u64) { p.data.put_u32_be(p.pos - size - 4, size.to_u32()) }
+
+pub fn Packet.psize2(mut p: Packet, size: u64) { p.data.put_u16_be(p.pos - size - 2, size.to_u16()) }
+
+pub fn Packet.psize1(mut p: Packet, size: u64) { p.data.set(p.pos - size - 1, size.to_u8()) }
+
+/// Signed smart, the inverse of `gsmart_signed`. `v` must be in -16384..=16383.
+pub fn Packet.psmart_signed(mut p: Packet, v: i32) {
+    assert v >= -16384 && v < 16384
+    if v < 64 && v >= -64 { p.p1(v + 64) } else { p.p2(v + 0xc000) }
+}
+
+/// Unsigned smart, the inverse of `gsmart_unsigned`. `v` must be in 0..=32767.
+pub fn Packet.psmart_unsigned(mut p: Packet, v: i32) {
+    assert v >= 0 && v < 32768
+    if v < 128 { p.p1(v) } else { p.p2(v + 0x8000) }
+}
+
+pub fn Packet.pvarint(mut p: Packet, v: u32) {
+    if v >= 0x1000_0000 { p.p1(((v >> 28) | 0x80).to_i32()) }
+    if v >= 0x20_0000 { p.p1(((v >> 21) | 0x80).to_i32()) }
+    if v >= 0x4000 { p.p1(((v >> 14) | 0x80).to_i32()) }
+    if v >= 0x80 { p.p1(((v >> 7) | 0x80).to_i32()) }
+    p.p1((v & 0x7f).to_i32())
+}
+
+pub fn Packet.bit_start(mut p: Packet) { p.bit_pos = p.pos << 3 }
+
+pub fn Packet.bit_end(mut p: Packet) { p.pos = (p.bit_pos + 7) >> 3 }
+
+/// Reads `n` bits, up to 32, most significant first.
+pub fn Packet.gbit(mut p: Packet, n: u64) -> i32 {
+    let bits = p.bit_pos
+    let end = bits + n
+    if end > p.data.len() << 3 {
+        p.overrun = true
+        p.bit_pos = p.data.len() << 3
+        return 0
+    }
+    p.bit_pos = end
+    let acc: u64 = 0
+    for i in (bits >> 3)..((end + 7) >> 3) {
+        acc = (acc << 8) | p.data.byte(i).to_u64()
+    }
+    let tail = (8 - (end & 7)) & 7
+    let mask: u64 = (1 << n) - 1
+    ((acc >> tail) & mask).to_u32().to_i32()
+}
+
+/// Writes the low `n` bits of `v`, up to 32, most significant first.
+pub fn Packet.pbit(mut p: Packet, n: u64, v: i32) {
+    let end = p.bit_pos + n
+    let need = (end + 7) >> 3
+    if need > p.data.len() { p.data.resize(need, 0) }
+    let left = n
+    let at = p.bit_pos
+    let value = v.to_u32().to_u64()
+    while left > 0 {
+        let room = 8 - (at & 7)
+        let count = if left < room { left } else { room }
+        let shift = room - count
+        let mask: u64 = ((1 << count) - 1) << shift
+        let chunk = ((value >> (left - count)) << shift) & mask
+        let i = at >> 3
+        let old = p.data.byte(i).to_u64()
+        p.data.set(i, ((old & (0xff ^ mask)) | chunk).to_u8())
+        at += count
+        left -= count
+    }
+    p.bit_pos = end
+}

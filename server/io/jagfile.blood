@@ -1,0 +1,353 @@
+namespace rsio
+
+/// A Jagfile: a small archive of named files, stored by name hash. Either every file is BZip2
+/// compressed on its own, or (`whole`) the archive is compressed once.
+pub struct Jagfile {
+    pub whole: bool = false
+    pub entries: Vec<JagEntry> = []
+}
+
+/// One archived file. `packed` holds its stored bytes, still compressed unless the archive is `whole`.
+pub struct JagEntry {
+    pub hash: i32
+    pub name: str = ""
+    pub unpacked_size: u64
+    pub packed: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum JagfileError {
+    Truncated
+    BadCompression(Bzip2Error)
+}
+
+pub fn Jagfile.new(whole: bool = false) -> Jagfile { Jagfile { whole } }
+
+pub fn Jagfile.parse(bytes: [u8]) -> Jagfile fails { JagfileError } {
+    if bytes.len() < 6 { fail JagfileError.Truncated }
+    let unpacked = std.bytes.load_u24_be(bytes, 0).to_u64()
+    let packed = std.bytes.load_u24_be(bytes, 3).to_u64()
+    if unpacked == packed { return parse_entries(rsio.Packet.of(bytes[6..]), false)? }
+    let data = inflate(bytes[6..], unpacked)?
+    parse_entries(rsio.Packet.from_vec(move data), true)?
+}
+
+priv fn inflate(src: [u8], size: u64) -> Vec<u8> fails { JagfileError } {
+    rsio.bzip2_decompress(src, size) catch { e => fail JagfileError.BadCompression(e) }
+}
+
+priv fn parse_entries(move src: Packet, whole: bool) -> Jagfile fails { JagfileError } {
+    let count = src.g2().to_u64()
+    let at = src.pos + count * 10
+    let entries = Vec.with_capacity<JagEntry>(count)
+    for _ in 0..count {
+        let hash = src.g4s()
+        let unpacked_size = src.g3().to_u64()
+        let size = src.g3().to_u64()
+        if src.overrun || at + size > src.len() { fail JagfileError.Truncated }
+        let packed: Vec<u8> = []
+        packed.push_bytes(src.data.view_range(at, at + size))
+        entries.push(JagEntry { hash, name: known_name(hash), unpacked_size, packed: move packed })
+        at += size
+    }
+    Jagfile { whole, entries: move entries }
+}
+
+pub fn Jagfile.load(path: str) -> Jagfile needs { std.sys.Fs } fails { std.sys.IoError, JagfileError } {
+    Jagfile.parse(std.sys.Fs.read(path)?)?
+}
+
+pub fn Jagfile.count(j: Jagfile) -> u64 { j.entries.len() }
+
+/// The position of `name`, if the archive holds it.
+pub fn Jagfile.index_of(j: Jagfile, name: str) -> Option<u64> { find_hash(j, rsio.gen_hash(name)) }
+
+priv fn find_hash(j: Jagfile, hash: i32) -> Option<u64> {
+    for i in 0..j.entries.len() { if j.entries[i].hash == hash { return .Some(i) } }
+    .None
+}
+
+pub fn Jagfile.has(j: Jagfile, name: str) -> bool { j.index_of(name).is_some() }
+
+/// The unpacked file at position `i`.
+pub fn Jagfile.at(j: Jagfile, i: u64) -> Packet fails { JagfileError, NotFound } {
+    let .Some(e) = j.entries.get_view(i) else { fail NotFound {} }
+    if j.whole { return rsio.Packet.of(e.packed) }
+    rsio.Packet.from_vec(inflate(e.packed, e.unpacked_size)?)
+}
+
+/// The unpacked file called `name`.
+pub fn Jagfile.read(j: Jagfile, name: str) -> Packet fails { JagfileError, NotFound } {
+    let .Some(i) = j.index_of(name) else { fail NotFound {} }
+    j.at(i)?
+}
+
+/// Adds `name`, or replaces it in place.
+pub fn Jagfile.write(mut j: Jagfile, name: str, bytes: [u8]) {
+    let hash = rsio.gen_hash(name)
+    let packed: Vec<u8> = []
+    if j.whole { packed.push_bytes(bytes) } else { packed = rsio.bzip2_compress(bytes) }
+    let entry = JagEntry { hash, name: name.clone(), unpacked_size: bytes.len(), packed: move packed }
+    if find_hash(j, hash) is .Some(i) { j.entries[i] = move entry } else { j.entries.push(move entry) }
+}
+
+pub fn Jagfile.delete(mut j: Jagfile, name: str) {
+    let hash = rsio.gen_hash(name)
+    j.entries.retain { e => e.hash != hash }
+}
+
+pub fn Jagfile.rename(mut j: Jagfile, old: str, new: str) {
+    if j.index_of(old) is .Some(i) {
+        j.entries[i].hash = rsio.gen_hash(new)
+        j.entries[i].name = new.clone()
+    }
+}
+
+/// The archive's file form.
+pub fn Jagfile.encode(j: Jagfile) -> Vec<u8> {
+    let body = rsio.Packet.new()
+    body.p2(j.entries.len().to_i32())
+    for e in j.entries {
+        body.p4(e.hash)
+        body.p3(e.unpacked_size.to_i32())
+        body.p3(e.packed.len().to_i32())
+    }
+    for e in j.entries { body.pdata(e.packed) }
+    let out = rsio.Packet.new()
+    out.p3(body.pos.to_i32())
+    if j.whole {
+        let packed = rsio.bzip2_compress(body.written())
+        out.p3(packed.len().to_i32())
+        out.pdata(packed)
+    } else {
+        out.p3(body.pos.to_i32())
+        out.pdata(body.written())
+    }
+    std.bytes.Bytes.into_vec(move out.data)
+}
+
+pub fn Jagfile.save(j: Jagfile, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rsio.write_file(path, j.encode())?
+}
+
+/// The file name behind `hash`, or an empty string for one the game never shipped.
+pub fn known_name(hash: i32) -> str {
+    for name in KNOWN_NAMES { if rsio.gen_hash(name) == hash { return name.clone() } }
+    ""
+}
+
+/// Every file name seen in an archive, across revisions 225 to 336.
+pub const KNOWN_NAMES: [str; 212] = [
+    "index.dat",
+    "logo.dat",
+    "p11.dat",
+    "p12.dat",
+    "b12.dat",
+    "q8.dat",
+    "runes.dat",
+    "title.dat",
+    "titlebox.dat",
+    "titlebutton.dat",
+    "p11_full.dat",
+    "p12_full.dat",
+    "b12_full.dat",
+    "q8_full.dat",
+    "flo.dat",
+    "flo.idx",
+    "idk.dat",
+    "idk.idx",
+    "loc.dat",
+    "loc.idx",
+    "npc.dat",
+    "npc.idx",
+    "obj.dat",
+    "obj.idx",
+    "seq.dat",
+    "seq.idx",
+    "spotanim.dat",
+    "spotanim.idx",
+    "varp.dat",
+    "varp.idx",
+    "varbit.dat",
+    "varbit.idx",
+    "mesanim.dat",
+    "mesanim.idx",
+    "mes.dat",
+    "mes.idx",
+    "param.dat",
+    "param.idx",
+    "hunt.dat",
+    "hunt.idx",
+    "data",
+    "backbase1.dat",
+    "backbase2.dat",
+    "backhmid1.dat",
+    "backhmid2.dat",
+    "backleft1.dat",
+    "backleft2.dat",
+    "backright1.dat",
+    "backright2.dat",
+    "backtop1.dat",
+    "backvmid1.dat",
+    "backvmid2.dat",
+    "backvmid3.dat",
+    "chatback.dat",
+    "combatboxes.dat",
+    "combaticons.dat",
+    "combaticons2.dat",
+    "combaticons3.dat",
+    "compass.dat",
+    "cross.dat",
+    "gnomeball_buttons.dat",
+    "headicons.dat",
+    "hitmarks.dat",
+    "invback.dat",
+    "leftarrow.dat",
+    "magicoff.dat",
+    "magicoff2.dat",
+    "magicon.dat",
+    "magicon2.dat",
+    "mapback.dat",
+    "mapdots.dat",
+    "mapfunction.dat",
+    "mapscene.dat",
+    "miscgraphics.dat",
+    "miscgraphics2.dat",
+    "miscgraphics3.dat",
+    "prayerglow.dat",
+    "prayeroff.dat",
+    "prayeron.dat",
+    "redstone1.dat",
+    "redstone2.dat",
+    "redstone3.dat",
+    "rightarrow.dat",
+    "scrollbar.dat",
+    "sideicons.dat",
+    "staticons.dat",
+    "staticons2.dat",
+    "steelborder.dat",
+    "steelborder2.dat",
+    "sworddecor.dat",
+    "tradebacking.dat",
+    "wornicons.dat",
+    "backtop2.dat",
+    "mapflag.dat",
+    "mapmarker.dat",
+    "mod_icons.dat",
+    "mapedge.dat",
+    "blackmark.dat",
+    "button_brown.dat",
+    "button_brown_big.dat",
+    "button_red.dat",
+    "chest.dat",
+    "coins.dat",
+    "headicons_hint.dat",
+    "headicons_pk.dat",
+    "headicons_prayer.dat",
+    "key.dat",
+    "keys.dat",
+    "leftarrow_small.dat",
+    "letter.dat",
+    "number_button.dat",
+    "overlay_duel.dat",
+    "overlay_multiway.dat",
+    "pen.dat",
+    "rightarrow_small.dat",
+    "startgame.dat",
+    "tex_brown.dat",
+    "tex_red.dat",
+    "titlescroll.dat",
+    "base_head.dat",
+    "base_label.dat",
+    "base_type.dat",
+    "frame_del.dat",
+    "frame_head.dat",
+    "frame_tran1.dat",
+    "frame_tran2.dat",
+    "ob_axis.dat",
+    "ob_face1.dat",
+    "ob_face2.dat",
+    "ob_face3.dat",
+    "ob_face4.dat",
+    "ob_face5.dat",
+    "ob_head.dat",
+    "ob_point1.dat",
+    "ob_point2.dat",
+    "ob_point3.dat",
+    "ob_point4.dat",
+    "ob_point5.dat",
+    "ob_vertex1.dat",
+    "ob_vertex2.dat",
+    "anim_crc",
+    "anim_index",
+    "anim_version",
+    "map_crc",
+    "map_index",
+    "map_version",
+    "midi_crc",
+    "midi_index",
+    "midi_version",
+    "model_crc",
+    "model_index",
+    "model_version",
+    "0.dat",
+    "1.dat",
+    "2.dat",
+    "3.dat",
+    "4.dat",
+    "5.dat",
+    "6.dat",
+    "7.dat",
+    "8.dat",
+    "9.dat",
+    "10.dat",
+    "11.dat",
+    "12.dat",
+    "13.dat",
+    "14.dat",
+    "15.dat",
+    "16.dat",
+    "17.dat",
+    "18.dat",
+    "19.dat",
+    "20.dat",
+    "21.dat",
+    "22.dat",
+    "23.dat",
+    "24.dat",
+    "25.dat",
+    "26.dat",
+    "27.dat",
+    "28.dat",
+    "29.dat",
+    "30.dat",
+    "31.dat",
+    "32.dat",
+    "33.dat",
+    "34.dat",
+    "35.dat",
+    "36.dat",
+    "37.dat",
+    "38.dat",
+    "39.dat",
+    "40.dat",
+    "41.dat",
+    "42.dat",
+    "43.dat",
+    "44.dat",
+    "45.dat",
+    "46.dat",
+    "47.dat",
+    "48.dat",
+    "49.dat",
+    "badenc.txt",
+    "domainenc.txt",
+    "fragmentsenc.txt",
+    "tldlist.txt",
+    "sounds.dat",
+    "labels.dat",
+    "floorcol.dat",
+    "underlay.dat",
+    "overlay.dat",
+    "size.dat",
+]

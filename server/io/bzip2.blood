@@ -1,0 +1,616 @@
+namespace rsio
+
+/// Why BZip2 data was refused.
+@derive(Copy, Eq, Show)
+pub enum Bzip2Error {
+    BadMagic
+    Corrupt
+    Truncated
+    BadChecksum
+}
+
+priv const GROUP_SIZE: u64 = 50
+priv const MAX_GROUPS: u64 = 6
+priv const MAX_ALPHA: u64 = 258
+priv const BLOCK_SIZE: u64 = 100_000
+
+/// The CRC-32 table for the most-significant-bit-first order BZip2 uses.
+priv fn crc_table() -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(256)
+    for i in 0..256 {
+        let c: u32 = i.to_u32() << 24
+        for _ in 0..8 { c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 } }
+        out.push(c)
+    }
+    out
+}
+
+/// Compresses at block size 1 and returns the stream without its 4-byte `BZh1` header, which is how
+/// every archive in the cache stores it. The bytes match libbzip2 1.0.8.
+pub fn bzip2_compress(src: [u8]) -> Vec<u8> {
+    let table = crc_table()
+    let w = BitWriter {}
+    let combined: u32 = 0
+    let feed = RunFeed {}
+    while feed.at < src.len() {
+        let block = feed.next_block(src, table)
+        combined = combined.rotate_left(1) ^ block.crc
+        write_block(mut w, block)
+    }
+    w.put(24, 0x177245)
+    w.put(24, 0x385090)
+    w.put(32, combined)
+    w.finish()
+    w.out
+}
+
+priv struct BitWriter {
+    out: Vec<u8> = []
+    acc: u64 = 0
+    live: u64 = 0
+}
+
+priv fn BitWriter.put(mut w: BitWriter, n: u64, v: u32) {
+    w.acc = (w.acc << n) | v.to_u64()
+    w.live += n
+    while w.live >= 8 {
+        w.live -= 8
+        w.out.push((w.acc >> w.live).to_u8())
+    }
+    w.acc &= (1 << w.live) - 1
+}
+
+priv fn BitWriter.finish(mut w: BitWriter) {
+    if w.live > 0 { w.put(8 - w.live, 0) }
+}
+
+priv struct Block {
+    data: Vec<u8>
+    used: Vec<bool>
+    crc: u32
+}
+
+/// Where run-length coding stands in the input. A run still open when a block fills carries into the
+/// next block, as in libbzip2.
+@derive(Copy)
+priv struct RunFeed {
+    at: u64 = 0
+    ch: u8 = 0
+    run: u64 = 0
+}
+
+/// Fills one block, with runs of 4 to 255 bytes shortened to 4 and a count.
+priv fn RunFeed.next_block(mut f: RunFeed, src: [u8], table: [u32]) -> Block {
+    let limit: u64 = BLOCK_SIZE - 19
+    let block = Block { data: Vec.with_capacity<u8>(limit), used: Vec.filled<bool>(256, false), crc: 0xffff_ffff }
+    while f.at < src.len() && block.data.len() < limit {
+        let next = src[f.at]
+        f.at += 1
+        if f.run > 0 && (next != f.ch || f.run == 255) {
+            block.push_run(f.ch, f.run, table)
+            f.run = 0
+        }
+        f.ch = next
+        f.run += 1
+    }
+    if f.at == src.len() { block.push_run(f.ch, f.run, table) }
+    block.crc = ~block.crc
+    block
+}
+
+priv fn Block.push_run(mut b: Block, ch: u8, run: u64, table: [u32]) {
+    for _ in 0..run { b.crc = (b.crc << 8) ^ table[((b.crc >> 24) ^ ch.to_u32()).to_u64()] }
+    b.used[ch.to_u64()] = true
+    for _ in 0..(if run < 4 { run } else { 4 }) { b.data.push(ch) }
+    if run >= 4 {
+        b.used[run - 4] = true
+        b.data.push((run - 4).to_u8())
+    }
+}
+
+/// The start of every rotation of `data`, in sorted order, by prefix doubling.
+priv fn sort_rotations(data: [u8]) -> Vec<u32> {
+    let n = data.len()
+    let start = Vec.filled<u32>(257, 0)
+    for b in data { start[b.to_u64() + 1] += 1 }
+    for i in 1..257 { start[i] += start[i - 1] }
+    // `rank` holds the first slot of each rotation's bucket.
+    let rank = Vec.with_capacity<u32>(n)
+    for b in data { rank.push(start[b.to_u64()]) }
+    let order = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        let b = data[i].to_u64()
+        order[start[b].to_u64()] = i.to_u32()
+        start[b] += 1
+    }
+    // Refine every bucket that still holds ties, doubling the compared length each round.
+    let h: u64 = 1
+    let keyed: Vec<(u32, u32)> = []
+    while h < n {
+        let ties = false
+        let at: u64 = 0
+        let updates: Vec<(u32, u32)> = []
+        while at < n {
+            let r = rank[order[at].to_u64()]
+            let end = at + 1
+            while end < n && rank[order[end].to_u64()] == r { end += 1 }
+            if end - at > 1 {
+                keyed.clear()
+                for i in at..end {
+                    let start = order[i].to_u64()
+                    let far = start + h
+                    keyed.push((rank[if far >= n { far - n } else { far }], order[i]))
+                }
+                keyed.sort_by { a, b => a.0.cmp(b.0) }
+                let head = at
+                for i in 0..keyed.len() {
+                    if i > 0 && keyed[i].0 != keyed[i - 1].0 { head = at + i }
+                    if i > 0 && keyed[i].0 == keyed[i - 1].0 { ties = true }
+                    order[at + i] = keyed[i].1
+                    if head != at { updates.push((keyed[i].1, head.to_u32())) }
+                }
+            }
+            at = end
+        }
+        for u in updates { rank[u.0.to_u64()] = u.1 }
+        if !ties { break }
+        h *= 2
+    }
+    order
+}
+
+priv fn write_block(mut w: BitWriter, block: Block) {
+    let n = block.data.len()
+    let order = sort_rotations(block.data)
+    let origin: u32 = 0
+    for i in 0..n { if order[i] == 0 { origin = i.to_u32() } }
+    w.put(24, 0x314159)
+    w.put(24, 0x265359)
+    w.put(32, block.crc)
+    w.put(1, 0)
+    w.put(24, origin)
+
+    // Move-to-front, with runs of zero written in bijective base 2.
+    let front: Vec<u8> = []
+    let sequence = Vec.filled<u8>(256, 0)
+    for i in 0..256 {
+        if block.used[i] {
+            sequence[i] = front.len().to_u8()
+            front.push(front.len().to_u8())
+        }
+    }
+    let in_use = front.len()
+    let eob = in_use + 1
+    let alpha = in_use + 2
+    let freq = Vec.filled<u32>(MAX_ALPHA, 0)
+    let mtf = Vec.with_capacity<u32>(n + 1)
+    let zeros: u64 = 0
+    for i in 0..n {
+        let start = order[i].to_u64()
+        let sym = sequence[block.data[if start == 0 { n - 1 } else { start - 1 }].to_u64()]
+        if front[0] == sym {
+            zeros += 1
+        } else {
+            push_zeros(mut mtf, mut freq, mut zeros)
+            let j: u64 = 0
+            let carry = front[0]
+            while front[j] != sym {
+                j += 1
+                let held = front[j]
+                front[j] = carry
+                carry = held
+                if carry == sym { break }
+            }
+            front[0] = sym
+            mtf.push((j + 1).to_u32())
+            freq[j + 1] += 1
+        }
+    }
+    push_zeros(mut mtf, mut freq, mut zeros)
+    mtf.push(eob.to_u32())
+    freq[eob] += 1
+
+    write_symbols(mut w, block.used, mtf, freq, alpha)
+}
+
+priv fn push_zeros(mut mtf: Vec<u32>, mut freq: Vec<u32>, mut zeros: u64) {
+    while zeros > 0 {
+        let bit = (zeros - 1) & 1
+        mtf.push(bit.to_u32())
+        freq[bit] += 1
+        zeros = (zeros - 1) / 2
+    }
+}
+
+priv fn write_symbols(mut w: BitWriter, used: [bool], mtf: [u32], freq: [u32], alpha: u64) {
+    let total = mtf.len()
+    let groups: u64 = if total < 200 { 2 } else if total < 600 { 3 } else if total < 1200 { 4 } else if total < 2400 { 5 } else { 6 }
+    let lens: Vec<Vec<u8>> = []
+    for _ in 0..groups { lens.push(Vec.filled<u8>(MAX_ALPHA, 15)) }
+
+    // Start with tables that each favour one slice of the alphabet.
+    let part = groups
+    let rest = total.to_i64()
+    let gs: i64 = 0
+    while part > 0 {
+        let want = rest / part.to_i64()
+        let ge = gs - 1
+        let have: i64 = 0
+        while have < want && ge < alpha.to_i64() - 1 {
+            ge += 1
+            have += freq[ge.to_u64()].to_i64()
+        }
+        if ge > gs && part != groups && part != 1 && (groups - part) % 2 == 1 {
+            have -= freq[ge.to_u64()].to_i64()
+            ge -= 1
+        }
+        for v in 0..alpha {
+            let at = v.to_i64()
+            lens[part - 1][v] = if at >= gs && at <= ge { 0 } else { 15 }
+        }
+        part -= 1
+        gs = ge + 1
+        rest -= have
+    }
+
+    let selectors: Vec<u8> = []
+    for _ in 0..4 {
+        selectors.clear()
+        let tallies: Vec<Vec<u32>> = []
+        for _ in 0..groups { tallies.push(Vec.filled<u32>(MAX_ALPHA, 0)) }
+        let at: u64 = 0
+        while at < total {
+            let end = std.num.min(at + GROUP_SIZE, total)
+            let best: u64 = 0
+            let best_cost: u32 = 0xffff_ffff
+            for t in 0..groups {
+                let cost: u32 = 0
+                for i in at..end { cost += lens[t][mtf[i].to_u64()].to_u32() }
+                if cost < best_cost {
+                    best_cost = cost
+                    best = t
+                }
+            }
+            selectors.push(best.to_u8())
+            for i in at..end { tallies[best][mtf[i].to_u64()] += 1 }
+            at = end
+        }
+        for t in 0..groups { code_lengths(mut lens[t], tallies[t], alpha) }
+    }
+
+    write_used(mut w, used)
+    w.put(3, groups.to_u32())
+    w.put(15, selectors.len().to_u32())
+    let recent: Vec<u8> = []
+    for t in 0..groups { recent.push(t.to_u8()) }
+    for s in selectors {
+        let j: u64 = 0
+        while recent[j] != s { j += 1 }
+        for _ in 0..j { w.put(1, 1) }
+        w.put(1, 0)
+        while j > 0 {
+            recent[j] = recent[j - 1]
+            j -= 1
+        }
+        recent[0] = s
+    }
+
+    let codes: Vec<Vec<u32>> = []
+    for t in 0..groups {
+        let len = lens[t].clone()
+        codes.push(assign_codes(len, alpha))
+        let cur = len[0]
+        w.put(5, cur.to_u32())
+        for v in 0..alpha {
+            while cur < len[v] {
+                w.put(2, 2)
+                cur += 1
+            }
+            while cur > len[v] {
+                w.put(2, 3)
+                cur -= 1
+            }
+            w.put(1, 0)
+        }
+    }
+    for i in 0..total {
+        let t = selectors[i / GROUP_SIZE].to_u64()
+        let v = mtf[i].to_u64()
+        w.put(lens[t][v].to_u64(), codes[t][v])
+    }
+}
+
+priv fn write_used(mut w: BitWriter, used: [bool]) {
+    let rows: u32 = 0
+    for r in 0..16 {
+        let any = false
+        for c in 0..16 { any = any || used[r * 16 + c] }
+        rows = rows << 1 | (if any { 1 } else { 0 })
+    }
+    w.put(16, rows)
+    for r in 0..16 {
+        let bits: u32 = 0
+        for c in 0..16 { bits = bits << 1 | (if used[r * 16 + c] { 1 } else { 0 }) }
+        if bits != 0 { w.put(16, bits) }
+    }
+}
+
+priv fn assign_codes(len: [u8], alpha: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(MAX_ALPHA, 0)
+    let next: u32 = 0
+    for n in 1..=17 {
+        for v in 0..alpha {
+            if len[v] == n.to_u8() {
+                out[v] = next
+                next += 1
+            }
+        }
+        next <<= 1
+    }
+    out
+}
+
+/// Huffman code lengths of at most 17 bits. The heap visits nodes in the same order as libbzip2,
+/// because ties decide the lengths.
+priv fn code_lengths(mut len: Vec<u8>, freq: [u32], alpha: u64) {
+    let weight = Vec.filled<u32>(MAX_ALPHA * 2, 0)
+    for i in 0..alpha { weight[i + 1] = (if freq[i] == 0 { 1 } else { freq[i] }) << 8 }
+    loop {
+        let parent = Vec.filled<u64>(MAX_ALPHA * 2, 0)
+        let heap: Vec<u64> = [0]
+        for i in 1..=alpha {
+            heap.push(i)
+            sift_up(mut heap, weight)
+        }
+        let nodes = alpha
+        while heap.len() > 2 {
+            let a = pop_least(mut heap, weight)
+            let b = pop_least(mut heap, weight)
+            nodes += 1
+            parent[a] = nodes
+            parent[b] = nodes
+            let depth = std.num.max(weight[a] & 0xff, weight[b] & 0xff) + 1
+            weight[nodes] = ((weight[a] & 0xffff_ff00) + (weight[b] & 0xffff_ff00)) | depth
+            heap.push(nodes)
+            sift_up(mut heap, weight)
+        }
+        let longest: u64 = 0
+        for i in 1..=alpha {
+            let depth: u64 = 0
+            let k = i
+            while parent[k] != 0 {
+                k = parent[k]
+                depth += 1
+            }
+            len[i - 1] = depth.to_u8()
+            longest = std.num.max(longest, depth)
+        }
+        if longest <= 17 { break }
+        for i in 1..=alpha { weight[i] = (1 + (weight[i] >> 8) / 2) << 8 }
+    }
+}
+
+priv fn sift_up(mut heap: Vec<u64>, weight: [u32]) {
+    let at = heap.len() - 1
+    let node = heap[at]
+    while weight[node] < weight[heap[at >> 1]] {
+        heap[at] = heap[at >> 1]
+        at >>= 1
+    }
+    heap[at] = node
+}
+
+priv fn pop_least(mut heap: Vec<u64>, weight: [u32]) -> u64 {
+    let least = heap[1]
+    let last = heap.len() - 1
+    let node = heap[last]
+    heap.truncate(last)
+    if last == 1 { return least }
+    let at: u64 = 1
+    loop {
+        let child = at << 1
+        if child >= last { break }
+        if child + 1 < last && weight[heap[child + 1]] < weight[heap[child]] { child += 1 }
+        if weight[node] < weight[heap[child]] { break }
+        heap[at] = heap[child]
+        at = child
+    }
+    heap[at] = node
+    least
+}
+
+@derive(Copy)
+priv struct BitReader {
+    at: u64 = 0
+    acc: u64 = 0
+    live: u64 = 0
+}
+
+priv fn BitReader.take(mut r: BitReader, src: [u8], n: u64) -> u64 fails { Bzip2Error } {
+    while r.live < n {
+        if r.at >= src.len() { fail Bzip2Error.Truncated }
+        r.acc = (r.acc & 0xffff_ffff_ffff) << 8 | src[r.at].to_u64()
+        r.at += 1
+        r.live += 8
+    }
+    r.live -= n
+    (r.acc >> r.live) & ((1 << n) - 1)
+}
+
+/// Decompresses a stream whose 4-byte `BZh1` header was removed. `expected` sizes the output.
+pub fn bzip2_decompress(src: [u8], expected: u64) -> Vec<u8> fails { Bzip2Error } {
+    let table = crc_table()
+    let out = Vec.with_capacity<u8>(std.num.min(expected, 16_777_216))
+    let r = BitReader {}
+    let combined: u32 = 0
+    loop {
+        let hi = r.take(src, 24)?
+        let lo = r.take(src, 24)?
+        let crc = r.take(src, 32)?.to_u32()
+        if hi == 0x177245 && lo == 0x385090 {
+            if crc != combined { fail Bzip2Error.BadChecksum }
+            break
+        }
+        if hi != 0x314159 || lo != 0x265359 { fail Bzip2Error.BadMagic }
+        let from = out.len()
+        read_block(src, mut r, mut out)?
+        let check: u32 = 0xffff_ffff
+        for i in from..out.len() {
+            check = (check << 8) ^ table[((check >> 24) ^ out[i].to_u32()).to_u64()]
+        }
+        if ~check != crc { fail Bzip2Error.BadChecksum }
+        combined = combined.rotate_left(1) ^ crc
+    }
+    out
+}
+
+/// One Huffman table: for each code length, the first code, its symbol index and how many there are.
+priv struct Decoder {
+    first: Vec<u64>
+    index: Vec<u64>
+    count: Vec<u64>
+    symbols: Vec<u32>
+}
+
+priv fn Decoder.of(len: [u8]) -> Decoder {
+    let count = Vec.filled<u64>(22, 0)
+    for l in len { count[l.to_u64()] += 1 }
+    let first = Vec.filled<u64>(22, 0)
+    let index = Vec.filled<u64>(22, 0)
+    let symbols: Vec<u32> = []
+    let code: u64 = 0
+    for n in 1..=20 {
+        first[n] = code
+        index[n] = symbols.len()
+        for v in 0..len.len() { if len[v].to_u64() == n { symbols.push(v.to_u32()) } }
+        code = (code + count[n]) << 1
+    }
+    Decoder { first, index, count, symbols }
+}
+
+priv fn Decoder.read(d: Decoder, src: [u8], mut r: BitReader) -> u64 fails { Bzip2Error } {
+    let code: u64 = 0
+    for n in 1..=20 {
+        code = code << 1 | r.take(src, 1)?
+        if code >= d.first[n] && code - d.first[n] < d.count[n] {
+            return d.symbols[d.index[n] + code - d.first[n]].to_u64()
+        }
+    }
+    fail Bzip2Error.Corrupt
+}
+
+priv fn read_block(src: [u8], mut r: BitReader, mut out: Vec<u8>) fails { Bzip2Error } {
+    // Randomised blocks are a pre-0.9.5 relic that nothing here writes.
+    if r.take(src, 1)? != 0 { fail Bzip2Error.Corrupt }
+    let origin = r.take(src, 24)?
+    let rows = r.take(src, 16)?
+    let front: Vec<u8> = []
+    for row in 0..16 {
+        if rows >> (15 - row) & 1 != 0 {
+            let bits = r.take(src, 16)?
+            for col in 0..16 { if bits >> (15 - col) & 1 != 0 { front.push((row * 16 + col).to_u8()) } }
+        }
+    }
+    if front.is_empty() { fail Bzip2Error.Corrupt }
+    let alpha = front.len() + 2
+    let eob = alpha - 1
+
+    let groups = r.take(src, 3)?
+    let selector_count = r.take(src, 15)?
+    if groups < 2 || groups > MAX_GROUPS || selector_count == 0 { fail Bzip2Error.Corrupt }
+    let recent: Vec<u8> = []
+    for t in 0..groups { recent.push(t.to_u8()) }
+    let selectors = Vec.with_capacity<u8>(selector_count)
+    for _ in 0..selector_count {
+        let j: u64 = 0
+        while r.take(src, 1)? == 1 {
+            j += 1
+            if j >= groups { fail Bzip2Error.Corrupt }
+        }
+        let s = recent[j]
+        while j > 0 {
+            recent[j] = recent[j - 1]
+            j -= 1
+        }
+        recent[0] = s
+        selectors.push(s)
+    }
+    let decoders: Vec<Decoder> = []
+    for _ in 0..groups {
+        let len = Vec.with_capacity<u8>(alpha)
+        let cur = r.take(src, 5)?
+        for _ in 0..alpha {
+            loop {
+                if cur < 1 || cur > 20 { fail Bzip2Error.Corrupt }
+                if r.take(src, 1)? == 0 { break }
+                if r.take(src, 1)? == 0 { cur += 1 } else { cur -= 1 }
+            }
+            len.push(cur.to_u8())
+        }
+        decoders.push(Decoder.of(len))
+    }
+
+    let block: Vec<u8> = []
+    let limit: u64 = 900_000
+    let seen: u64 = 0
+    let run: u64 = 0
+    let unit: u64 = 1
+    loop {
+        if seen / GROUP_SIZE >= selectors.len() { fail Bzip2Error.Corrupt }
+        let sym = decoders[selectors[seen / GROUP_SIZE].to_u64()].read(src, mut r)?
+        seen += 1
+        if sym <= 1 {
+            if unit > limit { fail Bzip2Error.Corrupt }
+            run += unit << sym
+            unit <<= 1
+            continue
+        }
+        if run > 0 {
+            if block.len() + run > limit { fail Bzip2Error.Corrupt }
+            for _ in 0..run { block.push(front[0]) }
+            run = 0
+            unit = 1
+        }
+        if sym == eob { break }
+        if block.len() >= limit { fail Bzip2Error.Corrupt }
+        let j = sym - 1
+        let byte = front[j]
+        while j > 0 {
+            front[j] = front[j - 1]
+            j -= 1
+        }
+        front[0] = byte
+        block.push(byte)
+    }
+    unsort(block, origin, mut out)?
+}
+
+/// Inverts the sorted rotations and expands the runs.
+priv fn unsort(block: [u8], origin: u64, mut out: Vec<u8>) fails { Bzip2Error } {
+    let n = block.len()
+    if origin >= n { fail Bzip2Error.Corrupt }
+    let base = Vec.filled<u64>(257, 0)
+    for b in block { base[b.to_u64() + 1] += 1 }
+    for i in 1..257 { base[i] += base[i - 1] }
+    let next = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        let b = block[i].to_u64()
+        next[base[b]] = i.to_u32()
+        base[b] += 1
+    }
+    let at = next[origin].to_u64()
+    let same: u64 = 0
+    let last: u8 = 0
+    for _ in 0..n {
+        let b = block[at]
+        at = next[at].to_u64()
+        if same == 4 {
+            for _ in 0..b.to_u64() { out.push(last) }
+            same = 0
+        } else {
+            same = if same > 0 && b == last { same + 1 } else { 1 }
+            last = b
+            out.push(b)
+        }
+    }
+}

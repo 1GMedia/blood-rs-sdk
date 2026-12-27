@@ -1,0 +1,96 @@
+namespace rsio
+
+/// Text from bytes that are one Latin-1 character each.
+pub fn latin1_to_str(bytes: [u8]) -> str {
+    if std.bytes.is_ascii(bytes) { return std.bytes.to_str(bytes) ?? "" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes { let _ = out.push_scalar(b.to_u32()) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// One byte per character: the low eight bits of each code point.
+pub fn str_to_latin1(s: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for c in s.chars() { out.push(c.to_u8()) }
+    out
+}
+
+/// The archive name hash: case-insensitive, base 61, wrapping at 32 bits.
+@overflow(wrap)
+pub fn gen_hash(name: str) -> i32 {
+    let hash: i32 = 0
+    for i in 0..name.len() {
+        hash = hash * 61 + upper(name.byte(i)).to_i32() - 32
+    }
+    hash
+}
+
+priv fn upper(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
+
+/// A username as a number. Only the first 12 characters count, and trailing blanks are dropped.
+pub fn to_base37(name: str) -> i64 {
+    let s = name.trim()
+    let n: i64 = 0
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= 12 { break }
+        count += 1
+        n *= 37
+        if c >= 'A' && c <= 'Z' {
+            n += (c - 'A').to_i64() + 1
+        } else if c >= 'a' && c <= 'z' {
+            n += (c - 'a').to_i64() + 1
+        } else if c >= '0' && c <= '9' {
+            n += (c - '0').to_i64() + 27
+        }
+    }
+    while n != 0 && n % 37 == 0 { n /= 37 }
+    n
+}
+
+priv const BASE37: [u8; 37] = b"_abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// 37 to the 12th power: one past the largest name.
+priv const BASE37_END: i64 = 6_582_952_005_840_035_281
+
+/// The name `to_base37` encoded, or `invalid_name`.
+pub fn from_base37(value: i64) -> str {
+    if value < 0 || value >= BASE37_END || value % 37 == 0 { return "invalid_name" }
+    let n = value
+    let out: Vec<u8> = []
+    while n != 0 {
+        out.push(BASE37[(n % 37).to_u64()])
+        n /= 37
+    }
+    out.reverse()
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Lower-case letters, digits and underscores: the form names are stored in.
+pub fn to_safe_name(name: str) -> str { rsio.from_base37(rsio.to_base37(name)) }
+
+/// The form names are shown in: spaces, with each word capitalised.
+pub fn to_display_name(name: str) -> str { rsio.to_title_case(rsio.to_safe_name(name).replace("_", " ")) }
+
+/// Capitalises the first letter of each word and lowers the rest.
+pub fn to_title_case(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let inside = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || (b >= 9 && b <= 13) {
+            inside = false
+            out.push_byte(b)
+        } else if inside {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        } else {
+            inside = is_word(b)
+            out.push_byte(upper(b))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}

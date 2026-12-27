@@ -1,0 +1,190 @@
+namespace rsio
+
+// Expected values come from the TypeScript implementation this package replaced.
+
+test "packet writes match the original bytes and read back" {
+    let p = rsio.Packet.new()
+    p.p1(200)
+    p.p2(-2)
+    p.ip2(0x1234)
+    p.p3(0x123456)
+    p.p4(-5)
+    p.ip4(0x01020304)
+    p.p8(-9)
+    p.pbool(true)
+    p.pjstr("café")
+    p.psmart_signed(-64)
+    p.psmart_signed(100)
+    p.psmart_unsigned(127)
+    p.psmart_unsigned(300)
+    p.pvarint(127)
+    p.pvarint(300)
+    p.pvarint(0xffff_fff0)
+    p.bit_start()
+    p.pbit(1, 1)
+    p.pbit(7, 0x55)
+    p.pbit(14, 16383)
+    p.pbit(3, 2)
+    p.pbit(32, -7)
+    p.bit_end()
+    assert std.enc.hex_str(p.written()) == "c8fffe3412123456fffffffb04030201fffffffffffffff701636166e90a00c0647f812c7f822c8fffffff70d5fffd7ffffffc80"
+
+    let r = rsio.Packet.of(p.written())
+    assert r.g1() == 200
+    assert r.g2s() == -2
+    assert r.ig2() == 0x1234
+    assert r.g3() == 0x123456
+    assert r.g4s() == -5
+    r.skip(4)
+    assert r.g8() == -9
+    assert r.gbool()
+    assert r.gjstr() == "café"
+    assert r.gsmart_signed() == -64
+    assert r.gsmart_signed() == 100
+    assert r.gsmart_unsigned() == 127
+    assert r.gsmart_unsigned() == 300
+    assert r.gvarint() == 127
+    assert r.gvarint() == 300
+    assert r.gvarint() == 0xffff_fff0
+    r.bit_start()
+    assert r.gbit(1) == 1
+    assert r.gbit(7) == 0x55
+    assert r.gbit(14) == 16383
+    assert r.gbit(3) == 2
+    assert r.gbit(32) == -7
+    r.bit_end()
+    assert r.available() == 0 && !r.overrun
+}
+
+test "reading past the end sets overrun instead of trapping" {
+    let p = rsio.Packet.of([1, 2, 3])
+    assert p.g4() == 0 && p.overrun
+    assert p.g1() == 0
+    let s = rsio.Packet.of(b"abc")
+    assert s.gjstr() == "abc" && s.overrun
+    let b = rsio.Packet.of([0xff])
+    b.bit_start()
+    assert b.gbit(9) == 0 && b.overrun
+}
+
+test "isaac matches across refills" {
+    let a = rsio.Isaac.new([0, 0, 0, 0])
+    let xs = Vec.from_fn(600) { _ => a.next() }
+    assert xs[0] == 405143795 && xs[1] == 806046349 && xs[255] == -412232903
+    assert xs[256] == 2053665039 && xs[599] == -1748361104
+    let b = rsio.Isaac.new([1, -2, 3, 0x7fff_ffff])
+    let ys = Vec.from_fn(600) { _ => b.next() }
+    assert ys[0] == -2041404598 && ys[255] == 601922264 && ys[599] == 700765471
+}
+
+test "names survive base 37" {
+    assert rsio.to_base37("Zezima") == 1813643468
+    assert rsio.from_base37(1813643468) == "zezima"
+    assert rsio.to_display_name("a b_c") == "A B C"
+    assert rsio.to_base37("MaxBittker123456") == 2320864681328589168
+    assert rsio.to_safe_name("MaxBittker123456") == "maxbittker12"
+    assert rsio.to_safe_name("_x_") == "x"
+    assert rsio.to_display_name("") == "Invalid Name"
+}
+
+test "archive name hashes" {
+    assert rsio.gen_hash("title.dat") == -566502255
+    assert rsio.gen_hash("DATA") == 8297314
+    assert rsio.gen_hash("p11_full.dat") == 1654911043
+    assert rsio.known_name(-566502255) == "title.dat"
+}
+
+/// The generator that made the 250,000-byte reference case.
+priv fn noise(n: u64) -> Vec<u8> {
+    let seed: u64 = 1
+    Vec.from_fn(n) { i =>
+        seed = (seed * 1103515245 + 12345) & 0x7fff_ffff
+        ((seed >> 16) % ((i >> 12) % 7 + 2) * 17).to_u8()
+    }
+}
+
+test "bzip2 output is byte-identical to libbzip2" {
+    assert std.enc.hex_str(rsio.bzip2_compress(b"hello hello hello")) == "3141592653599e625bfe000002910040000244a000211460668291ef23470bb9229c28484f312dff00"
+    assert std.enc.hex_str(rsio.bzip2_compress(b"x")) == "314159265359774bb01400000000800040200021184682ee48a70a120ee9760280"
+    assert std.enc.hex_str(rsio.bzip2_compress(Vec.filled<u8>(1000, 0))) == "31415926535901e8d060000001c001c00000800008200020aa6d4198ba83c5dc914e1424007a341800"
+    let big = rsio.bzip2_compress(noise(250_000))
+    assert big.len() == 82873
+    assert std.hash.crc32(big).to_i32() == -1750312085
+}
+
+test "bzip2 round trips every alphabet size and block boundary" {
+    for spread in [1u64, 2, 3, 17, 255, 256] {
+        for n in [1u64, 2, 49, 50, 51, 700, 99_981, 99_982, 130_000] {
+            let data = noise(n)
+            for i in 0..n { data[i] = (data[i].to_u64() % spread).to_u8() }
+            assert rsio.bzip2_decompress(rsio.bzip2_compress(data), n)? == data
+        }
+    }
+}
+
+test "damaged bzip2 is refused" {
+    let packed = rsio.bzip2_compress(b"hello hello hello")
+    packed[20] = packed[20] ^ 0x10
+    assert (try rsio.bzip2_decompress(packed, 17)).is_err()
+    assert (try rsio.bzip2_decompress(b"nonsense", 17)).is_err()
+}
+
+test "jagfiles round trip in both layouts" {
+    for whole in [true, false] {
+        let j = rsio.Jagfile.new(whole)
+        j.write("index.dat", b"the index")
+        j.write("title.dat", Vec.filled<u8>(500, 7))
+        j.write("index.dat", b"replaced")
+        j.write("logo.dat", b"gone")
+        j.delete("logo.dat")
+        let back = rsio.Jagfile.parse(j.encode())?
+        assert back.count() == 2 && back.whole == whole
+        assert back.entries[1].name == "title.dat"
+        assert back.read("INDEX.DAT")?.data.to_str()? == "replaced"
+        assert back.read("title.dat")?.len() == 500
+        assert !back.has("logo.dat")
+    }
+}
+
+test "the cache stores files in linked sectors" {
+    let s = rsio.FileStream.new()
+    let big = noise(1300)
+    assert s.write(1, 3, big, 5)
+    assert s.write(2, 0, b"small")
+    let got = s.read(1, 3).unwrap_or([])
+    assert got.len() == 1302 && got[1301] == 5
+    assert s.count(1) == 4 && !s.has(1, 2)
+    assert s.read(2, 0).unwrap_or([]) == std.bytes.of_str("small")
+    assert s.read(9, 0).is_none()
+}
+
+test "gzip round trip" {
+    let data = noise(5000)
+    assert rsio.gunzip(rsio.gzip(data)).unwrap_or([]) == data
+    assert rsio.gunzip(b"not gzip at all, really").is_none()
+}
+
+test "login rsa matches node-forge and decrypts" {
+    provide { std.sys.SystemFs } {
+        let public = rsio.RsaKey.from_pem(std.sys.Fs.read_text("server/engine/data/config/public.pem")?)?
+        let private = rsio.RsaKey.from_pem(std.sys.Fs.read_text("server/engine/data/config/private.pem")?)?
+        let p = rsio.Packet.new()
+        p.p1(10)
+        p.p4(123456)
+        p.pjstr("hunter2")
+        p.rsaenc(public)
+        assert std.enc.hex_str(p.written()) == "2074292cded802261fcd2cec0d8e22455aa00077f74d4278ac7347f9f6ca1aa0c3"
+
+        // The shipped public.pem is not the other half of private.pem, so seal again with the pair.
+        p.pos = 0
+        p.p1(10)
+        p.p4(123456)
+        p.pjstr("hunter2")
+        p.rsaenc(private)
+        let r = rsio.Packet.of(p.written())
+        let .Some(plain) = r.rsadec(private) else { fail rsio.BadKey {} }
+        assert plain.g1() == 10 && plain.g4s() == 123456 && plain.gjstr() == "hunter2"
+        r.pos = 0
+        assert r.rsadec(public).is_none()
+    }
+}
