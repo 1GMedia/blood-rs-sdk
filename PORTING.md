@@ -78,6 +78,11 @@ reference output. Print reference values from the original code and put them in 
 - `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
   threads are not listed as workers.
 - `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.
+- `engine` stops a script that still points at a player or npc who has left once someone else has the
+  place. The original went on with an object that was no longer in the world.
+- `engine` dates logs with the start of the tick.
+- `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
+  later. What it still sends is not read.
 - `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The

@@ -71,7 +71,7 @@ pub struct BuildArea {
     pub squares: std.Set<i32> = std.Set.new()
     pub last_build: i32 = -1
     /// The player's zone, the map's centre and the level that `active` was made for.
-    pub made_for: Option<(i32, i32, i32, i32, i32)> = .None
+    pub made_for: Option<[i32; 5]> = .None
     pub zones_changed: bool = true
 }
 
@@ -97,13 +97,13 @@ pub struct PlayerOp {
 pub struct Client {
     /// What the web server calls it.
     pub socket: u64
-    pub address: str = "unknown"
     pub reader: PacketReader
     pub writer: PacketWriter
     /// Bytes to send.
     pub out: Vec<u8> = []
-    /// Whether to hang up once they are sent.
+    /// Whether to hang up once they are sent, or without sending them.
     pub closing: bool = false
+    pub at_once: bool = false
 }
 
 /// A player in the world, or on the way in. -1 stands for none in the numbers.
@@ -118,6 +118,8 @@ pub struct Player {
     pub name37: i64 = 0
     pub display_name: str = ""
     pub client: Option<Client> = .None
+    /// The address its client last came from.
+    pub address: str = "unknown"
     pub session: str = "headless"
     pub reconnecting: bool = false
     pub low_memory: bool = false
@@ -177,9 +179,9 @@ pub struct Player {
 
     /// Ticks and milliseconds played, and the same when each level was reached.
     pub playtime: i32 = 0
-    pub playtime_ms: f64 = 0.0
+    pub playtime_ms: i64 = 0
     pub level_playtime: [i32; 21] = [0; 21]
-    pub level_playtime_ms: [f64; 21] = [0.0; 21]
+    pub level_playtime_ms: [i64; 21] = [0; 21]
     /// Logins after the first, and how many there were when each level was reached.
     pub relogs: i32 = 0
     pub level_relogs: [i32; 21] = [0; 21]
@@ -198,6 +200,9 @@ pub struct Player {
     pub allow_design: bool = false
     pub afk_event_ready: bool = false
     pub move_click_request: bool = false
+    /// Whether its client sent an action this tick, and the path it sent, its end last.
+    pub op_called: bool = false
+    pub user_path: Vec<routefinder.Tile> = []
     /// Where it last stood outside a delayed script. Saves made during one use this.
     pub safe_at: Coord = NOWHERE
     /// The packed corners of the areas it lingers in, and for how many ticks.

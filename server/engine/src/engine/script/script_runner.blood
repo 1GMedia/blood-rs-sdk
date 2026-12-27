@@ -1,0 +1,278 @@
+namespace engine
+
+/// What to tell about a script that failed.
+priv struct ScriptReport {
+    /// With the command that failed before it.
+    why: str
+    /// The source file.
+    file: str
+    /// Where it was, then where that was called from, and so on.
+    trace: Vec<str>
+}
+
+/// A script that runs longer than this is stuck.
+priv const MOST_INSTRUCTIONS: i32 = 500_000
+
+/// Scripts that take longer are worth a warning when profiling.
+priv const SLOW_MICROS: u64 = 1000
+
+/// Calls go no deeper than this.
+priv const MOST_CALLS: u64 = 50
+
+/// Runs a script until it ends or waits, which `s.execution` then tells. One that fails ends, and
+/// whoever it ran for is told why.
+pub fn World.execute(mut w: World, d: GameData, mut s: ScriptState) needs { ScriptServices } {
+    if s.execution != .Running { s.history.push(s.execution) }
+    s.execution = .Running
+    let start = if d.config.node.debug_profile { std.sys.Clock.now() } else { 0 }
+    match try w.interpret(d, mut s) {
+        .Ok(_) => if d.config.node.debug_profile { w.report_slow(d, s, (std.sys.Clock.now() - start) / 1000) }
+        .Err(e) => {
+            w.report_fault(d, s, script_report(d.scripts, s, e.why))
+            s.execution = .Aborted
+        }
+    }
+}
+
+priv fn World.report_slow(mut w: World, d: GameData, s: ScriptState, micros: u64) needs { std.sys.Stdio } {
+    if micros <= SLOW_MICROS { return }
+    let text = "Warning [cpu time]: Script: ${d.scripts.get(s.script).name}, time: ${micros}us, opcount: ${s.op_count}"
+    if s.on is .Player(r) && w.player(r) is .Some(p) { w.players[p].message_wrapped(d.cache, text) } else { std.sys.Stdio.eprintln(text) }
+}
+
+priv fn World.report_fault(mut w: World, d: GameData, s: ScriptState, report: ScriptReport) needs { std.sys.Stdio } {
+    if s.on is .Player(r) && w.player(r) is .Some(p) {
+        std.sys.Stdio.eprintln("Player script error - username:${w.players[p].username}")
+        w.players[p].message_wrapped(d.cache, "script error: ${report.why}")
+        w.players[p].message_wrapped(d.cache, "file: ${report.file}")
+        w.players[p].message_wrapped(d.cache, "stack backtrace:")
+        for line in report.trace { w.players[p].message_wrapped(d.cache, line) }
+        if d.config.node.production {
+            w.players[p].write(.Logout)
+            w.players[p].logging_out = true
+        }
+    }
+    if s.on is .Npc(r) && w.npc(r) is .Some(n) { std.sys.Stdio.eprintln("NPC script error - nid:${w.npcs[n].nid} type:${w.npcs[n].kind}") }
+    std.sys.Stdio.eprintln("script error: ${report.why}")
+    std.sys.Stdio.eprintln("file: ${report.file}")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("stack backtrace:")
+    for line in report.trace { std.sys.Stdio.eprintln(line) }
+}
+
+/// Shows a line in the player's chat box.
+pub fn Player.message_game(mut p: Player, move text: str) { p.write(.MessageGame { text }) }
+
+/// The same, on as many lines as it takes.
+pub fn Player.message_wrapped(mut p: Player, cache: rscache.Cache, text: str) {
+    if cache.fonts.len() < 2 { return }
+    for line in cache.fonts[1].split(text, 456) { p.message_game(line.clone()) }
+}
+
+/// Tells why `s` failed, and where.
+priv fn script_report(scripts: Scripts, s: ScriptState, why: str) -> ScriptReport {
+    let file = scripts.get(s.script)
+    let name = file.file_name()
+    let trace: Vec<str> = [trace_line(scripts, 1, s.script, s.pc)]
+    for i in 0..s.trail.len() {
+        let (script, pc) = s.trail[s.trail.len() - 1 - i]
+        trace.push(trace_line(scripts, i + 2, script, pc))
+    }
+    let text = why.clone()
+    if s.pc >= 0 && file.ops.get_cloned(s.pc.to_u64()) is .Some(at) {
+        let command = std.text.lower(engine.op.name(at.code) ?? "undefined")
+        text = if is_dotted(at) { ".$command $why" } else { "$command $why" }
+    }
+    ScriptReport { why: text, file: move name, trace }
+}
+
+/// Whether the script had a dot before the command.
+priv fn is_dotted(at: ScriptOp) -> bool {
+    match at.code {
+        engine.op.PUSH_VARP | engine.op.POP_VARP | engine.op.PUSH_VARN | engine.op.POP_VARN => at.operand >> 16 & 1 == 1
+        _ => at.code > engine.op.POP_ARRAY_INT && at.operand != 0
+    }
+}
+
+priv fn trace_line(scripts: Scripts, n: u64, script: ScriptRef, pc: i32) -> str {
+    let file = scripts.get(script)
+    "    $n: ${file.name} - ${file.file_name()}:${file.line_of(pc)}"
+}
+
+priv fn unhandled_command(op: i32) -> ScriptFault { ScriptFault { why: "Unhandled command ${engine.op.name(op) ?? "$op"}" } }
+
+priv fn World.interpret(mut w: World, d: GameData, mut s: ScriptState) needs { ScriptServices } fails { ScriptFault } {
+    while s.execution == .Running {
+        let script = s.script
+        let file = d.scripts.get(script)
+        let size = file.ops.len().to_i32()
+        while s.execution == .Running && s.script == script {
+            if s.pc >= size || s.pc < -1 { fail ScriptFault { why: "Invalid program counter: ${s.pc}, max expected: $size" } }
+            if s.op_count > MOST_INSTRUCTIONS { fail ScriptFault { why: "Too many instructions" } }
+            s.op_count += 1
+            s.pc += 1
+            if s.pc >= size { fail ScriptFault { why: "Unhandled command undefined" } }
+            let at = file.ops[s.pc.to_u64()]
+            s.operand = at.operand
+            match at.code {
+                engine.op.PUSH_CONSTANT_INT => s.push_int(at.operand)
+                engine.op.PUSH_CONSTANT_STRING => s.push_text(file.texts[at.operand.to_u64()].clone())
+                engine.op.PUSH_INT_LOCAL => s.push_int(s.int_local(at.operand))
+                engine.op.POP_INT_LOCAL => s.set_int_local(at.operand, s.pop_int())
+                engine.op.PUSH_STRING_LOCAL => s.push_text(s.text_local(at.operand))
+                engine.op.POP_STRING_LOCAL => s.set_text_local(at.operand, s.pop_text())
+                engine.op.BRANCH => s.branch(true)
+                engine.op.BRANCH_NOT => {
+                    let (a, b) = s.pop2()
+                    s.branch(a != b)
+                }
+                engine.op.BRANCH_EQUALS => {
+                    let (a, b) = s.pop2()
+                    s.branch(a == b)
+                }
+                engine.op.BRANCH_LESS_THAN => {
+                    let (a, b) = s.pop2()
+                    s.branch(a < b)
+                }
+                engine.op.BRANCH_GREATER_THAN => {
+                    let (a, b) = s.pop2()
+                    s.branch(a > b)
+                }
+                engine.op.BRANCH_LESS_THAN_OR_EQUALS => {
+                    let (a, b) = s.pop2()
+                    s.branch(a <= b)
+                }
+                engine.op.BRANCH_GREATER_THAN_OR_EQUALS => {
+                    let (a, b) = s.pop2()
+                    s.branch(a >= b)
+                }
+                engine.op.SWITCH => {
+                    let key = s.pop_int()
+                    if at.operand >= 0 && file.switches.get_view(at.operand.to_u64()) is .Some(table) {
+                        s.operand = table.get_cloned(key) ?? 0
+                        s.branch(true)
+                    }
+                }
+                engine.op.POP_INT_DISCARD => { let _ = s.pop_int() }
+                engine.op.POP_STRING_DISCARD => { let _ = s.pop_text() }
+                engine.op.JOIN_STRING => s.join_texts(at.operand)
+                engine.op.RETURN => s.leave()
+                engine.op.GOSUB => {
+                    let id = s.pop_int()
+                    call(d.scripts, mut s, id)?
+                }
+                engine.op.GOSUB_WITH_PARAMS => call(d.scripts, mut s, at.operand)?
+                engine.op.JUMP => s.jump(d.scripts, find_script(d.scripts, s.pop_int())?)
+                engine.op.JUMP_WITH_PARAMS => s.jump(d.scripts, find_script(d.scripts, at.operand)?)
+                engine.op.DEFINE_ARRAY | engine.op.PUSH_ARRAY_INT | engine.op.POP_ARRAY_INT => fail ScriptFault { why: "unimplemented" }
+                engine.op.PUSH_VARP => w.push_varp(d.cache, mut s)?
+                engine.op.POP_VARP => w.pop_varp(d.cache, mut s)?
+                engine.op.PUSH_VARBIT => w.push_varbit(d.cache, mut s)?
+                engine.op.POP_VARBIT => w.pop_varbit(d.cache, mut s)?
+                engine.op.PUSH_VARN => w.push_varn(d.cache, mut s)?
+                engine.op.POP_VARN => w.pop_varn(d.cache, mut s)?
+                engine.op.PUSH_VARS => w.push_vars(d.cache, mut s)?
+                engine.op.POP_VARS => w.pop_vars(d.cache, mut s)?
+                _ => {
+                    let known = match at.code / 100 {
+                        40 | 41 | 42 | 44 | 47 => run_config_op(d.cache, at.code, mut s)?
+                        45 => run_text_op(d.cache, at.code, mut s)?
+                        46 => run_number_op(mut w.dice, at.code, mut s)
+                        75 => run_db_op(d.cache, at.code, mut s)?
+                        100 => w.run_debug_op(d, at.code, mut s)?
+                        _ => false
+                    }
+                    if !known { fail unhandled_command(at.code) }
+                }
+            }
+        }
+    }
+}
+
+/// Goes on as many instructions as the operand says further when `yes`.
+@overflow(wrap)
+priv fn ScriptState.branch(mut s: ScriptState, yes: bool) { if yes { s.pc += s.operand } }
+
+priv fn find_script(scripts: Scripts, id: i32) -> ScriptRef fails { ScriptFault } {
+    let .Some(found) = scripts.by_id(id) else { fail ScriptFault { why: "unable to find proc undefined" } }
+    found
+}
+
+priv fn call(scripts: Scripts, mut s: ScriptState, id: i32) fails { ScriptFault } {
+    if s.frames.len() >= MOST_CALLS { fail ScriptFault { why: "stack overflow" } }
+    s.gosub(scripts, find_script(scripts, id)?)
+}
+
+/// Which of a pair a variable command is about, which its operand says above the variable's id.
+priv fn var_side(s: ScriptState) -> u64 { if s.operand >> 16 & 1 == 0 { 0 } else { 1 } }
+
+priv fn World.var_player(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    let side = var_side(s)
+    if s.players[side] is .Some(r) && w.player(r) is .Some(p) { return p }
+    fail ScriptFault { why: if side == 0 { "No primary active_player." } else { "No secondary active_player." } }
+}
+
+priv fn World.var_npc(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    let side = var_side(s)
+    if s.npcs[side] is .Some(r) && w.npc(r) is .Some(n) { return n }
+    fail ScriptFault { why: if side == 0 { "No primary active_npc." } else { "No secondary active_npc." } }
+}
+
+/// Refuses to change a protected variable without protected access to its player.
+priv fn check_protected(s: ScriptState, base: rscache.VarPlayerType, name: str) fails { ScriptFault } {
+    let access = engine.pointer.PROTECTED_PLAYER << var_side(s).to_u32()
+    if base.protect && s.pointers & access == 0 { fail ScriptFault { why: "%$name requires protected access" } }
+}
+
+priv fn World.push_varp(w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let p = w.var_player(s)?
+    let varp = check_type(cache.varps, s.operand & 0xffff, "Varp")?
+    if varp.var_type == rscache.var_type.STRING { s.push_text(w.players[p].get_text_var(varp.id)) } else { s.push_int(w.players[p].get_var(varp.id)) }
+}
+
+priv fn World.pop_varp(mut w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let p = w.var_player(s)?
+    let varp = check_type(cache.varps, s.operand & 0xffff, "Varp")?
+    check_protected(s, varp, varp.debugname)?
+    if varp.var_type == rscache.var_type.STRING { w.players[p].set_text_var(cache, varp.id, s.pop_text()) } else { w.players[p].set_var(cache, varp.id, s.pop_int()) }
+}
+
+priv fn World.push_varbit(w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let p = w.var_player(s)?
+    let varbit = check_type(cache.varbits, s.operand & 0xffff, "VarBit")?
+    s.push_int(w.players[p].get_varbit(cache, varbit.id))
+}
+
+priv fn World.pop_varbit(mut w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let p = w.var_player(s)?
+    let varbit = check_type(cache.varbits, s.operand & 0xffff, "VarBit")?
+    check_protected(s, check_type(cache.varps, varbit.basevar, "Varp")?, varbit.debugname)?
+    w.players[p].set_varbit(cache, varbit.id, s.pop_int())
+}
+
+priv fn World.push_varn(w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let n = w.var_npc(s)?
+    let varn = check_type(cache.varns, s.operand & 0xffff, "Varn")?
+    let id = varn.id.to_u64()
+    if varn.var_type == rscache.var_type.STRING { s.push_text(w.npcs[n].text_vars.get_cloned(id) ?? "") } else { s.push_int(w.npcs[n].vars.get_cloned(id) ?? 0) }
+}
+
+priv fn World.pop_varn(mut w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let n = w.var_npc(s)?
+    let varn = check_type(cache.varns, s.operand & 0xffff, "Varn")?
+    if varn.var_type == rscache.var_type.STRING { put(mut w.npcs[n].text_vars, varn.id, s.pop_text()) } else { put(mut w.npcs[n].vars, varn.id, s.pop_int()) }
+}
+
+priv fn World.push_vars(w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let vars = check_type(cache.varss, s.operand & 0xffff, "Vars")?
+    let id = vars.id.to_u64()
+    if vars.var_type == rscache.var_type.STRING { s.push_text(w.text_vars.get_cloned(id) ?? "") } else { s.push_int(w.vars.get_cloned(id) ?? 0) }
+}
+
+priv fn World.pop_vars(mut w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let vars = check_type(cache.varss, s.operand & 0xffff, "Vars")?
+    if vars.var_type == rscache.var_type.STRING { put(mut w.text_vars, vars.id, s.pop_text()) } else { put(mut w.vars, vars.id, s.pop_int()) }
+}
+
+/// Sets a variable. The packed data may have gained some since these were made.
+priv fn put<T>(mut vars: Vec<T>, id: i32, move value: T) { if id.to_u64() < vars.len() { vars[id.to_u64()] = move value } }
