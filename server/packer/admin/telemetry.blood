@@ -1,0 +1,69 @@
+namespace packer.admin
+
+/// Where a player was at one moment, as a line of JSON.
+priv fn track_line(epoch: i64, x: i64, z: i64, level: i64, xp: i64, ip: Option<str>, session: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("epoch", epoch)
+    w.field_str("time", iso_time(epoch * 1000))
+    w.field_i64("x", x)
+    w.field_i64("z", z)
+    w.field_i64("level", level)
+    w.field_i64("xp", xp)
+    for (name, value) in [("ip", ip.clone()), ("session", session.clone())] {
+        match value {
+            .Some(text) => w.field_str(name, text)
+            .None => w.field_null(name)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Prints the track of `username` over the last `hours`, one line per sample: what the logger has
+/// packed into segments first, then what it has not.
+pub fn print_track(username: str, hours: f64, database: str, log_dir: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { packer.PackError } {
+    let since_ns = std.sys.Clock.wall().ns - (hours * 3.6e12).to_i64()
+    let since = accounts.db_date(std.time.Timestamp { ns: since_ns })
+    // A segment is filed under the day it was packed, which can be an hour after it began.
+    let first = accounts.log_day(std.time.Timestamp { ns: since_ns - 3_600_000_000_000 })
+    let dir = accounts.log_directory(database, log_dir)
+    let raw: Vec<str> = []
+    for day in accounts.log_days(dir) {
+        if day < first { continue }
+        let path = accounts.log_file(dir, day)
+        try { read_day(path, username, since, mut raw)? } catch {
+            accounts.SegmentError.Empty => fail refused("$path: an empty segment")
+            accounts.SegmentError.OutOfRange => fail refused("$path: a segment holds a number that is too large")
+            accounts.SegmentError.Truncated => fail refused("$path: a segment ends early")
+            accounts.SegmentError.UnknownVersion { version } => fail refused("$path: a segment has the unknown version $version")
+            e => fail db_error(path, e)
+        }
+    }
+    for line in raw { packer.say(line) }
+}
+
+priv fn read_day(path: str, username: str, since: str, mut raw: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error, accounts.SegmentError } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(10_000))
+    let params: Vec<bsqlite.OwnedVal> = [accounts.sql_text(username), accounts.sql_text(since)]
+    let segments = accounts.db_query(mut db, "SELECT data, ip, session_uuid FROM player_telemetry_segment WHERE username = ? AND end_time >= ? ORDER BY start_time", params)?
+    for i in 0..segments.len() {
+        let (ip, session) = (accounts.cell_text_opt(segments, i, 1), accounts.cell_text_opt(segments, i, 2))
+        for s in accounts.decode_segment(accounts.cell_blob(segments, i, 0) ?? [])? {
+            packer.say(track_line(s.epoch, s.x, s.z, s.level, s.xp, ip, session))
+        }
+    }
+    let rows = accounts.db_query(mut db, "SELECT timestamp, x, z, level, total_xp, ip, session_uuid FROM player_telemetry WHERE username = ? AND timestamp >= ? ORDER BY id", params)?
+    for i in 0..rows.len() {
+        let at = accounts.parse_db_date(accounts.sql_text(accounts.cell_text(rows, i, 0))) ?? continue
+        raw.push(track_line(
+            std.i64.div_floor(at.ns, 1_000_000_000), accounts.cell_int(rows, i, 1), accounts.cell_int(rows, i, 2),
+            accounts.cell_int(rows, i, 3), accounts.cell_int(rows, i, 4), accounts.cell_text_opt(rows, i, 5),
+            accounts.cell_text_opt(rows, i, 6),
+        ))
+    }
+}

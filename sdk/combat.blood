@@ -1,0 +1,289 @@
+namespace sdk
+
+// --- Gear and food ---
+
+/// Wields or wears an item from the inventory.
+pub fn Bot.equip_item<I: ItemTarget>(mut b: Bot, target: I) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = ItemTarget.choose_item(target)
+    let item = b.pick_item(choice) ?? return did_not("item_not_found", "Item not found: ${choice.label()}")
+    let equip = find_option(item.options_with_index, Pattern.new("wield|wear|equip")) ?? return did_not("no_matching_option", "No equip option on ${item.name}")
+    // One that was worn before is no sign that this one arrived.
+    let worn_before = is_worn(b.state, item.id)
+    let sent = b.send_use_item(item.slot, equip.op_index)?
+    if !sent.success { return sent_outcome(sent) }
+    let done = b.wait_until(5_000, { s =>
+        s.inventory.find({ i => i.slot == item.slot && i.id == item.id }) is .None || (!worn_before && is_worn(s, item.id))
+    })?
+    if done { did("Equipped ${item.name}") } else { did_not("timeout", "Failed to equip ${item.name}") }
+}
+
+priv fn is_worn(s: WorldState, id: i32) -> bool { s.equipment.find({ e => e.id == id }) is .Some { .. } }
+
+/// Takes off something the character wears.
+pub fn Bot.unequip_item<I: ItemTarget>(mut b: Bot, target: I) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = ItemTarget.choose_item(target)
+    let worn: Option<InventoryItem> = match choice { .Name(name) => b.worn(name), .This(i) => .Some(i.clone()) }
+    let item = worn ?? return did_not("item_not_found", "Item not found in equipment: ${choice.label()}")
+    let before = count_held(b.state, item.id)
+    let sent = b.send_use_equipment(item.slot, 1)?
+    if !sent.success { return sent_outcome(sent) }
+    if !b.wait_until(5_000, { s => count_held(s, item.id) > before })? { return did_not("timeout", "Failed to unequip ${item.name}") }
+    Outcome { item: b.state.inventory.find({ i => i.id == item.id }), ..did("Unequipped ${item.name}") }
+}
+
+/// Eats or drinks something. An empty name takes the first thing that can be eaten.
+pub fn Bot.eat_food<I: ItemTarget>(mut b: Bot, target: I) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = ItemTarget.choose_item(target)
+    let anything = choice.label().is_empty()
+    let found = if anything {
+        b.state.inventory.find({ i => option_named(i.options_with_index, "eat") is .Some { .. } })
+    } else {
+        b.pick_item(choice)
+    }
+    let missing = if anything { "No edible item in inventory" } else { "Food not found: ${choice.label()}" }
+    let food = found ?? return did_not("item_not_found", missing)
+    let options = food.options_with_index.clone()
+    let eat = find_option(options, Pattern.new("^(eat|drink)$$")) ?? find_option(options, Pattern.new("eat|drink")) ?? return did_not("no_matching_option", "No eat/drink option on ${food.name}")
+    let hp = hitpoints(b.state)
+    let before = count_held(b.state, food.id)
+    let sent = b.send_use_item(food.slot, eat.op_index)?
+    if !sent.success { return sent_outcome(sent) }
+    if !b.wait_until(5_000, { s => hitpoints(s) > hp || count_held(s, food.id) < before })? { return did_not("timeout", "Failed to eat ${food.name}") }
+    Outcome { hp_gained: hitpoints(b.state) - hp, ..did("Ate ${food.name}") }
+}
+
+priv fn hitpoints(s: WorldState) -> i32 { match s.skill("Hitpoints") { .Some(k) => k.level, .None => 10 } }
+
+// --- Fighting ---
+
+/// Whom to fight. A name looks among the npcs first and then among the players, so that a player called
+/// "Goblin" can't step in for one. Pass the `NearbyPlayer` to mean the player.
+pub enum Foe {
+    Name(str)
+    Npc(NearbyNpc)
+    Player(NearbyPlayer)
+}
+
+pub trait CombatTarget { fn choose_foe(t: Self) -> Foe from {}; }
+impl CombatTarget for str { fn choose_foe(t: Self) -> Foe { .Name(t.clone()) } }
+impl CombatTarget for NearbyNpc { fn choose_foe(t: Self) -> Foe { .Npc(t.clone()) } }
+impl CombatTarget for NearbyPlayer { fn choose_foe(t: Self) -> Foe { .Player(t.clone()) } }
+
+/// Resolves a name. `.None` if nobody has it.
+priv fn Bot.find_foe(b: Bot, foe: Foe) -> Option<Foe> {
+    match foe {
+        .Name(name) => {
+            match b.npc(name) { .Some(n) => return .Some(.Npc(n)), .None => () }
+            match b.player(name) { .Some(p) => .Some(.Player(p)), .None => .None }
+        }
+        .Npc(n) => .Some(.Npc(n.clone())),
+        .Player(p) => .Some(.Player(p.clone())),
+    }
+}
+
+/// What the fight is judged by, taken before the attack.
+priv struct Attack {
+    name: str
+    index: i32
+    is_player: bool
+    mark: i64
+    revision: i64
+    life: i32
+}
+
+/// Attacks an npc or a player, walking there if needed. It returns once the fight has begun.
+///
+/// The server allows attacks on players only in the wilderness and against a similar level. Its own
+/// words are then in `message`, with the reason `not_attackable`.
+pub fn Bot.attack<T: CombatTarget>(mut b: Bot, target: T, timeout_ms: u64 = 5_000) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let foe = CombatTarget.choose_foe(target)
+    let missing = match foe { .Name(name) => "Target not found: $name", _ => "Target not found" }
+    match b.find_foe(foe) ?? return did_not("npc_not_found", missing) {
+        .Npc(n) => {
+            if !is_plausible(b.state, n) { return did_not("npc_not_found", "NPC \"${n.name}\" has invalid coordinates") }
+            let option = option_with(n.options_with_index, "attack") ?? return did_not("no_attack_option", "No attack option on ${n.name}")
+            match b.approach(n.name, n.x, n.z, n.distance)? { .Some(o) => return o, .None => () }
+            let a = b.new_attack(n.name, n.index, false)
+            let sent = b.send_interact_npc(n.index, option.op_index)?
+            b.watch_attack(a, sent, timeout_ms)?
+        }
+        .Player(p) => {
+            match b.approach(p.name, p.x, p.z, p.distance)? { .Some(o) => return o, .None => () }
+            let a = b.new_attack(p.name, p.index, true)
+            let sent = b.send_interact_player(p.index, 2)?
+            b.watch_attack(a, sent, timeout_ms)?
+        }
+        .Name(_) => did_not("npc_not_found", missing),
+    }
+}
+
+/// `attack` that looks only among players.
+pub fn Bot.attack_player<P: PlayerTarget>(mut b: Bot, target: P, timeout_ms: u64 = 5_000) -> Outcome needs { Link } fails { Halt } {
+    let choice = PlayerTarget.choose_player(target)
+    let player = b.pick_player(choice) ?? return did_not("npc_not_found", "Player not found: ${choice.label()}")
+    b.attack(player, timeout_ms)?
+}
+
+/// Whether an npc's place fits its distance. Otherwise its data is broken and walking there would lead
+/// anywhere.
+priv fn is_plausible(s: WorldState, n: NearbyNpc) -> bool {
+    let p = match s.player { .Some(p) => p.clone(), .None => return true }
+    let dx = n.x.to_i64() - p.world_x.to_i64()
+    let dz = n.z.to_i64() - p.world_z.to_i64()
+    let most = if n.distance > 0 && n.distance < 50 { std.num.max(5, n.distance.to_i64() * 3) } else { 200 }
+    dx * dx + dz * dz <= most * most
+}
+
+priv fn Bot.approach(mut b: Bot, name: str, x: i32, z: i32, distance: i32) -> Option<Outcome> needs { Link } fails { Halt } {
+    if distance <= 2 { return .None }
+    let walk = b.walk_to(x, z, 2)?
+    if walk.success { return .None }
+    .Some(did_not("out_of_reach", "Cannot reach $name: ${walk.message}"))
+}
+
+priv fn Bot.new_attack(b: Bot, name: str, index: i32, is_player: bool) -> Attack {
+    let life = match b.state.player { .Some(p) => p.life_id, .None => 0 }
+    Attack { name: name.clone(), index, is_player, mark: b.message_mark(), revision: b.state.revision ?? b.state.tick.to_i64(), life }
+}
+
+priv fn is_engaged(s: WorldState, a: Attack) -> bool {
+    let (kind, party) = if a.is_player { (TargetType.Player, CombatParty.OtherPlayer) } else { (TargetType.Npc, CombatParty.Npc) }
+    match s.player {
+        .Some(p) => { if p.combat.in_combat && p.combat.target_type == kind && p.combat.target_index == a.index { return true } }
+        .None => (),
+    }
+    for e in s.combat_events {
+        let newer = (e.observation_id ?? e.tick.to_i64()) > a.revision
+        if newer && e.kind is .DamageDealt && e.target_type == party && e.target_index == a.index { return true }
+    }
+    false
+}
+
+priv fn died_since(s: WorldState, a: Attack) -> bool { match s.player { .Some(p) => p.is_dead || p.life_id != a.life, .None => false } }
+
+priv fn is_in_view(s: WorldState, a: Attack) -> bool {
+    if a.is_player { s.nearby_players.find({ p => p.index == a.index }) is .Some { .. } } else { s.nearby_npcs.find({ n => n.index == a.index }) is .Some { .. } }
+}
+
+priv fn attack_refusal(s: WorldState, a: Attack) -> Option<str> {
+    if a.is_player { server_said(s, a.mark, PVP_REFUSALS) } else { server_said(s, a.mark, ALREADY_FIGHTING) }
+}
+
+priv fn Bot.watch_attack(mut b: Bot, a: Attack, sent: ActionResult, timeout_ms: u64) -> Outcome needs { Link } fails { Halt } {
+    let name = a.name.clone()
+    if !sent.success { return did_not(if sent.reason == .Some("cant_reach") { "out_of_reach" } else { "timeout" }, sent.message) }
+    let over = b.wait_for_effect(timeout_ms, { s =>
+        is_engaged(s, a) || attack_refusal(s, a) is .Some { .. } || server_said(s, a.mark, CANNOT_REACH) is .Some { .. } || !is_in_view(s, a) || died_since(s, a)
+    })?
+    if died_since(b.state, a) { return did_not("died", "Died while attacking $name") }
+    let engaged = is_engaged(b.state, a)
+    if !a.is_player && b.cannot_reach(a.mark) { return did_not("out_of_reach", "Cannot reach $name") }
+    match attack_refusal(b.state, a) {
+        .Some(why) => {
+            // The refusal can come together with a hit, as when the character strikes back by itself.
+            if engaged { return did("Already fighting $name") }
+            if server_said(b.state, a.mark, ALREADY_FIGHTING) is .Some { .. } || !a.is_player {
+                return did_not("already_in_combat", if a.is_player { "Cannot attack $name: $why" } else { "$name is already in combat" })
+            }
+            return did_not("not_attackable", "Cannot attack $name: $why")
+        }
+        .None => (),
+    }
+    if b.cannot_reach(a.mark) { return did_not("out_of_reach", "Cannot reach $name") }
+    if engaged { return did("Attacking $name") }
+    if !over { return did_not("timeout", "Timeout waiting to attack $name") }
+    did_not("npc_not_found", "$name disappeared before combat was observed")
+}
+
+// --- Spells ---
+
+/// A spell as one of the `sdk.spell` constants, or by its name if it is for fighting.
+pub trait SpellChoice { fn spell_id(s: Self) -> Option<i32> from {}; }
+impl SpellChoice for i32 { fn spell_id(s: Self) -> Option<i32> { if s < 0 { .None } else { .Some(s) } } }
+impl SpellChoice for str { fn spell_id(s: Self) -> Option<i32> { sdk.spell.by_name(s) } }
+
+/// Casts a fighting spell on an npc or a player.
+///
+/// Magic experience shows that it hit. A miss that used up the runes is a success with `hit` false.
+pub fn Bot.cast_spell<T: CombatTarget, S: SpellChoice>(mut b: Bot, target: T, spell: S, timeout_ms: u64 = 3_000) -> Outcome
+    needs { Link } fails { Halt } {
+    let id = SpellChoice.spell_id(spell) ?? return did_not("unknown_spell", "Unknown spell - pass one of the sdk.spell constants, such as sdk.spell.WIND_STRIKE, or the name of a combat spell")
+    b.dismiss_blocking_ui()?
+    let foe = CombatTarget.choose_foe(target)
+    let missing = match foe { .Name(name) => "Target not found: $name", _ => "Target not found" }
+    let found = b.find_foe(foe) ?? return did_not("npc_not_found", missing)
+    let mark = b.message_mark()
+    let xp = b.state.xp("Magic")
+    let before = inventory_print(b.state)
+    let (name, sent) = match found {
+        .Npc(n) => (n.name.clone(), b.send_spell_on_npc(n.index, id)?),
+        .Player(p) => (p.name.clone(), b.send_spell_on_player(p.index, id)?),
+        .Name(_) => return did_not("npc_not_found", missing),
+    }
+    if !sent.success { return sent_outcome(sent) }
+    let _ = b.wait_until(timeout_ms, { s =>
+        s.xp("Magic") > xp || server_said(s, mark, CANNOT_REACH) is .Some { .. } || server_said(s, mark, NO_RUNES) is .Some { .. } || server_said(s, mark, PVP_REFUSALS) is .Some { .. }
+    })?
+    if server_said(b.state, mark, NO_RUNES) is .Some { .. } { return did_not("no_runes", "Not enough runes to cast spell") }
+    match server_said(b.state, mark, PVP_REFUSALS) { .Some(why) => return did_not("not_attackable", "Cannot cast on $name: $why"), .None => () }
+    if b.cannot_reach(mark) { return did_not("out_of_reach", "Cannot reach $name - obstacle in the way") }
+    let gained = b.state.xp("Magic") - xp
+    if gained > 0 { return Outcome { hit: .Some(true), xp_gained: gained, ..did("Hit $name for $gained Magic XP") } }
+    // A miss costs the runes too. If they are all still there, nothing was cast.
+    if !before.is_empty() && inventory_print(b.state) == before {
+        return did_not("out_of_reach", "No evidence $name was cast on - no XP, no runes consumed (unreachable target?)")
+    }
+    Outcome { hit: .Some(false), ..did("Splashed on $name") }
+}
+
+/// `cast_spell` that looks only among players.
+pub fn Bot.cast_spell_on_player<P: PlayerTarget, S: SpellChoice>(mut b: Bot, target: P, spell: S, timeout_ms: u64 = 3_000) -> Outcome
+    needs { Link } fails { Halt } {
+    let choice = PlayerTarget.choose_player(target)
+    let player = b.pick_player(choice) ?? return did_not("npc_not_found", "Player not found: ${choice.label()}")
+    b.cast_spell(player, spell, timeout_ms)?
+}
+
+// --- Prayers ---
+
+/// Turns a prayer on, if the level and the prayer points allow it.
+pub fn Bot.activate_prayer(mut b: Bot, prayer: Prayer) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let name = prayer.name()
+    if b.is_praying(prayer) { return Outcome { reason: "already_active", ..did("$name is already active") } }
+    if b.state.prayers.prayer_points <= 0 { return did_not("no_prayer_points", "No prayer points remaining") }
+    if b.state.prayers.prayer_level < prayer.level() {
+        return did_not("level_too_low", "Need prayer level ${prayer.level()} for $name (have ${b.state.prayers.prayer_level})")
+    }
+    b.switch_prayer(prayer, true)?
+}
+
+pub fn Bot.deactivate_prayer(mut b: Bot, prayer: Prayer) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    if !b.is_praying(prayer) { return Outcome { reason: "already_inactive", ..did("${prayer.name()} is already inactive") } }
+    b.switch_prayer(prayer, false)?
+}
+
+priv fn Bot.switch_prayer(mut b: Bot, prayer: Prayer, on: bool) -> Outcome needs { Link } fails { Halt } {
+    let sent = b.send_toggle_prayer(prayer)?
+    if !sent.success { return sent_outcome(sent) }
+    let index = prayer.index().to_u64()
+    let done = b.wait_until(5_000, { s => (s.prayers.active_prayers.get_cloned(index) ?? !on) == on })?
+    let (past, verb) = if on { ("Activated", "activate") } else { ("Deactivated", "deactivate") }
+    if done { did("$past ${prayer.name()}") } else { did_not("timeout", "Timeout waiting for ${prayer.name()} to $verb") }
+}
+
+pub fn Bot.deactivate_all_prayers(mut b: Bot) -> Outcome needs { Link } fails { Halt } {
+    let count: i32 = 0
+    for prayer in PRAYERS {
+        if !b.is_praying(prayer) { continue }
+        let how = b.deactivate_prayer(prayer)?
+        if !how.success { return Outcome { amount: count, ..did_not(how.reason, "Failed to deactivate ${prayer.name()}: ${how.message}") } }
+        count += 1
+    }
+    if count == 0 { did("No prayers are active") } else { Outcome { amount: count, ..did("Deactivated $count prayer(s)") } }
+}

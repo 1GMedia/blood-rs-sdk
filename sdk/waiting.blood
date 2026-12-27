@@ -1,0 +1,60 @@
+namespace sdk
+
+// Waits for common things, on top of `Bot.wait_until`. They return false or `.None` when the time is up.
+
+/// Waits until a skill's trained level is at least `level`.
+pub fn Bot.wait_for_level(mut b: Bot, skill: str, level: i32, timeout_ms: u64 = 60_000) -> bool needs { Link } fails { Halt } {
+    b.wait_until(timeout_ms, { s => match s.skill(skill) { .Some(k) => k.base_level >= level, .None => false } })?
+}
+
+/// Waits until the inventory holds an item of that name.
+pub fn Bot.wait_for_item(mut b: Bot, name: str, timeout_ms: u64 = 30_000) -> Option<InventoryItem> needs { Link } fails { Halt } {
+    let wanted = Pattern.new(name)
+    let _ = b.wait_until(timeout_ms, { s => count_matching(s.inventory, wanted) > 0 })?
+    b.state.inventory.find({ i => wanted.matches(i.name) })
+}
+
+pub fn Bot.wait_for_dialog_close(mut b: Bot, timeout_ms: u64 = 30_000) -> bool needs { Link } fails { Halt } {
+    b.wait_until(timeout_ms, { s => !s.dialog.is_open })?
+}
+
+/// Waits until the character has stood still for a whole tick.
+pub fn Bot.wait_for_idle(mut b: Bot, timeout_ms: u64 = 10_000) -> bool needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    let at = (b.x(), b.z())
+    let since = b.state.tick
+    loop {
+        if !b.next_state(end)? { return false }
+        if (b.x(), b.z()) != at {
+            at = (b.x(), b.z())
+            since = b.state.tick
+        } else if b.state.tick > since { return true }
+    }
+}
+
+/// Answers one dialog page after another. Each choice is a `Pattern` for the option to click, and an
+/// empty one clicks "continue".
+///
+/// A choice that no option matches is skipped. The outcome is then no success, `amount` has the
+/// number of clicks, and `message` names the first choice that was skipped.
+pub fn Bot.navigate_dialog(mut b: Bot, choices: Vec<str>) -> Outcome needs { Link } fails { Halt } {
+    let clicks: i32 = 0
+    let missed = ""
+    for choice in choices {
+        let wanted = Pattern.new(choice)
+        let index: Option<i32> = if choice.is_empty() { .Some(0) } else { b.state.dialog.options.find({ o => wanted.matches(o.text) }).map({ move o => o.index }) }
+        match index {
+            .Some(i) => {
+                let sent = b.send_click_dialog(i)?
+                if sent.success { clicks += 1 } else if missed.is_empty() { missed = sent.message }
+                let _ = b.wait_ticks(1)?
+            }
+            .None => {
+                let offered = std.text.join(b.state.dialog.options.map({ o => "\"${o.text}\"" }), ", ")
+                if missed.is_empty() { missed = "No option matching $choice - available: ${if offered.is_empty() { "none" } else { offered }}" }
+            }
+        }
+    }
+    let how = if missed.is_empty() { did("Clicked $clicks option(s)") } else { did_not("no_match", missed) }
+    Outcome { requested: choices.len().to_i32(), amount: clicks, ..how }
+}
