@@ -1,0 +1,203 @@
+namespace packer
+
+/// What scripts call the skills, by number.
+priv const SCRIPT_STATS: [str; 21] = [
+    "attack", "defence", "strength", "hitpoints", "ranged", "prayer", "magic", "cooking",
+    "woodcutting", "fletching", "fishing", "firemaking", "crafting", "smithing", "mining",
+    "herblore", "agility", "thieving", "slayer", "stat19", "runecraft",
+]
+
+priv const SCRIPT_NPC_STATS: [str; 6] = ["attack", "defence", "strength", "hitpoints", "ranged", "magic"]
+
+/// What scripts call the npc modes, from -1 up. Options 1 to 5 of each kind in `MODE_OPTIONS` follow.
+priv const MODES: [str; 8] = ["null", "none", "wander", "patrol", "playerescape", "playerfollow", "playerface", "playerfaceclose"]
+priv const MODE_OPTIONS: [str; 8] = ["opplayer", "applayer", "oploc", "aploc", "opobj", "apobj", "opnpc", "apnpc"]
+
+priv const LOC_SHAPES: [str; 23] = [
+    "wall_straight", "wall_diagonalcorner", "wall_l", "wall_squarecorner", "walldecor_straight_nooffset",
+    "walldecor_straight_offset", "walldecor_diagonal_offset", "walldecor_diagonal_nooffset",
+    "walldecor_diagonal_both", "wall_diagonal", "centrepiece_straight", "centrepiece_diagonal",
+    "roof_straight", "roof_diagonal_with_roofedge", "roof_diagonal", "roof_l_concave", "roof_l_convex",
+    "roof_flat", "roofedge_straight", "roofedge_diagonalcorner", "roofedge_l", "roofedge_squarecorner",
+    "grounddecor",
+]
+
+/// Kinds of source that change what scripts compile to, besides the scripts.
+priv const SCRIPT_INPUTS: [str; 10] = [".rs2", ".constant", ".dbrow", ".dbtable", ".inv", ".param", ".varbit", ".varn", ".varp", ".vars"]
+
+/// The id lists scripts can name things from.
+priv const SCRIPT_IDS: [str; 22] = [
+    "category", "dbrow", "dbtable", "enum", "hunt", "idk", "interface", "inv", "loc", "mesanim", "midi",
+    "npc", "obj", "param", "script", "seq", "spotanim", "struct", "varbit", "varn", "varp", "vars",
+]
+
+priv const SCRIPT_CONFIGS: [str; 8] = ["interface", "inv", "param", "varp", "varbit", "varn", "vars", "dbtable"]
+
+/// Compiles the scripts into `server/script.dat` and `script.idx` when anything they use changed.
+/// Reads the packed configs, so those come first.
+pub fn compile_scripts(b: Build) needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    if !scripts_stale(b)? { return }
+    let options = runescript.Options { source_paths: [b.scripts()], output: .Jag { dir: b.out("server") } }
+    let symbols = script_symbols(b)?
+    let warnings = runescript.compile(symbols, options) catch {
+        runescript.CompileError { log } => fail PackError { message: log.trim_end() }
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { kind, path })
+    }
+    if !warnings.is_empty() { say(warnings.trim_end()) }
+}
+
+priv fn scripts_stale(b: Build) -> bool needs { std.sys.Fs } fails { PackError } {
+    let out = b.out("server/script.dat")
+    if !exists(b.out("server/script.idx"))? { return true }
+    for ext in SCRIPT_INPUTS { if b.files.outdated(b.scripts(), ext, out)? { return true } }
+    let inputs = ["${b.settings.src}/pack/$kind.pack" for kind in SCRIPT_IDS]
+    for kind in SCRIPT_CONFIGS { inputs.push(b.out("server/$kind.dat")) }
+    b.files.older_than(inputs, out)?
+}
+
+/// Everything the scripts can refer to.
+priv fn script_symbols(b: Build) -> runescript.Symbols needs { std.sys.Fs } fails { PackError } {
+    let s = runescript.Symbols { scripts: symbols_of(b.ids.script), constants: script_constants(b)? }
+    for command in COMMANDS { s.commands.push(command.clone()) }
+
+    add_ids(mut s, b.ids.npc)
+    add_ids(mut s, b.ids.obj)
+    add_ids(mut s, b.ids.inv)
+    add_ids(mut s, b.ids.seq)
+    add_ids(mut s, b.ids.idk)
+    add_ids(mut s, b.ids.spotanim)
+    add_ids(mut s, b.ids.loc)
+    add_ids(mut s, b.ids.dbtable)
+    add_ids(mut s, b.ids.structs)
+    add_ids(mut s, b.ids.enums)
+    add_ids(mut s, b.ids.hunt)
+    add_ids(mut s, b.ids.mesanim)
+    add_ids(mut s, b.ids.synth)
+    add_ids(mut s, b.ids.category)
+    add_ids(mut s, b.ids.dbrow)
+    add_ids(mut s, b.ids.midi)
+    s.configs.insert("component", symbols_of(b.ids.interface))
+    s.configs.insert("stat", named(SCRIPT_STATS, 0))
+    s.configs.insert("npc_stat", named(SCRIPT_NPC_STATS, 0))
+    s.configs.insert("fontmetrics", named(FONTS, 0))
+    s.configs.insert("locshape", named(LOC_SHAPES, 0))
+    let modes = [name.clone() for name in MODES]
+    for option in MODE_OPTIONS { for n in 1..6 { modes.push("$option$n") } }
+    s.configs.insert("npc_mode", named(modes, -1))
+
+    let invs = load_packed<rscache.InvType>(b.out("server/inv.dat"))?
+    let writeinv = symbols_of(b.ids.inv)
+    for i in 0..writeinv.len() { if invs.get(writeinv[i].id) is .Some(inv) { writeinv[i].protect = inv.protect } }
+    s.configs.insert("writeinv", writeinv)
+
+    add_interfaces(b, mut s)?
+    add_variables(b, mut s)?
+    s.configs.insert("dbcolumn", columns(load_packed<rscache.DbTableType>(b.out("server/dbtable.dat"))?))
+    s
+}
+
+priv fn add_ids(mut s: runescript.Symbols, ids: Ids) { s.configs.insert(ids.kind.clone(), symbols_of(ids)) }
+
+priv fn symbols_of(ids: Ids) -> Vec<runescript.ConfigSymbol> {
+    let out: Vec<runescript.ConfigSymbol> = []
+    for id in ids.names.keys_view() { out.push(runescript.ConfigSymbol { id, name: ids.name_of(id) }) }
+    out
+}
+
+/// Symbols numbered from `first` in the order of `names`.
+priv fn named(names: [str], first: i32) -> Vec<runescript.ConfigSymbol> {
+    [runescript.ConfigSymbol { id: first + i.to_i32(), name: names[i].clone() } for i in 0..names.len()]
+}
+
+/// Constants as scripts see them: without comments, and without the quotes around a value.
+priv fn script_constants(b: Build) -> Vec<runescript.ConstantSymbol> needs { std.sys.Fs } fails { PackError } {
+    let out: Vec<runescript.ConstantSymbol> = []
+    for path in b.files.with_ext(b.scripts(), ".constant") {
+        for line in source_lines(path)? {
+            let parts = line.split("=")
+            if parts.len() < 2 { fail PackError { message: "$path: Bad constant declaration on line: $line" } }
+            let name = parts[0].trim()
+            let value = parts[1].trim()
+            if name.starts_with("^") { name = name[1..].clone() }
+            if value.len() > 1 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+            out.push(runescript.ConstantSymbol { name, value })
+        }
+    }
+    out
+}
+
+priv fn add_interfaces(b: Build, mut s: runescript.Symbols) needs { std.sys.Fs } fails { PackError } {
+    let jag_path = b.out("client/interface")
+    let path = b.out("server/interface.dat")
+    let jag = read_jag(jag_path)?
+    let client = rscache.read_jag(jag, "data") catch { e => fail cache_error(jag_path, e) }
+    let server = rsio.Packet.from_vec(read_bytes(path)?)
+    let coms = rscache.Components.parse(move client, move server) catch { e => fail cache_error(path, e) }
+    let interfaces: Vec<runescript.ConfigSymbol> = []
+    let overlays: Vec<runescript.ConfigSymbol> = []
+    for id in b.ids.interface.names.keys_view() {
+        let symbol = runescript.ConfigSymbol { id, name: b.ids.interface.name_of(id) }
+        if coms.get(id) is .Some(com) {
+            if !com.name.is_empty() { symbol.name = com.name.clone() }
+            if com.overlay { overlays.push(symbol.clone()) }
+        }
+        interfaces.push(symbol)
+    }
+    s.configs.insert("interface", interfaces)
+    s.configs.insert("overlayinterface", overlays)
+}
+
+/// Adds the variables and params, which have a type of their own.
+priv fn add_variables(b: Build, mut s: runescript.Symbols) needs { std.sys.Fs } fails { PackError } {
+    let varps = load_packed<rscache.VarPlayerType>(b.out("server/varp.dat"))?
+    let varp = symbols_of(b.ids.varp)
+    for i in 0..varp.len() {
+        if varps.get(varp[i].id) is .Some(v) { set_type(mut varp[i], v.var_type, v.protect) }
+    }
+    s.configs.insert("varp", varp)
+
+    let varbits = load_split<rscache.VarBitType>(b, "varbit")?
+    let varbit = symbols_of(b.ids.varbit)
+    for i in 0..varbit.len() {
+        let .Some(v) = varbits.get(varbit[i].id) else { continue }
+        if varps.get(v.basevar) is .Some(base) { set_type(mut varbit[i], base.var_type, base.protect) }
+    }
+    s.configs.insert("varbit", varbit)
+
+    let varns = load_packed<rscache.VarNpcType>(b.out("server/varn.dat"))?
+    let varn = symbols_of(b.ids.varn)
+    for i in 0..varn.len() { if varns.get(varn[i].id) is .Some(v) { set_type(mut varn[i], v.var_type, false) } }
+    s.configs.insert("varn", varn)
+
+    let shared = load_packed<rscache.VarSharedType>(b.out("server/vars.dat"))?
+    let vars = symbols_of(b.ids.vars)
+    for i in 0..vars.len() { if shared.get(vars[i].id) is .Some(v) { set_type(mut vars[i], v.var_type, false) } }
+    s.configs.insert("vars", vars)
+
+    let params = load_packed<rscache.ParamType>(b.out("server/param.dat"))?
+    let param = symbols_of(b.ids.param)
+    for i in 0..param.len() { if params.get(param[i].id) is .Some(p) { set_type(mut param[i], p.var_type, false) } }
+    s.configs.insert("param", param)
+}
+
+priv fn set_type(mut s: runescript.ConfigSymbol, var_type: i32, protect: bool) {
+    s.vartype = rscache.var_type.name(var_type)
+    s.protect = protect
+}
+
+/// `table:column` for each column, and `table:column:0` and on for the members of a tuple.
+priv fn columns(tables: rscache.Configs<rscache.DbTableType>) -> Vec<runescript.ConfigSymbol> {
+    let out: Vec<runescript.ConfigSymbol> = []
+    for table in tables.all.view_of() {
+        for c in 0..table.columns.len() {
+            let column = table.columns[c]
+            let name = "${table.debugname}:${column.name}"
+            let types = [rscache.var_type.name(t) for t in column.types]
+            let id = rscache.pack_column(table.id, c.to_i32(), 0)
+            out.push(runescript.ConfigSymbol { id, name: name.clone(), vartype: std.text.join(types, ",") })
+            if types.len() < 2 { continue }
+            for i in 0..types.len() { out.push(runescript.ConfigSymbol { id: id | (i.to_i32() + 1), name: "$name:$i", vartype: types[i].clone() }) }
+        }
+    }
+    out
+}

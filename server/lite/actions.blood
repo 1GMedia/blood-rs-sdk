@@ -1,0 +1,465 @@
+namespace lite
+
+/// Components the server names by fixed ids.
+pub const BACKPACK: i32 = 3214
+pub const EQUIPMENT: i32 = 1688
+pub const BANK: i32 = 5292
+pub const BANK_ITEMS: i32 = 5382
+pub const BANK_BACKPACK: i32 = 2006
+pub const SHOP: i32 = 3824
+pub const SHOP_ITEMS: i32 = 3900
+pub const SHOP_BACKPACK: i32 = 3823
+
+priv const CLIENT_CODE_ACCEPT_DESIGN: i32 = 326
+
+/// The most a bank or shop action can ask for, which means everything.
+priv const ALL: i32 = 2147483647
+
+/// The five numbered options of each kind of target.
+priv const OP_LOC: [i32; 5] = [lite.client_prot.OPLOC1, lite.client_prot.OPLOC2, lite.client_prot.OPLOC3, lite.client_prot.OPLOC4, lite.client_prot.OPLOC5]
+priv const OP_NPC: [i32; 5] = [lite.client_prot.OPNPC1, lite.client_prot.OPNPC2, lite.client_prot.OPNPC3, lite.client_prot.OPNPC4, lite.client_prot.OPNPC5]
+priv const OP_PLAYER: [i32; 5] = [lite.client_prot.OPPLAYER1, lite.client_prot.OPPLAYER2, lite.client_prot.OPPLAYER3, lite.client_prot.OPPLAYER4, lite.client_prot.OPPLAYER5]
+priv const OP_OBJ: [i32; 5] = [lite.client_prot.OPOBJ1, lite.client_prot.OPOBJ2, lite.client_prot.OPOBJ3, lite.client_prot.OPOBJ4, lite.client_prot.OPOBJ5]
+priv const OP_HELD: [i32; 5] = [lite.client_prot.OPHELD1, lite.client_prot.OPHELD2, lite.client_prot.OPHELD3, lite.client_prot.OPHELD4, lite.client_prot.OPHELD5]
+priv const OP_INV: [i32; 5] = [lite.client_prot.INV_BUTTON1, lite.client_prot.INV_BUTTON2, lite.client_prot.INV_BUTTON3, lite.client_prot.INV_BUTTON4, lite.client_prot.INV_BUTTON5]
+
+/// How an action on something in the world went. Reasons are ones SDK programs know.
+@derive(Eq, Show)
+pub enum Sent {
+    Sent
+    /// Sent although no route was found. The server decides whether it is in range.
+    Unrouted
+    Refused { reason: str }
+}
+
+priv fn routed(ok: bool) -> Sent { if ok { .Sent } else { .Unrouted } }
+
+@derive(Copy)
+pub struct Walk {
+    pub moved: bool
+    /// The target is outside the build area, so this walk only leads towards it.
+    pub out_of_range: bool
+}
+
+/// What became of a chat message.
+pub struct Said {
+    pub ok: bool = false
+    pub truncated: bool = false
+    pub filtered: bool = false
+    /// The message as others see it.
+    pub text: str = ""
+}
+
+// The server does not find paths to targets: it follows the steps the client sends first, and
+// refuses an interaction it cannot reach from where they end.
+
+priv fn option_ok(option: i32) -> bool { option >= 1 && option <= 5 }
+
+/// Queues a packet of two-byte values.
+priv fn Client.send(mut c: Client, opcode: i32, values: [i32]) {
+    c.out.op(opcode)
+    for v in values { c.out.p.p2(v) }
+}
+
+/// Sends the steps to a goal, if it can be reached. There may be none to send.
+priv fn Client.approach(mut c: Client, game: Game, goal: Goal, nearest: bool = false, opcode: i32 = lite.client_prot.MOVE_OPCLICK, run: bool = true) -> bool {
+    c.scene.refresh(game)
+    let .Some(map) = c.scene.collision(c.level) else { return false }
+    let .Some(route) = find_route(map, c.me.body.tile_x, c.me.body.tile_z, goal, nearest) else { return false }
+    if !route.turns.is_empty() {
+        c.out.op(opcode)
+        route.write(mut c.out.p, c.scene.base_x, c.scene.base_z, run)
+    }
+    true
+}
+
+/// The build-area tile for a world tile.
+pub fn Client.scene_tile(c: Client, x: i32, z: i32) -> Option<(i32, i32)> {
+    if x < 0 || z < 0 || x > 0x3fff || z > 0x3fff { return .None }
+    let (sx, sz) = (x - c.scene.base_x, z - c.scene.base_z)
+    if in_scene(sx, sz) { .Some((sx, sz)) } else { .None }
+}
+
+/// Walks to a world tile, or to the edge of the build area in its direction. Crossing the edge
+/// brings a new build area, from which the next leg can start.
+pub fn Client.walk_to(mut c: Client, game: Game, x: i32, z: i32, run: bool) -> Walk {
+    // The outermost ring of tiles is always blocked.
+    let last = (SCENE_SIZE - 2).to_i64()
+    let sx = x.to_i64() - c.scene.base_x.to_i64()
+    let sz = z.to_i64() - c.scene.base_z.to_i64()
+    let goal = Goal { x: std.num.clamp(sx, 1, last).to_i32(), z: std.num.clamp(sz, 1, last).to_i32() }
+    let out_of_range = goal.x.to_i64() != sx || goal.z.to_i64() != sz
+    Walk { moved: c.approach(game, goal, true, lite.client_prot.MOVE_GAMECLICK, run), out_of_range }
+}
+
+// Things in the world.
+
+pub fn Client.use_loc(mut c: Client, game: Game, x: i32, z: i32, id: i32, option: i32) -> Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    if id < 0 { return .Refused { reason: "invalid_target" } }
+    if !option_ok(option) { return .Refused { reason: "invalid_option" } }
+    c.send_loc(game, x, z, id, OP_LOC[(option - 1).to_u64()], [], "target_not_found")
+}
+
+/// Goes to a loc and sends `opcode` for it, with `more` after the usual three values.
+priv fn Client.send_loc(mut c: Client, game: Game, x: i32, z: i32, id: i32, opcode: i32, more: [i32], unknown: str) -> Sent {
+    let .Some((sx, sz)) = c.scene_tile(x, z) else { return .Refused { reason: "out_of_scene" } }
+    if game.locs.get(id) is .None { return .Refused { reason: unknown.clone() } }
+    let goal = c.scene.loc_goal(game, c.level, sx, sz, id)
+    // Some locs work from a distance that no route ends at, so the server gets to decide.
+    let ok = c.approach(game, goal)
+    c.send(opcode, [x, z, id])
+    for v in more { c.out.p.p2(v) }
+    routed(ok)
+}
+
+pub fn Client.use_npc(mut c: Client, game: Game, index: i32, option: i32) -> Sent {
+    if !option_ok(option) { return .Refused { reason: "invalid_option" } }
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    if index < 0 { return .Refused { reason: "invalid_target" } }
+    let .Some(npc) = c.npcs.get_view(index) else { return .Refused { reason: "target_not_found" } }
+    let goal = Goal.entity(npc.body.tile_x, npc.body.tile_z, npc.body.size)
+    let ok = c.approach(game, goal)
+    c.send(OP_NPC[(option - 1).to_u64()], [index])
+    routed(ok)
+}
+
+/// `approach` false leaves the way the player is walking alone.
+pub fn Client.use_player(mut c: Client, game: Game, index: i32, option: i32, approach: bool = true) -> Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    if index < 0 { return .Refused { reason: "invalid_target" } }
+    if !option_ok(option) { return .Refused { reason: "invalid_option" } }
+    let .Some(goal) = c.player_goal(index) else { return .Refused { reason: "target_not_found" } }
+    let ok = approach && c.approach(game, goal)
+    c.send(OP_PLAYER[(option - 1).to_u64()], [index])
+    routed(ok)
+}
+
+priv fn Client.player_goal(c: Client, index: i32) -> Option<Goal> {
+    let .Some(p) = c.player(index) else { return .None }
+    .Some(Goal.entity(p.body.tile_x, p.body.tile_z, 1))
+}
+
+priv fn Client.npc_tile(c: Client, index: i32) -> Option<Goal> {
+    let .Some(n) = c.npcs.get_view(index) else { return .None }
+    .Some(Goal.entity(n.body.tile_x, n.body.tile_z, 1))
+}
+
+/// Option 3 takes the item.
+pub fn Client.use_ground_item(mut c: Client, game: Game, x: i32, z: i32, id: i32, option: i32) -> Sent {
+    if !option_ok(option) { return .Refused { reason: "invalid_option" } }
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    let .Some((sx, sz)) = c.scene_tile(x, z) else { return .Refused { reason: "out_of_scene" } }
+    // An item on a table can only be used from beside it.
+    let ok = c.approach(game, Goal { x: sx, z: sz }) || c.approach(game, Goal.entity(sx, sz, 1))
+    c.send(OP_OBJ[(option - 1).to_u64()], [x, z, id])
+    routed(ok)
+}
+
+// Items and spells.
+
+/// The item in a slot, or 0. Item 0 cannot be told from an empty slot.
+pub fn Client.item_in(c: Client, inventory: i32, slot: i32) -> i32 { std.num.max(c.ui.slot(inventory, slot).item - 1, 0) }
+
+pub fn Client.use_item(mut c: Client, slot: i32, option: i32, inventory: i32 = BACKPACK) -> bool {
+    // Only the backpack's options belong to the item. Others are buttons of the interface.
+    if inventory != BACKPACK { return c.press_slot(inventory, option, slot) }
+    c.send_item(OP_HELD, inventory, slot, option)
+}
+
+/// Sends option `option` of the item in a slot. False when the slot is empty.
+priv fn Client.send_item(mut c: Client, opcodes: [i32; 5], inventory: i32, slot: i32, option: i32) -> bool {
+    let item = c.item_in(inventory, slot)
+    if !c.in_game || !option_ok(option) || item == 0 { return false }
+    c.send(opcodes[(option - 1).to_u64()], [item, slot, inventory])
+    true
+}
+
+pub fn Client.use_equipment(mut c: Client, slot: i32, option: i32) -> bool { c.send_item(OP_INV, EQUIPMENT, slot, option) }
+
+pub fn Client.use_item_on_item(mut c: Client, source: i32, target: i32) -> bool {
+    let from = c.item_in(BACKPACK, source)
+    let to = c.item_in(BACKPACK, target)
+    if !c.in_game || from == 0 || to == 0 { return false }
+    c.send(lite.client_prot.OPHELDU, [to, target, BACKPACK, from, source, BACKPACK])
+    true
+}
+
+pub fn Client.use_item_on_npc(mut c: Client, game: Game, slot: i32, index: i32) -> Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    let item = c.item_in(BACKPACK, slot)
+    if item == 0 { return .Refused { reason: "item_not_found" } }
+    let .Some(goal) = c.npc_tile(index) else { return .Refused { reason: "target_not_found" } }
+    let ok = c.approach(game, goal)
+    c.send(lite.client_prot.OPNPCU, [index, item, slot, BACKPACK])
+    routed(ok)
+}
+
+pub fn Client.use_item_on_loc(mut c: Client, game: Game, slot: i32, x: i32, z: i32, id: i32) -> Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    let item = c.item_in(BACKPACK, slot)
+    if item == 0 { return .Refused { reason: "item_not_found" } }
+    c.send_loc(game, x, z, id, lite.client_prot.OPLOCU, [item, slot, BACKPACK], "target_not_found")
+}
+
+pub fn Client.cast_on_npc(mut c: Client, game: Game, index: i32, spell: i32) -> Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    let .Some(goal) = c.npc_tile(index) else { return .Refused { reason: "target_not_found" } }
+    // Spells have range, so a missing route means nothing.
+    let _ = c.approach(game, goal)
+    c.send(lite.client_prot.OPNPCT, [index, spell])
+    .Sent
+}
+
+pub fn Client.cast_on_player(mut c: Client, game: Game, index: i32, spell: i32) -> Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    let .Some(goal) = c.player_goal(index) else { return .Refused { reason: "target_not_found" } }
+    let _ = c.approach(game, goal)
+    c.send(lite.client_prot.OPPLAYERT, [index, spell])
+    .Sent
+}
+
+pub fn Client.cast_on_loc(mut c: Client, game: Game, x: i32, z: i32, id: i32, spell: i32) -> Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    if game.locs.get(id) is .None { return .Refused { reason: "invalid_target" } }
+    c.send_loc(game, x, z, id, lite.client_prot.OPLOCT, [spell], "invalid_target")
+}
+
+pub fn Client.cast_on_ground_item(mut c: Client, x: i32, z: i32, id: i32, spell: i32) -> Sent {
+    if c.scene_tile(x, z) is .None { return .Refused { reason: "out_of_scene" } }
+    c.send(lite.client_prot.OPOBJT, [x, z, id, spell])
+    .Sent
+}
+
+pub fn Client.cast_on_item(mut c: Client, slot: i32, spell: i32) -> bool {
+    let item = c.item_in(BACKPACK, slot)
+    if !c.in_game || item == 0 { return false }
+    c.send(lite.client_prot.OPHELDT, [item, slot, BACKPACK, spell])
+    true
+}
+
+// Interfaces.
+
+/// Presses a button. A Grand Exchange search result also sends which item it showed.
+pub fn Client.press(mut c: Client, game: Game, component: i32) -> bool {
+    if !c.in_game { return false }
+    if c.ui.search_result(game, c.main_modal, component) is .Some((query, item)) {
+        c.send_search(query, item)
+    } else {
+        c.send(lite.client_prot.IF_BUTTON, [component])
+    }
+    true
+}
+
+/// Picks an option of a slot. The server checks the item, so an empty slot sends item 0.
+pub fn Client.press_slot(mut c: Client, component: i32, option: i32, slot: i32) -> bool {
+    if !c.in_game || !option_ok(option) { return false }
+    c.send(OP_INV[(option - 1).to_u64()], [c.item_in(component, slot), slot, component])
+    true
+}
+
+/// Searches the Grand Exchange catalogue, which must be open.
+pub fn Client.search_exchange(mut c: Client, game: Game, query: str) -> bool {
+    if !c.in_game || c.count_open || !valid_query(query) || c.ui.find_visible(game, c.main_modal, SEARCH_FIELD) is .None { return false }
+    c.send_search(query, 0)
+    true
+}
+
+priv fn Client.send_search(mut c: Client, query: str, item: i32) {
+    c.out.op(lite.client_prot.MARKET_SEARCH)
+    c.out.p.p1(query.len().to_i32() + 3)
+    c.out.p.pjstr(query)
+    c.out.p.p2(item)
+}
+
+pub fn Client.set_tab(mut c: Client, tab: i32) -> bool {
+    if !c.in_game || tab < 0 || tab > 13 { return false }
+    c.active_tab = tab
+    true
+}
+
+/// Closes whatever is open. It is sent even if nothing seems to be, as the server may know better.
+pub fn Client.close_modal(mut c: Client) -> bool {
+    if !c.in_game { return false }
+    c.send(lite.client_prot.CLOSE_MODAL, [])
+    true
+}
+
+/// Answers the server's question for a number.
+pub fn Client.submit_count(mut c: Client, value: i32) -> bool {
+    if !c.in_game || !c.count_open { return false }
+    c.out.op(lite.client_prot.RESUME_P_COUNTDIALOG)
+    c.out.p.p4(value)
+    c.count_open = false
+    true
+}
+
+/// Picks a dialog option by number, or continues with 0.
+pub fn Client.click_dialog(mut c: Client, game: Game, option: i32) -> bool {
+    if !c.in_game || c.chat_modal == -1 { return false }
+    let options = c.dialog_options(game)
+    let normal: Option<i32> = .Some(rscache.com_button.NORMAL)
+    // The server ignores "continue" while it waits for a choice, and nothing would then clear
+    // `dialog_waiting`. A second "continue" would repeat the last choice.
+    let can_continue = !c.dialog_waiting && !options.any({ o => o.button_type == normal })
+    let component = c.chat_modal
+    if option != 0 {
+        if option < 0 || option.to_u64() > options.len() { return false }
+        let picked = options[(option - 1).to_u64()].clone()
+        component = picked.component_id ?? -1
+        if picked.button_type == normal {
+            c.send(lite.client_prot.IF_BUTTON, [component])
+            return true
+        }
+    }
+    if !can_continue { return false }
+    c.send(lite.client_prot.RESUME_PAUSEBUTTON, [component])
+    c.dialog_waiting = true
+    true
+}
+
+// Shops and banks.
+
+pub fn Client.shop_open(c: Client) -> bool { c.main_modal == SHOP }
+
+/// Buys 1, 5 or 10 of the item in a slot.
+pub fn Client.buy(mut c: Client, slot: i32, amount: i32) -> bool { c.shop_open() && c.send_item(OP_INV, SHOP_ITEMS, slot, shop_option(amount)) }
+
+pub fn Client.sell(mut c: Client, slot: i32, amount: i32) -> bool { c.shop_open() && c.send_item(OP_INV, SHOP_BACKPACK, slot, shop_option(amount)) }
+
+priv fn shop_option(amount: i32) -> i32 { if amount == 5 { 3 } else if amount >= 10 { 4 } else { 2 } }
+
+pub fn Client.close_shop(mut c: Client) -> bool { c.shop_open() && c.close_modal() }
+
+pub fn Client.bank_open(c: Client) -> bool {
+    c.main_modal == BANK || (c.main_modal != -1 && c.ui.slots(BANK_ITEMS).any({ s => s.item > 0 }))
+}
+
+/// Any amount but 1, 5, 10 and all makes the server ask how many. See [[needs_count]].
+pub fn Client.deposit(mut c: Client, slot: i32, amount: i32) -> bool { c.send_item(OP_INV, BANK_BACKPACK, slot, bank_option(amount)) }
+
+pub fn Client.withdraw(mut c: Client, slot: i32, amount: i32) -> bool { c.send_item(OP_INV, BANK_ITEMS, slot, bank_option(amount)) }
+
+priv fn bank_option(amount: i32) -> i32 {
+    match amount {
+        1 => 1
+        5 => 2
+        10 => 3
+        -1 | ALL => 4
+        _ => 5
+    }
+}
+
+pub fn needs_count(amount: i32) -> bool { bank_option(amount) == 5 }
+
+// Chat.
+
+/// Text cut to a number of characters, and whether anything was cut.
+priv fn cut_text(text: str, limit: u64) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for c: u32 in text.chars() {
+        if count == limit { return (std.bytes.Bytes.into_str_lossy(move out), true) }
+        let _ = out.push_scalar(c)
+        count += 1
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), false)
+}
+
+/// Says something in public. Text that starts with `::` is a command.
+pub fn Client.say(mut c: Client, game: Game, message: str) -> Said {
+    if !c.in_game { return Said {} }
+    if message.starts_with("::") {
+        let command = message[2..].clone()
+        // Its length has to fit in one byte.
+        let size: i32 = 1
+        for _: u32 in command.chars() { size += 1 }
+        if size > 255 { return Said {} }
+        c.out.op(lite.client_prot.CLIENT_CHEAT)
+        c.out.p.p1(size)
+        c.out.p.pjstr(command)
+        return Said { ok: true, text: message.clone() }
+    }
+    let (text, truncated) = cut_text(message, c.chat_limit)
+    c.out.op(lite.client_prot.MESSAGE_PUBLIC)
+    let start = c.out.p.pos
+    c.out.p.p1(0)
+    // Colour and effect.
+    c.out.p.p2(0)
+    rscache.pack_words(mut c.out.p, text, MAX_CHAT_CHARS)
+    c.out.p.psize1(c.out.p.pos - start - 1)
+    let said = game.heard(text, truncated)
+    // The server does not repeat a player's own chat to them.
+    c.add_chat(CHAT_PUBLIC, said.text.clone(), c.me.name.clone())
+    said
+}
+
+/// Sends a private message.
+pub fn Client.tell(mut c: Client, game: Game, name: str, message: str) -> Said {
+    let to = rsio.to_base37(name)
+    if !c.in_game || to == 0 { return Said {} }
+    let (text, truncated) = cut_text(message, c.chat_limit)
+    c.out.op(lite.client_prot.MESSAGE_PRIVATE)
+    let start = c.out.p.pos
+    c.out.p.p1(0)
+    c.out.p.p8(to)
+    rscache.pack_words(mut c.out.p, text, MAX_CHAT_CHARS)
+    c.out.p.psize1(c.out.p.pos - start - 1)
+    let said = game.heard(text, truncated)
+    c.add_chat(CHAT_PRIVATE_OUT, said.text.clone(), screen_name(to))
+    said
+}
+
+priv fn Game.heard(game: Game, text: str, truncated: bool) -> Said {
+    let cased = rscache.to_sentence_case(text)
+    let shown = game.censored(cased)
+    Said { ok: true, truncated, filtered: shown != cased, text: shown }
+}
+
+// Combat and looks.
+
+/// Presses the combat tab's button for an attack style.
+pub fn Client.set_combat_style(mut c: Client, game: Game, style: i32) -> bool {
+    if !c.in_game { return false }
+    let button: Option<i32> = .None
+    walk(
+        game
+        c.side_tabs[0]
+        4
+        { com, _ =>
+            if button is .None && com.button_type == rscache.com_button.SELECT && !com.script_operand.is_empty() && com.script_operand[0] == style { button = .Some(com.id) }
+            button is .None
+        }
+    )
+    let .Some(id) = button else { return false }
+    c.send(lite.client_prot.IF_BUTTON, [id])
+    true
+}
+
+/// Saves the looks chosen with [[Client.randomize_design]] and leaves the design screen.
+pub fn Client.accept_design(mut c: Client, game: Game) -> bool {
+    if !c.in_game { return false }
+    c.out.op(lite.client_prot.IDK_SAVEDESIGN)
+    c.out.p.p1(if c.design_male { 0 } else { 1 })
+    for kit in c.design_kits { c.out.p.p1(kit) }
+    for colour in c.design_colours { c.out.p.p1(colour) }
+    // Hairdressers and tailors have such a button too, and only the open screen's works.
+    let button: i32 = -1
+    for com in game.components.all {
+        if com.id == -1 || com.client_code != CLIENT_CODE_ACCEPT_DESIGN { continue }
+        if c.main_modal != -1 && (com.root_layer == c.main_modal || com.id == c.main_modal) {
+            button = com.id
+            break
+        }
+        if button == -1 { button = com.id }
+    }
+    if button == -1 { return false }
+    c.send(lite.client_prot.IF_BUTTON, [button])
+    true
+}
+
+pub fn Client.randomize_design(mut c: Client) {
+    c.design_male = c.random.below(2) == 0
+    c.design_kits = [0; 7]
+    for colour in mut c.design_colours { colour = c.random.below(10).to_i32() }
+}

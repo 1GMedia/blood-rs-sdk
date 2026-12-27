@@ -1,0 +1,70 @@
+namespace packer
+
+/// Skills in the order the engine numbers them.
+priv const STATS: [str; 21] = [
+    "attack", "defence", "strength", "hitpoints", "ranged", "prayer", "magic", "cooking",
+    "woodcutting", "fletching", "fishing", "firemaking", "crafting", "smithing", "mining",
+    "herblore", "agility", "thieving", "slayer", "farming", "runecraft",
+]
+
+priv const NPC_STATS: [str; 6] = ["hitpoints", "attack", "strength", "defence", "magic", "ranged"]
+
+/// Reads `text` as a script value of type `var_type`, or gives `.None` when it names nothing.
+/// `null` is -1, or an empty string.
+pub fn lookup_value(b: Build, var_type: i32, text: str) -> Option<rscache.Value> {
+    if var_type == rscache.var_type.STRING {
+        if text.len() > MAX_TEXT { return .None }
+        return .Some(.Str(if text == "null" { "" } else { text.clone() }))
+    }
+    if text == "null" { return .Some(.Int(-1)) }
+    .Some(.Int(lookup_int(b, var_type, text)?))
+}
+
+priv fn lookup_int(b: Build, var_type: i32, text: str) -> Option<i32> {
+    match var_type {
+        rscache.var_type.INT => .Some(read_number(text)?.to_i32())
+        rscache.var_type.BOOLEAN => .Some(if read_flag(text)? { 1 } else { 0 })
+        rscache.var_type.COORD => read_coord(text)
+        rscache.var_type.ENUM => b.ids.enums.find(text)
+        rscache.var_type.OBJ | rscache.var_type.NAMEDOBJ => b.ids.obj.find(text)
+        rscache.var_type.LOC => b.ids.loc.find(text)
+        rscache.var_type.COMPONENT => b.ids.interface.find(text)
+        rscache.var_type.STRUCT => b.ids.structs.find(text)
+        rscache.var_type.CATEGORY => b.ids.category.find(text)
+        rscache.var_type.SPOTANIM => b.ids.spotanim.find(text)
+        rscache.var_type.NPC => b.ids.npc.find(text)
+        rscache.var_type.INV => b.ids.inv.find(text)
+        rscache.var_type.SYNTH => b.ids.synth.find(text)
+        rscache.var_type.SEQ => b.ids.seq.find(text)
+        rscache.var_type.STAT => position(STATS, text)
+        rscache.var_type.NPC_STAT => position(NPC_STATS, text)
+        rscache.var_type.VARP => b.ids.varp.find(text)
+        rscache.var_type.INTERFACE => if text.contains(":") { .None } else { b.ids.interface.find(text) }
+        rscache.var_type.DBROW => b.ids.dbrow.find(text)
+        rscache.var_type.MIDI => b.ids.midi.find(text)
+        _ => .None
+    }
+}
+
+priv fn position(names: [str], name: str) -> Option<i32> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i.to_i32()) } }
+    .None
+}
+
+/// A type name, as the character packed data uses for it.
+pub fn parse_type(value: str) -> Parsed {
+    if rscache.var_type.from_name(value) is .Some(code) { .Value(.Number(code.to_i64())) } else { .BadValue }
+}
+
+/// A `param=name,value` property.
+pub fn parse_param(b: Build, text: str) -> Parsed {
+    let (name, value) = split_comma(text)
+    let .Some(param) = b.params.by_name(name) else { return .BadValue }
+    let .Some(value) = lookup_value(b, param.var_type, value) else { return .BadValue }
+    .Value(.Param { id: param.id, value: move value })
+}
+
+/// What stands before and after the first comma. Without one, nothing and the whole text.
+pub fn split_comma(text: str) -> (str, str) {
+    if (try text.find(",")).ok() is .Some(at) { (text[..at].clone(), text[at + 1..].clone()) } else { ("", text.clone()) }
+}

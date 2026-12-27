@@ -1,0 +1,244 @@
+namespace lite
+
+/// The index a client gives its own player. The server never lists it.
+pub const SELF_INDEX: i32 = 2047
+
+pub const SKILL_COUNT: u64 = 25
+priv const VAR_COUNT: u64 = 5000
+priv const MAX_CHAT_LINES: u64 = 100
+priv const MAX_DIALOGS: u64 = 20
+
+/// This many damaged packets within this many cycles mean the client no longer knows what the server
+/// knows. Ending the session gets it restarted, which is better than a bot acting on a lie.
+priv const BAD_PACKET_BURST: i32 = 20
+priv const BAD_PACKET_WINDOW: i32 = 500
+
+/// The tick length the client's animations are timed for, in milliseconds.
+priv const ANIM_TICK_MS: f64 = 420.0
+
+/// The most characters of chat the server takes, unless it says otherwise.
+pub const DEFAULT_CHAT_LIMIT: u64 = 400
+
+/// Items on the ground.
+@derive(Copy, Eq, Show)
+pub struct GroundObj {
+    pub id: i32
+    pub count: i32
+}
+
+pub struct DialogPage {
+    pub text: Vec<str>
+    pub interface_id: i32
+    pub first_seen: Seen = Seen {}
+}
+
+/// What one logged-in player knows about the world. It does no I/O: [[Client.receive]] takes the
+/// server's bytes, the action functions leave packets in `out`, and [[Client.collect]] reports.
+pub struct Client {
+    pub username: str
+    pub in_game: bool = true
+    /// The server said the session is over, as opposed to the connection breaking.
+    pub logged_out: bool = false
+    pub out: Outbox = Outbox {}
+    /// Client cycles of 20 ms since the login.
+    pub cycle: i32 = 0
+    /// Game ticks since the login.
+    pub ticks: i32 = 0
+
+    pub me: Player = Player {}
+    /// The others in view by index, and the order in which the server lists them.
+    pub players: Map<i32, Player> = Map.new()
+    pub player_ids: Vec<i32> = []
+    pub npcs: Map<i32, Npc> = Map.new()
+    pub npc_ids: Vec<i32> = []
+    /// The last description of each player, which the server does not repeat when one comes back.
+    priv looks: Map<i32, Vec<u8>> = Map.new()
+    /// The index others see this player under, or -1.
+    pub self_slot: i32 = -1
+
+    pub scene: Scene = Scene {}
+    pub level: i32 = 0
+    /// Items on the ground by packed world tile, oldest first.
+    pub ground: Map<i32, Vec<GroundObj>> = Map.new()
+    /// The build area's centre in zones. The server repeats it, and only a change matters.
+    priv centre: Option<(i32, i32)> = .None
+    /// The zone the next zone packets are about, in build-area tiles.
+    priv zone_x: i32 = 0
+    priv zone_z: i32 = 0
+
+    pub xp: [i32; 25] = [0; 25]
+    pub base_levels: [i32; 25] = [0; 25]
+    pub levels: [i32; 25] = [0; 25]
+    pub vars: Vec<i32> = Vec.filled<i32>(VAR_COUNT, 0)
+    priv server_vars: Vec<i32> = Vec.filled<i32>(VAR_COUNT, 0)
+    pub run_energy: i32 = 0
+    pub run_weight: i32 = 0
+    /// How often the server cleared the map flag. See `sdk.OpFeedbackState`.
+    pub map_flags_cleared: i32 = 0
+
+    pub ui: Ui = Ui {}
+    /// The open interfaces, or -1.
+    pub main_modal: i32 = -1
+    pub chat_modal: i32 = -1
+    pub side_modal: i32 = -1
+    /// The interface behind each side tab, or -1.
+    pub side_tabs: [i32; 14] = [-1; 14]
+    pub active_tab: i32 = 0
+    /// "Continue" was sent and no new dialog has come.
+    pub dialog_waiting: bool = false
+    /// The server is asking for a number.
+    pub count_open: bool = false
+    /// Earlier dialogs, newest last.
+    pub dialogs: Vec<DialogPage> = []
+    priv last_dialog: i32 = -1
+    priv page: Page = Page {}
+
+    pub chat_limit: u64 = DEFAULT_CHAT_LIMIT
+    /// Chat lines, newest last.
+    pub chat: Vec<ChatLine> = []
+
+    /// The character design screen's choices.
+    pub design_male: bool = true
+    pub design_kits: [i32; 7] = [0; 7]
+    pub design_colours: [i32; 5] = [0; 5]
+    pub random: std.rand.Rng = std.rand.seeded(0)
+
+    pub packets_received: u64 = 0
+    /// Packets that did not make sense and were dropped.
+    pub bad_packets: i32 = 0
+    priv bad_burst: i32 = 0
+    priv last_bad_cycle: i32 = 0
+    /// Why the session has to end, once it does.
+    pub broken: Option<str> = .None
+    /// When each target without a route was last warned about.
+    priv warned: Map<str, i32> = Map.new()
+    /// Lines for the log that nobody has printed yet.
+    pub notes: Vec<str> = []
+
+    priv last_tick_ms: Option<i64> = .None
+    priv tick_ms: f64 = ANIM_TICK_MS
+
+    pub watch: Watch = Watch {}
+}
+
+/// Tells one page of a dialog from the next. Servers reuse the same interface and buttons, so ids
+/// cannot.
+priv struct Page {
+    /// Makes the ids of two clients, or of one after a restart, differ.
+    prefix: str = ""
+    count: i32 = 0
+    /// What the current page shows. Empty when it has no id yet.
+    shown: str = ""
+}
+
+/// A client that has just logged in. `seed` should differ from one client to the next.
+pub fn Client.new(username: str, seed: u64) -> Client {
+    let random = std.rand.seeded(seed)
+    let prefix = "${random.next()}"
+    Client { username: username.clone(), page: Page { prefix }, random: move random }
+}
+
+/// Handles the packets that have arrived, stopping after one that ends a game tick so the caller can
+/// act on every tick. True when it did. `now_ms` is any clock that only goes forward.
+pub fn Client.receive(mut c: Client, game: Game, mut inbox: Inbox, now_ms: i64) -> bool {
+    while !c.logged_out && c.broken is .None {
+        let .Some((opcode, body)) = inbox.next() else { break }
+        c.packets_received += 1
+        let ticks = c.ticks
+        if !c.handle(game, opcode, mut body) { c.count_bad_packet(opcode) }
+        if c.ticks != ticks {
+            c.measure_tick(now_ms)
+            return true
+        }
+    }
+    false
+}
+
+/// The framing already took the whole packet, so a bad one is dropped and the next one is fine.
+priv fn Client.count_bad_packet(mut c: Client, opcode: i32) {
+    c.bad_packets += 1
+    if c.cycle - c.last_bad_cycle > BAD_PACKET_WINDOW { c.bad_burst = 0 }
+    c.last_bad_cycle = c.cycle
+    c.bad_burst += 1
+    c.notes.push("[lite] ${c.username}: packet $opcode handler failed (${c.bad_packets} total, packet dropped)")
+    if c.bad_burst >= BAD_PACKET_BURST {
+        c.broken = .Some("${c.username}: ${c.bad_burst} packet handlers threw within $BAD_PACKET_WINDOW cycles - client state is unreliable")
+    }
+}
+
+priv fn Client.measure_tick(mut c: Client, now_ms: i64) {
+    if c.last_tick_ms is .Some(last) { c.tick_ms = c.tick_ms * 0.8 + (now_ms - last).to_f64() * 0.2 }
+    c.last_tick_ms = .Some(now_ms)
+}
+
+/// How many animation ticks pass in a cycle. A server with short ticks plays animations faster.
+priv fn Client.anim_speed(c: Client) -> i32 {
+    if c.tick_ms >= ANIM_TICK_MS { return 1 }
+    if c.tick_ms <= 1.0 { return ANIM_TICK_MS.to_i32() }
+    (ANIM_TICK_MS / c.tick_ms).ceil().to_i32()
+}
+
+/// Puts everyone where the server last said they are. Call it once the arrived packets are handled.
+pub fn Client.settle(mut c: Client) {
+    c.me.body.settle()
+    c.players.for_each_mut({ _, p => p.body.settle() })
+    c.npcs.for_each_mut({ _, n => n.body.settle() })
+}
+
+/// Starts the next 20 ms cycle and moves the animations on.
+pub fn Client.next_cycle(mut c: Client, game: Game) {
+    c.cycle += 1
+    let speed = c.anim_speed()
+    let cycle = c.cycle
+    c.me.body.age(game, cycle, speed)
+    c.players.for_each_mut({ _, p => p.body.age(game, cycle, speed) })
+    c.npcs.for_each_mut({ _, n => n.body.age(game, cycle, speed) })
+}
+
+pub fn Client.add_chat(mut c: Client, kind: i32, move text: str, move sender: str) {
+    if c.chat.len() >= MAX_CHAT_LINES { c.chat.drop_front(c.chat.len() + 1 - MAX_CHAT_LINES) }
+    c.chat.push(ChatLine { kind, text: move text, sender: move sender })
+}
+
+pub fn Client.player(c: Client, index: i32) -> Option<view Player> {
+    if index == SELF_INDEX { .Some(c.me) } else { c.players.get_view(index) }
+}
+
+/// The player's world tile.
+pub fn Client.position(c: Client) -> (i32, i32) { (c.scene.base_x + (c.me.body.x >> 7), c.scene.base_z + (c.me.body.z >> 7)) }
+
+/// Forgets which dialog page is open, so the next one gets a new id even if it looks the same.
+pub fn Client.new_page(mut c: Client) { c.page.shown = "" }
+
+/// The id of the open dialog page. It changes whenever the page's text or buttons do.
+pub fn Client.page_id(mut c: Client, game: Game) -> Option<str> {
+    let shown = c.page_contents(game)
+    if shown.is_empty() {
+        c.new_page()
+        return .None
+    }
+    if shown != c.page.shown {
+        c.page.count += 1
+        c.page.shown = move shown
+    }
+    .Some("${c.page.prefix}:${c.page.count}")
+}
+
+priv fn Client.page_contents(c: Client, game: Game) -> str {
+    if c.chat_modal == -1 { return "" }
+    let out = std.bytes.Bytes.new()
+    walk(
+        game
+        c.chat_modal
+        MAX_DEPTH
+        { com, _ =>
+            let text = c.ui.text(game, com.id)
+            // The length keeps text that holds digits and spaces from looking like another field.
+            out.push_bytes(std.bytes.of_str("${com.id} ${text.len()} $text ${c.ui.hidden(game, com.id)} "))
+            true
+        }
+    )
+    if out.is_empty() { return "" }
+    out.push_bytes(std.bytes.of_str("${c.dialog_waiting}"))
+    std.bytes.Bytes.into_str_lossy(move out)
+}

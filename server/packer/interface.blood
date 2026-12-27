@@ -1,0 +1,362 @@
+namespace packer
+
+priv const INTERFACE_CRC: i32 = 568455052
+
+priv const INTERFACE_FILE: (u64, u64) = (0, 3)
+
+/// The size of an interface that doesn't give its own: the whole game view.
+priv const VIEW_SIZE: (str, str) = ("512", "334")
+
+/// Ids that may be missing are stored as two bytes above this, or as a single 0.
+priv const HAS_ID: i32 = 0x100
+
+/// Component types by number. An overlay is a layer that the server shows without closing others.
+priv const COM_TYPES: [str; 8] = ["layer", "", "inv", "rect", "text", "graphic", "model", "invtext"]
+
+priv const BUTTONS: [str; 7] = ["", "normal", "target", "close", "toggle", "select", "pause"]
+
+priv const COMPARATORS: [str; 5] = ["", "eq", "lt", "gt", "neq"]
+
+priv const FONTS: [str; 4] = ["p11_full", "p12_full", "b12_full", "q8_full"]
+
+/// What a component's script can do, by opcode, and how many operands each takes.
+priv const COM_OPS: [(str, i32); 21] = [
+    ("", 0), ("stat_level", 1), ("stat_base_level", 1), ("stat_xp", 1), ("inv_count", 2), ("pushvar", 1),
+    ("stat_xp_remaining", 1), ("op7", 0), ("op8", 0), ("op9", 0), ("inv_contains", 2), ("runenergy", 0),
+    ("runweight", 0), ("testbit", 2), ("push_varbit", 1), ("subtract", 0), ("divide", 0), ("multiply", 0),
+    ("coordx", 0), ("coordz", 0), ("push_constant", 1),
+]
+
+priv const MAX_SCRIPTS: i32 = 5
+priv const MAX_SCRIPT_OPS: i32 = 20
+priv const SLOTS: i32 = 20
+priv const OPTIONS: i32 = 5
+
+pub struct ComSource {
+    id: i32
+    /// The interface it belongs to, or an empty string when it is one.
+    root: str = ""
+    children: Vec<i32> = []
+    props: Map<str, str> = Map.new()
+}
+
+/// Property `key`, or an empty string.
+priv fn ComSource.text(c: ComSource, key: str) -> str { c.props.get_cloned_str(key) ?? "" }
+
+/// The number property `key` starts with, or 0.
+priv fn ComSource.number(c: ComSource, key: str) -> i32 { (leading_number(c.text(key)) ?? 0).to_i32() }
+
+priv fn ComSource.is(c: ComSource, key: str) -> bool { c.text(key) == "yes" }
+
+/// Packs every interface when its sources changed.
+pub fn pack_interfaces(mut b: Build) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { PackError } {
+    let out = b.out("client/interface")
+    if interfaces_are_stale(b, out)? {
+        b.begin_flags()
+        let sources = read_interfaces(b)?
+        let (client, server) = encode_interfaces(mut b, sources)?
+        let jag = rsio.Jagfile.new(true)
+        jag.write("data", client.written())
+        write_bytes(out, jag.encode())?
+        write_bytes(b.out("server/interface.dat"), server.written())?
+        b.save_flags("interface")?
+    }
+    let packed = read_bytes(out)?
+    if b.settings.verify { check_crc("interface", packed, INTERFACE_CRC)? }
+    let _ = b.cache.write(INTERFACE_FILE.0, INTERFACE_FILE.1, packed)
+}
+
+priv fn interfaces_are_stale(b: Build, out: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    let lists: Vec<str> = []
+    for name in ["interface", "obj", "varp", "varbit", "seq", "model"] { lists.push("${b.settings.src}/pack/$name.pack") }
+    b.files.older_than(lists, out)? || b.files.outdated(b.scripts(), ".constant", out)? || b.files.outdated(b.scripts(), ".if", out)? || !b.has_flags("interface")?
+}
+
+/// The components in the order `interface.order` packs them.
+priv fn read_interfaces(b: Build) -> Vec<ComSource> needs { std.sys.Fs } fails { PackError } {
+    let order_path = "${b.settings.src}/pack/interface.order"
+    let coms: Vec<ComSource> = []
+    let places: Map<i32, u64> = Map.new()
+    for line in if exists(order_path)? { read_text(order_path)? } else { "" }.lines() {
+        if leading_number(line) is .Some(id) && !places.contains(id.to_i32()) {
+            places.insert(id.to_i32(), coms.len())
+            coms.push(ComSource { id: id.to_i32() })
+        }
+    }
+    for path in b.files.with_ext(b.scripts(), ".if") { read_interface(b.ids.interface, path, read_text(path)?, places, mut coms)? }
+    coms
+}
+
+priv fn read_interface(ids: Ids, path: str, text: str, places: Map<i32, u64>, mut coms: Vec<ComSource>) fails { PackError } {
+    let root = stem(path, ".if")
+    let .Some(top) = places.get_cloned(ids.id_of(root)) else {
+        fail PackError { message: "Could not find name <-> ID for interface file, perhaps misnamed? $path ${ids.id_of(root)}" }
+    }
+    coms[top].props.insert("type", "layer")
+    coms[top].props.insert("width", VIEW_SIZE.0.clone())
+    coms[top].props.insert("height", VIEW_SIZE.1.clone())
+
+    let at = top
+    let name = ""
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if line.is_empty() { continue }
+        if line.starts_with("[") {
+            name = line[1..std.num.max(line.len() - 1, 1)].clone()
+            let .Some(place) = places.get_cloned(ids.id_of("$root:$name")) else {
+                fail PackError.at_line(path, number, "Missing component ID $root:$name in interface.order")
+            }
+            at = place
+            coms[at].root = root.clone()
+            coms[top].children.push(coms[at].id)
+            continue
+        }
+        let split = (try line.find("=")).ok()
+        let key = if split is .Some(i) { line[..i].clone() } else { "" }
+        let value = if split is .Some(i) { line[i + 1..].clone() } else { line.clone() }
+        if key == "layer" {
+            let .Some(layer) = places.get_cloned(ids.id_of("$root:$value")) else { fail PackError.at_line(path, number, "Layer $root:$value does not exist") }
+            let id = coms[at].id
+            if coms[layer].children.contains(id) { fail PackError.at_line(path, number, "Layer $root:$value already has $name as a child") }
+            coms[layer].children.push(id)
+            coms[top].children.retain({ child => child != id })
+        }
+        coms[at].props.insert(key, value)
+    }
+}
+
+/// An index in `names`, or `other`. The empty name is never found.
+priv fn index_of(names: [str], name: str, other: i32) -> i32 { if name.is_empty() { other } else { position(names, name) ?? other } }
+
+/// The client's and the server's file.
+priv fn encode_interfaces(mut b: Build, coms: Vec<ComSource>) -> (rsio.Packet, rsio.Packet) needs { std.sys.Clock, std.sys.Stdio } fails { PackError } {
+    let client = rsio.Packet.new()
+    let server = rsio.Packet.new()
+    client.p2(b.ids.interface.max)
+    server.p2(b.ids.interface.max)
+    let places: Map<i32, u64> = Map.new()
+    for i in 0..coms.len() { places.insert(coms[i].id, i) }
+
+    let last_root = ""
+    for com in coms {
+        if com.root.is_empty() || last_root != com.root {
+            client.p2(-1)
+            if com.root.is_empty() {
+                client.p2(com.id)
+                last_root = b.ids.interface.name_of(com.id)
+            } else {
+                client.p2(b.ids.interface.id_of(com.root))
+                last_root = com.root.clone()
+            }
+        }
+        let kind = com.text("type")
+        client.p2(com.id)
+        server.p2(com.id)
+        server.pjstr(b.ids.interface.name_of(com.id))
+        server.pbool(kind == "overlay")
+
+        let com_type = if kind == "overlay" { rscache.com_type.LAYER } else { index_of(COM_TYPES, kind, -1) }
+        let button = index_of(BUTTONS, com.text("buttontype"), rscache.com_button.NONE)
+        client.p1(com_type)
+        client.p1(button)
+        client.p2(com.number("clientcode"))
+        client.p2(com.number("width"))
+        client.p2(com.number("height"))
+        client.p1(com.number("trans"))
+        let over = com.text("overlayer")
+        if over.is_empty() { client.p1(0) } else { client.p2(b.ids.interface.id_of("${com.root}:$over") + HAS_ID) }
+
+        encode_scripts(b, mut client, com)
+        match com_type {
+            rscache.com_type.LAYER => {
+                client.p2(com.number("scroll"))
+                client.pbool(com.is("hide"))
+                client.p2(com.children.len().to_i32())
+                for id in com.children {
+                    client.p2(id)
+                    let place = places.get_cloned(id) ?? 0
+                    client.p2(coms[place].number("x"))
+                    client.p2(coms[place].number("y"))
+                }
+            }
+            rscache.com_type.INVENTORY => encode_inventory(mut client, com)
+            rscache.com_type.RECT => {
+                client.pbool(com.is("fill"))
+                encode_colours(mut client, com)
+            }
+            rscache.com_type.TEXT => {
+                encode_font(mut client, com)
+                client.pjstr(com.text("text"))
+                client.pjstr(com.text("activetext"))
+                encode_colours(mut client, com)
+            }
+            rscache.com_type.SPRITE => {
+                client.pjstr(com.text("graphic"))
+                client.pjstr(com.text("activegraphic"))
+            }
+            rscache.com_type.MODEL => encode_model(mut b, mut client, com)?
+            rscache.com_type.INVENTORY_TEXT => {
+                encode_font(mut client, com)
+                client.p4(com.number("colour"))
+                let (x, y) = pair_of(com.text("margin"))
+                client.p2(x)
+                client.p2(y)
+                client.pbool(com.is("interactable"))
+                encode_options(mut client, com)
+            }
+            _ => ()
+        }
+
+        if button == rscache.com_button.TARGET || com_type == rscache.com_type.INVENTORY {
+            client.pjstr(com.text("actionverb"))
+            client.pjstr(com.text("action"))
+            client.p2(target_flags(com.text("actiontarget")))
+        }
+        if button is rscache.com_button.NORMAL | rscache.com_button.TOGGLE | rscache.com_button.SELECT | rscache.com_button.PAUSE {
+            client.pjstr(com.text("option"))
+        }
+    }
+    (client, server)
+}
+
+/// Reads `x,y`. What is missing is 0.
+priv fn pair_of(text: str) -> (i32, i32) {
+    let parts = text.split(",")
+    let x = leading_number(parts[0]) ?? 0
+    let y = if parts.len() > 1 { leading_number(parts[1]) ?? 0 } else { 0 }
+    (x.to_i32(), y.to_i32())
+}
+
+priv fn target_flags(text: str) -> i32 {
+    let flags: i32 = 0
+    for target in text.split(",") {
+        flags |= match target {
+            "obj" => rscache.com_target.OBJ
+            "npc" => rscache.com_target.NPC
+            "loc" => rscache.com_target.LOC
+            "player" => rscache.com_target.PLAYER
+            "heldobj" => rscache.com_target.HELD
+            _ => 0
+        }
+    }
+    flags
+}
+
+priv fn encode_font(mut out: rsio.Packet, com: ComSource) {
+    out.pbool(com.is("center"))
+    out.p1(index_of(FONTS, com.text("font"), -1))
+    out.pbool(com.is("shadowed"))
+}
+
+priv fn encode_colours(mut out: rsio.Packet, com: ComSource) {
+    for key in ["colour", "activecolour", "overcolour", "activeovercolour"] { out.p4(com.number(key)) }
+}
+
+priv fn encode_options(mut out: rsio.Packet, com: ComSource) {
+    for i in 1..OPTIONS + 1 { out.pjstr(com.text("option$i")) }
+}
+
+priv fn encode_inventory(mut out: rsio.Packet, com: ComSource) {
+    for key in ["draggable", "interactable", "usable", "swappable"] { out.pbool(com.is(key)) }
+    let (x, y) = pair_of(com.text("margin"))
+    out.p1(x)
+    out.p1(y)
+    for i in 1..SLOTS + 1 {
+        let .Some(slot) = com.props.get_cloned_str("slot$i") else {
+            out.pbool(false)
+            continue
+        }
+        // `sprite` or `sprite:x,y`
+        let parts = slot.split(":")
+        let (dx, dy): (i32, i32) = if parts.len() > 1 { pair_of(parts[1]) } else { (0, 0) }
+        out.pbool(true)
+        out.p2(dx)
+        out.p2(dy)
+        out.pjstr(parts[0])
+    }
+    encode_options(mut out, com)
+}
+
+priv fn encode_model(mut b: Build, mut out: rsio.Packet, com: ComSource) fails { PackError } {
+    for key in ["model", "activemodel"] {
+        let id = encode_link(b.ids.model, mut out, com, key)?
+        b.flag_model(id, packer.model_use.NPC)
+    }
+    for key in ["anim", "activeanim"] { let _ = encode_link(b.ids.seq, mut out, com, key)? }
+    for key in ["zoom", "xan", "yan"] { out.p2(com.number(key)) }
+}
+
+/// Writes the id property `key` names, or a 0 when it is not set. Gives the id, or -1.
+priv fn encode_link(ids: Ids, mut out: rsio.Packet, com: ComSource, key: str) -> i32 fails { PackError } {
+    let name = com.text(key)
+    if name.is_empty() {
+        out.p1(0)
+        return -1
+    }
+    let .Some(id) = ids.find(name) else { fail PackError { message: "\nError packing interfaces\n${com.root} Invalid $key: $name" } }
+    out.p2(id + HAS_ID)
+    id
+}
+
+/// Writes the conditions `script1=gt,5` and the values they test, `script1op1=stat_level,attack`.
+priv fn encode_scripts(b: Build, mut out: rsio.Packet, com: ComSource) needs { std.sys.Clock, std.sys.Stdio } {
+    let conditions: i32 = 0
+    let scripts: i32 = 0
+    for i in 1..MAX_SCRIPTS + 1 {
+        if com.props.contains_str("script$i") { conditions += 1 }
+        if com.props.contains_str("script${i}op1") { scripts += 1 }
+    }
+    out.p1(conditions)
+    for i in 1..conditions + 1 {
+        let parts = com.text("script$i").split(",")
+        out.p1(index_of(COMPARATORS, parts[0], 0))
+        out.p2(if parts.len() > 1 { (leading_number(parts[1]) ?? 0).to_i32() } else { 0 })
+    }
+    out.p1(scripts)
+    for i in 1..scripts + 1 {
+        let length: i32 = 0
+        let ops: Vec<str> = []
+        for k in 1..MAX_SCRIPT_OPS + 1 {
+            let .Some(op) = com.props.get_cloned_str("script${i}op$k") else { continue }
+            length += 1
+            let name = op.split(",")[0].clone()
+            for known in COM_OPS { if known.0 == name { length += known.1 } }
+            if !op.is_empty() { ops.push(op) }
+        }
+        // An empty script has no end marker of its own.
+        let empty = com.props.get_cloned_str("script${i}op1") == .Some("")
+        out.p2(if empty { length } else { length + 1 })
+        for op in ops { encode_op(b, mut out, com.root, op) }
+        if length > 0 { out.p2(0) }
+    }
+}
+
+priv fn encode_op(b: Build, mut out: rsio.Packet, root: str, op: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let parts = "$op,,".split(",")
+    let code: i32 = 0
+    for i in 0..COM_OPS.len() { if COM_OPS[i].0 == parts[0] { code = i.to_i32() } }
+    out.p2(code)
+    match parts[0] {
+        "stat_level" | "stat_base_level" | "stat_xp" | "stat_xp_remaining" => out.p2(index_of(STATS, parts[1], -1))
+        "inv_count" | "inv_contains" => {
+            out.p2(linked(b.ids.interface, root, parts[1]))
+            out.p2(linked(b.ids.obj, root, parts[2]))
+        }
+        "pushvar" => out.p2(linked(b.ids.varp, root, parts[1]))
+        "testbit" => {
+            out.p2(linked(b.ids.varp, root, parts[1]))
+            out.p2((leading_number(parts[2]) ?? 0).to_i32())
+        }
+        "push_varbit" => out.p2(linked(b.ids.varbit, root, parts[1]))
+        "push_constant" => out.p2((leading_number(parts[1]) ?? 0).to_i32())
+        _ => ()
+    }
+}
+
+/// The id of `name`. One that does not exist is reported and packed as -1.
+priv fn linked(ids: Ids, root: str, name: str) -> i32 needs { std.sys.Clock, std.sys.Stdio } {
+    let id = ids.id_of(name)
+    if id == -1 { log(.Error, "$root invalid lookup $name") }
+    id
+}

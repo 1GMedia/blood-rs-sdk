@@ -1,0 +1,203 @@
+namespace packer
+
+/// Every config type in packing order.
+priv const KINDS: [Kind; 19] = [
+    .Param, .DbTable, .DbRow, .Enum, .Inv, .MesAnim, .Struct, .Seq, .Loc, .Flo, .SpotAnim, .Npc, .Obj,
+    .Idk, .Varp, .Varbit, .Hunt, .Varn, .Vars,
+]
+
+/// The archive and file of the client's config jag in its cache.
+priv const CONFIG_FILE: (u64, u64) = (0, 2)
+
+/// Packs the config types whose sources changed, then the client's config jag.
+pub fn pack_configs(mut b: Build) needs { std.sys.Fs } fails { PackError } {
+    let jag_path = b.out("client/config")
+    let no_jag = !exists(jag_path)?
+    let stale: Vec<Kind> = []
+    for k in KINDS { if no_jag && k.client_crc().is_some() || k.is_stale(b)? { stale.push(k) } }
+    // A row is packed by the columns of its table.
+    if stale.contains(.DbTable) != stale.contains(.DbRow) { stale.push(if stale.contains(.DbRow) { .DbTable } else { .DbRow }) }
+    pack_categories(b)?
+
+    if !stale.is_empty() {
+        load_constants(mut b)?
+        check_var_names(b.ids)?
+        let jag = if no_jag { rsio.Jagfile.new() } else { read_jag(jag_path)? }
+        let client_changed = false
+        for k in KINDS {
+            if stale.contains(k) {
+                pack_kind(mut b, k, mut jag)?
+                if k.client_crc().is_some() { client_changed = true }
+            }
+            if k is .Param { b.params = load_packed(b.out("server/param.dat"))? }
+            if k is .DbTable { b.tables = load_packed(b.out("server/dbtable.dat"))? }
+        }
+        if client_changed { write_bytes(jag_path, jag.encode())? }
+    }
+    let _ = b.cache.write(CONFIG_FILE.0, CONFIG_FILE.1, read_bytes(jag_path)?)
+}
+
+/// Reads back the records of a type others refer to.
+priv fn load_packed<T: rscache.Config>(path: str) -> rscache.Configs<T> needs { std.sys.Fs } fails { PackError } {
+    let dat = rsio.Packet.from_vec(read_bytes(path)?)
+    rscache.parse_configs<T>(move dat) catch { e => fail cache_error(path, e) }
+}
+
+/// Whether its records say what models are used for.
+priv fn Kind.uses_models(k: Kind) -> bool { k is .Loc | .SpotAnim | .Npc | .Obj | .Idk }
+
+/// Whether the packed file is older than anything it was made from.
+priv fn Kind.is_stale(k: Kind, b: Build) -> bool needs { std.sys.Fs } fails { PackError } {
+    let out = b.out("server/${k.name()}.dat")
+    let lists = ["${b.settings.src}/pack/$name.pack" for name in k.refers_to()]
+    if b.files.older_than(lists, out)? || b.files.outdated(b.scripts(), ".constant", out)? || b.files.outdated(b.scripts(), ".${k.name()}", out)? { return true }
+    // A file with no records at all was written before the ids were known.
+    if k.uses_models() && !b.has_flags(k.name())? { return true }
+    if !(k is .Param) || b.ids.param.max == 0 { return false }
+    let dat = rsio.Packet.from_vec(read_bytes(out)?)
+    dat.g2() == 0
+}
+
+priv fn pack_categories(b: Build) needs { std.sys.Fs } fails { PackError } {
+    let out = b.out("server/category.dat")
+    if !b.files.older_than([b.ids.category.path(b.settings.src)], out)? { return }
+    let dat = rsio.Packet.new()
+    dat.p2(b.ids.category.count())
+    for id in 0..b.ids.category.count() {
+        dat.p1(1)
+        dat.pjstr(b.ids.category.name_of(id))
+        dat.p1(0)
+    }
+    write_bytes(out, dat.written())?
+}
+
+/// Reads every `^name = value` line. Constants stand for text in configs and scripts.
+pub fn load_constants(mut b: Build) needs { std.sys.Fs } fails { PackError } {
+    b.constants = Map.new()
+    for path in b.files.with_ext(b.scripts(), ".constant") {
+        for line in read_text(path)?.lines() {
+            if line.is_empty() || line.starts_with("//") { continue }
+            let parts = line.split("=")
+            if parts.len() != 2 { fail PackError { message: "Bad constant declaration on line: $line" } }
+            let name = parts[0].trim()
+            if name.starts_with("^") { name = name[1..].clone() }
+            if b.constants.contains_str(name) { fail PackError { message: "Duplicate constant found: $name" } }
+            b.constants.insert(name, parts[1].trim())
+        }
+    }
+}
+
+/// Scripts name every kind of variable the same way, so no two may share a name.
+priv fn check_var_names(ids: AllIds) fails { PackError } {
+    let seen: Set<str> = Set.new()
+    for list in [ids.varp.names.values_view().to_vec(), ids.varbit.names.values_view().to_vec(), ids.varn.names.values_view().to_vec(), ids.vars.names.values_view().to_vec()] {
+        for name in list {
+            if seen.contains(name) { fail PackError { message: "Non-unique var name found: $name" } }
+            seen.insert(name.clone())
+        }
+    }
+}
+
+priv fn pack_kind(mut b: Build, k: Kind, mut jag: rsio.Jagfile) needs { std.sys.Fs } fails { PackError } {
+    let kind = k.name()
+    b.begin_flags()
+    let records: Map<str, Vec<Property>> = Map.new()
+    for path in b.files.with_ext(b.scripts(), ".$kind") { read_config(b, k, path, read_text(path)?, mut records)? }
+
+    let count = k.ids(b.ids).max
+    let out = Halves { client: Records.new(count), server: Records.new(count) }
+    for id in 0..count {
+        let name = k.ids(b.ids).name_of(id)
+        if k is .Obj && name.starts_with("cert_") {
+            k.pack(mut b, mut out, name, cert_properties(b, name)?)?
+        } else if records.get_view_str(name) is .Some(props) {
+            k.pack(mut b, mut out, name, props.view_of())?
+        }
+        if k is .Flo {
+            // The original game sent the names of floors to the client.
+            if !name.is_empty() && !name.starts_with("flo_") { out.client.op_str(6, name) }
+        } else if !name.is_empty() {
+            out.server.op_str(250, name)
+        }
+        out.client.next()
+        out.server.next()
+    }
+
+    if k.client_crc() is .Some(crc) {
+        if b.settings.verify { check_crc(".$kind", out.client.dat.written(), crc)? }
+        jag.write("$kind.dat", out.client.dat.written())
+        jag.write("$kind.idx", out.client.idx.written())
+    }
+    write_bytes(b.out("server/$kind.dat"), out.server.dat.written())?
+    write_bytes(b.out("server/$kind.idx"), out.server.idx.written())?
+    if k.uses_models() { b.save_flags(kind)? }
+}
+
+/// Insists that `bytes` are the original game's.
+pub fn check_crc(what: str, bytes: [u8], crc: i32) fails { PackError } {
+    if std.hash.crc32(bytes).to_i32() != crc {
+        fail PackError { message: "$what checksum mismatch!\nYou can disable this safety check by setting BUILD_VERIFY=false" }
+    }
+}
+
+/// Adds the records of one config file to `records`.
+pub fn read_config(b: Build, k: Kind, path: str, text: str, mut records: Map<str, Vec<Property>>) fails { PackError } {
+    let name: Option<str> = .None
+    let props: Vec<Property> = []
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if line.is_empty() || line.starts_with("//") { continue }
+        if line.starts_with("[") {
+            if !line.ends_with("]") { fail PackError.at_line(path, number, "Missing closing bracket: $line") }
+            if name is .Some(last) { records.insert(last.clone(), k.finished(path, number, last, props)?) }
+            props = []
+            let next = line[1..line.len() - 1].clone()
+            if next.is_empty() { fail PackError.at_line(path, number, "No config name") }
+            if records.contains_str(next) { fail PackError.at_line(path, number, "Duplicate config found: $next") }
+            name = .Some(next)
+            continue
+        }
+        let .Some(at) = (try line.find("=")).ok() else { fail PackError.at_line(path, number, "Missing property separator: $line") }
+        let key = line[..at].clone()
+        let value = expand_constants(b.constants, line[at + 1..].clone())
+        match k.parse(b, key, value) {
+            .Value(value) => props.push(Property { key, value: value.clone() })
+            .BadValue => fail PackError.at_line(path, number, "Invalid property value: $line")
+            .BadKey => fail PackError.at_line(path, number, "Invalid property key: $line")
+        }
+    }
+    if name is .Some(last) { records.insert(last.clone(), k.finished(path, number, last, props)?) }
+}
+
+/// The properties of a record that has ended, once it is known to have all it needs.
+priv fn Kind.finished(k: Kind, path: str, line: u64, name: str, props: Vec<Property>) -> Vec<Property> fails { PackError } {
+    for key in k.required() {
+        if !props.any({ p => p.key == key }) { fail PackError.at_line(path, line, "Missing required property: $key in [$name]") }
+    }
+    props.clone()
+}
+
+/// Replaces each `^name` that is a known constant. A name ends at a comma, a space or the end.
+pub fn expand_constants(constants: Map<str, str>, text: str) -> str {
+    if !text.contains("^") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '^' {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < text.len() && text.byte(end) != ',' && text.byte(end) != ' ' { end += 1 }
+        if constants.get_view_str(text[i + 1..end]) is .Some(value) {
+            out.push(text[from..i])
+            out.push(value)
+            from = end
+        }
+        i = end
+    }
+    out.push(text[from..])
+    out
+}

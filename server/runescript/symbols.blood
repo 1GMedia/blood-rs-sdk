@@ -1,0 +1,188 @@
+namespace runescript
+
+priv fn first_entry(heads: [u32], name: u32) -> u32 { if name.to_u64() < heads.len() { heads[name.to_u64()] } else { 0 } }
+
+/// Adds a symbol to its name's list, behind those whose kind appeared no later.
+priv fn link(mut t: Table, folded: bool, name: u32, order: u32, symbol: u32) {
+    let id = t.entries.len().to_u32()
+    let at = name.to_u64()
+    let heads = if folded { t.folded.len() } else { t.exact.len() }
+    for _ in heads..at + 1 {
+        if folded { t.folded.push(0) } else { t.exact.push(0) }
+    }
+    let prev: u32 = 0
+    let next = if folded { t.folded[at] } else { t.exact[at] }
+    while next != 0 && t.entries[next.to_u64()].order <= order {
+        prev = next
+        next = t.entries[next.to_u64()].next
+    }
+    t.entries.push(Entry { order, symbol, next })
+    if prev != 0 {
+        t.entries[prev.to_u64()].next = id
+    } else if folded {
+        t.folded[at] = id
+    } else {
+        t.exact[at] = id
+    }
+}
+
+priv fn next_order(mut t: Table) -> u32 {
+    t.orders += 1
+    t.orders
+}
+
+/// The script of `trigger` called `name`, or 0.
+priv fn find_script(c: Compiler, trigger: u32, name: u32) -> u32 {
+    let e = first_entry(c.table.exact, name)
+    while e != 0 {
+        let entry = c.table.entries[e.to_u64()]
+        let s = symbol(c, entry.symbol)
+        if s.kind == .Script && s.trigger == trigger { return entry.symbol }
+        e = entry.next
+    }
+    0
+}
+
+/// Adds a script and returns its symbol, or 0 when the name is taken.
+priv fn declare_script(mut c: Compiler, trigger: u32, name: u32, params: u32, returns: u32) -> u32 {
+    if find_script(c, trigger, name) != 0 { return 0 }
+    let effects = if trigger == COMMAND { effects_index(c, name) } else { 0 }
+    let number = script_id(mut c, trigger, name)
+    let id = add_symbol(mut c, Symbol { kind: .Script, name, id: number, trigger, params, returns, effects })
+    if c.table.trigger_order[trigger.to_u64()] == 0 {
+        let order = next_order(mut c.table)
+        c.table.trigger_order[trigger.to_u64()] = order
+    }
+    let order = c.table.trigger_order[trigger.to_u64()]
+    link(mut c.table, false, name, order, id)
+    id
+}
+
+/// The number the server knows a script or command by, or -1.
+priv fn script_id(mut c: Compiler, trigger: u32, name: u32) -> i32 {
+    let text = text_of(c, name)
+    if trigger != COMMAND {
+        let full = intern(mut c.names, "[${text_of(c, c.triggers[trigger.to_u64()].name)},$text]")
+        return if c.script_ids.index_of_opt(full) is .Some(i) { c.script_ids.values_view()[i] } else { -1 }
+    }
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) != '.' { from += 1 }
+    let plain: view str = if from < text.len() { text[from + 1..] } else { text }
+    let id = intern(mut c.names, plain)
+    if c.command_ids.index_of_opt(id) is .Some(i) { c.command_ids.values_view()[i] } else { -1 }
+}
+
+priv fn effects_index(c: Compiler, command: u32) -> u32 {
+    if c.effects_of.index_of_opt(command) is .Some(i) { c.effects_of.values_view()[i] } else { 0 }
+}
+
+/// The constant called `name`, or 0.
+priv fn find_constant(c: Compiler, name: u32) -> u32 {
+    let e = first_entry(c.table.exact, name)
+    while e != 0 {
+        let entry = c.table.entries[e.to_u64()]
+        if symbol(c, entry.symbol).kind == .Constant { return entry.symbol }
+        e = entry.next
+    }
+    0
+}
+
+priv fn add_constant(mut c: Compiler, name: str, value: str) fails { Stop } {
+    let id = intern(mut c.names, name)
+    if find_constant(c, id) != 0 { fail Stop { message: "Unable to add constant: name=$name, value=$value." } }
+    let text = intern(mut c.names, value)
+    let s = add_symbol(mut c, Symbol { kind: .Constant, name: id, value: text })
+    if c.table.constant_order == 0 { c.table.constant_order = next_order(mut c.table) }
+    let order = c.table.constant_order
+    link(mut c.table, false, id, order, s)
+}
+
+/// The config symbol of type `ty` called `name`, or 0.
+priv fn find_config(mut c: Compiler, ty: u32, name: u32) -> u32 {
+    let folded = fold_name(mut c.names, name)
+    let e = first_entry(c.table.folded, folded)
+    while e != 0 {
+        let entry = c.table.entries[e.to_u64()]
+        if symbol(c, entry.symbol).ty == ty { return entry.symbol }
+        e = entry.next
+    }
+    0
+}
+
+/// Adds a config symbol. Names are unique within a plain type. Symbols of a type that wraps another,
+/// such as variables, each stand alone.
+priv fn add_config(mut c: Compiler, ty: u32, name: str, id: i32, protected: bool) fails { Stop } {
+    let text = intern(mut c.names, name)
+    let alone = type_of(c.types, ty).kind != .Config
+    if !alone && find_config(mut c, ty, text) != 0 {
+        let type_name = show(c, ty)
+        fail Stop { message: "Unable to add basic: type=$type_name, name=$name" }
+    }
+    let s = add_symbol(mut c, Symbol { kind: .Config, name: text, ty, id, protected })
+    let order = if alone { next_order(mut c.table) } else { config_order(mut c.table, ty) }
+    let folded = fold_name(mut c.names, text)
+    link(mut c.table, true, folded, order, s)
+}
+
+priv fn config_order(mut t: Table, ty: u32) -> u32 {
+    let at = ty.to_u64()
+    for _ in t.type_order.len()..at + 1 { t.type_order.push(0) }
+    if t.type_order[at] == 0 {
+        let order = next_order(mut t)
+        t.type_order[at] = order
+    }
+    t.type_order[at]
+}
+
+/// The symbols called `name` that scripts can refer to, as positions in two lists that are merged
+/// by the order of their kinds.
+@derive(Copy)
+priv struct Matches {
+    local: u32
+    folded: u32
+    exact: u32
+}
+
+priv fn matches(mut c: Compiler, name: u32) -> Matches {
+    let folded = fold_name(mut c.names, name)
+    Matches {
+        local: find_local(c, name)
+        folded: first_entry(c.table.folded, folded)
+        exact: first_entry(c.table.exact, name)
+    }
+}
+
+/// Takes the next symbol, or 0 when there are no more.
+priv fn next_match(t: Table, mut m: Matches) -> u32 {
+    if m.local != 0 {
+        let s = m.local
+        m.local = 0
+        return s
+    }
+    if m.folded == 0 && m.exact == 0 { return 0 }
+    let f = t.entries[m.folded.to_u64()]
+    let e = t.entries[m.exact.to_u64()]
+    if m.exact == 0 || (m.folded != 0 && f.order < e.order) {
+        m.folded = f.next
+        return f.symbol
+    }
+    m.exact = e.next
+    e.symbol
+}
+
+/// The local variable in scope called `name`, or 0.
+priv fn find_local(c: Compiler, name: u32) -> u32 {
+    let i = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if symbol(c, c.locals[i]).name == name { return c.locals[i] }
+    }
+    0
+}
+
+/// Adds a local variable and says whether its name was free.
+priv fn declare_local(mut c: Compiler, id: u32) -> bool {
+    if find_local(c, symbol(c, id).name) != 0 { return false }
+    c.locals.push(id)
+    true
+}

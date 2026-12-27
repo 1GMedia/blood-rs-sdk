@@ -1,0 +1,162 @@
+namespace lite
+
+/// How long a hit stays in a hit slot, and how long after one a fighter counts as in combat, in
+/// client cycles.
+priv const HIT_CYCLES: i32 = 70
+priv const COMBAT_CYCLES: i32 = 400
+
+/// What players and npcs have in common.
+pub struct Entity {
+    /// The newest tile the server sent, in the build area.
+    pub tile_x: i32 = 0
+    pub tile_z: i32 = 0
+    /// Where it is drawn, 128 units to a tile. [[Client.settle]] brings it to its tile.
+    pub x: i32 = 0
+    pub z: i32 = 0
+    /// Tiles along each side.
+    pub size: i32 = 1
+    /// The cycle in which the server last listed it.
+    pub seen: i32 = 0
+    /// Below this cycle it is in combat.
+    pub combat_until: i32 = -1000
+    pub health: i32 = 0
+    pub max_health: i32 = 0
+    /// The last few hits, and the cycle at which each may be replaced.
+    pub hit_damage: [i32; 4] = [0; 4]
+    pub hit_until: [i32; 4] = [0; 4]
+    /// The npc index it faces, a player index plus 32768, or -1.
+    pub facing: i32 = -1
+    pub anim: Anim = Anim {}
+    pub spotanim: Anim = Anim {}
+}
+
+/// An animation that is playing.
+@derive(Copy, Show, Default)
+pub struct Anim {
+    /// The sequence or spot animation, or -1.
+    pub id: i32 = -1
+    pub frame: i32 = 0
+    pub cycle: i32 = 0
+    /// Cycles until it starts. For a spot animation, the cycle at which it starts.
+    pub delay: i32 = 0
+    pub loops: i32 = 0
+}
+
+pub struct Player {
+    pub body: Entity = Entity {}
+    /// Empty until the server describes the player.
+    pub name: str = ""
+    pub combat_level: i32 = 0
+    pub headicons: i32 = 0
+    pub team: i32 = 0
+    /// What each body part shows: 0 for nothing, 256 and up for a body kit, 512 and up for an item.
+    pub appearance: [i32; 12] = [0; 12]
+}
+
+pub struct Npc {
+    pub body: Entity = Entity {}
+    /// Its type, or -1.
+    pub kind: i32 = -1
+}
+
+/// Sequence settings: stop when the entity moves, start over when sent again, keep going but count
+/// loops anew when sent again.
+priv const STOP_ON_MOVE: i32 = 1
+priv const RESTART: i32 = 1
+priv const RESTART_LOOPS: i32 = 2
+
+/// The step each of the eight walking directions takes.
+priv const DIR_X: [i32; 8] = [-1, 0, 1, -1, 1, -1, 0, 1]
+priv const DIR_Z: [i32; 8] = [1, 1, 1, 0, 0, -1, -1, -1]
+
+priv fn Entity.moving(mut e: Entity, game: Game) {
+    if game.seqs.get(e.anim.id) is .Some(seq) && seq.postanim_move == STOP_ON_MOVE { e.anim.id = -1 }
+}
+
+/// Puts the entity on a tile. Far jumps move it at once and near ones look like a walk.
+pub fn Entity.teleport(mut e: Entity, game: Game, jump: bool, x: i32, z: i32) {
+    e.moving(game)
+    let near = (x - e.tile_x).abs() <= 8 && (z - e.tile_z).abs() <= 8
+    e.tile_x = x
+    e.tile_z = z
+    if jump || !near { e.settle() }
+}
+
+/// Moves the entity one tile in one of the eight directions.
+pub fn Entity.step(mut e: Entity, game: Game, direction: i32) {
+    e.moving(game)
+    let at = (direction & 7).to_u64()
+    e.tile_x += DIR_X[at]
+    e.tile_z += DIR_Z[at]
+}
+
+/// Draws the entity on its tile. There is no picture to animate, and bots want the real position.
+pub fn Entity.settle(mut e: Entity) {
+    e.x = e.tile_x * 128 + e.size * 64
+    e.z = e.tile_z * 128 + e.size * 64
+}
+
+/// Records a hit in the first free slot, and that the entity is in combat.
+pub fn Entity.hit(mut e: Entity, cycle: i32, damage: i32, health: i32, max_health: i32) {
+    for i in 0..e.hit_until.len() {
+        if e.hit_until[i] <= cycle {
+            e.hit_damage[i] = damage
+            e.hit_until[i] = cycle + HIT_CYCLES
+            break
+        }
+    }
+    e.combat_until = cycle + COMBAT_CYCLES
+    e.health = health
+    e.max_health = max_health
+}
+
+/// Starts sequence `id`, or stops with -1, unless a more important one is playing.
+pub fn Entity.play(mut e: Entity, game: Game, id: i32, delay: i32) {
+    if e.anim.id == id && id != -1 {
+        let .Some(seq) = game.seqs.get(id) else { return }
+        e.anim.loops = 0
+        if seq.duplicatebehaviour == RESTART { e.anim = Anim { id, delay } }
+        return
+    }
+    if id != -1 && e.anim.id != -1 {
+        let playing = if game.seqs.get(e.anim.id) is .Some(seq) { seq.priority } else { 0 }
+        if game.seqs.get(id) is .Some(seq) && seq.priority < playing { return }
+    }
+    e.anim = Anim { id, delay }
+}
+
+/// Moves both animations on by `speed` ticks and ends the ones that have finished. A bot reads "no
+/// animation" as "done", so one that could never end is dropped at once.
+pub fn Entity.age(mut e: Entity, game: Game, cycle: i32, speed: i32) {
+    if e.spotanim.id != -1 && cycle >= e.spotanim.delay {
+        let seq = if game.spotanims.get(e.spotanim.id) is .Some(s) { s.anim } else { -1 }
+        if !e.spotanim.advance(game, seq, speed) { e.spotanim.id = -1 }
+    }
+    if e.anim.id != -1 && e.anim.delay == 0 {
+        let id = e.anim.id
+        if !e.anim.advance(game, id, speed) {
+            // A sequence that repeats goes back `loops` frames.
+            let (back, max) = if game.seqs.get(id) is .Some(seq) { (seq.loops, seq.maxloops) } else { (-1i32, 0i32) }
+            e.anim.frame -= back
+            e.anim.loops += 1
+            if e.anim.loops >= max || e.anim.frame < 0 || e.anim.frame >= frame_count(game, id) { e.anim.id = -1 }
+        }
+    }
+    if e.anim.delay > 0 { e.anim.delay = std.num.max(0, e.anim.delay - speed) }
+}
+
+priv fn frame_count(game: Game, seq: i32) -> i32 { if game.seqs.get(seq) is .Some(s) { s.frames.len().to_i32() } else { 0 } }
+
+/// Plays `speed` more ticks of a sequence. False once it is past the last frame.
+priv fn Anim.advance(mut a: Anim, game: Game, seq: i32, speed: i32) -> bool {
+    let .Some(s) = game.seqs.get(seq) else { return false }
+    a.cycle += speed
+    while a.frame.to_u64() < s.delay.len() {
+        // A frame without a delay of its own takes one tick, as its model's delay is not loaded.
+        let delay = if s.delay[a.frame.to_u64()] == 0 { 1 } else { s.delay[a.frame.to_u64()] }
+        if a.cycle <= delay { return true }
+        a.cycle -= delay
+        a.frame += 1
+    }
+    false
+}

@@ -1,0 +1,332 @@
+/// The account database's schema, one script per change. A migration's checksum is that of its text and
+/// is stored in every database it was applied to, so change nothing here: append a new one.
+namespace accounts
+
+pub struct Migration {
+    /// `YYYYMMDDhhmmss_what_changed`. Migrations run in name order.
+    pub name: str,
+    pub sql: str,
+}
+
+pub fn migrations() -> Vec<Migration> {
+    [
+        Migration { name: "20251229170623_clean", sql: r#"-- CreateTable
+CREATE TABLE "ipban" (
+    "ip" TEXT NOT NULL PRIMARY KEY
+);
+
+-- CreateTable
+CREATE TABLE "account" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "username" TEXT NOT NULL,
+    "password" TEXT NOT NULL,
+    "registration_ip" TEXT,
+    "registration_date" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "muted_until" DATETIME,
+    "banned_until" DATETIME,
+    "staffmodlevel" INTEGER NOT NULL DEFAULT 0,
+    "members" BOOLEAN NOT NULL DEFAULT false
+);
+
+-- CreateTable
+CREATE TABLE "account_login" (
+    "account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL,
+    "logged_in" INTEGER NOT NULL DEFAULT 0,
+    "login_time" DATETIME,
+    "logged_out" INTEGER NOT NULL DEFAULT 0,
+    "logout_time" DATETIME,
+
+    PRIMARY KEY ("profile", "account_id")
+);
+
+-- CreateTable
+CREATE TABLE "hiscore" (
+    "account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "type" INTEGER NOT NULL,
+    "level" INTEGER NOT NULL,
+    "value" INTEGER NOT NULL,
+    "date" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY ("profile", "type", "account_id")
+);
+
+-- CreateTable
+CREATE TABLE "hiscore_large" (
+    "account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "type" INTEGER NOT NULL,
+    "level" INTEGER NOT NULL,
+    "value" BIGINT NOT NULL,
+    "date" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY ("profile", "type", "account_id")
+);
+
+-- CreateTable
+CREATE TABLE "friendlist" (
+    "account_id" INTEGER NOT NULL,
+    "friend_account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "created" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY ("profile", "account_id", "friend_account_id")
+);
+
+-- CreateTable
+CREATE TABLE "ignorelist" (
+    "account_id" INTEGER NOT NULL,
+    "value" TEXT NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "created" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY ("profile", "account_id", "value")
+);
+
+-- CreateTable
+CREATE TABLE "session" (
+    "uuid" TEXT NOT NULL PRIMARY KEY,
+    "account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL,
+    "world" INTEGER NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "uid" INTEGER NOT NULL,
+    "ip" TEXT
+);
+
+-- CreateTable
+CREATE TABLE "session_log" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "session_uuid" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "coord" INTEGER NOT NULL,
+    "event" TEXT NOT NULL,
+    "event_type" INTEGER NOT NULL DEFAULT -1
+);
+
+-- CreateTable
+CREATE TABLE "session_wealth" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "session_uuid" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "coord" INTEGER NOT NULL,
+    "event_type" INTEGER NOT NULL DEFAULT -1,
+    "account_items" TEXT NOT NULL,
+    "account_value" INTEGER NOT NULL,
+    "recipient_session" TEXT,
+    "recipient_items" TEXT,
+    "recipient_value" INTEGER
+);
+
+-- CreateTable
+CREATE TABLE "public_chat" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "session_uuid" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "coord" INTEGER NOT NULL,
+    "message" TEXT NOT NULL
+);
+
+-- CreateTable
+CREATE TABLE "private_chat" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "coord" INTEGER NOT NULL,
+    "to_account_id" INTEGER NOT NULL,
+    "message" TEXT NOT NULL
+);
+
+-- CreateTable
+CREATE TABLE "report" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "session_uuid" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "coord" INTEGER NOT NULL,
+    "offender" TEXT NOT NULL,
+    "reason" INTEGER NOT NULL
+);
+
+-- CreateTable
+CREATE TABLE "input_report" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "session_uuid" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "data" BLOB NOT NULL
+);
+
+-- CreateIndex
+CREATE UNIQUE INDEX "account_username_key" ON "account"("username");
+"# },
+        Migration { name: "20260208000000_hiscore_playtime_and_outfit", sql: r#"-- AlterTable
+ALTER TABLE "hiscore" ADD COLUMN "playtime" INTEGER NOT NULL DEFAULT 0;
+
+-- AlterTable
+ALTER TABLE "hiscore_large" ADD COLUMN "playtime" INTEGER NOT NULL DEFAULT 0;
+
+-- CreateTable
+CREATE TABLE "hiscore_outfit" (
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "account_id" INTEGER NOT NULL,
+    "value" INTEGER NOT NULL,
+    "items" TEXT NOT NULL,
+    "date" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY ("profile", "account_id")
+);
+"# },
+        Migration { name: "20260228000000_hiscore_bank", sql: r#"-- CreateTable
+CREATE TABLE "hiscore_bank" (
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "account_id" INTEGER NOT NULL,
+    "value" INTEGER NOT NULL,
+    "items" TEXT NOT NULL,
+    "date" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY ("profile", "account_id")
+);
+"# },
+        Migration { name: "20260721000000_player_telemetry", sql: r#"-- CreateTable
+CREATE TABLE "player_telemetry" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "timestamp" DATETIME NOT NULL,
+    "username" TEXT NOT NULL,
+    "session_uuid" TEXT,
+    "x" INTEGER NOT NULL,
+    "z" INTEGER NOT NULL,
+    "level" INTEGER NOT NULL,
+    "ip" TEXT,
+    "total_xp" INTEGER NOT NULL DEFAULT 0,
+    "skills" TEXT
+);
+
+-- CreateIndex
+CREATE INDEX "player_telemetry_username_timestamp_idx" ON "player_telemetry"("username", "timestamp");
+
+-- CreateIndex
+CREATE INDEX "player_telemetry_timestamp_idx" ON "player_telemetry"("timestamp");
+"# },
+        Migration { name: "20260721120000_telemetry_segments", sql: r#"-- CreateTable
+CREATE TABLE "player_telemetry_segment" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "username" TEXT NOT NULL,
+    "session_uuid" TEXT,
+    "ip" TEXT,
+    "start_time" DATETIME NOT NULL,
+    "end_time" DATETIME NOT NULL,
+    "sample_count" INTEGER NOT NULL,
+    "data" BLOB NOT NULL
+);
+
+-- CreateIndex
+CREATE INDEX "player_telemetry_segment_username_start_time_idx" ON "player_telemetry_segment"("username", "start_time");
+
+-- CreateIndex
+CREATE INDEX "player_telemetry_segment_start_time_idx" ON "player_telemetry_segment"("start_time");
+
+-- CreateTable
+CREATE TABLE "player_skills_log" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "timestamp" DATETIME NOT NULL,
+    "username" TEXT NOT NULL,
+    "total_xp" INTEGER NOT NULL,
+    "skills" TEXT NOT NULL
+);
+
+-- CreateIndex
+CREATE INDEX "player_skills_log_username_timestamp_idx" ON "player_skills_log"("username", "timestamp");
+"# },
+        Migration { name: "20260802000000_koth_capture", sql: r#"-- CreateTable
+CREATE TABLE "koth_capture" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "timestamp" DATETIME NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "username" TEXT NOT NULL,
+    "combat_level" INTEGER NOT NULL,
+    "contenders" INTEGER NOT NULL,
+    "loadout" TEXT NOT NULL
+);
+
+-- CreateIndex
+CREATE INDEX "koth_capture_username_timestamp_idx" ON "koth_capture"("username", "timestamp");
+
+-- CreateIndex
+CREATE INDEX "koth_capture_timestamp_idx" ON "koth_capture"("timestamp");
+"# },
+        Migration { name: "20260926000000_runite_mine", sql: r#"-- DropTable
+PRAGMA foreign_keys=off;
+DROP TABLE "koth_capture";
+PRAGMA foreign_keys=on;
+
+-- CreateTable
+CREATE TABLE "runite_mine" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "timestamp" DATETIME NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "username" TEXT NOT NULL
+);
+
+-- CreateIndex
+CREATE INDEX "runite_mine_timestamp_idx" ON "runite_mine"("timestamp");
+
+"# },
+        Migration { name: "20260926010000_hiscore_outfit_appearance", sql: r#"-- AlterTable
+ALTER TABLE "hiscore_outfit" ADD COLUMN "appearance" TEXT;
+
+"# },
+        Migration { name: "20261011000000_hiscore_rank_indexes", sql: r#"CREATE INDEX "hiscore_rank" ON "hiscore"("profile", "type", "level" DESC, "playtime", "account_id");
+CREATE INDEX "hiscore_large_rank" ON "hiscore_large"("profile", "type", "level" DESC, "playtime", "account_id");
+"# },
+        Migration { name: "20261022000000_hiscore_playtime_ms", sql: r#"-- Durations are milliseconds; retain original ticks for audit/compatibility.
+-- 300 ms is the frozen legacy conversion, independent of future NODE_TICKRATE.
+BEGIN IMMEDIATE;
+ALTER TABLE hiscore ADD COLUMN playtime_ms BIGINT NOT NULL DEFAULT 0;
+UPDATE hiscore SET playtime_ms = playtime * 300;
+DROP INDEX hiscore_rank;
+CREATE INDEX hiscore_duration_rank ON hiscore(profile, type, level DESC, playtime_ms, account_id);
+ALTER TABLE hiscore_large ADD COLUMN playtime_ms BIGINT NOT NULL DEFAULT 0;
+UPDATE hiscore_large SET playtime_ms = playtime * 300;
+DROP INDEX hiscore_large_rank;
+CREATE INDEX hiscore_large_duration_rank ON hiscore_large(profile, type, level DESC, playtime_ms, account_id);
+COMMIT;
+"# },
+        Migration { name: "20261022010000_hiscore_normalized_rank", sql: r#"-- Normalize leaderboard times using raw ticks at the current configured pace.
+-- Keep historical durations and tick counts unchanged.
+CREATE INDEX hiscore_rank ON hiscore(profile, type, level DESC, playtime, account_id);
+CREATE INDEX hiscore_large_rank ON hiscore_large(profile, type, level DESC, playtime, account_id);
+"# },
+        Migration { name: "20261215000000_account_ironman", sql: r#"-- CreateTable
+CREATE TABLE "account_ironman" (
+    "account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "ironman" INTEGER NOT NULL DEFAULT 0,
+    "disqualified_reason" TEXT NOT NULL DEFAULT 'none',
+    "pvp_xp" INTEGER NOT NULL DEFAULT 0,
+    "shop_advantage_gp" INTEGER NOT NULL DEFAULT 0,
+    "updated_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY ("profile", "account_id")
+);
+
+-- CreateIndex
+CREATE INDEX "account_ironman_eligible" ON "account_ironman"("profile", "ironman", "account_id");
+"# },
+        Migration { name: "20261216000000_hiscore_relogs", sql: r#"-- Logins after the first, as of when the row's level was reached. Only Iron Man boards charge for them.
+BEGIN IMMEDIATE;
+ALTER TABLE hiscore ADD COLUMN relogs INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE hiscore_large ADD COLUMN relogs INTEGER NOT NULL DEFAULT 0;
+COMMIT;
+"# },
+        Migration { name: "20261216010000_account_relogs", sql: r#"-- Relogs made before player saves counted them (2026-12-16). Filled once from the session logs.
+CREATE TABLE "account_relogs" (
+    "account_id" INTEGER NOT NULL,
+    "profile" TEXT NOT NULL DEFAULT 'main',
+    "relogs" INTEGER NOT NULL,
+
+    PRIMARY KEY ("profile", "account_id")
+);
+"# },
+    ]
+}

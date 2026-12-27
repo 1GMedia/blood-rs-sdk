@@ -1,0 +1,72 @@
+namespace runescript
+
+/// The version of the script format that the server reads.
+const SCRIPT_VERSION: i32 = 27
+
+/// Packs scripts as the server loads them: all scripts in the first file, and the size of each id
+/// in the second.
+pub fn pack_jag(scripts: [Script]) -> (Vec<u8>, Vec<u8>) {
+    let data = rsio.Packet.new()
+    let sizes = rsio.Packet.new()
+    let last: i32 = if scripts.len() > 0 { scripts[scripts.len() - 1].id } else { 0 }
+    data.p4(last + 1)
+    data.p4(SCRIPT_VERSION)
+    sizes.p4(last + 1)
+    if scripts.len() == 0 { sizes.p4(0) }
+    let next: i32 = 0
+    for s in scripts {
+        if s.id < 0 { continue }
+        while next < s.id {
+            sizes.p4(0)
+            next += 1
+        }
+        sizes.p4(s.bytes.len().to_i32())
+        data.pdata(s.bytes)
+        next += 1
+    }
+    (data.written().to_vec(), sizes.written().to_vec())
+}
+
+/// Packs scripts as one archive: a compressed index, a group for each script, and the size of each
+/// group.
+pub fn pack_js5(scripts: [Script]) -> Vec<u8> {
+    let index = rsio.Packet.new()
+    index.p1(7)
+    index.p4(1)
+    index.p1(0)
+    put_smart(mut index, scripts.len().to_i32())
+    let last: i32 = 0
+    for s in scripts {
+        put_smart(mut index, s.id - last)
+        last = s.id
+    }
+    let groups = rsio.Packet.new()
+    let sizes = rsio.Packet.new()
+    for s in scripts {
+        let group = rsio.Packet.new()
+        group.p1(0)
+        group.p4(s.bytes.len().to_i32())
+        group.pdata(s.bytes)
+        index.p4(std.hash.crc32(group.written()).to_i32())
+        groups.pdata(group.written())
+        sizes.p4(group.pos.to_i32())
+    }
+    for _ in scripts { index.p4(1) }
+    for _ in scripts { put_smart(mut index, 1) }
+    for _ in scripts { put_smart(mut index, 0) }
+
+    let packed = rsio.gzip(index.written())
+    let out = rsio.Packet.new()
+    out.p1(2)
+    out.p4(packed.len().to_i32())
+    out.p4(index.pos.to_i32())
+    out.pdata(packed)
+    out.pdata(groups.written())
+    out.pdata(sizes.written())
+    out.written().to_vec()
+}
+
+/// Two bytes for a small number, otherwise four with the top bit set.
+priv fn put_smart(mut p: rsio.Packet, v: i32) {
+    if v < 0x8000 { p.p2(v) } else { p.p4(v | -2147483648) }
+}

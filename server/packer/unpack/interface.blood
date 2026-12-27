@@ -1,0 +1,270 @@
+namespace packer
+
+priv const TARGET_KINDS: [str; 5] = ["obj", "npc", "loc", "player", "heldobj"]
+
+/// The names an interface's source is written with.
+priv struct ComNames {
+    interface: Ids
+    model: Ids
+    obj: Ids
+    seq: Ids
+    varbit: Ids
+    varp: Ids
+}
+
+/// The name of component `id` within its interface.
+priv fn ComNames.part(n: ComNames, id: i32) -> str {
+    let name = n.interface.name_of(id)
+    let .Some(at) = (try name.find(":")).ok() else { return name }
+    name[at + 1..].clone()
+}
+
+/// Writes every interface over the file of its name, and new ones to `scripts/interfaces`.
+pub fn unpack_interfaces() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+    let u = Unpack.open()?
+    let src = u.settings.src.clone()
+    let no_names = rsio.Packet.from_vec([0u8, 0])
+    let data = read_entry(read_cache_jag(u.cache, 3)?, "data")?
+    let coms = rscache.Components.parse(data, no_names) catch { e => fail cache_error("interface", e) }
+    write_bytes("$src/pack/interface.order", "${std.text.join(["$id" for id in coms.order], "\n")}\n")?
+
+    let names = ComNames {
+        interface: Ids.load("interface", src)?
+        model: Ids.load("model", src)?
+        obj: Ids.load("obj", src)?
+        seq: Ids.load("seq", src)?
+        varbit: Ids.load("varbit", src)?
+        varp: Ids.load("varp", src)?
+    }
+    name_components(coms, mut names.interface)
+    names.interface.save(src)?
+
+    let known = u.by_name("scripts", ".if")
+    for com in coms.all {
+        if com.id == -1 || com.id != com.root_layer { continue }
+        let name = names.interface.name_of(com.id)
+        let lines: Vec<str> = []
+        write_component(coms, com, rscache.ComponentChild { id: com.id, x: 0, y: 0 }, "", names, mut lines)?
+        let path = known.get_cloned_str(name) ?? "$src/scripts/interfaces/$name.if"
+        // The client's cache doesn't say which interfaces are overlays.
+        let overlay = known.contains_str(name) && first_line(read_text(path)?) == "type=overlay"
+        write_bytes(path, "${if overlay { "type=overlay\n\n" } else { "" }}${std.text.join(lines, "\n")}\n")?
+    }
+}
+
+priv fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+/// Names the interfaces and components that have none. Names already given are kept: scripts use
+/// them, and a new revision can add components between others.
+priv fn name_components(coms: rscache.Components, mut names: Ids) needs { std.sys.Stdio, std.sys.Clock } {
+    let roots: i32 = 0
+    for com in coms.all {
+        if com.id == -1 || com.id != com.root_layer { continue }
+        let name = names.name_of(com.id)
+        if name.is_empty() || name.starts_with("inter_") { names.set(com.id, "inter_$roots") }
+        roots += 1
+    }
+    // How many components each interface has had so far.
+    let counts: Map<i32, i32> = Map.new()
+    for id in coms.order {
+        let .Some(com) = coms.get(id) else { continue }
+        if com.id == com.root_layer { continue }
+        let count = counts.get_cloned(com.root_layer) ?? 0
+        let name = names.name_of(id)
+        let root = names.name_of(com.root_layer)
+        if name.is_empty() {
+            names.set(id, "$root:com_$count")
+        } else if !name.contains(":") {
+            // The name is that of an interface in a later revision.
+            log(.Warn, "Component $id ($name) is not a root here, renamed")
+            names.set(id, "$root:new_$id")
+        }
+        counts.insert(com.root_layer, count + 1)
+    }
+}
+
+/// Adds `key=value`, unless the number is 0, which is what a missing key means.
+priv fn put_number(mut out: Vec<str>, key: str, value: i32) { if value != 0 { out.push("$key=$value") } }
+
+priv fn put_text(mut out: Vec<str>, key: str, value: str) { if !value.is_empty() { out.push("$key=$value") } }
+
+priv fn put_flag(mut out: Vec<str>, key: str, value: bool) { if value { out.push("$key=yes") } }
+
+priv fn put_colour(mut out: Vec<str>, key: str, value: i32) {
+    if value != 0 { out.push("$key=0x${std.text.fmt_hex_u64_upper((value.to_i64() & 0xffff_ffff).to_u64(), 6)}") }
+}
+
+/// Writes a component and what is in it. An interface has no header, and its own parts no `layer`.
+priv fn write_component(coms: rscache.Components, com: rscache.Component, at: rscache.ComponentChild, parent: str, n: ComNames, mut out: Vec<str>) needs { std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let is_root = com.id == com.root_layer
+    if !is_root {
+        out.push("[${n.part(com.id)}]")
+        put_text(mut out, "layer", parent)
+        let kind = com.com_type.to_u64()
+        if kind < COM_TYPES.len() && !COM_TYPES[kind].is_empty() {
+            out.push("type=${COM_TYPES[kind]}")
+        } else if kind == 8 {
+            out.push("type=8")
+        } else {
+            log(.Warn, "Unknown component type ${com.com_type} of ${com.id} ${n.interface.name_of(com.id)}")
+        }
+        out.push("x=${at.x}")
+        out.push("y=${at.y}")
+        let button = com.button_type.to_u64()
+        if button < BUTTONS.len() { put_text(mut out, "buttontype", BUTTONS[button]) }
+        put_number(mut out, "clientcode", com.client_code)
+        put_number(mut out, "width", com.width)
+        put_number(mut out, "height", com.height)
+        put_number(mut out, "trans", com.trans)
+        if com.over_layer != -1 { out.push("overlayer=${n.part(com.over_layer)}") }
+    }
+    write_scripts(com, n, mut out)?
+    write_type(com, n, mut out)
+    write_button(com, mut out)
+
+    let inner = if is_root { "" } else { n.part(com.id) }
+    for i in 0..com.children.len() {
+        let child = com.children[i]
+        if !is_root || i > 0 { out.push("") }
+        let .Some(part) = coms.get(child.id) else { fail PackError { message: "The cache has no component ${child.id}, which is in ${n.interface.name_of(com.id)}" } }
+        // A layer that holds itself would never end.
+        if part.id == part.root_layer { fail PackError { message: "The interface ${n.interface.name_of(part.id)} is inside ${n.interface.name_of(com.id)}" } }
+        write_component(coms, part, child, inner, n, mut out)?
+    }
+}
+
+priv fn write_scripts(com: rscache.Component, n: ComNames, mut out: Vec<str>) fails { PackError } {
+    for i in 0..com.scripts.len() {
+        let code = com.scripts[i].clone()
+        if code.len() == 1 { out.push("script${i + 1}op1=") }
+        let op_number: u64 = 1
+        let at: u64 = 0
+        // The last number ends the script.
+        while at + 1 < code.len() {
+            let op = code[at].to_u64()
+            if op == 0 || op >= COM_OPS.len() { fail PackError.in_record(n.interface.name_of(com.id), "Unknown script opcode: $op") }
+            let (name, operands) = COM_OPS[op].clone()
+            let line = "script${i + 1}op$op_number=$name"
+            for k in 0..operands {
+                at += 1
+                line.push(",${operand_name(name, k, code.get_cloned(at) ?? 0, n)}")
+            }
+            out.push(line)
+            op_number += 1
+            at += 1
+        }
+    }
+    // A comparison can be left in without a script.
+    for i in 0..com.script_comparator.len() {
+        let comparator = com.script_comparator[i].to_u64()
+        out.push("script${i + 1}=${if comparator < COMPARATORS.len() { COMPARATORS[comparator].clone() } else { "" }},${com.script_operand[i]}")
+    }
+}
+
+/// Operand `k` of the script opcode called `op`.
+priv fn operand_name(op: str, k: i32, value: i32, n: ComNames) -> str {
+    match op {
+        "stat_level" | "stat_base_level" | "stat_xp" | "stat_xp_remaining" => if value.to_u64() < STATS.len() { STATS[value.to_u64()].clone() } else { "$value" }
+        "inv_count" | "inv_contains" => {
+            if k == 1 { return n.obj.name_or(value, "obj") }
+            let inv = n.interface.name_of(value)
+            if inv.is_empty() { "$value" } else { inv }
+        }
+        "pushvar" => n.varp.name_or(value, "varp")
+        "testbit" => if k == 0 { n.varp.name_or(value, "varp") } else { "$value" }
+        "push_varbit" => n.varbit.name_or(value, "varbit")
+        _ => "$value"
+    }
+}
+
+priv fn write_font(com: rscache.Component, mut out: Vec<str>) {
+    put_flag(mut out, "center", com.center)
+    if com.font.to_u64() < FONTS.len() { out.push("font=${FONTS[com.font.to_u64()]}") }
+    put_flag(mut out, "shadowed", com.shadowed)
+}
+
+priv fn write_colours(com: rscache.Component, mut out: Vec<str>) {
+    put_colour(mut out, "colour", com.colour)
+    put_colour(mut out, "activecolour", com.active_colour)
+    put_colour(mut out, "overcolour", com.over_colour)
+    put_colour(mut out, "activeovercolour", com.active_over_colour)
+}
+
+priv fn write_margin(com: rscache.Component, mut out: Vec<str>) {
+    if com.margin_x != 0 || com.margin_y != 0 { out.push("margin=${com.margin_x},${com.margin_y}") }
+}
+
+priv fn write_options(com: rscache.Component, mut out: Vec<str>) {
+    for i in 0..com.iop.len() { put_text(mut out, "option${i + 1}", com.iop[i]) }
+}
+
+/// Writes what only this type of component has.
+priv fn write_type(com: rscache.Component, n: ComNames, mut out: Vec<str>) {
+    match com.com_type {
+        rscache.com_type.LAYER => {
+            put_number(mut out, "scroll", com.scroll)
+            put_flag(mut out, "hide", com.hide)
+        }
+        rscache.com_type.INVENTORY => {
+            put_flag(mut out, "draggable", com.draggable)
+            put_flag(mut out, "interactable", com.operable)
+            put_flag(mut out, "usable", com.usable)
+            put_flag(mut out, "swappable", com.swappable)
+            write_margin(com, mut out)
+            for slot in com.slot_graphics {
+                let moved = if slot.x != 0 || slot.y != 0 { ":${slot.x},${slot.y}" } else { "" }
+                out.push("slot${slot.slot + 1}=${slot.graphic}$moved")
+            }
+            write_options(com, mut out)
+        }
+        rscache.com_type.RECT => {
+            put_flag(mut out, "fill", com.fill)
+            write_colours(com, mut out)
+        }
+        rscache.com_type.TEXT => {
+            write_font(com, mut out)
+            put_text(mut out, "text", com.text)
+            put_text(mut out, "activetext", com.active_text)
+            write_colours(com, mut out)
+        }
+        rscache.com_type.SPRITE => {
+            put_text(mut out, "graphic", com.graphic)
+            put_text(mut out, "activegraphic", com.active_graphic)
+        }
+        rscache.com_type.MODEL => {
+            if com.model != 0 { out.push("model=${n.model.name_or(com.model, "model")}") }
+            if com.active_model != 0 { out.push("activemodel=${n.model.name_or(com.active_model, "model")}") }
+            if com.anim != -1 { out.push("anim=${n.seq.name_or(com.anim, "seq")}") }
+            if com.active_anim != -1 { out.push("activeanim=${n.seq.name_or(com.active_anim, "seq")}") }
+            put_number(mut out, "zoom", com.zoom)
+            put_number(mut out, "xan", com.xan)
+            put_number(mut out, "yan", com.yan)
+        }
+        rscache.com_type.INVENTORY_TEXT => {
+            write_font(com, mut out)
+            put_colour(mut out, "colour", com.colour)
+            write_margin(com, mut out)
+            write_options(com, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn write_button(com: rscache.Component, mut out: Vec<str>) {
+    match com.button_type {
+        rscache.com_button.NORMAL | rscache.com_button.TOGGLE | rscache.com_button.SELECT | rscache.com_button.PAUSE => {
+            put_text(mut out, "option", com.option)
+        }
+        _ => {}
+    }
+    if com.button_type != rscache.com_button.TARGET && com.com_type != rscache.com_type.INVENTORY { return }
+    put_text(mut out, "actionverb", com.action_verb)
+    if com.action_target > 0 {
+        let targets = [TARGET_KINDS[bit].clone() for bit in 0..TARGET_KINDS.len() if com.action_target >> bit.to_i32() & 1 != 0]
+        out.push("actiontarget=${std.text.join(targets, ",")}")
+    }
+    put_text(mut out, "action", com.action)
+}

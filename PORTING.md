@@ -64,6 +64,10 @@ reference output. Print reference values from the original code and put them in 
 - `rscache` filters each chat message when asked. The original kept the last answer, because it
   filtered once per listener; callers now filter once per message.
 - `rscache.unpack_sprites` compresses PNG files differently. The pixels are the same.
+- `routefinder` leaves out the route-blocker flags of the WASM build (`breakroutefinding`). The
+  engine's own copy had dropped them, and the SDK always passed false. The bots' long search
+  matches the WASM build, and everything else matches the engine's copy.
+- `routefinder` takes the random direction of a naive path as a number, so the caller owns the dice.
 - `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The
@@ -83,3 +87,22 @@ reference output. Print reference values from the original code and put them in 
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
+- `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
+  `prisma/multiworld` files have no replacement.
+- `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
+  are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
+  one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
+- `wiki` sorts names like `localeCompare` for ASCII only, which covers every name in the game. The
+  programs run from the repository's root and take an optional output directory.
+- `gateway` counts traffic in UTF-8 bytes. The original counted UTF-16 units.
+- `gateway` refuses more: unmasked WebSocket frames, text that isn't UTF-8, fields of the wrong type,
+  a first message above 1 MiB and request bodies above 1 MiB. It answers a badly encoded path with 400
+  instead of 500, and removes control characters from its log lines.
+- `gateway` keeps no compression window between messages on the public port, so an idle connection costs
+  no memory. Messages compress a little less.
+- `gateway` records the address of IPv4 clients only.
+- `gateway` memory samples have no JavaScript heap, thread or worker fields.
+- `gateway` needs an `http://` address in `ENGINE_MANAGEMENT_URL`. It waits for the name server when it
+  looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
+- `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always
+  has `fromSelf`.

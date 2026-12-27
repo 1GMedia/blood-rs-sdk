@@ -1,0 +1,196 @@
+namespace web
+
+/// The server's end of a WebSocket connection, apart from the socket itself.
+pub struct WsPeer {
+    /// Whether messages may be compressed.
+    pub deflate: bool = false
+    priv rx: Vec<u8> = []
+    /// The message under way: whether it is text, whether it is compressed, and what has come.
+    priv in_message: bool = false
+    priv is_text: bool = false
+    priv is_packed: bool = false
+    priv parts: Vec<u8> = []
+}
+
+pub enum WsMessage {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Pong
+    /// The code is 1005 when the peer gave none.
+    Close { code: u16, reason: str }
+}
+
+/// The largest message a client may send, compressed or not.
+priv const MAX_MESSAGE: u64 = 16 * 1024 * 1024
+
+priv enum FrameStep { More, Bad, Next(u64) }
+
+/// Takes in bytes from the peer and lists the messages they complete. False when the peer breaks the
+/// protocol, and the connection must be dropped.
+pub fn WsPeer.receive(mut p: WsPeer, bytes: [u8], mut messages: Vec<WsMessage>) -> bool {
+    p.rx.push_bytes(bytes)
+    let rx = std.mem.replace(mut p.rx, [])
+    let at: u64 = 0
+    loop {
+        match read_frame(mut p, rx[at..], mut messages) {
+            .Next(size) => at += size
+            .More => break
+            .Bad => return false
+        }
+    }
+    p.rx = if at == 0 { rx } else { rx[at..].to_vec() }
+    true
+}
+
+priv fn read_frame(mut p: WsPeer, rx: [u8], mut messages: Vec<WsMessage>) -> FrameStep {
+    if rx.len() < 2 { return .More }
+    let fin = rx[0] & 0x80 != 0
+    let packed = rx[0] & 0x40 != 0
+    let opcode = rx[0] & 0x0f
+    // Clients mask what they send; the other two reserved bits have no meaning here.
+    if rx[0] & 0x30 != 0 || rx[1] & 0x80 == 0 { return .Bad }
+    let short = (rx[1] & 0x7f).to_u64()
+    let size_bytes: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    let body = 2 + size_bytes + 4
+    if rx.len() < body { return .More }
+    let size = short
+    if size_bytes > 0 {
+        size = 0
+        for i in 2..2 + size_bytes {
+            if size > MAX_MESSAGE { return .Bad }
+            size = (size << 8) | rx[i].to_u64()
+        }
+    }
+    if size > MAX_MESSAGE - p.parts.len() { return .Bad }
+    let control = opcode >= 8
+    if control && (!fin || packed || size > 125) { return .Bad }
+    if rx.len() < body + size { return .More }
+    let payload = rx[body..body + size].to_vec()
+    for i in 0..size { payload[i] = payload[i] ^ rx[body - 4 + (i & 3)] }
+    let good = if control { p.take_control(opcode, payload, mut messages) } else { p.take_data(opcode, fin, packed, payload, mut messages) }
+    if good { .Next(body + size) } else { .Bad }
+}
+
+priv fn WsPeer.take_control(p: WsPeer, opcode: u8, payload: Vec<u8>, mut messages: Vec<WsMessage>) -> bool {
+    match opcode {
+        8 => {
+            if payload.is_empty() {
+                messages.push(.Close { code: 1005, reason: "" })
+                return true
+            }
+            if payload.len() == 1 { return false }
+            let code = (payload[0].to_u16() << 8) | payload[1].to_u16()
+            let .Ok(reason) = (try std.bytes.to_str(payload[2..])) else { return false }
+            if !is_close_code(code) { return false }
+            messages.push(.Close { code, reason: reason.clone() })
+        }
+        9 => messages.push(.Ping(payload.clone()))
+        10 => messages.push(.Pong)
+        _ => return false
+    }
+    true
+}
+
+priv fn WsPeer.take_data(mut p: WsPeer, opcode: u8, fin: bool, packed: bool, payload: Vec<u8>, mut messages: Vec<WsMessage>) -> bool {
+    // A message's first frame says what it is, and the rest continue it.
+    if opcode > 2 || (opcode == 0) != p.in_message { return false }
+    if packed && (opcode == 0 || !p.deflate) { return false }
+    if opcode != 0 {
+        p.in_message = true
+        p.is_text = opcode == 1
+        p.is_packed = packed
+    }
+    p.parts.push_bytes(payload)
+    if !fin { return true }
+    p.in_message = false
+    let whole = std.mem.replace(mut p.parts, [])
+    if p.is_packed {
+        let .Some(plain) = inflate_message(move whole) else { return false }
+        whole = plain
+    }
+    if !p.is_text {
+        messages.push(.Binary(whole))
+        return true
+    }
+    let .Ok(text) = (try std.bytes.to_str(whole)) else { return false }
+    messages.push(.Text(text.clone()))
+    true
+}
+
+priv fn inflate_message(move packed: Vec<u8>) -> Option<Vec<u8>> {
+    // The sender leaves off the end of an empty block; the last byte here is the start of a final
+    // empty block, so that the stream has an end.
+    packed.push_bytes([0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff])
+    let options = std.compress.deflate.Options { max_out: MAX_MESSAGE }
+    let out: Vec<u8> = []
+    // A sender that marked its own last block as final is done before the bytes added here.
+    if (try std.compress.deflate.inflate_consumed_into(packed, options, WINDOW, mut out)) is .Err(_) { return .None }
+    .Some(out)
+}
+
+/// Whether a close frame may carry the code. 1004, 1005 and 1006 only describe how a connection ended.
+priv fn is_close_code(code: u16) -> bool {
+    (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999)
+}
+
+/// Appends one message, compressed when the peer reads that and it makes the message shorter.
+pub fn WsPeer.put_message(p: WsPeer, mut out: std.bytes.Bytes, is_text: bool, payload: [u8], compress: bool) {
+    let opcode: u8 = if is_text { 1 } else { 2 }
+    if compress && p.deflate && payload.len() >= MIN_COMPRESSED {
+        let packed = deflate_message(payload)
+        if packed.len() < payload.len() {
+            put_frame(mut out, 0xc0 | opcode, packed)
+            return
+        }
+    }
+    put_frame(mut out, 0x80 | opcode, payload)
+}
+
+/// Shorter messages gain nothing.
+priv const MIN_COMPRESSED: u64 = 64
+
+priv fn put_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
+    let body: Vec<u8> = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    let bytes: [u8] = reason
+    // A longer reason would not fit in a control frame.
+    if bytes.len() <= 123 { body.push_bytes(bytes) }
+    put_frame(mut out, 0x88, body)
+}
+
+priv fn put_frame(mut out: std.bytes.Bytes, first: u8, payload: [u8]) {
+    out.push_byte(first)
+    let n = payload.len()
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u32_be(0)
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_bytes(payload)
+}
+
+/// Whether the client's `Sec-WebSocket-Extensions` offers compression on terms we can keep.
+priv fn offers_deflate(header: str) -> bool {
+    for offer in header.split(",") {
+        let parts = offer.split(";")
+        if parts[0].trim() != "permessage-deflate" { continue }
+        let fine = true
+        for i in 1..parts.len() {
+            match parts[i].trim().split("=")[0].trim() {
+                "server_no_context_takeover" | "client_no_context_takeover" | "client_max_window_bits" => {}
+                // Our matches reach back 32 KiB, which not every window holds.
+                "server_max_window_bits" => { if !parts[i].contains("15") { fine = false } }
+                _ => fine = false
+            }
+        }
+        if fine { return true }
+    }
+    false
+}
+
+priv const DEFLATE_TERMS: str = "permessage-deflate; client_no_context_takeover; server_no_context_takeover"

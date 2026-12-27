@@ -1,0 +1,464 @@
+namespace runescript
+
+/// How scripts may follow one another before the compiler gives up.
+const MAX_CALLS: u32 = 2000
+
+/// A place in a script: 0 for its start, `i + 1` for instruction `i`, and above those the points
+/// where a command has reported that it did set its pointers.
+priv struct Graph {
+    /// The nodes before node `n` are `before[starts[n]..starts[n + 1]]`.
+    starts: Vec<u32>
+    before: Vec<u32>
+    /// The pointers of the nodes above the instructions.
+    found: Vec<u32>
+}
+
+/// A label passed as an argument that is known where the call is made.
+@derive(Copy)
+priv struct LabelArgument {
+    node: u32
+    param: u32
+    symbol: u32
+}
+
+@derive(Copy, Eq)
+priv enum Progress {
+    New
+    Working
+    Done
+}
+
+/// What is known of the pointers in one script.
+priv struct Flow {
+    progress: Progress = .New
+    /// The pointers each instruction node needs, sets and corrupts: none until `progress` is `.Done`.
+    required: Vec<u32>
+    sets: Vec<u32>
+    corrupts: Vec<u32>
+    labels: Vec<LabelArgument> = []
+    /// What a call of the script does, once known.
+    effects: Option<Effects> = .None
+    summing: bool = false
+}
+
+priv struct Checker {
+    graphs: Vec<Graph>
+    flows: Vec<Flow>
+    calls: u32 = 0
+    too_deep: bool = false
+    log: Vec<Diagnostic> = []
+}
+
+/// Checks that no script uses a pointer that is not set where it does.
+priv fn check_pointers(mut c: Compiler) fails { Stop } {
+    let k = Checker { graphs: [], flows: [] }
+    for s in 0..c.scripts.len() {
+        k.graphs.push(build_graph(c, c.scripts[s]))
+        let none = Vec.filled(c.scripts[s].code.len() + 1, 0u32)
+        k.flows.push(Flow { required: none.clone(), sets: none.clone(), corrupts: none })
+    }
+    for s in 0..c.scripts.len() { validate(c, mut k, s) }
+    if k.too_deep { fail Stop { message: "Scripts call each other too deeply." } }
+    c.log.append_move(move k.log)
+}
+
+priv fn command_effects(c: Compiler, i: Instruction) -> Effects { c.effects[symbol(c, i.operand).effects.to_u64()] }
+
+priv fn build_graph(c: Compiler, s: Code) -> Graph {
+    let from: Vec<u32> = []
+    let to: Vec<u32> = []
+    let found: Vec<u32> = []
+    let count = s.code.len()
+    from.push(0)
+    to.push(1)
+    // Whether a command that may set pointers has run with its result not compared yet.
+    let waiting = false
+    for b in 0..s.blocks.len() {
+        let start = s.blocks[b].to_u64()
+        let end = if b + 1 < s.blocks.len() { s.blocks[b + 1].to_u64() } else { count }
+        for i in start..end {
+            let ins = s.code[i]
+            let at = (i + 1).to_u32()
+            let compares = waiting && ins.op == .BranchEquals && !ins.long && i >= start + 2 && s.code[i - 1].op == .PushInt
+                && s.code[i - 2].op == .Command && command_effects(c, s.code[i - 2]).conditional
+            if compares && s.code[i - 1].operand == 0 {
+                if c.features.pointer_inversion {
+                    found.push(command_effects(c, s.code[i - 2]).sets)
+                    let n = (count + found.len()).to_u32()
+                    from.push(at)
+                    to.push(n)
+                    from.push(n)
+                    to.push(at + 1)
+                } else {
+                    from.push(at)
+                    to.push(at + 1)
+                }
+                waiting = false
+            } else if ins.op != .Branch && ins.op != .Jump && ins.op != .Return {
+                from.push(at)
+                to.push(at + 1)
+            }
+            if waiting && compares && s.code[i - 1].operand == 1 {
+                found.push(command_effects(c, s.code[i - 2]).sets)
+                let n = (count + found.len()).to_u32()
+                from.push(at)
+                to.push(n)
+                from.push(n)
+                to.push(s.labels[ins.operand.to_u64()] + 1)
+                waiting = false
+            } else if is_branch(ins.op) {
+                from.push(at)
+                to.push(s.labels[ins.operand.to_u64()] + 1)
+            } else if ins.op == .Switch {
+                for case in s.switches[ins.operand.to_u64()] {
+                    if case.keys.len() == 0 { continue }
+                    from.push(at)
+                    to.push(s.labels[case.label.to_u64()] + 1)
+                }
+            }
+            if ins.op == .Command && command_effects(c, ins).conditional { waiting = true }
+        }
+    }
+
+    let nodes = count + 1 + found.len()
+    let starts = Vec.filled(nodes + 1, 0u32)
+    for t in to { starts[t.to_u64() + 1] += 1 }
+    for i in 0..nodes { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let before = Vec.filled(to.len(), 0u32)
+    for i in 0..to.len() {
+        let t = to[i].to_u64()
+        before[next[t].to_u64()] = from[i]
+        next[t] += 1
+    }
+    Graph { starts, before, found }
+}
+
+priv fn is_branch(op: Op) -> bool {
+    match op {
+        .Branch | .BranchNot | .BranchEquals | .BranchLess | .BranchGreater | .BranchLessEquals | .BranchGreaterEquals => true
+        _ => false
+    }
+}
+
+/// Whether an instruction only pushes one value that is known there.
+priv fn is_push(op: Op) -> bool {
+    match op {
+        .PushInt | .PushText | .PushLong | .PushSymbol | .PushLocal | .PushVar | .PushVar2 => true
+        _ => false
+    }
+}
+
+/// Follows control flow backwards from `seeds`, each with its set of pointers. A pointer is not
+/// followed past a node that sets it. Gives the pointers that arrive at every node.
+priv fn reach(g: Graph, sets: [u32], seeds: Vec<(u32, u32)>) -> Vec<u32> {
+    let nodes = g.starts.len() - 1
+    let seen = Vec.filled(nodes, 0u32)
+    let fresh = Vec.filled(nodes, 0u32)
+    let work: Vec<u32> = []
+    for (n, bits) in seeds {
+        if fresh[n.to_u64()] == 0 { work.push(n) }
+        fresh[n.to_u64()] |= bits
+    }
+    while work.len() > 0 {
+        let n = work[work.len() - 1].to_u64()
+        work.truncate(work.len() - 1)
+        let bits = fresh[n]
+        fresh[n] = 0
+        for i in g.starts[n]..g.starts[n + 1] {
+            let p = g.before[i.to_u64()]
+            let at = p.to_u64()
+            let blocked = if at < sets.len() { sets[at] } else { g.found[at - sets.len()] }
+            let add = bits & ~blocked & ~seen[at]
+            if add == 0 { continue }
+            seen[at] |= add
+            if fresh[at] == 0 { work.push(p) }
+            fresh[at] |= add
+        }
+    }
+    seen
+}
+
+/// What calling a script does with pointers. A script that is reached again while this is being
+/// worked out counts as doing nothing.
+priv fn effects_of(c: Compiler, mut k: Checker, s: u64) -> Effects {
+    if k.flows[s].effects is .Some(known) { return known }
+    if k.flows[s].summing {
+        k.flows[s].effects = .Some(Effects {})
+        return Effects {}
+    }
+    k.flows[s].summing = true
+    analyze(c, mut k, s)
+    let required = reach(k.graphs[s], k.flows[s].sets, seeds_of(k.flows[s].required))[0]
+    let returns: Vec<(u32, u32)> = []
+    for i in 0..c.scripts[s].code.len() {
+        if c.scripts[s].code[i].op == .Return { returns.push(((i + 1).to_u32(), EVERY_POINTER)) }
+    }
+    let seen = reach(k.graphs[s], k.flows[s].sets, returns)
+    let corrupts: u32 = 0
+    for i in 0..k.flows[s].corrupts.len() { corrupts |= seen[i] & k.flows[s].corrupts[i] }
+    let result = Effects { required, sets: EVERY_POINTER & ~(seen[0] | corrupts), corrupts }
+    k.flows[s].summing = false
+    k.flows[s].effects = .Some(result)
+    result
+}
+
+priv fn seeds_of(masks: [u32]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..masks.len() {
+        if masks[i] != 0 { out.push((i.to_u32(), masks[i])) }
+    }
+    out
+}
+
+/// The script a call instruction runs.
+priv fn callee(c: Compiler, i: Instruction) -> u64 { (symbol(c, i.operand).script - 1).to_u64() }
+
+/// Works out what each instruction of a script does with pointers. Does nothing while that is
+/// already under way further up.
+priv fn analyze(c: Compiler, mut k: Checker, s: u64) {
+    if k.flows[s].progress != .New { return }
+    if k.calls >= MAX_CALLS {
+        k.too_deep = true
+        return
+    }
+    k.flows[s].progress = .Working
+    k.calls += 1
+    let count = c.scripts[s].code.len()
+    let required = Vec.filled(count + 1, 0u32)
+    let sets = Vec.filled(count + 1, 0u32)
+    let corrupts = Vec.filled(count + 1, 0u32)
+    let labels = label_arguments(c, c.scripts[s])
+    let label: u64 = 0
+    for i in 0..count {
+        let ins = c.scripts[s].code[i]
+        let at = i + 1
+        match ins.op {
+            .Command => {
+                let e = command_effects(c, ins)
+                required[at] = e.required
+                corrupts[at] = e.corrupts
+                if !e.conditional { sets[at] = e.sets }
+            }
+            .Gosub | .Jump => {
+                let target = callee(c, ins)
+                let e = effects_of(c, mut k, target)
+                required[at] = e.required
+                sets[at] = e.sets
+                corrupts[at] = e.corrupts
+                while label < labels.len() && labels[label].node == at.to_u32() {
+                    required[at] |= label_requirements(c, mut k, target, labels[label])
+                    label += 1
+                }
+            }
+            .PushVar | .PopVar | .PushVar2 | .PopVar2 => {
+                let v = symbol(c, ins.operand)
+                let kind = type_of(c.types, v.ty).kind
+                let second = ins.op == .PushVar2 || ins.op == .PopVar2
+                let pops = ins.op == .PopVar || ins.op == .PopVar2
+                if kind == .Varp || kind == .Varbit {
+                    let of_player = if pops && v.protected { P_PLAYER } else { PLAYER }
+                    required[at] = if second { of_player << 1 } else { of_player }
+                } else if kind == .Varn {
+                    required[at] = if second { ON_NPC2 } else { ON_NPC }
+                }
+            }
+            _ => {}
+        }
+    }
+    k.calls -= 1
+    k.flows[s].required = required
+    k.flows[s].sets = sets
+    k.flows[s].corrupts = corrupts
+    k.flows[s].labels = labels
+    k.flows[s].progress = .Done
+}
+
+priv fn is_label_type(c: Compiler, ty: u32) -> bool {
+    let t = type_of(c.types, ty)
+    t.kind == .Script && t.trigger == LABEL
+}
+
+/// The labels passed by name to calls of a script, in the order of its code.
+priv fn label_arguments(c: Compiler, s: Code) -> Vec<LabelArgument> {
+    let out: Vec<LabelArgument> = []
+    let block: u64 = 0
+    for i in 0..s.code.len() {
+        while block + 1 < s.blocks.len() && s.blocks[block + 1].to_u64() <= i { block += 1 }
+        let ins = s.code[i]
+        if ins.op != .Gosub && ins.op != .Jump { continue }
+        let params = symbol(c, ins.operand).params
+        if params == UNIT { continue }
+        let count = member_count(c.types, params)
+        if i - s.blocks[block].to_u64() < count.to_u64() { continue }
+        let first = i - count.to_u64()
+        let plain = true
+        for a in first..i { plain = plain && is_push(s.code[a].op) }
+        if !plain { continue }
+        for p in 0..count {
+            let push = s.code[first + p.to_u64()]
+            if push.op != .PushSymbol || !is_label_type(c, member(c.types, params, p)) { continue }
+            let target = symbol(c, push.operand)
+            if target.kind == .Script && target.trigger == LABEL {
+                out.push(LabelArgument { node: (i + 1).to_u32(), param: p, symbol: push.operand })
+            }
+        }
+    }
+    out
+}
+
+/// The nodes of a script that run the `jump` command on its parameter `param`.
+priv fn jumps_to(c: Compiler, s: Code, param: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let block: u64 = 0
+    for i in 1..s.code.len() {
+        while block + 1 < s.blocks.len() && s.blocks[block + 1].to_u64() <= i { block += 1 }
+        if s.code[i].op != .Command || i == s.blocks[block].to_u64() || s.code[i - 1].op != .PushLocal { continue }
+        let name = name_text(c.names, symbol(c, s.code[i].operand).name)
+        if name != "jump" && name != ".jump" { continue }
+        let local = s.code[i - 1].operand
+        let index = param.to_u64()
+        if index < s.params.len() && s.params[index] == local && is_label_type(c, symbol(c, local).ty) {
+            out.push((i + 1).to_u32())
+        }
+    }
+    out
+}
+
+/// What a script that is given a label needs so that it can jump there.
+priv fn label_requirements(c: Compiler, mut k: Checker, target: u64, a: LabelArgument) -> u32 {
+    let nodes = jumps_to(c, c.scripts[target], a.param)
+    if nodes.len() == 0 { return 0 }
+    let needed = effects_of(c, mut k, (symbol(c, a.symbol).script - 1).to_u64()).required
+    if needed == 0 { return 0 }
+    analyze(c, mut k, target)
+    let seeds: Vec<(u32, u32)> = []
+    for n in nodes { seeds.push((n, needed)) }
+    reach(k.graphs[target], k.flows[target].sets, seeds)[0]
+}
+
+/// The pointers that are set when a script starts.
+priv fn initial_pointers(c: Compiler, s: Code) -> u32 {
+    let t = c.triggers[s.trigger.to_u64()]
+    let bits = t.pointers
+    let is_button = t.id == IF_BUTTON_ID || (t.id >= INV_BUTTON1_ID && t.id <= INV_BUTTOND_ID)
+    if !is_button || s.subject == 0 { return bits }
+    // A click on a main interface comes with protected access, one on an overlay does not.
+    let component = name_text(c.names, symbol(c, s.subject).name)
+    let end: u64 = 0
+    while end < component.len() && component.byte(end) != ':' { end += 1 }
+    let interface: view str = component[..end]
+    if interface.len() == 0 || c.overlays.contains(fold_text(interface)) { bits } else { bits | P_PLAYER }
+}
+
+priv fn pointer_text(p: u64) -> str { "[ '${POINTER_NAMES[p]}' ]" }
+
+/// Reports each pointer a script uses without it being set.
+priv fn validate(c: Compiler, mut k: Checker, s: u64) {
+    analyze(c, mut k, s)
+    if k.flows[s].progress != .Done { return }
+    let initial = initial_pointers(c, c.scripts[s])
+    let seen = reach(k.graphs[s], k.flows[s].sets, seeds_of(k.flows[s].required))
+    let bad = seen[0] & ~initial
+    for i in 0..k.flows[s].corrupts.len() { bad |= seen[i] & k.flows[s].corrupts[i] }
+    if bad == 0 { return }
+    for p in 0..POINTER_NAMES.len() {
+        let bit = 1u32 << p.to_u32()
+        if bad & bit == 0 { continue }
+        let path = find_path(k.graphs[s], k.flows[s], bit, true, initial & bit == 0)
+        let last = path[path.len() - 1]
+        let corrupted = last != 0 && last != path[0]
+        let what = if corrupted { "corrupted" } else { "uninitialized" }
+        note(c, mut k, s, path[0], .Error, "Attempt to access $what pointer ${pointer_text(p)}.")
+        if corrupted { note(c, mut k, s, last, .Hint, "${pointer_text(p)} corrupted here.") }
+        explain(c, mut k, s, path[0], p)
+    }
+}
+
+/// Reports something about a node of a script.
+priv fn note(c: Compiler, mut k: Checker, s: u64, n: u32, severity: Severity, move text: str) {
+    let code = c.scripts[s]
+    let line = code.line
+    let col = code.col
+    if n > 0 && n.to_u64() <= code.code.len() && code.code[(n - 1).to_u64()].line != NO_LINE {
+        line = code.code[(n - 1).to_u64()].line
+        col = code.code[(n - 1).to_u64()].col
+    }
+    k.log.push(Diagnostic { severity, file: code.file, line, col, text })
+}
+
+/// Shows where the scripts that a node calls need pointer `p`, down to the command that does.
+priv fn explain(c: Compiler, mut k: Checker, script: u64, from: u32, p: u64) {
+    let bit = 1u32 << p.to_u32()
+    let s = script
+    let at = from
+    for _ in 0..c.scripts.len() {
+        let ins = c.scripts[s].code[(at - 1).to_u64()]
+        if ins.op != .Gosub && ins.op != .Jump { return }
+        let target = callee(c, ins)
+        analyze(c, mut k, target)
+        if k.flows[target].progress != .Done { return }
+        let path = find_path(k.graphs[target], k.flows[target], bit, false, true)
+        if path.len() > 0 {
+            note(c, mut k, target, path[0], .Hint, "${pointer_text(p)} required here.")
+            s = target
+            at = path[0]
+            continue
+        }
+        if s != script { return }
+        for i in 0..k.flows[s].labels.len() {
+            let a = k.flows[s].labels[i]
+            if a.node != at || label_requirements(c, mut k, target, a) & bit == 0 { continue }
+            let jump = jumps_to(c, c.scripts[target], a.param)[0]
+            note(c, mut k, target, jump, .Hint, "${pointer_text(p)} required here.")
+        }
+        return
+    }
+}
+
+/// The shortest way back from a node that needs a pointer to one that corrupts it (if `corrupted`)
+/// or to the start (if `start`), without passing a node that sets it. Empty when there is none.
+priv fn find_path(g: Graph, f: Flow, bit: u32, corrupted: bool, start: bool) -> Vec<u32> {
+    let instructions = f.sets.len()
+    let nodes = g.starts.len() - 1
+    // For each node seen, the one after it on the way, and whether that is where the way began.
+    let after = Vec.filled(nodes, NOT_SEEN)
+    let first = Vec.filled(nodes, false)
+    let queue: Vec<u32> = []
+    for n in 0..instructions {
+        if f.required[n] & bit != 0 { visit_before(g, f, bit, n.to_u32(), true, mut after, mut first, mut queue) }
+    }
+    let next: u64 = 0
+    while next < queue.len() {
+        let n = queue[next]
+        let at = n.to_u64()
+        next += 1
+        if (start && n == 0) || (corrupted && at < instructions && f.corrupts[at] & bit != 0) {
+            let path: Vec<u32> = [n]
+            let x = at
+            loop {
+                path.push(after[x])
+                if first[x] { break }
+                x = after[x].to_u64()
+            }
+            path.reverse()
+            return path
+        }
+        visit_before(g, f, bit, n, false, mut after, mut first, mut queue)
+    }
+    []
+}
+
+const NOT_SEEN: u32 = 0xFFFF_FFFF
+
+priv fn visit_before(g: Graph, f: Flow, bit: u32, n: u32, is_first: bool, mut after: Vec<u32>, mut first: Vec<bool>, mut queue: Vec<u32>) {
+    for i in g.starts[n.to_u64()]..g.starts[n.to_u64() + 1] {
+        let p = g.before[i.to_u64()]
+        let at = p.to_u64()
+        let sets = if at < f.sets.len() { f.sets[at] } else { g.found[at - f.sets.len()] }
+        if sets & bit != 0 || after[at] != NOT_SEEN { continue }
+        after[at] = n
+        first[at] = is_first
+        queue.push(p)
+    }
+}

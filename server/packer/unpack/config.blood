@@ -1,0 +1,607 @@
+namespace packer
+
+/// The config types in a client cache, in the order they are unpacked: a type that names models
+/// names them for the ones after it.
+priv const CLIENT_CONFIGS: [str; 9] = ["loc", "obj", "spotanim", "idk", "npc", "seq", "flo", "varp", "varbit"]
+
+/// The names that records refer to, and the models they give names to.
+priv struct Names {
+    anim: Ids
+    flo: Ids
+    idk: Ids
+    loc: Ids
+    model: Ids
+    npc: Ids
+    obj: Ids
+    seq: Ids
+    spotanim: Ids
+    texture: Ids
+    varp: Ids
+    varbit: Ids
+    colours: ColourNames
+    /// The `.ob2` files by name.
+    model_files: Map<str, str>
+    models_dir: str
+    /// Models below this id are the content's own already and keep their names.
+    first_new_model: i32
+    /// Whether loc states give a varp after the varbit, as they do from revision 291.
+    has_multivarp: bool
+}
+
+priv fn Names.of_record(n: Names, kind: str, id: i32) -> str {
+    match kind {
+        "flo" => n.flo.name_of(id)
+        "idk" => n.idk.name_of(id)
+        "loc" => n.loc.name_of(id)
+        "npc" => n.npc.name_of(id)
+        "obj" => n.obj.name_of(id)
+        "seq" => n.seq.name_of(id)
+        "spotanim" => n.spotanim.name_of(id)
+        "varp" => n.varp.name_of(id)
+        _ => n.varbit.name_of(id)
+    }
+}
+
+/// The records of one type, found by the lengths in its index.
+pub struct PackedConfigs {
+    pub kind: str
+    pub dat: rsio.Packet
+    pub places: Vec<(u64, u64)>
+}
+
+pub fn PackedConfigs.read(jag: rsio.Jagfile, kind: str) -> PackedConfigs fails { PackError } {
+    let idx = read_entry(jag, "$kind.idx")?
+    let places: Vec<(u64, u64)> = []
+    let at: u64 = 2
+    for _ in 0..idx.g2() {
+        let size = idx.g2().to_u64()
+        places.push((at, size))
+        at += size
+    }
+    PackedConfigs { kind: kind.clone(), dat: read_entry(jag, "$kind.dat")?, places }
+}
+
+/// The bytes of record `id`, or none when the file ends before it.
+pub fn PackedConfigs.record(c: PackedConfigs, id: u64) -> [u8] {
+    let bytes = c.dat.data.view_of()
+    let .Some(place) = c.places.get_cloned(id) else { return bytes[0..0] }
+    let from = std.num.min(place.0, bytes.len())
+    bytes[from..std.num.min(place.0 + place.1, bytes.len())]
+}
+
+/// One record as it is read, line by line.
+priv struct Reading {
+    dat: rsio.Packet
+    /// The record's own name.
+    name: str
+    lines: Vec<str> = []
+    /// The models it uses, which say whether a colour is a texture.
+    models: Vec<i32> = []
+    from: Map<i32, i32> = Map.new()
+    to: Map<i32, i32> = Map.new()
+    /// Whether models without a name get one after this record.
+    names_models: bool
+}
+
+priv fn Reading.add(mut r: Reading, line: str) { r.lines.push(line.clone()) }
+
+priv fn Reading.pair(mut r: Reading, key: str, value: str) { r.lines.push("$key=$value") }
+
+priv fn Reading.number(mut r: Reading, key: str, value: i32) { r.lines.push("$key=$value") }
+
+priv fn Reading.string(mut r: Reading, key: str) { r.lines.push("$key=${r.dat.gjstr()}") }
+
+priv fn Reading.flag(mut r: Reading, key: str) { r.lines.push("$key=${if r.dat.gbool() { "yes" } else { "no" }}") }
+
+priv fn Reading.choice(mut r: Reading, key: str, names: [str]) {
+    let n = r.dat.g1()
+    r.pair(key, if n.to_u64() < names.len() { names[n.to_u64()].clone() } else { "$n" })
+}
+
+/// Names a model that still has the name `model_<id>` after what uses it, and moves its file.
+priv fn Names.name_model(mut n: Names, id: i32, what: str, base: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let old = n.model.name_of(id)
+    if !old.starts_with("model_") { return old }
+    let full = if base.starts_with("${what}_") { base.clone() } else { "${what}_$base" }
+    let joint = if what == "obj" || what == "npc" { "i" } else { "_" }
+    let name = full.clone()
+    let number: u64 = 2
+    while n.model.find(name).is_some() {
+        name = "$full$joint$number"
+        number += 1
+    }
+    n.move_model(old, "$what/$name", what)?
+    n.model.set(id, name)
+    name
+}
+
+/// Moves a model's file to `path` below the models, without its extension.
+priv fn Names.move_model(mut n: Names, old: str, path: str, what: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let .Some(file) = n.model_files.get_cloned_str(old) else {
+        log(.Warn, "Model not found on filesystem $what $old")
+        return
+    }
+    let to = "${n.models_dir}/$path.ob2"
+    rename_file(file, to)?
+    let _ = n.model_files.remove(old) ?? ""
+    n.model_files.insert(stem(to, ".ob2"), to)
+}
+
+/// Reads a model's id and gives its name, which may be a new one that ends in `suffix`.
+priv fn Reading.model(mut r: Reading, mut n: Names, what: str, suffix: str = "") -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let id = r.dat.g2()
+    r.models.push(id)
+    if !r.names_models || id < n.first_new_model { return n.model.name_of(id) }
+    n.name_model(id, what, "${r.name}$suffix")?
+}
+
+/// Reads a count and that many models, numbered from 1.
+priv fn Reading.models_list(mut r: Reading, mut n: Names, key: str, what: str, suffix: str = "") needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    for i in 1..=r.dat.g1() { r.pair("$key$i", r.model(mut n, what, suffix)?) }
+}
+
+priv fn Reading.colour_pairs(mut r: Reading) {
+    for i in 0..r.dat.g1() {
+        r.from.insert(i, r.dat.g2())
+        r.to.insert(i, r.dat.g2())
+    }
+}
+
+/// The states of a record that changes with a variable.
+priv fn Reading.states(mut r: Reading, n: Names, ids: Ids, has_varp: bool) {
+    let varbit = r.dat.g2()
+    let varp = if has_varp { r.dat.g2() } else { 65535 }
+    if varbit != 65535 { r.pair("multivarbit", n.varbit.name_or(varbit, "varbit")) }
+    if varp != 65535 { r.pair("multivarp", n.varp.name_or(varp, "varp")) }
+    for i in 0..=r.dat.g1() {
+        let id = r.dat.g2()
+        if id != 65535 { r.pair("multi${ids.kind}", "$i,${ids.name_or(id, ids.kind)}") }
+    }
+}
+
+/// Writes the colour pairs as RGB, or as textures where one of `cache`'s models says so. A loc's
+/// are also textures when they are no RGB colour.
+priv fn Reading.write_colours(mut r: Reading, n: Names, cache: rsio.FileStream, kind: str) {
+    // Texture ids are low numbers.
+    let limit: i32 = if kind == "spotanim" { 50 } else { 100 }
+    let is_loc = kind == "loc"
+    let order = r.from.keys_view().to_vec()
+    order.sort()
+    for i in order {
+        let from = r.from.get_cloned(i) ?? 0
+        let to = r.to.get_cloned(i) ?? 0
+        let (from_rgb, to_rgb) = (n.colours.rgb(from), n.colours.rgb(to))
+        let is_texture = from < limit && to < limit && (is_loc && (from_rgb.is_none() || to_rgb.is_none()) || uses_texture(cache, r.models, from))
+        if is_texture {
+            r.pair("retex${i + 1}s", n.texture.name_of(from))
+            r.pair("retex${i + 1}d", n.texture.name_of(to))
+        } else {
+            r.number("recol${i + 1}s", from_rgb ?? from)
+            r.number("recol${i + 1}d", to_rgb ?? to)
+        }
+    }
+}
+
+priv fn uses_texture(cache: rsio.FileStream, models: Vec<i32>, texture: i32) -> bool {
+    for id in models {
+        let .Some(bytes) = cache.read_unpacked(1, id.to_u64()) else { continue }
+        if (try rscache.Model.parse(bytes)) is .Ok(model) && model.has_texture(texture) { return true }
+    }
+    false
+}
+
+/// The sides a loc cannot be used from, by the first bit that is clear.
+priv fn approach(flags: i32) -> str {
+    for (bit, side) in [(1i32, "north"), (2, "east"), (4, "south"), (8, "west")] { if flags & bit == 0 { return side.clone() } }
+    ""
+}
+
+/// The letter after `_` in the name of a loc's model, by shape.
+priv const SHAPE_SUFFIXES: str = "1234qwret589asdfghzxcv0"
+
+priv fn shape_suffix(shape: i32) -> str {
+    let i = shape.to_u64()
+    if i < SHAPE_SUFFIXES.len() { "_${SHAPE_SUFFIXES[i..i + 1]}" } else { "" }
+}
+
+/// A loc's model without the ending that stands for `shape`, as content gives it.
+priv fn loc_model(n: Names, id: i32, shape: i32) -> str {
+    let name = n.model.name_of(id)
+    if name.ends_with("_ld") { name = name[..name.len() - 3].clone() }
+    let suffix = shape_suffix(shape)
+    if shape != CENTREPIECE && !suffix.is_empty() && name.ends_with(suffix) { name = name[..name.len() - 2].clone() }
+    name
+}
+
+/// Reads the operands of one opcode of a loc. False when it is unknown.
+priv fn Reading.loc(mut r: Reading, n: Names, code: i32) -> bool {
+    match code {
+        1 | 5 => {
+            for _ in 0..r.dat.g1() {
+                let id = r.dat.g2()
+                let shape = if code == 1 { r.dat.g1() } else { CENTREPIECE }
+                r.models.push(id)
+                let name = loc_model(n, id, shape)
+                let used = [line.clone() for line in r.lines if line.starts_with("model")]
+                if used.any({ line => line.ends_with("=$name") }) { continue }
+                r.pair("model${if used.is_empty() { "" } else { "${used.len() + 1}" }}", name)
+            }
+        }
+        2 => r.string("name")
+        3 => r.string("desc")
+        14 => r.number("width", r.dat.g1())
+        15 => r.number("length", r.dat.g1())
+        17 => r.add("blockwalk=no")
+        18 => r.add("blockrange=no")
+        19 => r.flag("active")
+        21 => r.add("hillskew=yes")
+        22 => r.add("sharelight=yes")
+        23 => r.add("occlude=yes")
+        24 => r.pair("anim", n.seq.name_or(r.dat.g2(), "seq"))
+        28 => r.number("wallwidth", r.dat.g1())
+        29 => r.number("ambient", r.dat.g1b())
+        39 => r.number("contrast", r.dat.g1b())
+        30 | 31 | 32 | 33 | 34 => r.string("op${code - 29}")
+        40 => r.colour_pairs()
+        60 => r.number("mapfunction", r.dat.g2())
+        62 => r.add("mirror=yes")
+        64 => r.add("shadow=no")
+        65 => r.number("resizex", r.dat.g2())
+        66 => r.number("resizey", r.dat.g2())
+        67 => r.number("resizez", r.dat.g2())
+        68 => r.number("mapscene", r.dat.g2())
+        69 => r.pair("forceapproach", approach(r.dat.g1()))
+        70 => r.number("offsetx", r.dat.g2s())
+        71 => r.number("offsety", r.dat.g2s())
+        72 => r.number("offsetz", r.dat.g2s())
+        73 => r.add("forcedecor=yes")
+        74 => r.add("breakroutefinding=yes")
+        75 => r.flag("raiseobject")
+        77 => r.states(n, n.loc, n.has_multivarp)
+        _ => return false
+    }
+    true
+}
+
+priv fn Reading.obj(mut r: Reading, mut n: Names, code: i32) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    match code {
+        1 => r.pair("model", r.model(mut n, "obj")?)
+        2 => r.string("name")
+        3 => r.string("desc")
+        4 => r.number("2dzoom", r.dat.g2())
+        5 => r.number("2dxan", r.dat.g2())
+        6 => r.number("2dyan", r.dat.g2())
+        7 => r.number("2dxof", r.dat.g2s())
+        8 => r.number("2dyof", r.dat.g2s())
+        10 => r.pair("code10", n.seq.name_or(r.dat.g2(), "seq"))
+        11 => r.add("stackable=yes")
+        12 => r.number("cost", r.dat.g4s())
+        16 => r.add("members=yes")
+        23 => r.worn(mut n, "manwear")?
+        25 => r.worn(mut n, "womanwear")?
+        24 => r.part(mut n, "manwear2")?
+        26 => r.part(mut n, "womanwear2")?
+        78 => r.part(mut n, "manwear3")?
+        79 => r.part(mut n, "womanwear3")?
+        90 => r.part(mut n, "manhead")?
+        91 => r.part(mut n, "womanhead")?
+        92 => r.part(mut n, "manhead2")?
+        93 => r.part(mut n, "womanhead2")?
+        30 | 31 | 32 | 33 | 34 => r.string("op${code - 29}")
+        35 | 36 | 37 | 38 | 39 => r.string("iop${code - 34}")
+        40 => r.colour_pairs()
+        95 => r.number("2dzan", r.dat.g2())
+        97 => r.pair("certlink", n.obj.name_or(r.dat.g2(), "obj"))
+        98 => r.pair("certtemplate", n.obj.name_or(r.dat.g2(), "obj"))
+        _ if code >= 100 && code < 110 => {
+            let name = n.obj.name_or(r.dat.g2(), "obj")
+            r.pair("count${code - 99}", "$name,${r.dat.g2()}")
+        }
+        110 => r.number("resizex", r.dat.g2())
+        111 => r.number("resizey", r.dat.g2())
+        112 => r.number("resizez", r.dat.g2())
+        113 => r.number("ambient", r.dat.g1b())
+        114 => r.number("contrast", r.dat.g1b())
+        115 => r.number("team", r.dat.g1())
+        _ => return false
+    }
+    true
+}
+
+/// A model an obj shows for `key` alone, named after both.
+priv fn Reading.part(mut r: Reading, mut n: Names, key: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    r.pair(key, r.model(mut n, "obj", "_$key")?)
+}
+
+/// The same, with how far it is moved up.
+priv fn Reading.worn(mut r: Reading, mut n: Names, key: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let at = r.dat.pos
+    let id = r.dat.g2()
+    let offset = r.dat.g1b()
+    r.dat.pos = at
+    let name = r.model(mut n, "obj", "_$key")?
+    let _ = (id, r.dat.g1b())
+    r.pair(key, "$name,$offset")
+}
+
+priv fn Reading.npc(mut r: Reading, mut n: Names, code: i32) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    match code {
+        1 => r.models_list(mut n, "model", "npc")?
+        2 => r.string("name")
+        3 => r.string("desc")
+        12 => r.number("size", r.dat.g1b())
+        13 => r.pair("readyanim", n.seq.name_or(r.dat.g2(), "seq"))
+        14 => r.pair("walkanim", n.seq.name_or(r.dat.g2(), "seq"))
+        17 => {
+            let seqs = [n.seq.name_or(r.dat.g2(), "seq") for _ in 0..4]
+            r.pair("walkanim", std.text.join(seqs, ","))
+        }
+        30 | 31 | 32 | 33 | 34 => r.string("op${code - 29}")
+        40 => r.colour_pairs()
+        60 => r.models_list(mut n, "head", "npc", "_head")?
+        93 => r.add("minimap=no")
+        95 => {
+            let level = r.dat.g2()
+            r.pair("vislevel", if level == 0 { "hide" } else { "$level" })
+        }
+        97 => r.number("resizeh", r.dat.g2())
+        98 => r.number("resizev", r.dat.g2())
+        99 => r.add("alwaysontop=yes")
+        100 => r.number("ambient", r.dat.g1b())
+        101 => r.number("contrast", r.dat.g1b())
+        102 => r.number("headicon", r.dat.g2())
+        103 => r.number("turnspeed", r.dat.g2())
+        106 => r.states(n, n.npc, true)
+        _ => return false
+    }
+    true
+}
+
+priv fn Reading.spotanim(mut r: Reading, mut n: Names, code: i32) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    match code {
+        1 => r.pair("model", r.model(mut n, "spot")?)
+        2 => r.pair("anim", n.seq.name_or(r.dat.g2(), "seq"))
+        4 => r.number("resizeh", r.dat.g2())
+        5 => r.number("resizev", r.dat.g2())
+        6 => r.number("angle", r.dat.g2())
+        7 => r.number("ambient", r.dat.g1b())
+        8 => r.number("contrast", r.dat.g1b())
+        _ if code >= 40 && code < 50 => r.from.insert(code - 40, r.dat.g2())
+        _ if code >= 50 && code < 60 => r.to.insert(code - 50, r.dat.g2())
+        _ => return false
+    }
+    true
+}
+
+priv fn Reading.idk(mut r: Reading, mut n: Names, code: i32) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    match code {
+        1 => r.choice("type", BODY_PARTS)
+        2 => r.models_list(mut n, "model", "idk")?
+        3 => r.add("disable=yes")
+        _ if code >= 40 && code < 50 => r.from.insert(code - 40, r.dat.g2())
+        _ if code >= 50 && code < 60 => r.to.insert(code - 50, r.dat.g2())
+        _ if code >= 60 && code < 70 => r.pair("head${code - 59}", r.model(mut n, "idk", "_head")?)
+        _ => return false
+    }
+    true
+}
+
+priv fn Reading.seq(mut r: Reading, n: Names, code: i32) -> bool {
+    match code {
+        1 => {
+            let frames = [(r.dat.g2(), r.dat.g2(), r.dat.g2()) for _ in 0..r.dat.g1()]
+            for i in 0..frames.len() {
+                r.pair("frame${i + 1}", n.anim.name_or(frames[i].0, "anim"))
+                if frames[i].2 != 0 { r.number("delay${i + 1}", frames[i].2) }
+            }
+            for i in 0..frames.len() {
+                if frames[i].1 != 65535 { r.pair("iframe${i + 1}", n.anim.name_or(frames[i].1, "anim")) }
+            }
+        }
+        2 => r.number("loops", r.dat.g2())
+        3 => {
+            let labels = ["label_${r.dat.g1()}" for _ in 0..r.dat.g1()]
+            r.pair("walkmerge", std.text.join(labels, ","))
+        }
+        4 => r.add("reachforward=yes")
+        5 => r.number("priority", r.dat.g1())
+        6 | 7 => {
+            let held = r.dat.g2()
+            r.pair(if code == 6 { "replaceheldleft" } else { "replaceheldright" }, if held == 0 { "hide" } else { n.obj.name_of(held - 512) })
+        }
+        8 => r.number("maxloops", r.dat.g1())
+        9 => r.choice("preanim_move", ["delaymove", "delayanim", "merge"])
+        10 => r.choice("postanim_move", ["delaymove", "abortanim", "merge"])
+        11 => r.choice("duplicatebehaviour", ["0", "reset", "reset_loop"])
+        12 => r.number("code12", r.dat.g4s())
+        _ => return false
+    }
+    true
+}
+
+priv fn Reading.flo(mut r: Reading, n: Names, code: i32) -> bool {
+    match code {
+        1 => r.pair("colour", "0x${std.text.fmt_hex_u64_upper(r.dat.g3().to_u64(), 6)}")
+        2 => r.pair("texture", n.texture.name_or(r.dat.g1(), "texture"))
+        3 => r.add("overlay=yes")
+        5 => r.add("occlude=no")
+        // The name the client's own tools gave it.
+        6 => { let _ = r.dat.gjstr() }
+        _ => return false
+    }
+    true
+}
+
+priv fn Reading.varbit(mut r: Reading, n: Names, code: i32) -> bool {
+    if code != 1 { return false }
+    r.pair("basevar", n.varp.name_or(r.dat.g2(), "varp"))
+    r.number("startbit", r.dat.g1())
+    r.number("endbit", r.dat.g1())
+    true
+}
+
+/// Whether a line comes before the others, and in which group: the client's own tools packed names
+/// and colours last, which reads badly.
+priv fn line_group(kind: str, line: str) -> u8 {
+    let is_model = kind == "loc" || kind == "npc"
+    let is_named = is_model || kind == "obj"
+    if line.starts_with("[") { return 0 }
+    if is_named && line.starts_with("name=") { return 1 }
+    if kind == "loc" && line.starts_with("desc=") { return 2 }
+    if is_model && line.starts_with("model") { return 3 }
+    if (is_named || kind == "idk") && (line.starts_with("recol") || line.starts_with("retex")) { return 4 }
+    5
+}
+
+/// Record `id` as source, with an empty line after it.
+priv fn unpack_record(configs: PackedConfigs, id: u64, mut n: Names, cache: rsio.FileStream, names_models: bool) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let kind = configs.kind.clone()
+    let name = n.of_record(kind, id.to_i32())
+    let bytes = configs.record(id)
+    let r = Reading { dat: rsio.Packet.of(bytes), name: name.clone(), names_models }
+    r.add("[$name]")
+    while true {
+        let code = r.dat.g1()
+        if code == 0 { break }
+        let known = match kind {
+            "loc" => r.loc(n, code)
+            "obj" => r.obj(mut n, code)?
+            "npc" => r.npc(mut n, code)?
+            "spotanim" => r.spotanim(mut n, code)?
+            "idk" => r.idk(mut n, code)?
+            "seq" => r.seq(n, code)
+            "flo" => r.flo(n, code)
+            "varbit" => r.varbit(n, code)
+            _ => {
+                if code == 5 { r.number("clientcode", r.dat.g2()) }
+                code == 5
+            }
+        }
+        // Where the operands of an unknown opcode end is unknown too.
+        if !known { fail PackError { message: "[$name] has the unknown $kind code $code" } }
+    }
+    if r.dat.overrun || r.dat.pos != bytes.len() { log(.Warn, "incomplete read of [$name]: ${r.dat.pos} != ${bytes.len()}") }
+    r.write_colours(n, cache, kind)
+    let lines = move r.lines
+    lines.sort_by_key({ line => line_group(kind, line) })
+    "${std.text.join(lines, "\n")}\n\n"
+}
+
+/// Names the models that locs use, after the loc and its shape, and moves their files to `loc`.
+priv fn name_loc_models(configs: PackedConfigs, mut n: Names, first: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let used: Vec<Vec<(i32, i32)>> = []
+    // A model that some loc uses in another shape is named by that one.
+    let other_shapes: Set<i32> = Set.new()
+    for id in 0..configs.places.len() {
+        let dat = rsio.Packet.of(configs.record(id))
+        let models: Vec<(i32, i32)> = []
+        let skipped = Reading { dat, name: "", names_models: false }
+        while true {
+            let code = skipped.dat.g1()
+            if code == 0 { break }
+            if code == 1 || code == 5 {
+                for _ in 0..skipped.dat.g1() { models.push((skipped.dat.g2(), if code == 1 { skipped.dat.g1() } else { CENTREPIECE })) }
+            } else if !skipped.loc(n, code) {
+                fail PackError { message: "[${n.loc.name_of(id.to_i32())}] has the unknown loc code $code" }
+            }
+        }
+        for (model, shape) in models { if shape != CENTREPIECE { other_shapes.insert(model) } }
+        used.push(models)
+    }
+    for id in first..used.len() {
+        let base = n.loc.name_of(id.to_i32())
+        for shape in 0i32..23 {
+            if !base.ends_with(shape_suffix(shape)) { continue }
+            // `gate_1` stands for shape `_1` already. The digit moves up, to `gate1`.
+            base = "${base[..base.len() - 2]}${base[base.len() - 1..]}"
+            break
+        }
+        for (model, shape) in used[id] {
+            if shape == CENTREPIECE && other_shapes.contains(model) || model < n.first_new_model { continue }
+            let old = n.model.name_of(model)
+            if !old.starts_with("model_") { continue }
+            let suffix = if shape == CENTREPIECE { "" } else { shape_suffix(shape) }
+            let name = "$base$suffix"
+            let number: u64 = 2
+            while n.model.find(name).is_some() {
+                name = "${base}i$number$suffix"
+                number += 1
+            }
+            if n.model_files.contains_str(old) { n.move_model(old, "loc/$name", "loc")? }
+            n.model.set(model, name)
+        }
+    }
+}
+
+/// Writes every config of the cache to `scripts/_unpack/<revision>`. With a packed build to compare
+/// to, records that are in both and differ go to a `.merge` file, new above old.
+pub fn unpack_configs(revision: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+    let number = leading_number(revision) ?? 0
+    if number <= 0 || revision.contains("/") { fail PackError { message: "$revision is not a revision" } }
+    let u = Unpack.open()?
+    let src = u.settings.src.clone()
+    let jag = read_cache_jag(u.cache, 2)?
+    let old_jag: Option<rsio.Jagfile> = .None
+    let first_new_model = u.cache.count(1).to_i32()
+    if exists("${u.settings.out}/main_file_cache.dat")? {
+        let old = open_cache(u.settings.out)?
+        if old.has(0, 2) { old_jag = .Some(read_cache_jag(old, 2)?) }
+        first_new_model = old.count(1).to_i32()
+    }
+    log(.Info, "Unpacking rev $revision into $src/scripts")
+
+    for kind in CLIENT_CONFIGS {
+        let ids = Ids.load(kind, src)?
+        for id in 0..PackedConfigs.read(jag, kind)?.places.len().to_i32() { let _ = ids.name_or_set(id, "${kind}_$id") }
+        ids.save(src)?
+    }
+    let n = Names {
+        anim: Ids.load("anim", src)?
+        flo: Ids.load("flo", src)?
+        idk: Ids.load("idk", src)?
+        loc: Ids.load("loc", src)?
+        model: Ids.load("model", src)?
+        npc: Ids.load("npc", src)?
+        obj: Ids.load("obj", src)?
+        seq: Ids.load("seq", src)?
+        spotanim: Ids.load("spotanim", src)?
+        texture: Ids.load("texture", src)?
+        varp: Ids.load("varp", src)?
+        varbit: Ids.load("varbit", src)?
+        colours: ColourNames.new()
+        model_files: u.by_name("models", ".ob2")
+        models_dir: u.src("models")
+        first_new_model
+        has_multivarp: number >= 291
+    }
+    for dir in ["obj", "spot", "idk", "loc", "npc"] { make_dir(u.src("models/$dir"))? }
+
+    for kind in CLIENT_CONFIGS {
+        let configs = PackedConfigs.read(jag, kind)?
+        let old: Option<PackedConfigs> = .None
+        if old_jag is .Some(j) && j.has("$kind.idx") { old = .Some(PackedConfigs.read(j, kind)?) }
+        let old_count = if old is .Some(o) { o.places.len() } else { 0 }
+        if kind == "loc" { name_loc_models(configs, mut n, old_count)? }
+        log(.Info, "Unpacking ${configs.places.len()} $kind configs")
+        let out = ""
+        let merge = ""
+        for id in 0..configs.places.len() {
+            let text = unpack_record(configs, id, mut n, u.cache, id >= old_count)?
+            let .Some(o) = old else {
+                out.push(text)
+                continue
+            }
+            if id >= old_count {
+                out.push(text)
+                continue
+            }
+            let was = unpack_record(o, id, mut n, u.cache, true)?
+            if was != text { merge.push("// --------\n$text$was") }
+        }
+        let path = u.src("scripts/_unpack/$revision/all.$kind")
+        write_bytes(path, out)?
+        if !merge.is_empty() { write_bytes("$path.merge", merge)? }
+    }
+    n.model.save(src)?
+    log(.Info, "Done! Manual post processing may be required.")
+}

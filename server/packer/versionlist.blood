@@ -1,0 +1,123 @@
+namespace packer
+
+priv const VERSIONLIST_FILE: (u64, u64) = (0, 5)
+
+/// Packs the list the client checks its cached files against: a version and a checksum per file,
+/// and what it needs to know about each before it has it.
+pub fn pack_versionlist(mut b: Build) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let out = b.out("client/versionlist")
+    if versionlist_is_stale(b, out)? {
+        let src = b.settings.src.clone()
+        let jag = rsio.Jagfile.new(true)
+
+        let flags = b.all_flags()?
+        let models = Listing.of(b, MODELS, b.ids.model.max)
+        for id in 0..b.ids.model.max {
+            let used = flags[id.to_u64()].to_i32()
+            let is_there = b.cache.has(MODELS, id.to_u64())
+            if used != 0 && !is_there { log(.Warn, "missing model ${b.ids.model.name_of(id)} ($id)") }
+            models.index.p1(if is_there { used } else { 0 })
+        }
+        models.save(mut jag, "model")
+
+        // The set each animation frame is in, counted from 1.
+        let sets = Listing.of(b, ANIMS, b.ids.animset.max)
+        let set_of = Vec.filled(b.ids.anim.max.to_u64(), 0i32)
+        for path in b.files.with_ext("$src/models", ".anim") {
+            let id = b.ids.animset.id_of(stem(path, ".anim"))
+            let set = rsio.Packet.from_vec(read_bytes(path)?)
+            for _ in 0..set.g2() {
+                let frame = set.g2().to_u64()
+                set.skip(1)
+                if frame < set_of.len() { set_of[frame] = id + 1 }
+            }
+        }
+        for set in set_of { sets.index.p2(set) }
+        sets.save(mut jag, "anim")
+
+        // Jingles are fetched ahead, as they are over before a download would be.
+        let midis = Listing.of(b, MIDIS, b.ids.midi.max)
+        let jingles: Set<str> = Set.new()
+        for path in b.files.with_ext("$src/jingles", ".mid") { jingles.insert(stem(path, ".mid")) }
+        for id in 0..b.ids.midi.max { midis.index.pbool(b.cache.has(MIDIS, id.to_u64()) && jingles.contains(b.ids.midi.name_of(id))) }
+        midis.save(mut jag, "midi")
+
+        let maps = Listing.of(b, MAPS, b.ids.map.max)
+        let free = free_squares("$src/maps/free2play.csv")?
+        for mx in 0i32..100 {
+            for mz in 0i32..255 {
+                let .Some(land) = b.ids.map.find("m${mx}_$mz") else { continue }
+                maps.index.p2(mx << 8 | mz)
+                maps.index.p2(land)
+                maps.index.p2(b.ids.map.id_of("l${mx}_$mz"))
+                maps.index.pbool(free.contains(mx << 8 | mz))
+            }
+        }
+        maps.save(mut jag, "map")
+        write_bytes(out, jag.encode())?
+    }
+    let _ = b.cache.write(VERSIONLIST_FILE.0, VERSIONLIST_FILE.1, read_bytes(out)?)
+}
+
+priv fn versionlist_is_stale(b: Build, out: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    let src = b.settings.src.clone()
+    let lists: Vec<str> = []
+    for ids in ["model", "anim", "animset", "map", "midi"] { lists.push("$src/pack/$ids.pack") }
+    for group in FLAG_GROUPS { lists.push(b.flags_path(group)) }
+    b.is_stale(["$src/models", "$src/maps", "$src/jingles", "$src/songs"], lists, out)?
+}
+
+/// The entries of one archive.
+priv struct Listing {
+    version: rsio.Packet = rsio.Packet.new()
+    crc: rsio.Packet = rsio.Packet.new()
+    index: rsio.Packet = rsio.Packet.new()
+}
+
+/// The versions and checksums of files 0 to `count` in `archive`. Both are 0 for a missing file.
+priv fn Listing.of(b: Build, archive: u64, count: i32) -> Listing {
+    let l = Listing {}
+    for id in 0..count {
+        if b.cache.read(archive, id.to_u64()) is .Some(bytes) {
+            // The stored version, the last two bytes, is not part of the checksum.
+            let packed = bytes.view_of()[..std.num.max(bytes.len(), 2) - 2]
+            l.version.p2(1)
+            l.crc.p4(std.hash.crc32(packed).to_i32())
+        } else {
+            l.version.p2(0)
+            l.crc.p4(0)
+        }
+    }
+    l
+}
+
+priv fn Listing.save(l: Listing, mut jag: rsio.Jagfile, name: str) {
+    jag.write("${name}_version", l.version.written())
+    jag.write("${name}_crc", l.crc.written())
+    jag.write("${name}_index", l.index.written())
+}
+
+/// The map squares that hold a zone free players can enter, as `x << 8 | z`.
+priv fn free_squares(path: str) -> Set<i32> needs { std.sys.Fs } fails { PackError } {
+    let out: Set<i32> = Set.new()
+    let number: u64 = 0
+    for line in read_text(path)?.lines() {
+        number += 1
+        if line.is_empty() || line.starts_with("//") { continue }
+        let coord = read_coord(line.split(",")[0]) ?? fail PackError.at_line(path, number, "Bad coord: $line")
+        out.insert((coord >> 20 & 0xff) << 8 | coord >> 6 & 0xff)
+    }
+    out
+}
+
+/// Every file the client can ask for on demand, as `<archive>.<file>`. Web pages read it to draw
+/// items.
+pub fn pack_ondemand(b: Build) needs { std.sys.Fs } fails { PackError } {
+    let entries: Map<str, Vec<u8>> = Map.new()
+    for archive in MODELS..MAPS + 1 {
+        for file in 0..b.cache.count(archive) {
+            if b.cache.read(archive, file) is .Some(bytes) { entries.insert("$archive.$file", bytes) }
+        }
+    }
+    write_bytes(b.out("ondemand.zip"), zip_stored(entries)?)?
+}

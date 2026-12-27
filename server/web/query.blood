@@ -1,0 +1,81 @@
+namespace web
+
+/// The first value of `key` in a query string, decoded the way browsers decode one: `+` is a space
+/// and a broken escape stands for itself.
+pub fn query_value(query: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    each_param(query) { name, value =>
+        if found.is_none() && name == key { found = .Some(value.clone()) }
+    }
+    found
+}
+
+/// The value of `key`, or an empty text.
+pub fn query_text(query: str, key: str) -> str { query_value(query, key) ?? "" }
+
+/// The names in a query string in order, one for every parameter.
+pub fn query_names(query: str) -> Vec<str> {
+    let names: Vec<str> = []
+    each_param(query) { name, _ => names.push(name.clone()) }
+    names
+}
+
+priv fn each_param(query: str, visit: (str, str) -> ()) {
+    let bytes: [u8] = query
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at
+        while end < bytes.len() && bytes[end] != '&' { end += 1 }
+        if end > at {
+            let eq = at
+            while eq < end && bytes[eq] != '=' { eq += 1 }
+            let name = decode_form(bytes[at..eq])
+            let value = if eq < end { decode_form(bytes[eq + 1..end]) } else { "" }
+            visit(name, value)
+        }
+        at = end + 1
+    }
+}
+
+priv fn decode_form(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '%' && i + 2 < bytes.len() && hex_digit(bytes[i + 1]) < 16 && hex_digit(bytes[i + 2]) < 16 {
+            out.push(hex_digit(bytes[i + 1]) * 16 + hex_digit(bytes[i + 2]))
+            i += 3
+        } else {
+            out.push(if b == '+' { ' ' } else { b })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The value of a hexadecimal digit, or 16.
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 16 }
+}
+
+/// `path` with its `.` and `..` segments resolved, as a browser sends it. A client that sends them
+/// anyway can never climb above the root.
+pub fn clean_path(path: str) -> str {
+    if !path.contains("/.") { return path.clone() }
+    let kept: Vec<str> = []
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        if parts[i] == "." || parts[i] == ".." {
+            if parts[i] == ".." && kept.len() > 1 { kept.truncate(kept.len() - 1) }
+            if last { kept.push("") }
+        } else {
+            kept.push(parts[i].clone())
+        }
+    }
+    let out = std.text.join(kept, "/")
+    if out.starts_with("/") { out } else { "/$out" }
+}
