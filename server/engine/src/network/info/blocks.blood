@@ -1,0 +1,273 @@
+/// The bits of a player's update mask: which blocks the client should read after it.
+namespace engine.player_mask
+
+pub const APPEARANCE: u32 = 0x1
+pub const ANIM: u32 = 0x2
+pub const FACE_ENTITY: u32 = 0x4
+pub const SAY: u32 = 0x8
+pub const DAMAGE: u32 = 0x10
+pub const FACE_COORD: u32 = 0x20
+pub const CHAT: u32 = 0x40
+/// Says that the mask takes two bytes.
+pub const BIG: u32 = 0x80
+pub const SPOT_ANIM: u32 = 0x100
+pub const EXACT_MOVE: u32 = 0x200
+pub const DAMAGE2: u32 = 0x400
+
+/// The bits of an npc's update mask.
+namespace engine.npc_mask
+
+pub const DAMAGE2: u32 = 0x1
+pub const ANIM: u32 = 0x2
+pub const FACE_ENTITY: u32 = 0x4
+pub const SAY: u32 = 0x8
+pub const DAMAGE: u32 = 0x10
+pub const CHANGE_TYPE: u32 = 0x20
+pub const SPOT_ANIM: u32 = 0x40
+pub const FACE_COORD: u32 = 0x80
+
+namespace engine
+
+/// Damage shown over an entity, or -1 for none.
+@derive(Copy, Eq, Show, Default)
+pub struct Hit {
+    pub damage: i32 = -1
+    pub kind: i32 = -1
+}
+
+/// What an entity did this tick, as its watchers need it. -1 stands for none throughout, and the
+/// mask says which parts are news.
+@derive(Eq, Show)
+pub struct Appearance {
+    pub at: Coord
+    /// Moved by something other than walking, so it cannot be described as steps.
+    pub tele: bool = false
+    pub jump: bool = false
+    pub walk_dir: i32 = -1
+    pub run_dir: i32 = -1
+    pub active: bool = true
+    pub masks: u32 = 0
+    pub face_entity: i32 = -1
+    /// Half tiles, as are the orientation's.
+    pub face_x: i32 = -1
+    pub face_z: i32 = -1
+    /// Where it has faced since before this tick.
+    pub orientation_x: i32 = -1
+    pub orientation_z: i32 = -1
+    pub hit: Hit = Hit {}
+    pub hit2: Hit = Hit {}
+    pub hitpoints: i32 = -1
+    pub base_hitpoints: i32 = -1
+    pub anim: i32 = -1
+    pub anim_delay: i32 = -1
+    pub say: Option<str> = .None
+    pub spotanim: i32 = -1
+    pub spotanim_height: i32 = -1
+    pub spotanim_delay: i32 = -1
+}
+
+/// A line of public chat, packed.
+@derive(Eq, Show)
+pub struct ChatLine {
+    pub text: Vec<u8>
+    pub colour: i32
+    pub effect: i32
+    /// The speaker's staff level, which ignore lists do not silence.
+    pub staff_level: i32
+}
+
+/// A move along a line at a set speed, in world tiles and client cycles.
+@derive(Copy, Eq, Show)
+pub struct ExactMove {
+    pub start_x: i32
+    pub start_z: i32
+    pub end_x: i32
+    pub end_z: i32
+    pub begin: i32
+    pub finish: i32
+    pub dir: i32
+}
+
+/// The kinds of block, for players and npcs alike.
+@derive(Copy, Eq)
+pub enum Block { Look, Anim, FaceEntity, Say, Hit, Hit2, FaceCoord, Chat, SpotAnim, ChangeType }
+
+priv const BLOCKS: u64 = 10
+
+pub fn Block.slot(b: Block) -> u64 {
+    match b {
+        .Look => 0
+        .Anim => 1
+        .FaceEntity => 2
+        .Say => 3
+        .Hit => 4
+        .Hit2 => 5
+        .FaceCoord => 6
+        .Chat => 7
+        .SpotAnim => 8
+        .ChangeType => 9
+    }
+}
+
+/// Every entity's blocks, made once a tick and copied to each client that sees the entity.
+pub struct BlockCache {
+    /// `BLOCKS` slots for each entity. An empty one is not made yet.
+    pub blocks: Vec<Vec<u8>>
+    /// The size of all an entity's news, its mask included.
+    pub news: Vec<u64>
+    /// The size of what someone who meets the entity needs besides its news.
+    pub first_sight: Vec<u64>
+    /// The entities that have blocks from this tick.
+    pub touched: Vec<u64>
+}
+
+pub fn BlockCache.new(entities: u64) -> BlockCache {
+    BlockCache { blocks: Vec.filled(entities * BLOCKS, []), news: Vec.filled(entities, 0), first_sight: Vec.filled(entities, 0), touched: [] }
+}
+
+pub fn BlockCache.has(c: BlockCache, id: u64, kind: Block) -> bool { !c.blocks[id * BLOCKS + kind.slot()].is_empty() }
+
+pub fn BlockCache.size(c: BlockCache, id: u64, kind: Block) -> u64 { c.blocks[id * BLOCKS + kind.slot()].len() }
+
+/// Keeps a block and returns its size. A second block of one kind in a tick is dropped and counts
+/// nothing, except for a player's look, which replaces the last one.
+pub fn BlockCache.add(mut c: BlockCache, id: u64, kind: Block, move block: Vec<u8>) -> u64 {
+    let at = id * BLOCKS + kind.slot()
+    if kind != .Look {
+        if !c.blocks[at].is_empty() { return 0 }
+        c.touched.push(id)
+    }
+    let size = block.len()
+    c.blocks[at] = block
+    size
+}
+
+/// Forgets what was made this tick. A player's look stays, as new watchers ask for it later.
+pub fn BlockCache.end_tick(mut c: BlockCache) {
+    for i in 0..c.touched.len() {
+        let id = c.touched[i]
+        for slot in 1..BLOCKS { c.blocks[id * BLOCKS + slot].clear() }
+    }
+    c.touched.clear()
+    for n in mut c.news { n = 0 }
+}
+
+pub fn BlockCache.forget(mut c: BlockCache, id: u64) {
+    c.news[id] = 0
+    c.first_sight[id] = 0
+    c.blocks[id * BLOCKS].clear()
+}
+
+priv fn taken(move p: rsio.Packet) -> Vec<u8> { std.bytes.Bytes.into_vec(move p.data) }
+
+priv fn anim_block(a: Appearance) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p2(a.anim)
+    p.p1(a.anim_delay)
+    taken(move p)
+}
+
+priv fn hit_block(h: Hit, a: Appearance) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p1(h.damage)
+    p.p1(h.kind)
+    p.p1(a.hitpoints)
+    p.p1(a.base_hitpoints)
+    taken(move p)
+}
+
+priv fn pair_block(a: i32, b: i32) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p2(a)
+    p.p2(b)
+    taken(move p)
+}
+
+priv fn number_block(v: i32) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p2(v)
+    taken(move p)
+}
+
+priv fn say_block(text: str) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.pjstr(text)
+    taken(move p)
+}
+
+priv fn spotanim_block(a: Appearance) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p2(a.spotanim)
+    p.p4((a.spotanim_height << 16) | a.spotanim_delay)
+    taken(move p)
+}
+
+priv fn chat_block(c: ChatLine) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p1(c.colour)
+    p.p1(c.effect)
+    p.p1(c.staff_level)
+    // The size takes one byte, so a longer text could not be read back.
+    let n = if c.text.len() > 255 { 255 } else { c.text.len() }
+    p.p1(n.to_i32())
+    p.pdata(c.text[..n])
+    taken(move p)
+}
+
+priv fn look_block(look: [u8]) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    let n = if look.len() > 255 { 255 } else { look.len() }
+    p.p1(n.to_i32())
+    p.pdata(look[..n])
+    taken(move p)
+}
+
+/// The bytes of a mask: two when it has a bit above the first eight.
+priv fn mask_size(masks: u32) -> u64 { if masks > 0xff { 2 } else { 1 } }
+
+pub fn BlockCache.add_player(mut c: BlockCache, id: u64, s: PlayerState) {
+    let a = s.body
+    let m = a.masks
+    let news = 0u64
+    let lasting = false
+    if m & engine.player_mask.APPEARANCE != 0 {
+        news += c.add(id, .Look, look_block(s.look))
+        lasting = true
+    }
+    if m & engine.player_mask.ANIM != 0 { news += c.add(id, .Anim, anim_block(a)) }
+    if m & engine.player_mask.FACE_ENTITY != 0 {
+        let n = c.add(id, .FaceEntity, number_block(a.face_entity))
+        news += n
+        lasting = lasting || n > 0
+    }
+    if m & engine.player_mask.SAY != 0 && a.say is .Some(text) { news += c.add(id, .Say, say_block(text)) }
+    if m & engine.player_mask.DAMAGE != 0 { news += c.add(id, .Hit, hit_block(a.hit, a)) }
+    if m & engine.player_mask.DAMAGE2 != 0 { news += c.add(id, .Hit2, hit_block(a.hit2, a)) }
+    if m & engine.player_mask.FACE_COORD != 0 {
+        let n = c.add(id, .FaceCoord, pair_block(a.face_x, a.face_z))
+        news += n
+        lasting = lasting || n > 0
+    }
+    if m & engine.player_mask.CHAT != 0 && s.chat is .Some(line) { news += c.add(id, .Chat, chat_block(line)) }
+    if m & engine.player_mask.SPOT_ANIM != 0 { news += c.add(id, .SpotAnim, spotanim_block(a)) }
+    if m & engine.player_mask.EXACT_MOVE != 0 { news += 9 }
+    if news > 0 { c.news[id] = news + mask_size(m) }
+    // The mask, the look, and which way it faces.
+    if lasting { c.first_sight[id] = 1 + c.size(id, .Look) + 2 + 4 }
+}
+
+pub fn BlockCache.add_npc(mut c: BlockCache, id: u64, kind: i32, a: Appearance) {
+    let m = a.masks
+    let news = 0u64
+    let facing = 0u64
+    if m & engine.npc_mask.ANIM != 0 { news += c.add(id, .Anim, anim_block(a)) }
+    if m & engine.npc_mask.FACE_ENTITY != 0 { facing += c.add(id, .FaceEntity, number_block(a.face_entity)) }
+    if m & engine.npc_mask.SAY != 0 && a.say is .Some(text) { news += c.add(id, .Say, say_block(text)) }
+    if m & engine.npc_mask.DAMAGE != 0 { news += c.add(id, .Hit, hit_block(a.hit, a)) }
+    if m & engine.npc_mask.DAMAGE2 != 0 { news += c.add(id, .Hit2, hit_block(a.hit2, a)) }
+    if m & engine.npc_mask.CHANGE_TYPE != 0 { news += c.add(id, .ChangeType, number_block(kind)) }
+    if m & engine.npc_mask.SPOT_ANIM != 0 { news += c.add(id, .SpotAnim, spotanim_block(a)) }
+    if m & engine.npc_mask.FACE_COORD != 0 { facing += c.add(id, .FaceCoord, pair_block(a.face_x, a.face_z)) }
+    if news + facing > 0 { c.news[id] = news + facing + mask_size(m) }
+    if facing > 0 { c.first_sight[id] = 1 + 2 + 4 }
+}

@@ -1,0 +1,413 @@
+namespace engine
+
+/// An item and how many there are of it.
+@derive(Copy, Eq, Show)
+pub struct Item {
+    pub id: i32
+    pub count: i32
+}
+
+/// Where the client's flashing arrow points.
+@derive(Copy, Eq, Show)
+pub enum HintArrow {
+    None
+    Npc { slot: i32 }
+    /// `position` is where on the tile, from 2 to 6: its centre, west, east, south or north side.
+    Tile { position: i32, x: i32, z: i32, height: i32 }
+    Player { slot: i32 }
+}
+
+/// A camera move: a tile within the client's map, a height, and how fast to get there.
+@derive(Copy, Eq, Show)
+pub struct CameraMove {
+    pub x: i32
+    pub z: i32
+    pub height: i32
+    pub rate: i32
+    pub rate2: i32
+}
+
+/// The zone a client is told about, and the tile its map is centred on.
+@derive(Copy, Eq, Show)
+pub struct ZoneRef {
+    pub zone_x: i32
+    pub zone_z: i32
+    pub origin_x: i32
+    pub origin_z: i32
+}
+
+/// What the server tells a client.
+@derive(Eq, Show)
+pub enum ServerMessage {
+    IfOpenChat { com: i32 }
+    IfOpenMainSide { main: i32, side: i32 }
+    IfClose
+    IfSetTab { com: i32, tab: i32 }
+    IfSetTabActive { tab: i32 }
+    IfOpenMain { com: i32 }
+    IfOpenSide { com: i32 }
+    IfOpenOverlay { com: i32 }
+
+    IfSetColour { com: i32, colour: i32 }
+    IfSetHide { com: i32, hidden: bool }
+    IfSetObject { com: i32, obj: i32, scale: i32 }
+    IfSetModel { com: i32, model: i32 }
+    IfSetAnim { com: i32, seq: i32 }
+    IfSetPlayerHead { com: i32 }
+    IfSetText { com: i32, text: str }
+    IfSetNpcHead { com: i32, npc: i32 }
+    IfSetPosition { com: i32, x: i32, y: i32 }
+    IfSetScrollPos { com: i32, y: i32 }
+
+    TutFlash { tab: i32 }
+    TutOpen { com: i32 }
+
+    InvStopTransmit { com: i32 }
+    /// `room` is how many slots the component shows. Slots after the last item stay unsent, and the
+    /// client clears them.
+    InvFull { com: i32, room: u64, items: Vec<Option<Item>> }
+    InvPartial { com: i32, slots: Vec<(i32, Option<Item>)> }
+
+    CamLookAt { to: CameraMove }
+    CamMoveTo { to: CameraMove }
+    CamShake { axis: i32, random: i32, amplitude: i32, rate: i32 }
+    CamReset
+
+    /// The bytes `Infos.npc_info` and `Infos.player_info` make.
+    NpcInfo { data: Vec<u8> }
+    PlayerInfo { data: Vec<u8> }
+
+    /// 0 while the list loads, 1 while the friend server connects, 2 when it is there.
+    FriendListLoaded { status: i32 }
+    MessageGame { text: str }
+    IgnoreList { names: Vec<i64> }
+    ChatFilterSettings { public_chat: i32, private_chat: i32, trade_duel: i32 }
+    /// `text` is packed, and already filtered.
+    MessagePrivate { from: i64, id: i32, staff_level: i32, text: Vec<u8> }
+    /// Public chat from someone too far away to be drawn. `text` is packed.
+    MessagePublic { from: i64, text: Vec<u8> }
+    UpdateFriend { name: i64, node: i32 }
+
+    UnsetMapFlag
+    RunWeight { kg: i32 }
+    Hint { at: HintArrow }
+    RebootTimer { ticks: i32 }
+    /// `exp` is in tenths, and `level` is the level as it stands, not the base level.
+    UpdateStat { stat: i32, exp: i32, level: i32 }
+    /// From 0 to 10000.
+    RunEnergy { energy: i32 }
+    ResetAnims
+    UpdatePid { pid: i32, members: bool }
+    LastLogin { ip: i32, days_since_login: i32, days_since_recovery: i32, unread: i32, warn_members: bool }
+    Logout
+    CountDialog
+    SetMultiway { multi: bool }
+    SetPlayerOp { op: i32, text: str, primary: i32 }
+    /// 0 is normal, 1 stops clicks, 2 blacks the map out.
+    MinimapToggle { kind: i32 }
+
+    RebuildNormal { zone_x: i32, zone_z: i32 }
+
+    VarpSmall { varp: i32, value: i32 }
+    VarpLarge { varp: i32, value: i32 }
+    ResetVarCache
+
+    SynthSound { synth: i32, loops: i32, delay: i32 }
+    MidiSong { id: i32 }
+    MidiJingle { id: i32, delay: i32 }
+
+    /// Announces the zone that the zone messages after it are about.
+    ZonePartialFollows { zone: ZoneRef }
+    /// Clears a zone to the map as the client loaded it.
+    ZoneFullFollows { zone: ZoneRef }
+    /// A zone's messages, each after its opcode.
+    ZonePartialEnclosed { zone: ZoneRef, data: Vec<u8> }
+    Zone { change: ZoneMessage }
+}
+
+/// The message's opcode, and how its size is sent.
+pub fn ServerMessage.packet(m: ServerMessage) -> (i32, PacketSize) {
+    match m {
+        .IfOpenChat { .. } => (81, .Fixed(2))
+        .IfOpenMainSide { .. } => (55, .Fixed(4))
+        .IfClose => (23, .Fixed(0))
+        .IfSetTab { .. } => (63, .Fixed(3))
+        .IfSetTabActive { .. } => (189, .Fixed(1))
+        .IfOpenMain { .. } => (119, .Fixed(2))
+        .IfOpenSide { .. } => (252, .Fixed(2))
+        .IfOpenOverlay { .. } => (127, .Fixed(2))
+        .IfSetColour { .. } => (160, .Fixed(4))
+        .IfSetHide { .. } => (138, .Fixed(3))
+        .IfSetObject { .. } => (18, .Fixed(6))
+        .IfSetModel { .. } => (222, .Fixed(4))
+        .IfSetAnim { .. } => (211, .Fixed(4))
+        .IfSetPlayerHead { .. } => (30, .Fixed(2))
+        .IfSetText { .. } => (59, .Short)
+        .IfSetNpcHead { .. } => (244, .Fixed(4))
+        .IfSetPosition { .. } => (79, .Fixed(6))
+        .IfSetScrollPos { .. } => (184, .Fixed(4))
+        .TutFlash { .. } => (181, .Fixed(1))
+        .TutOpen { .. } => (12, .Fixed(2))
+        .InvStopTransmit { .. } => (28, .Fixed(2))
+        .InvFull { .. } => (107, .Short)
+        .InvPartial { .. } => (76, .Short)
+        .CamLookAt { .. } => (82, .Fixed(6))
+        .CamShake { .. } => (208, .Fixed(4))
+        .CamMoveTo { .. } => (73, .Fixed(6))
+        .CamReset => (133, .Fixed(0))
+        .NpcInfo { .. } => (65, .Short)
+        .PlayerInfo { .. } => (188, .Short)
+        .FriendListLoaded { .. } => (235, .Fixed(1))
+        .MessageGame { .. } => (196, .Byte)
+        .IgnoreList { .. } => (47, .Short)
+        .ChatFilterSettings { .. } => (13, .Fixed(3))
+        .MessagePrivate { .. } => (243, .Byte)
+        .MessagePublic { .. } => (255, .Byte)
+        .UpdateFriend { .. } => (168, .Fixed(9))
+        .UnsetMapFlag => (164, .Fixed(0))
+        .RunWeight { .. } => (46, .Fixed(2))
+        .Hint { .. } => (115, .Fixed(6))
+        .RebootTimer { .. } => (204, .Fixed(2))
+        .UpdateStat { .. } => (154, .Fixed(6))
+        .RunEnergy { .. } => (195, .Fixed(1))
+        .ResetAnims => (201, .Fixed(0))
+        .UpdatePid { .. } => (120, .Fixed(3))
+        .LastLogin { .. } => (253, .Fixed(10))
+        .Logout => (121, .Fixed(0))
+        .CountDialog => (35, .Fixed(0))
+        .SetMultiway { .. } => (247, .Fixed(1))
+        .SetPlayerOp { .. } => (21, .Byte)
+        .MinimapToggle { .. } => (136, .Fixed(1))
+        .RebuildNormal { .. } => (219, .Fixed(4))
+        .VarpSmall { .. } => (75, .Fixed(3))
+        .VarpLarge { .. } => (97, .Fixed(6))
+        .ResetVarCache => (172, .Fixed(0))
+        .SynthSound { .. } => (177, .Fixed(5))
+        .MidiSong { .. } => (187, .Fixed(2))
+        .MidiJingle { .. } => (29, .Fixed(4))
+        .ZonePartialFollows { .. } => (155, .Fixed(2))
+        .ZoneFullFollows { .. } => (144, .Fixed(2))
+        .ZonePartialEnclosed { .. } => (112, .Short)
+        .Zone { change } => (change.opcode(), zone_size(change))
+    }
+}
+
+priv fn zone_size(m: ZoneMessage) -> PacketSize {
+    .Fixed(match m {
+        .LocMerge { .. } => 14
+        .LocAnim { .. } | .LocAddChange { .. } => 4
+        .ObjDel { .. } => 3
+        .ObjReveal { .. } | .ObjCount { .. } => 7
+        .MapProjAnim { .. } => 15
+        .LocDel { .. } => 2
+        .MapAnim { .. } => 6
+        .ObjAdd { .. } => 5
+    })
+}
+
+/// Appends the whole packet to `p`: the opcode, moved along by the next number of `cipher`, then the
+/// size where the client needs one, then the body. A body too long for its size field is cut short.
+@overflow(wrap)
+pub fn ServerMessage.write(m: ServerMessage, mut p: rsio.Packet, mut cipher: rsio.Isaac) {
+    let (opcode, size) = m.packet()
+    p.p1(opcode + cipher.next())
+    match size {
+        .Fixed(_) => m.encode(mut p)
+        .Byte => {
+            p.p1(0)
+            let start = p.pos
+            m.encode(mut p)
+            if p.pos - start > 255 { p.pos = start + 255 }
+            let n = p.pos - start
+            p.psize1(n)
+        }
+        .Short => {
+            p.p2(0)
+            let start = p.pos
+            m.encode(mut p)
+            if p.pos - start > 65535 { p.pos = start + 65535 }
+            let n = p.pos - start
+            p.psize2(n)
+        }
+    }
+}
+
+/// Writes a line of at most `room` bytes, its end included.
+priv fn put_line(mut p: rsio.Packet, text: str, room: u64) {
+    let left = room - 1
+    for c in text.chars() {
+        if left == 0 { break }
+        p.p1(c.to_i32())
+        left -= 1
+    }
+    p.p1(10)
+}
+
+priv fn put_item(mut p: rsio.Packet, slot: Option<Item>) {
+    let .Some(item) = slot else {
+        p.p2(0)
+        p.p1(0)
+        return
+    }
+    p.p2(item.id + 1)
+    if item.count >= 255 {
+        p.p1(255)
+        p.p4(item.count)
+    } else {
+        p.p1(item.count)
+    }
+}
+
+priv fn put_camera(mut p: rsio.Packet, to: CameraMove) {
+    p.p1(to.x)
+    p.p1(to.z)
+    p.p2(to.height)
+    p.p1(to.rate)
+    p.p1(to.rate2)
+}
+
+priv fn put_hint(mut p: rsio.Packet, at: HintArrow) {
+    let (kind, a, b, c): (i32, i32, i32, i32) = match at {
+        .None => (-1, 0, 0, 0)
+        .Npc { slot } => (1, slot, 0, 0)
+        .Tile { position, x, z, height } => (position, x, z, height)
+        .Player { slot } => (10, slot, 0, 0)
+    }
+    p.p1(kind)
+    p.p2(a)
+    p.p2(b)
+    p.p1(c)
+}
+
+@overflow(wrap)
+priv fn put_zone(mut p: rsio.Packet, zone: ZoneRef) {
+    p.p1((zone.zone_x << 3) - zone_origin(zone.origin_x))
+    p.p1((zone.zone_z << 3) - zone_origin(zone.origin_z))
+}
+
+/// Writes the body, without opcode or size.
+pub fn ServerMessage.encode(m: ServerMessage, mut p: rsio.Packet) {
+    match m {
+        .IfClose | .CamReset | .UnsetMapFlag | .ResetAnims | .Logout | .CountDialog | .ResetVarCache => ()
+        .IfOpenChat { com } | .IfOpenMain { com } | .IfOpenSide { com } | .IfOpenOverlay { com } | .IfSetPlayerHead { com } | .TutOpen { com } | .InvStopTransmit { com } => p.p2(com)
+        .IfSetTabActive { tab } | .TutFlash { tab } => p.p1(tab)
+        .IfOpenMainSide { main, side } => {
+            p.p2(main)
+            p.p2(side)
+        }
+        .IfSetTab { com, tab } => {
+            p.p2(com)
+            p.p1(tab)
+        }
+        .IfSetColour { com, colour: v } | .IfSetModel { com, model: v } | .IfSetAnim { com, seq: v } | .IfSetNpcHead { com, npc: v } | .IfSetScrollPos { com, y: v } => {
+            p.p2(com)
+            p.p2(v)
+        }
+        .IfSetHide { com, hidden } => {
+            p.p2(com)
+            p.pbool(hidden)
+        }
+        .IfSetObject { com, obj: a, scale: b } | .IfSetPosition { com, x: a, y: b } => {
+            p.p2(com)
+            p.p2(a)
+            p.p2(b)
+        }
+        .IfSetText { com, text } => {
+            p.p2(com)
+            put_line(mut p, text, 65533)
+        }
+        .InvFull { com, room, items } => {
+            let shown = 0u64
+            for i in 0..items.len() { if i < room && items[i].is_some() { shown = i + 1 } }
+            p.p2(com)
+            p.p2(shown.to_i32())
+            for i in 0..shown { put_item(mut p, items[i]) }
+        }
+        .InvPartial { com, slots } => {
+            p.p2(com)
+            for s in slots {
+                p.psmart_unsigned(s.0 & 0x7fff)
+                put_item(mut p, s.1)
+            }
+        }
+        .CamLookAt { to } | .CamMoveTo { to } => put_camera(mut p, to)
+        .CamShake { axis, random, amplitude, rate } => {
+            p.p1(axis)
+            p.p1(random)
+            p.p1(amplitude)
+            p.p1(rate)
+        }
+        .NpcInfo { data } | .PlayerInfo { data } => p.pdata(data)
+        .FriendListLoaded { status } => p.p1(status)
+        .MessageGame { text } => put_line(mut p, text, 255)
+        .IgnoreList { names } => for name in names { p.p8(name) }
+        .ChatFilterSettings { public_chat, private_chat, trade_duel } => {
+            p.p1(public_chat)
+            p.p1(private_chat)
+            p.p1(trade_duel)
+        }
+        .MessagePrivate { from, id, staff_level, text } => {
+            p.p8(from)
+            p.p4(id)
+            p.p1(if staff_level > 3 { 3 } else { staff_level })
+            p.pdata(text)
+        }
+        .MessagePublic { from, text } => {
+            p.p8(from)
+            p.pdata(text)
+        }
+        .UpdateFriend { name, node } => {
+            p.p8(name)
+            p.p1(node)
+        }
+        .RunWeight { kg: v } | .RebootTimer { ticks: v } | .MidiSong { id: v } => p.p2(v)
+        .Hint { at } => put_hint(mut p, at)
+        .UpdateStat { stat, exp, level } => {
+            p.p1(stat)
+            p.p4(exp / 10)
+            p.p1(level)
+        }
+        .RunEnergy { energy } => p.p1(energy / 100)
+        .UpdatePid { pid, members } => {
+            p.p2(pid)
+            p.pbool(members)
+        }
+        .LastLogin { ip, days_since_login, days_since_recovery, unread, warn_members } => {
+            p.p4(ip)
+            p.p2(days_since_login)
+            p.p1(days_since_recovery)
+            p.p2(unread)
+            p.pbool(warn_members)
+        }
+        .SetMultiway { multi } => p.pbool(multi)
+        .SetPlayerOp { op, text, primary } => {
+            p.p1(op)
+            p.p1(primary)
+            put_line(mut p, text, 253)
+        }
+        .MinimapToggle { kind } => p.p1(kind)
+        .RebuildNormal { zone_x: a, zone_z: b } | .MidiJingle { id: a, delay: b } => {
+            p.p2(a)
+            p.p2(b)
+        }
+        .VarpSmall { varp, value } => {
+            p.p2(varp)
+            p.p1(value)
+        }
+        .VarpLarge { varp, value } => {
+            p.p2(varp)
+            p.p4(value)
+        }
+        .SynthSound { synth, loops, delay } => {
+            p.p2(synth)
+            p.p1(loops)
+            p.p2(delay)
+        }
+        .ZonePartialFollows { zone } | .ZoneFullFollows { zone } => put_zone(mut p, zone)
+        .ZonePartialEnclosed { zone, data } => {
+            put_zone(mut p, zone)
+            p.pdata(data)
+        }
+        .Zone { change } => change.encode(mut p)
+    }
+}

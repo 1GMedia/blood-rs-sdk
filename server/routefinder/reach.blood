@@ -1,0 +1,102 @@
+namespace routefinder
+
+/// What a walk is meant to reach: a rectangle of tiles whose south-west corner is at `x`, `z`.
+@derive(Copy)
+pub struct Target {
+    pub x: i32
+    pub z: i32
+    pub width: i32 = 1
+    pub height: i32 = 1
+    /// The loc's angle. A quarter turn swaps `width` and `height`.
+    pub angle: i32 = 0
+    /// The loc's shape, `SHAPE_TILE` or `SHAPE_BESIDE`.
+    pub shape: i32 = SHAPE_TILE
+    /// The sides that cannot be used to reach it, as the bits 1 for north, 2 east, 4 south and 8
+    /// west, before `angle` turns it.
+    pub closed_sides: i32 = 0
+}
+
+/// The target is a tile to stand on.
+pub const SHAPE_TILE: i32 = -1
+/// The target is a rectangle to stand beside and not inside, such as an npc.
+pub const SHAPE_BESIDE: i32 = -2
+
+/// Whether something `size` tiles wide at `x`, `z` can use the target from there.
+pub fn Collision.reaches(c: Collision, level: i32, x: i32, z: i32, size: i32, t: Target) -> bool {
+    if t.shape == SHAPE_BESIDE { return !inside(x, z, size, t) && beside(c, level, x, z, size, t) }
+    if x == t.x && z == t.z { return true }
+    if t.shape == SHAPE_TILE { return false }
+    let shape = t.shape
+    if shape == routefinder.loc_shape.CENTREPIECE_STRAIGHT || shape == routefinder.loc_shape.CENTREPIECE_DIAGONAL || shape == routefinder.loc_shape.GROUND_DECOR {
+        return inside(x, z, size, t) || beside(c, level, x, z, size, t)
+    }
+    if shape > routefinder.loc_shape.WALL_DIAGONAL { return false }
+    let tile = Target { x: t.x, z: t.z }
+    if inside(x, z, size, tile) { return true }
+    let side = side_of(x, z, size, tile) ?? return false
+    let here = c.get(x, z, level)
+    let turned = (side - t.angle) & 3
+    match shape {
+        // The wall's own side is always in reach, and the two beside it when nothing blocks them.
+        routefinder.loc_shape.WALL_STRAIGHT => turned == 0 || (turned != 2 && here & BLOCKS[side.to_u64()] == 0)
+        routefinder.loc_shape.WALL_L => turned <= 1 || here & BLOCKS[side.to_u64()] == 0
+        routefinder.loc_shape.WALL_DIAGONAL => here & (if size == 1 { FACING[side.to_u64()] } else { BLOCKS[side.to_u64()] }) == 0
+        routefinder.loc_shape.WALLDECOR_DIAGONAL_OFFSET => turned >= 2 && here & FACING[side.to_u64()] == 0
+        routefinder.loc_shape.WALLDECOR_DIAGONAL_NOOFFSET => turned <= 1 && here & FACING[side.to_u64()] == 0
+        routefinder.loc_shape.WALLDECOR_DIAGONAL_BOTH => here & FACING[side.to_u64()] == 0
+        _ => false
+    }
+}
+
+/// By the side of the target that a walker stands on: what keeps it from coming to a wall there.
+priv const BLOCKS: [u32; 4] = [routefinder.flag.BLOCK_WEST, routefinder.flag.BLOCK_NORTH, routefinder.flag.BLOCK_EAST, routefinder.flag.BLOCK_SOUTH]
+/// The wall on the walker's own tile that faces the target.
+priv const FACING: [u32; 4] = [routefinder.flag.WALL_EAST, routefinder.flag.WALL_SOUTH, routefinder.flag.WALL_WEST, routefinder.flag.WALL_NORTH]
+/// The wall on the target's tile that faces the walker.
+priv const OUTER: [u32; 4] = [routefinder.flag.WALL_WEST, routefinder.flag.WALL_NORTH, routefinder.flag.WALL_EAST, routefinder.flag.WALL_SOUTH]
+priv const CLOSED: [i32; 4] = [8, 1, 2, 4]
+
+/// The target's width and height once turned.
+priv fn extent(t: Target) -> (i32, i32) { if t.angle & 1 != 0 { (t.height, t.width) } else { (t.width, t.height) } }
+
+/// Whether the walker overlaps the target.
+@overflow(wrap)
+priv fn inside(x: i32, z: i32, size: i32, t: Target) -> bool {
+    let (w, h) = extent(t)
+    x < t.x + w && x + size > t.x && z < t.z + h && z + size > t.z
+}
+
+/// The side of the target that the walker touches along at least one tile.
+@overflow(wrap)
+priv fn side_of(x: i32, z: i32, size: i32, t: Target) -> Option<i32> {
+    let (w, h) = extent(t)
+    if z < t.z + h && z + size > t.z {
+        if x + size == t.x { return .Some(WEST) }
+        if x == t.x + w { return .Some(EAST) }
+    }
+    if x < t.x + w && x + size > t.x {
+        if z == t.z + h { return .Some(NORTH) }
+        if z + size == t.z { return .Some(SOUTH) }
+    }
+    .None
+}
+
+/// Whether the walker touches an open side of the target with no wall between.
+@overflow(wrap)
+priv fn beside(c: Collision, level: i32, x: i32, z: i32, size: i32, t: Target) -> bool {
+    let side = side_of(x, z, size, t) ?? return false
+    let turn = t.angle & 3
+    let closed = (t.closed_sides << turn) & 0xf | (t.closed_sides & 0xf) >> (4 - turn)
+    if closed & CLOSED[side.to_u64()] != 0 { return false }
+    if size == 1 { return c.get(x, z, level) & FACING[side.to_u64()] == 0 }
+    let (w, h) = extent(t)
+    let wall = OUTER[side.to_u64()]
+    if side == WEST || side == EAST {
+        let column = if side == WEST { t.x } else { t.x + w - 1 }
+        for row in std.num.max(z, t.z)..std.num.min(z + size, t.z + h) { if c.get(column, row, level) & wall == 0 { return true } }
+        return false
+    }
+    let row = if side == SOUTH { t.z } else { t.z + h - 1 }
+    for column in std.num.max(x, t.x)..std.num.min(x + size, t.x + w) { if c.get(column, row, level) & wall == 0 { return true } }
+    false
+}
