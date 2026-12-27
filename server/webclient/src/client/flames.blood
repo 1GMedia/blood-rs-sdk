@@ -1,8 +1,8 @@
 namespace client
 
-priv const W: u64 = 128
+priv const FIRE_W: u64 = 128
 priv const H: u64 = 256
-priv const CELLS: u64 = W * H
+priv const CELLS: u64 = FIRE_W * H
 /// Pixels of a title area behind a flame.
 priv const BACKDROP: u64 = 33920
 
@@ -35,14 +35,14 @@ pub struct Flames {
 priv fn ramp(first: i32, second: i32, third: i32) -> Vec<i32> {
     [match i / 64 {
         0 => i * first
-        1 => (i - 64) * second + channel(first)
-        2 => (i - 128) * third + channel(first) + channel(second)
+        1 => (i - 64) * second + colour_part(first)
+        2 => (i - 128) * third + colour_part(first) + colour_part(second)
         _ => WHITE
-    } for i in 0..256]
+    } for i in 0..256i32]
 }
 
 /// The full colour of the channel that `step`, a quarter of its size for a 64th, raises.
-priv fn channel(step: i32) -> i32 { step / 4 * 255 }
+priv fn colour_part(step: i32) -> i32 { step / 4 * 255 }
 
 pub fn Flames.new() -> Flames {
     Flames {
@@ -96,12 +96,12 @@ priv fn Flames.cool(mut f: Flames, rune: i32, mut random: JavaRandom) {
 /// Sets each cell of `to`, but for the edges, to the average of its four neighbours in `from`.
 priv fn blur(from: [i32], mut to: [i32]) {
     for y in 1..H - 1 {
-        for i in y * W + 1..y * W + W - 1 { to[i] = (from[i - 1] + from[i + 1] + from[i - W] + from[i + W]) / 4 }
+        for i in y * FIRE_W + 1..y * FIRE_W + FIRE_W - 1 { to[i] = (from[i - 1] + from[i + 1] + from[i - FIRE_W] + from[i + FIRE_W]) / 4 }
     }
 }
 
 priv fn Flames.burn(mut f: Flames, mut random: JavaRandom, cycle: i32) {
-    for x in 10..117 { if random.below(100) < 50 { f.heat[x + (H - 2) * W] = 255 } }
+    for x in 10..117 { if random.below(100) < 50 { f.heat[x + (H - 2) * FIRE_W] = 255 } }
     for _ in 0..100 {
         let x = random.below(124) + 2
         let y = random.below(128) + 128
@@ -114,7 +114,7 @@ priv fn Flames.burn(mut f: Flames, mut random: JavaRandom, cycle: i32) {
         f.cool(random.below(12), mut random)
     }
     for y in 1..H - 1 {
-        for i in y * W + 1..y * W + W - 1 { f.heat[i] = max(f.spread[i + W] - f.cooling[(i + f.cooling_at) & (CELLS - 1)] / 5, 0) }
+        for i in y * FIRE_W + 1..y * FIRE_W + FIRE_W - 1 { f.heat[i] = max(f.spread[i + FIRE_W] - f.cooling[(i + f.cooling_at) & (CELLS - 1)] / 5, 0) }
     }
     for i in 0..H - 1 { f.lean[i] = f.lean[i + 1] }
     let t = cycle.to_f64()
@@ -170,14 +170,14 @@ priv fn Flames.draw(f: Flames, mut to: Canvas, mirrored: bool) {
         let lean = f.lean[y.to_u64()] * (H.to_i32() - y) / H.to_i32()
         // The left fire is cut off on its left side and the right one on its right side.
         let skip = if mirrored { 0 } else { max(lean + 22, 0) }
-        let end = if mirrored { 103 - lean } else { W.to_i32() }
+        let end = if mirrored { 103 - lean } else { FIRE_W.to_i32() }
         if mirrored { at += lean }
         for x in skip..end {
             let heat = cell(f.heat, from + x)
             let i = (at + x - skip).to_u64()
             if heat != 0 && i < to.px.len() { to.px[i] = blend(f.colours[heat.to_u64()], to.px[i], heat) }
         }
-        from += W.to_i32()
-        at += W.to_i32() - if mirrored { lean } else { 0 }
+        from += FIRE_W.to_i32()
+        at += FIRE_W.to_i32() - if mirrored { lean } else { 0 }
     }
 }

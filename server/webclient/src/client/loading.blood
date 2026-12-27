@@ -33,7 +33,6 @@ priv enum LoadStep {
 }
 
 /// An archive the game needs before it starts.
-@derive(Copy)
 priv struct Need { shown: str, percent: i32, name: str, index: u64 }
 
 priv const NEEDS: [Need; 8] = [
@@ -184,7 +183,7 @@ pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
         .Maps => {
             if c.demand.stores {
                 c.show_progress("Requesting maps", 75)
-                for (x, z) in FIRST_MAPS { for kind in 0..2 { c.demand.request(MAPS, c.demand.map_file(x, z, kind)) } }
+                for (x, z) in FIRST_MAPS { for kind in 0..2i32 { { let file = c.demand.map_file(x, z, kind); c.demand.request(MAPS, file) } } }
             }
             c.await_files(.MapsComing)
         }
@@ -208,7 +207,8 @@ pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
         .Sounds => {
             if !c.setup.low_mem {
                 c.show_progress("Unpacking sounds", 90)
-                c.sound.unpack(config_file(c.load.files[SOUNDS], "sounds.dat"))
+                let p = config_file(c.load.files[SOUNDS], "sounds.dat")
+                c.sound.unpack(mut p)
             }
             c.load.step = .Interfaces
         }
@@ -399,7 +399,7 @@ pub fn Client.demand_turn(mut c: Client) needs { webhost.Browser } {
             ANIMS => { if got.data is .Some(bytes) { c.cast.lib.frames.add(bytes) } }
             MIDIS => { if got.data is .Some(bytes) && c.sound.song == got.file { c.sound.play_music(bytes) } }
             MAPS => c.take_map_file(got)
-            MAP_AHEAD => { if got.data is .Some(bytes) && c.demand.holds_locs(got.file) { for id in map_models(bytes, c.cast.lib.kinds.locs) { c.demand.prefetch(MODELS, id) } } }
+            MAP_AHEAD => { if got.data is .Some(bytes) && c.demand.holds_locs(got.file) { for id in map_models(c.cast.lib.kinds, bytes) { c.demand.prefetch(MODELS, id) } } }
             _ => {}
         }
     }
@@ -495,23 +495,23 @@ priv fn Client.unpack_media(mut c: Client, jag: rsio.Jagfile) {
 
 priv fn Client.prepare_engine(mut c: Client) {
     let back: view Pix8 = c.art.map_back
-    for y in 0..33 {
+    for y in 0..33i32 {
         let (start, end) = gap(back, y, 0, 34, 0)
         c.compass_mask.starts.push(start)
         c.compass_mask.widths.push(end - start)
     }
-    for y in 5..156 {
+    for y in 5..156i32 {
         let (start, end) = gap(back, y, 25, 172, 34)
         c.map_mask.starts.push(start - 25)
         c.map_mask.widths.push(end - start)
     }
     let distances: Vec<i32> = []
-    for i in 0..9 {
+    for i in 0..9i32 {
         let angle: i32 = i * 32 + 128 + 15
         distances.push(((angle * 3 + 600) * c.r.sin[angle.to_u64()]) >> 16)
     }
     c.world.view.survey(c.r, distances, 500, 800, 512, 334)
-    c.words = match rscache.WordEnc.load(c.load.files[WORDS]) { .Ok(w) => .Some(w.clone()), .Err(_) => .None }
+    c.words = try { .Some(rscache.WordEnc.load(c.load.files[WORDS])?) } catch { _ => .None }
 }
 
 /// Where the first hole of row `y` of `p` starts and ends, looking from column `from` to `to`. The
@@ -552,15 +552,9 @@ pub fn Client.draw_trouble(mut c: Client) needs { webhost.Browser } {
             draw_lines(50.0, "white", 20, ["Error - unable to load game!", "To play RuneScape make sure you play from", "An approved domain"], 50.0)
             150.0
         }
-        .Started => {
-            draw_lines(35.0, "yellow", 13, ["Error a copy of RuneScape already appears to be loaded"], 30.0)
-            draw_lines(85.0, "white", 13, ["To fix this try the following (in order):"], 30.0)
-            draw_lines(135.0, "white", 12, ["1: Try closing ALL open web-browser windows, and reloading", "2: Try rebooting your computer, and reloading"], 30.0)
-            165.0
-        }
         .None => 0.0
     }
-    if !c.trouble_text.is_empty() { draw_lines(y + 50.0, "red", 12, [c.trouble_text], 30.0) }
+    if !c.trouble_text.is_empty() { draw_lines(y + 50.0, "red", 12, [c.trouble_text.clone()], 30.0) }
 }
 
 /// Draws lines `step` apart, starting `step` from the left unless that is more than a margin.

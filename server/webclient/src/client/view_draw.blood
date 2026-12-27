@@ -1,0 +1,456 @@
+namespace client
+
+/// Speech over heads that is drawn in one frame at most.
+priv const MAX_SPEECH: u64 = 50
+priv const SPEECH_COLOURS: [i32; 6] = [YELLOW, RED, GREEN, CYAN, MAGENTA, WHITE]
+/// Places in `Art.head_icons`.
+priv const MULTIWAY_ICON: u64 = 1
+priv const HINT_ICON: u64 = 2
+priv const PLAYER_HINT_ICON: u64 = 7
+/// Textures that flow.
+priv const WATER: u64 = 17
+priv const LAVA: u64 = 24
+
+/// What someone said, on its way to the screen.
+priv struct Speech { x: i32, y: i32, half: i32, height: i32, colour: i32, effect: i32, timer: i32, text: str }
+
+/// Draws the world and everything over it, and shows it.
+pub fn Client.draw_view(mut c: Client) needs { webhost.Browser } {
+    c.scene_cycle += 1
+    c.add_self()
+    c.add_npcs(true)
+    c.add_players()
+    c.add_npcs(false)
+    c.add_projectiles()
+    c.add_effects()
+    if !c.cinema { c.aim_camera() }
+    let level = if c.cinema { c.top_level_seen() } else { c.top_level() }
+    let eye = c.eye
+    c.shake_camera()
+
+    c.r.swap(mut c.areas.game)
+    c.r.centre()
+    let cycle = c.r.texture_cycle()
+    c.stage.picking = true
+    c.stage.picked.clear()
+    c.stage.mouse_x = c.shell.mouse_x - 4
+    c.stage.mouse_y = c.shell.mouse_y - 4
+    c.r.to.clear()
+    c.world.draw(mut c.r, mut c.stage, mut c.cast, c.eye.x, c.eye.y, c.eye.z, level, c.eye.yaw, c.eye.pitch)
+    c.world.remove_passing()
+    c.draw_people()
+    c.draw_square_hint()
+    if !c.setup.low_mem {
+        c.r.roll_texture(WATER, cycle, c.world_update * 2)
+        c.r.roll_texture(LAVA, cycle, c.world_update * 2)
+    }
+    c.draw_over_view()
+    c.r.swap(mut c.areas.game)
+    show(c.areas.game, mut c.areas.scratch, 4, 4)
+    c.eye = eye
+}
+
+priv fn Client.shake_camera(mut c: Client) {
+    for i in 0..5 {
+        let s = c.shakes[i]
+        if !s.on { continue }
+        let by = (c.cast.random.unit() * (s.axis * 2 + 1).to_f64() - s.axis.to_f64() + std.f64.sin(s.cycle.to_f64() * (s.amp.to_f64() / 100.0)) * s.random.to_f64()).to_i32()
+        match i {
+            0 => c.eye.x += by
+            1 => c.eye.y += by
+            2 => c.eye.z += by
+            3 => c.eye.yaw = (c.eye.yaw + by) & 0x7ff
+            _ => c.eye.pitch = std.num.clamp(c.eye.pitch + by, 128, 383)
+        }
+    }
+}
+
+/// Puts the camera behind the player.
+priv fn Client.aim_camera(mut c: Client) {
+    let .Some(me) = c.me() else { return }
+    let pitch = max(c.orbit.pitch, c.orbit.min_pitch / 256)
+    if c.shakes[4].on { pitch = max(pitch, c.shakes[4].random + 128) }
+    let yaw = (c.orbit.yaw + c.drift.angle) & 0x7ff
+    let up = ((2048 - pitch) & 0x7ff).to_u64()
+    let side = ((2048 - yaw) & 0x7ff).to_u64()
+    let away = pitch * 3 + 600
+    let y = if up == 0 { 0 } else { (-away * c.r.sin[up]) >> 16 }
+    let back = if up == 0 { away } else { (away * c.r.cos[up]) >> 16 }
+    let x = if side == 0 { 0 } else { (back * c.r.sin[side]) >> 16 }
+    let z = if side == 0 { back } else { (back * c.r.cos[side]) >> 16 }
+    let own_x = c.cast.players.slab.items[me].body.x
+    let own_z = c.cast.players.slab.items[me].body.z
+    let ground = c.world.ground_height(own_x, own_z, c.level) - 50
+    c.eye = Eye { x: c.orbit.x - x, y: ground - y, z: c.orbit.z - z, pitch, yaw }
+}
+
+/// The highest level to draw while the server moves the camera.
+priv fn Client.top_level_seen(c: Client) -> i32 {
+    let above = c.world.ground_height(c.eye.x, c.eye.z, c.level) - c.eye.y
+    if above < 800 && c.world.flag(c.level, c.eye.x >> 7, c.eye.z >> 7, UNDER_ROOF) { c.level } else { 3 }
+}
+
+/// The highest level to draw: the player's own when a roof is over the way from the camera to them.
+priv fn Client.top_level(c: Client) -> i32 {
+    let .Some(me) = c.me() else { return 3 }
+    let to_x = c.cast.players.slab.items[me].body.x >> 7
+    let to_z = c.cast.players.slab.items[me].body.z >> 7
+    if c.world.flag(c.level, to_x, to_z, UNDER_ROOF) { return c.level }
+    if c.eye.pitch >= 310 { return 3 }
+    let x = c.eye.x >> 7
+    let z = c.eye.z >> 7
+    if c.world.flag(c.level, x, z, UNDER_ROOF) { return c.level }
+    let far_x = abs(to_x - x)
+    let far_z = abs(to_z - z)
+    let wide = far_x > far_z
+    let slope = if wide { div(far_z * 65536, far_x) } else { div(far_x * 65536, far_z) }
+    let part: i32 = 32768
+    for _ in 0..max(far_x, far_z) {
+        if wide { x += sign(to_x - x) } else { z += sign(to_z - z) }
+        if c.world.flag(c.level, x, z, UNDER_ROOF) { return c.level }
+        part += slope
+        if part < 65536 { continue }
+        part -= 65536
+        if wide { z += sign(to_z - z) } else { x += sign(to_x - x) }
+        if c.world.flag(c.level, x, z, UNDER_ROOF) { return c.level }
+    }
+    3
+}
+
+/// Whether the middle of square (`x`, `z`) is still free in this frame, which it no longer is then.
+priv fn Client.claim(mut c: Client, x: i32, z: i32) -> bool {
+    let at = (x * AREA + z).to_u64()
+    if c.occupied[at] == c.scene_cycle { return false }
+    c.occupied[at] = c.scene_cycle
+    true
+}
+
+/// Takes the flag off the map once the player is there.
+priv fn Client.drop_flag(mut c: Client, me: u64) {
+    let b: view Body = c.cast.players.slab.items[me].body
+    if b.x >> 7 != c.flag_x || b.z >> 7 != c.flag_z { return }
+    c.flag_x = 0
+    if c.count_cycle(6, 122) { c.out.p1(62) }
+}
+
+priv fn Client.add_self(mut c: Client) {
+    let .Some(me) = c.me() else { return }
+    c.drop_flag(me)
+    c.add_player(SELF, me, false)
+}
+
+priv fn Client.add_players(mut c: Client) {
+    let .Some(me) = c.me() else { return }
+    c.drop_flag(me)
+    let crowded = c.player_ids.len() > 200 || c.setup.low_mem && c.player_ids.len() > 50
+    for i in 0..c.player_ids.len() {
+        let id = c.player_ids[i]
+        if c.cast.players.find(id) is .Some(at) { c.add_player(id, at, crowded) }
+    }
+}
+
+priv fn Client.add_player(mut c: Client, id: i32, at: u64, crowded: bool) {
+    let b: view Body = c.cast.players.slab.items[at].body
+    let x = b.x
+    let z = b.z
+    let yaw = b.yaw
+    let reaches = b.reaches
+    let idle = b.second_anim == b.readyanim
+    let p: view Player = c.cast.players.slab.items[at]
+    let merged = p.loc_model.is_some() && c.cast.cycle >= p.loc_start && c.cast.cycle < p.loc_stop
+    let (min_x, min_z, max_x, max_z) = (p.min_tile_x, p.min_tile_z, p.max_tile_x, p.max_tile_z)
+    if !p.ready || !inside(x >> 7, z >> 7) { return }
+    c.cast.players.slab.items[at].low_memory = crowded && idle && !merged
+    let y = c.world.ground_height(x, z, c.level)
+    if merged {
+        c.cast.players.slab.items[at].y = y
+        let _ = c.world.add_passing_over(c.level, x, y, z, min_x, min_z, max_x, max_z, .Player(id), id << 14, yaw)
+        return
+    }
+    if x & 127 == 64 && z & 127 == 64 && !c.claim(x >> 7, z >> 7) { return }
+    c.cast.players.slab.items[at].y = y
+    let _ = c.world.add_passing(c.level, x, y, z, .Player(id), id << 14, yaw, 60, reaches)
+}
+
+priv fn Client.add_npcs(mut c: Client, on_top: bool) {
+    for i in 0..c.npc_ids.len() {
+        let id = c.npc_ids[i]
+        let .Some(at) = c.cast.npcs.find(id) else { continue }
+        let seen = c.cast.seen_npc(c.cast.npcs.slab.items[at].kind)
+        if seen == -1 || c.cast.lib.kinds.npcs.at(seen).alwaysontop != on_top { continue }
+        let b: view Body = c.cast.npcs.slab.items[at].body
+        let x = b.x
+        let z = b.z
+        let size = b.size
+        let yaw = b.yaw
+        let reaches = b.reaches
+        if !inside(x >> 7, z >> 7) { continue }
+        if size == 1 && x & 127 == 64 && z & 127 == 64 && !c.claim(x >> 7, z >> 7) { continue }
+        let y = c.world.ground_height(x, z, c.level)
+        let _ = c.world.add_passing(c.level, x, y, z, .Npc(id), (id << 14) + 0x20000000, yaw, (size - 1) * 64 + 60, reaches)
+    }
+}
+
+priv fn Client.add_projectiles(mut c: Client) {
+    c.cast.projectiles.retain { p => p.level == c.level && c.cast.cycle <= p.end }
+    for i in 0..c.cast.projectiles.len() {
+        if c.cast.cycle < c.cast.projectiles[i].start { continue }
+        let target = c.cast.projectiles[i].target
+        let found: Option<(i32, i32)> = .None
+        if target > 0 && c.cast.npcs.find(target - 1) is .Some(at) {
+            found = .Some((c.cast.npcs.slab.items[at].body.x, c.cast.npcs.slab.items[at].body.z))
+        }
+        if target < 0 && c.cast.players.find(if -target - 1 == c.self_slot { SELF } else { -target - 1 }) is .Some(at) {
+            found = .Some((c.cast.players.slab.items[at].body.x, c.cast.players.slab.items[at].body.z))
+        }
+        if found is .Some((x, z)) && x >= 0 && x < 13312 && z >= 0 && z < 13312 {
+            let y = c.world.ground_height(x, z, c.level) - c.cast.projectiles[i].dst_height
+            c.cast.projectiles[i].aim(x, y, z, c.cast.cycle)
+        }
+        c.cast.projectiles[i].fly(c.cast.lib.kinds, c.cast.lib.frames, c.world_update)
+        let (x, y, z) = (c.cast.projectiles[i].x.to_i32(), c.cast.projectiles[i].y.to_i32(), c.cast.projectiles[i].z.to_i32())
+        let _ = c.world.add_passing(c.level, x, y, z, .Projectile(i.to_i32()), -1, c.cast.projectiles[i].yaw, 60, false)
+    }
+    if !c.count_cycle(1, 1174) { return }
+    c.out.p1(0)
+    let start = c.out.pos
+    if c.cast.random.below(2) == 0 { c.out.p2(11499) }
+    c.out.p2(10548)
+    if c.cast.random.below(2) == 0 { c.out.p1(139) }
+    if c.cast.random.below(2) == 0 { c.out.p1(94) }
+    c.out.p2(51693)
+    c.out.p1(16)
+    c.out.p2(15036)
+    if c.cast.random.below(2) == 0 { c.out.p1(65) }
+    c.out.p1(c.cast.random.below(256))
+    c.out.p2(22990)
+    c.out.psize1(c.out.pos - start)
+}
+
+priv fn Client.add_effects(mut c: Client) {
+    for e in mut c.cast.effects { if c.cast.cycle >= e.start { e.run(c.cast.lib.kinds, c.cast.lib.frames, c.world_update) } }
+    c.cast.effects.retain { e => e.level == c.level && !e.over }
+    for i in 0..c.cast.effects.len() {
+        let e = c.cast.effects[i]
+        if c.cast.cycle >= e.start { let _ = c.world.add_passing(e.level, e.x, e.y, e.z, .SpotAnim(i.to_i32()), -1, 0, 60, false) }
+    }
+}
+
+/// Where a point `height` over the ground at (`x`, `z`) is on the screen.
+priv fn Client.on_screen(c: Client, x: i32, z: i32, height: i32) -> Option<(i32, i32)> {
+    if x < 128 || z < 128 || x > 13056 || z > 13056 { return .None }
+    let p = c.world.view.cam.see(x - c.eye.x, c.world.ground_height(x, z, c.level) - height - c.eye.y, z - c.eye.z)
+    if p.z < 50 { return .None }
+    let sx = c.r.origin_x + (p.x << 9) / p.z
+    if sx > -1 { .Some((sx, c.r.origin_y + (p.y << 9) / p.z)) } else { .None }
+}
+
+priv fn Client.head_icon(mut c: Client, icon: u64, x: i32, y: i32) { if icon < c.art.head_icons.len() { c.art.head_icons[icon].plot(mut c.r.to, x, y) } }
+
+/// Draws icons, health, hits and speech over everyone's head.
+priv fn Client.draw_people(mut c: Client) {
+    let said: Vec<Speech> = []
+    if c.me() is .Some(at) { c.draw_player_marks(at, -1, mut said) }
+    for i in 0..c.player_ids.len() {
+        let id = c.player_ids[i]
+        if c.cast.players.find(id) is .Some(at) { c.draw_player_marks(at, id, mut said) }
+    }
+    for i in 0..c.npc_ids.len() {
+        let id = c.npc_ids[i]
+        let .Some(at) = c.cast.npcs.find(id) else { continue }
+        let seen = c.cast.seen_npc(c.cast.npcs.slab.items[at].kind)
+        if seen == -1 { continue }
+        let b = c.cast.npcs.slab.items[at].body.clone()
+        let icon = c.cast.lib.kinds.npcs.at(seen).headicon
+        let hinted = c.hint.kind == 1 && c.hint.npc == id && c.cast.cycle % 20 < 10
+        if (icon >= 0 || hinted) && c.on_screen(b.x, b.z, b.height + 15) is .Some((x, y)) {
+            if icon >= 0 { c.head_icon(icon.to_u64(), x - 12, y - 30) }
+            if hinted { c.head_icon(HINT_ICON, x - 12, y - 28) }
+        }
+        c.draw_marks(b, true, mut said)
+    }
+    c.draw_speech(mut said)
+}
+
+priv fn Client.draw_player_marks(mut c: Client, at: u64, id: i32, mut said: Vec<Speech>) {
+    if !c.cast.players.slab.items[at].ready { return }
+    let b = c.cast.players.slab.items[at].body.clone()
+    let icons = c.cast.players.slab.items[at].headicons
+    let hinted = id != -1 && c.hint.kind == 10 && c.hint.player == id
+    if (icons != 0 || hinted) && c.on_screen(b.x, b.z, b.height + 15) is .Some((x, y)) {
+        let up: i32 = 30
+        for icon in 0..8 {
+            if icons >> icon.to_i32() & 1 == 0 { continue }
+            c.head_icon(icon, x - 12, y - up)
+            up -= 25
+        }
+        if hinted { c.head_icon(PLAYER_HINT_ICON, x - 12, y - up) }
+    }
+    let heard = c.public_mode == 0 || c.public_mode == 3 || c.public_mode == 1 && c.is_friend(c.cast.players.slab.items[at].name)
+    c.draw_marks(b, heard, mut said)
+}
+
+priv fn Client.draw_marks(mut c: Client, b: Body, heard: bool, mut said: Vec<Speech>) {
+    if heard && said.len() < MAX_SPEECH && b.chat is .Some(text) && c.on_screen(b.x, b.z, b.height) is .Some((x, y)) {
+        said.push(Speech { x, y, half: c.fonts[B12].width(text) / 2, height: c.fonts[B12].height, colour: b.chat_colour, effect: b.chat_effect, timer: b.chat_timer, text: text.clone() })
+    }
+    if b.combat_cycle > c.cast.cycle && c.on_screen(b.x, b.z, b.height + 15) is .Some((x, y)) {
+        let w = min(div(b.health * 30, b.total_health), 30)
+        c.r.to.rect(x - 15, y - 3, w, 5, GREEN)
+        c.r.to.rect(x - 15 + w, y - 3, 30 - w, 5, RED)
+    }
+    let place: [(i32, i32); 4] = [(0, 0), (0, -20), (-15, -10), (15, -10)]
+    for i in 0..4 {
+        if b.damage_cycles[i] <= c.cast.cycle { continue }
+        let .Some((at_x, at_y)) = c.on_screen(b.x, b.z, b.height / 2) else { continue }
+        let x = at_x + place[i].0
+        let y = at_y + place[i].1
+        let mark = b.damage_types[i].to_u64()
+        if mark < c.art.hit_marks.len() { c.art.hit_marks[mark].plot(mut c.r.to, x - 12, y - 12) }
+        c.fonts[P11].centre(mut c.r.to, "${b.damage[i]}", x, y + 4, BLACK)
+        c.fonts[P11].centre(mut c.r.to, "${b.damage[i]}", x - 1, y + 3, WHITE)
+    }
+}
+
+/// Draws what people said, moved up where it would cover what was drawn before.
+priv fn Client.draw_speech(mut c: Client, mut said: Vec<Speech>) {
+    for i in 0..said.len() {
+        let y = said[i].y
+        let moved = true
+        while moved {
+            moved = false
+            for j in 0..i {
+                let top = said[j].y - said[j].height
+                let near = abs(said[i].x - said[j].x) < said[i].half + said[j].half
+                if y + 2 > top && y - said[i].height < said[j].y + 2 && near && top < y {
+                    y = top
+                    moved = true
+                }
+            }
+        }
+        said[i].y = y
+        c.draw_one_speech(said[i])
+    }
+}
+
+priv fn Client.speech_colour(c: Client, s: Speech) -> i32 {
+    let flash = c.scene_cycle % 20 < 10
+    let t = 150 - s.timer
+    match s.colour {
+        k if k >= 0 && k < 6 => SPEECH_COLOURS[k.to_u64()]
+        6 => if flash { RED } else { YELLOW }
+        7 => if flash { BLUE } else { CYAN }
+        8 => if flash { 0xb000 } else { 0x80ff80 }
+        9 => if t < 50 { t * 1280 + RED } else if t < 100 { YELLOW - (t - 50) * 327680 } else if t < 150 { (t - 100) * 5 + GREEN } else { YELLOW }
+        10 => if t < 50 { t * 5 + RED } else if t < 100 { MAGENTA - (t - 50) * 327680 } else if t < 150 { (t - 100) * 327675 + BLUE } else { YELLOW }
+        11 => if t < 50 { WHITE - t * 327685 } else if t < 100 { (t - 50) * 327685 + GREEN } else if t < 150 { WHITE - (t - 100) * 327680 } else { YELLOW }
+        _ => YELLOW
+    }
+}
+
+priv fn Client.draw_one_speech(mut c: Client, s: Speech) {
+    let plain = c.chat_effects != 0
+    let rgb = if plain { YELLOW } else { c.speech_colour(s) }
+    let t = 150 - s.timer
+    let phase = c.scene_cycle
+    for (down, colour) in [(1i32, BLACK), (0i32, rgb)] {
+        let f: view Font = c.fonts[B12]
+        let y = s.y + down
+        match if plain { 0 } else { s.effect } {
+            0 => f.centre(mut c.r.to, s.text, s.x, y, colour)
+            1 => f.wave(mut c.r.to, s.text, s.x, y, colour, phase)
+            2 => f.wave2(mut c.r.to, s.text, s.x, y, colour, phase)
+            3 => f.shake(mut c.r.to, s.text, s.x, y, colour, phase, t)
+            4 => {
+                c.r.to.clip(s.x - 50, 0, s.x + 50, 334)
+                f.draw(mut c.r.to, s.text, s.x + 50 - t * (f.width(s.text) + 100) / 150, y, colour)
+                c.r.to.unclip()
+            }
+            5 => {
+                c.r.to.clip(0, s.y - f.height - 1, 512, s.y + 5)
+                f.centre(mut c.r.to, s.text, s.x, y + if t < 25 { t - 25 } else if t > 125 { t - 125 } else { 0 }, colour)
+                c.r.to.unclip()
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Draws the arrow over the square the server hints at.
+priv fn Client.draw_square_hint(mut c: Client) {
+    if c.hint.kind != 2 || c.cast.cycle % 20 >= 10 { return }
+    let h = c.hint
+    if c.on_screen(((h.x - c.base_x) << 7) + h.offset_x, ((h.z - c.base_z) << 7) + h.offset_z, h.height * 2) is .Some((x, y)) { c.head_icon(HINT_ICON, x - 12, y - 28) }
+}
+
+/// Draws private messages, the click cross, interfaces and the menu over the world.
+priv fn Client.draw_over_view(mut c: Client) {
+    c.draw_private_lines()
+    if c.cross_mode != 0 {
+        let i = (c.cross_cycle / 100 + if c.cross_mode == 2 { 4 } else { 0 }).to_u64()
+        if i < c.art.crosses.len() { c.art.crosses[i].plot(mut c.r.to, c.cross_x - 12, c.cross_y - 12) }
+        if c.cross_mode == 2 { let _ = c.count_cycle(5, 57) }
+    }
+    for id in [c.overlay, c.main_modal] {
+        if id == -1 { continue }
+        let _ = c.animate_interface(id)
+        c.draw_interface(id, 0, 0, 0)
+    }
+    c.check_tutorial_area()
+    if !c.menu.open {
+        c.build_menu()
+        c.draw_menu_hint()
+    } else if c.menu.area == 0 {
+        c.draw_menu()
+    }
+    if c.multizone == 1 { c.head_icon(MULTIWAY_ICON, 472, 296) }
+    if c.show_fps { c.fonts[P12].right(mut c.r.to, "Fps:${c.shell.fps}", 507, 20, if c.shell.fps < 15 { RED } else { YELLOW }) }
+    if c.reboot_timer != 0 {
+        let left = c.reboot_timer / 50
+        let seconds = left % 60
+        c.fonts[P12].draw(mut c.r.to, "System update in: ${left / 60}:${if seconds < 10 { "0" } else { "" }}$seconds", 4, 329, YELLOW)
+    }
+}
+
+/// Notes whether the player is on Tutorial Island, where nobody may talk.
+priv fn Client.check_tutorial_area(mut c: Client) {
+    let .Some(me) = c.me() else { return }
+    let x = (c.cast.players.slab.items[me].body.x >> 7) + c.base_x
+    let z = (c.cast.players.slab.items[me].body.z >> 7) + c.base_z
+    let above = x >= 3053 && x <= 3156 && z >= 3056 && z <= 3136
+    let below = x >= 3072 && x <= 3118 && z >= 9492 && z <= 9535
+    let exempt = x >= 3139 && x <= 3199 && z >= 3008 && z <= 3062
+    c.chat_disabled = if (above || below) && !exempt { 1 } else { 0 }
+}
+
+/// Draws private messages in the corner when they are kept out of the chat box.
+priv fn Client.draw_private_lines(mut c: Client) {
+    if c.split_private == 0 { return }
+    let row: i32 = if c.reboot_timer != 0 { 1 } else { 0 }
+    for i in 0..c.lines.len() {
+        if row >= 5 { return }
+        let kind = c.lines[i].kind
+        let y = 329 - row * 13
+        let x: i32 = 4
+        let (sender, crown) = sender_of(c.lines[i].sender)
+        let text = "$sender: ${c.lines[i].text}"
+        if kind == LINE_PRIVATE_STAFF || kind == LINE_PRIVATE && c.lets_through(c.private_mode, sender) {
+            c.fonts[P12].draw(mut c.r.to, "From", x, y, BLACK)
+            c.fonts[P12].draw(mut c.r.to, "From", x, y - 1, CYAN)
+            x += c.fonts[P12].width_tagged("From ")
+            if crown != 0 && c.art.mod_icons.len() >= 2 {
+                c.art.mod_icons[(crown - 1).to_u64()].plot(mut c.r.to, x, y - 12)
+                x += 14
+            }
+        } else if kind == LINE_PRIVATE_INFO && c.private_mode < 2 {
+            text = c.lines[i].text.clone()
+        } else if kind == LINE_PRIVATE_SENT && c.private_mode < 2 {
+            text = "To $text"
+        } else {
+            continue
+        }
+        c.fonts[P12].draw(mut c.r.to, text, x, y, BLACK)
+        c.fonts[P12].draw(mut c.r.to, text, x, y - 1, CYAN)
+        row += 1
+    }
+}

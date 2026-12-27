@@ -16,7 +16,8 @@ pub fn Client.set_title(mut c: Client, move picture: Pix32, jag: rsio.Jagfile) {
     for i in 0..TITLE_AT.len() { picture.stamp(mut c.areas.title[i], -TITLE_AT[i].0, -TITLE_AT[i].1) }
     picture.hflip()
     for i in 0..TITLE_AT.len() { picture.stamp(mut c.areas.title[i], 382 - TITLE_AT[i].0, -TITLE_AT[i].1) }
-    if Pix32.read(jag, "logo") is .Ok(logo) { logo.plot(mut c.areas.title[TOP], c.width / 2 - logo.w / 2 - 128, 18) }
+    let logo = pix32(jag, "logo", 0)
+    logo.plot(mut c.areas.title[TOP], c.width / 2 - logo.w / 2 - 128, 18)
     c.art.title_box = pix8(jag, "titlebox", 0)
     c.art.title_button = pix8(jag, "titlebutton", 0)
     let set = c.int_param("fl_icon", 0)
@@ -27,7 +28,7 @@ pub fn Client.set_title(mut c: Client, move picture: Pix32, jag: rsio.Jagfile) {
 /// A number from the page's address, or `fallback`.
 pub fn Client.int_param(c: Client, name: str, fallback: i32) -> i32 {
     let text = webhost.query_value(c.setup.query, name) ?? return fallback
-    let digits = if text.starts_with("+") || text.starts_with("-") { text[1..].to_str() } else { text.clone() }
+    let digits = if text.starts_with("+") || text.starts_with("-") { text[1..].clone() } else { text.clone() }
     let n = std.num.parse_u64(digits) ?? return fallback
     if n > 0x7fff_ffff { return fallback }
     if text.starts_with("-") { -n.to_i32() } else { n.to_i32() }
@@ -100,10 +101,10 @@ priv fn Client.show_plain_progress(mut c: Client, text: str, percent: i32) needs
 }
 
 /// Characters a name or password may have.
-priv const TYPED: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!\"£\$%^&*()-_=+[{]};:'@#~,<.>/?\\| "
+priv const TYPED: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!\"£$$%^&*()-_=+[{]};:'@#~,<.>/?\\| "
 
 /// Handles clicks and keys on the title screen for one turn.
-pub fn Client.title_turn(mut c: Client) {
+pub fn Client.title_turn(mut c: Client) needs { webhost.Browser } {
     let x = c.width / 2
     let y = c.height / 2
     let clicked = c.shell.click.button == 1
@@ -145,7 +146,7 @@ priv fn Client.type_login(mut c: Client) {
         let key = c.shell.poll_key()
         if key == -1 { return }
         let typed = char_text(key)
-        let valid = !typed.is_empty() && TYPED.find(typed).is_some()
+        let valid = !typed.is_empty() && std.text.contains(TYPED, typed)
         if c.login.field == 0 { type_into(mut c.login.user, typed, valid, key, 12) } else { type_into(mut c.login.pass, typed, valid, key, 20) }
         if key == KEY_TAB || key == KEY_ENTER || key == 13 { c.login.field = 1 - c.login.field }
     }

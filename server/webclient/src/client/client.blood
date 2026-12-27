@@ -27,7 +27,7 @@ pub struct Setup {
 }
 
 @derive(Copy, Eq)
-pub enum Trouble { None, Loading, Host, Started }
+pub enum Trouble { None, Loading, Host }
 
 /// A list of things in one place, such as the objects on a square.
 @derive(Copy, Eq)
@@ -250,7 +250,7 @@ pub struct Client {
     /// The player's number on the server.
     pub self_slot: i32 = -1
     pub members_account: i32 = 0
-    pub player_ops: [str; 5] = [""; 5]
+    pub player_ops: [str; 5] = ["", "", "", "", ""]
     pub player_ops_first: [bool; 5] = [true; 5]
 
     pub stream: Stream = Stream.none()
@@ -275,6 +275,9 @@ pub struct Client {
     pub level: i32 = 0
     pub base_x: i32 = 0
     pub base_z: i32 = 0
+    /// The level the map was last built for.
+    pub built_level: i32 = 0
+    pub tint: MapTint
     pub prev_base_x: i32 = 0
     pub prev_base_z: i32 = 0
     pub centre_zone_x: i32 = 0
@@ -291,11 +294,8 @@ pub struct Client {
     /// When each square last had someone drawn on it.
     pub occupied: Vec<i32>
 
-    pub route_nearest: i32 = 0
-    pub route_dirs: Vec<i32>
-    pub route_dists: Vec<i32>
-    pub route_x: Vec<i32>
-    pub route_z: Vec<i32>
+    /// Whether the last way only led next to where it should.
+    pub walked_near: bool = false
 
     pub eye: Eye = Eye {}
     pub orbit: Orbit = Orbit {}
@@ -307,7 +307,7 @@ pub struct Client {
     pub camera_delay: i32 = 0
     pub camera_turned: bool = false
 
-    pub minimap: Pix32 = Pix32.new(512, 512)
+    pub minimap: Pix32 = Pix32 {}
     /// 0 shown, 1 not clickable, 2 hidden.
     pub minimap_state: i32 = 0
     pub minimap_level: i32 = -1
@@ -367,7 +367,7 @@ pub struct Client {
     pub tab: i32 = 3
     pub tabs: [i32; 15] = [-1; 15]
     pub tutorial: i32 = -1
-    pub tutorial_message: str = ""
+    pub tutorial_message: Option<str> = .None
     pub flash_tab: i32 = -1
     pub redraw_all: bool = true
     pub redraw_side: bool = false
@@ -431,6 +431,10 @@ pub struct Client {
     pub sound: Sound = Sound {}
     pub mouse_track: MouseTrack = MouseTrack {}
     pub show_fps: bool = false
+    /// Whether the player was told to reload the page for newer interfaces.
+    warned_reload: bool = false
+    /// Updates about players that came.
+    pub ticks: i32 = 0
     /// How long the server's turns take, and how much faster to walk because of it.
     pub last_tick: f64 = 0.0
     pub tick_length: f64 = 420.0
@@ -450,7 +454,7 @@ pub fn Client.new(move setup: Setup, seed: i64) -> Client {
     let area = (AREA * AREA).to_u64()
     let total: i32 = 0
     let table: Vec<i32> = []
-    for level in 1..100 {
+    for level in 1..100i32 {
         total += level + (std.f64.pow(2.0, level.to_f64() / 10.0) * 300.0).to_i32()
         table.push(total / 4)
     }
@@ -462,6 +466,7 @@ pub fn Client.new(move setup: Setup, seed: i64) -> Client {
         areas: Areas { title: [Canvas.new(w, h) for (_, _, w, h) in TITLE_AT] }
         out_key: rsio.Isaac.new([])
         in_key: rsio.Isaac.new([])
+        tint: MapTint.new(mut random)
         ui: Components.read(none, none)
         cast: Cast { lib: Library { kinds: move kinds, files: ModelFiles.new(0) }, random }
         world: move world
@@ -471,10 +476,6 @@ pub fn Client.new(move setup: Setup, seed: i64) -> Client {
         ground: [[] for _ in 0..LEVELS * AREA * AREA]
         looks: [[] for _ in 0..2048]
         occupied: Vec.filled(area, 0)
-        route_dirs: Vec.filled(area, 0)
-        route_dists: Vec.filled(area, 0)
-        route_x: Vec.filled(4000, 0)
-        route_z: Vec.filled(4000, 0)
         stat_levels: Vec.filled(SKILLS, 0)
         stat_bases: Vec.filled(SKILLS, 0)
         stat_xp: Vec.filled(SKILLS, 0)
@@ -489,6 +490,21 @@ pub fn Client.send(mut c: Client, op: i32) {
     let key = c.out_key.next() & 0xff
     c.out.p1(op + key)
 }
+
+/// Counts towards anti-cheat packet `op`, the `n`th of its kind, and starts it once the count passes
+/// `limit`. The caller adds what the packet holds.
+pub fn Client.count_cycle(mut c: Client, n: u64, limit: i32) -> bool {
+    c.cycle_counts[n] += 1
+    if c.cycle_counts[n] <= limit { return false }
+    c.cycle_counts[n] = 0
+    c.send(CYCLE_OPS[n])
+    true
+}
+
+priv const CYCLE_OPS: [i32; 8] = [
+    0, OUT_ANTICHEAT_CYCLELOGIC1, OUT_ANTICHEAT_CYCLELOGIC2, OUT_ANTICHEAT_CYCLELOGIC3, OUT_ANTICHEAT_CYCLELOGIC4,
+    OUT_ANTICHEAT_CYCLELOGIC5, OUT_ANTICHEAT_CYCLELOGIC6, OUT_ANTICHEAT_CYCLELOGIC7,
+]
 
 /// Where the player's own character is in `cast.players.slab`.
 pub fn Client.me(c: Client) -> Option<u64> { c.cast.players.find(SELF) }

@@ -1,0 +1,186 @@
+namespace client
+
+/// The buses of the page's audio.
+priv const MUSIC_BUS: i32 = 0
+priv const EFFECT_BUS: i32 = 1
+priv const FONT_URL: str = "/client/SCC1_Florestan.sf2"
+/// Effects that may wait at once.
+priv const QUEUE: u64 = 50
+
+@derive(Copy)
+priv struct Wave { id: i32, loops: i32, delay: i32 }
+
+/// The game's music and sound effects.
+pub struct Sound {
+    effects: Option<rsaudio.Sounds> = .None
+    queue: Vec<Wave> = []
+    effects_on: bool = true
+    /// The effect that played last, as samples, and when.
+    last: Wave = Wave { id: -1, loops: -1, delay: 0 }
+    last_samples: Vec<f32> = []
+    last_start: f64 = 0.0
+
+    font_call: i32 = -1
+    music: Option<rsaudio.Music> = .None
+    /// A song that came before the instruments did.
+    early: Vec<u8> = []
+    pub song: i32 = -1
+    next_song: i32 = -1
+    /// How long a jingle still plays, in milliseconds.
+    jingle_left: i32 = 0
+    pub fading: bool = true
+    music_on: bool = true
+    /// In dB.
+    volume: f64 = 0.0
+}
+
+/// Fetches the instruments.
+pub fn Sound.start(mut s: Sound) needs { webhost.Browser } { s.font_call = webhost.Browser.fetch(FONT_URL, "") }
+
+pub fn Sound.receive(mut s: Sound, call: i32, status: i32, bytes: [u8]) -> bool needs { webhost.Browser } {
+    if s.font_call == -1 || call != s.font_call { return false }
+    s.font_call = -1
+    let font: Option<rsaudio.SoundFont> = try { .Some(rsaudio.SoundFont.parse(bytes)?) } catch { _ => .None }
+    if match move font { .Some(f) => { s.music = .Some(rsaudio.Music.new(move f)); true }, .None => false } {
+        if !s.early.is_empty() {
+            let song = s.early.clone()
+            s.early.clear()
+            s.play_music(song)
+        }
+    } else {
+        webhost.warn("no music: $FONT_URL answered $status")
+    }
+    true
+}
+
+pub fn Sound.unpack(mut s: Sound, mut p: rsio.Packet) {
+    s.effects = try { .Some(rsaudio.Sounds.parse(mut p, 0)?) } catch { rsaudio.Truncated { .. } => .None }
+}
+
+pub fn Sound.play_music(mut s: Sound, midi: [u8]) {
+    match move s.take_music() {
+        .Some(m) => {
+            let music = move m
+            music.play(midi, s.volume, s.fading)
+            s.music = .Some(move music)
+        }
+        .None => s.early = midi.to_vec()
+    }
+}
+
+priv fn Sound.take_music(mut s: Sound) -> Option<rsaudio.Music> {
+    let out: Option<rsaudio.Music> = .None
+    std.mem.swap(mut out, mut s.music)
+    out
+}
+
+pub fn Sound.stop_music(mut s: Sound) {
+    s.silence()
+    s.next_song = -1
+    s.song = -1
+    s.jingle_left = 0
+}
+
+priv fn Sound.silence(mut s: Sound) {
+    s.early.clear()
+    if s.take_music() is .Some(m) {
+        let music = m.clone()
+        music.stop()
+        s.music = .Some(move music)
+    }
+}
+
+/// Queues what the music plays next.
+pub fn Sound.music_turn(mut s: Sound, now: f64) needs { webhost.Browser } {
+    let .Some(m) = s.take_music() else { return }
+    let music = move m
+    let turn = music.tick(now, webhost.Browser.audio_time())
+    if turn.stop { webhost.Browser.audio_stop(MUSIC_BUS) }
+    if turn.gain is .Some(gain) { webhost.Browser.audio_gain(MUSIC_BUS, gain) }
+    if !turn.samples.is_empty() { webhost.Browser.audio_play(MUSIC_BUS, turn.samples, 2, 22050, turn.at) }
+    s.music = .Some(move music)
+}
+
+/// Plays effect `id` after `delay` turns and its own wait.
+pub fn Client.queue_effect(mut c: Client, id: i32, loops: i32, delay: i32) {
+    if !c.sound.effects_on || c.setup.low_mem || c.sound.queue.len() >= QUEUE { return }
+    let own = if c.sound.effects is .Some(all) { all.delay(id) } else { 0 }
+    c.sound.queue.push(Wave { id, loops, delay: delay + own })
+}
+
+/// Plays the effects that are due, and goes back to the song after a jingle.
+pub fn Client.sound_turn(mut c: Client) needs { webhost.Browser } {
+    let due: Vec<Wave> = []
+    for w in mut c.sound.queue { if w.delay <= 0 { due.push(w) } }
+    c.sound.queue.retain { w => w.delay > 0 }
+    for w in mut c.sound.queue { w.delay -= 1 }
+    for w in due { c.sound.play_effect(w, c.now) }
+    if c.sound.jingle_left <= 0 { return }
+    c.sound.jingle_left = max(c.sound.jingle_left - 20, 0)
+    if c.sound.jingle_left == 0 && c.sound.music_on && !c.setup.low_mem { c.play_song(c.sound.next_song) }
+}
+
+priv fn Sound.play_effect(mut s: Sound, w: Wave, now: f64) needs { webhost.Browser } {
+    if w.id != s.last.id || w.loops != s.last.loops {
+        let .Some(all) = s.effects else { return }
+        let .Some(bytes) = all.samples(w.id, w.loops) else { return }
+        if now + length_ms(bytes.len()) <= s.last_start + length_ms(s.last_samples.len()) { return }
+        s.last_samples = [(b.to_f32() - 128.0f32) / 128.0f32 for b in bytes]
+        s.last_start = now
+        s.last = w
+    }
+    webhost.Browser.audio_play(EFFECT_BUS, s.last_samples, 1, 22050, 0.0)
+}
+
+priv fn length_ms(samples: u64) -> f64 { (samples / 22).to_f64() }
+
+priv fn Client.play_song(mut c: Client, id: i32) {
+    c.sound.song = id
+    c.sound.fading = true
+    c.demand.request(MIDIS, id)
+}
+
+/// Changes to song `id` once no jingle plays.
+pub fn Client.set_song(mut c: Client, id: i32) {
+    let song = if id == 65535 { -1 } else { id }
+    if c.sound.next_song != song && c.sound.music_on && !c.setup.low_mem && c.sound.jingle_left == 0 { c.play_song(song) }
+    c.sound.next_song = song
+}
+
+/// Plays jingle `id`, which lasts `length` milliseconds, over the song.
+pub fn Client.play_jingle(mut c: Client, id: i32, length: i32) {
+    if !c.sound.music_on || c.setup.low_mem { return }
+    c.play_song(id)
+    c.sound.fading = false
+    c.sound.jingle_left = length
+}
+
+/// The volume of the player's choice `value`, in dB, or `.None` for silence.
+priv fn volume_of(value: i32) -> Option<f64> { if value >= 0 && value < 4 { .Some(value.to_f64() * -4.0) } else { .None } }
+
+pub fn Client.set_music_volume(mut c: Client, value: i32) {
+    let was_on = c.sound.music_on
+    if volume_of(value) is .Some(db) {
+        c.sound.volume = db
+        c.sound.music_on = true
+        if c.sound.take_music() is .Some(m) {
+            let music = m.clone()
+            music.set_volume(db)
+            c.sound.music = .Some(move music)
+        }
+    } else if value == 4 {
+        c.sound.music_on = false
+    }
+    if c.sound.music_on == was_on || c.setup.low_mem { return }
+    if c.sound.music_on { c.play_song(c.sound.next_song) } else { c.sound.silence() }
+    c.sound.jingle_left = 0
+}
+
+pub fn Client.set_effect_volume(mut c: Client, value: i32) needs { webhost.Browser } {
+    if volume_of(value) is .Some(db) {
+        c.sound.effects_on = true
+        webhost.Browser.audio_gain(EFFECT_BUS, rsaudio.gain_of(db))
+    } else if value == 4 {
+        c.sound.effects_on = false
+    }
+}
