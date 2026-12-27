@@ -1,0 +1,523 @@
+/// World states as text, for people and agents to read.
+namespace sdk
+
+/// How long ago something was, such as "3m 5s ago".
+priv fn format_age(ms: i64) -> str {
+    if ms < 1000 { return "just now" }
+    let seconds = ms / 1000
+    if seconds < 60 { return "${seconds}s ago" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "${minutes}m ${seconds % 60}s ago" }
+    "${minutes / 60}h ${minutes % 60}m ago"
+}
+
+/// A number with a comma between thousands.
+priv fn with_commas(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    let start: u64 = if n < 0 { 1 } else { 0 }
+    for i in 0..digits.len() {
+        if i > start && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// Text without the client's color codes, such as `@red@`.
+pub fn strip_colors(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = if text.byte(at) == '@' { color_end(text, at) } else { at }
+        if end == at { at += 1; continue }
+        out.push(text[from..at])
+        from = end
+        at = end
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// The first `most` bytes at the most, without cutting a character in two.
+pub fn cut_text(text: str, most: u64) -> str {
+    let end = std.num.min(most, text.len())
+    while !text.is_char_boundary(end) { end -= 1 }
+    text[0..end].clone()
+}
+
+/// Where the color code that starts at `at` ends, or `at` if none starts there.
+priv fn color_end(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() && is_word_byte(text.byte(i)) { i += 1 }
+    if i > at + 1 && i < text.len() && text.byte(i) == '@' { i + 1 } else { at }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Whether it is a skill the game has no name for, such as Stat19.
+priv fn is_unnamed_skill(name: str) -> bool {
+    let n = name.lower()
+    if !n.starts_with("stat") || n.len() == 4 { return false }
+    for i in 4..n.len() { if n.byte(i) < '0' || n.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn hitpoints_text(hp: Option<i32>, most: Option<i32>) -> str {
+    match (hp, most) { (.Some(a), .Some(b)) => " HP: $a/$b", _ => "" }
+}
+
+priv fn reach_mark(reachable: Option<bool>) -> str { if reachable == .Some(false) { " [UNREACHABLE]" } else { "" } }
+
+priv fn listed(options: [str]) -> str {
+    if options.is_empty() { "" } else { " [${std.text.join(options.to_vec(), ", ")}]" }
+}
+
+/// A count with its noun, for lists that were cut short.
+priv fn push_rest(mut lines: Vec<str>, total: u64, shown: u64) {
+    if total > shown { lines.push("  ... and ${total - shown} more") }
+}
+
+@derive(Copy)
+pub struct FormatOptions {
+    /// How old the state is, in milliseconds.
+    pub age_ms: Option<i64> = .None
+    /// Shows only messages after this tick.
+    pub since_tick: i32 = -1
+    /// Leaves out untrained skills, NPC indexes and what NPCs and scenery offer.
+    pub brief: bool = false
+}
+
+/// The whole state as Markdown.
+pub fn format_state(s: WorldState, options: FormatOptions = FormatOptions {}) -> str {
+    let lines: Vec<str> = ["# World State"]
+    let age = match options.age_ms { .Some(ms) => " | Updated: ${format_age(ms)}", .None => "" }
+    lines.push("Tick: ${s.tick} | In Game: ${s.in_game}$age")
+    match s.player { .Some(p) => push_player(mut lines, s, p), .None => () }
+    push_windows(mut lines, s)
+    push_exchange(mut lines, s)
+    push_shop(mut lines, s.shop)
+    match s.trade { .Some(t) if t.is_open => push_trade(mut lines, t), _ => () }
+    push_skills(mut lines, s, options.brief)
+    push_belongings(mut lines, s)
+    push_combat(mut lines, s)
+    push_nearby(mut lines, s, options.brief)
+    push_messages(mut lines, s, options.since_tick)
+    std.text.join(lines, "\n")
+}
+
+priv fn fight_target(s: WorldState, p: PlayerState) -> Option<NearbyNpc> {
+    s.nearby_npcs.find({ n => n.index == p.combat.target_index })
+}
+
+priv fn push_player(mut lines: Vec<str>, s: WorldState, p: PlayerState) {
+    lines.push("")
+    lines.push("## Player")
+    lines.push("Name: ${p.name} (Combat ${p.combat_level})")
+    lines.push("Position: (${p.world_x}, ${p.world_z}) Level ${p.level}")
+    if p.is_dead {
+        let tick = match p.last_death_tick { .Some(t) => "$t", .None => "unknown" }
+        lines.push("Status: DEAD (life ${p.life_id}, death tick $tick)")
+    } else if p.respawn_count > 0 {
+        let plural = if p.respawn_count == 1 { "" } else { "s" }
+        lines.push("Life: ${p.life_id} (${p.respawn_count} respawn$plural observed)")
+    }
+    if p.combat.in_combat {
+        lines.push(match fight_target(s, p) {
+            .Some(n) => "In Combat: ${n.name}${hitpoints_text(n.hp, n.max_hp)}",
+            .None => "In Combat: target index ${p.combat.target_index}",
+        })
+    }
+    for e in last(s.combat_events, 5) {
+        let ticks = s.tick.to_i64() - e.tick.to_i64()
+        let ago = if ticks > 0 { " ($ticks ticks ago)" } else { "" }
+        lines.push(match e.kind {
+            .DamageTaken => "  <- Took ${e.damage} damage$ago",
+            .DamageDealt => "  -> Dealt ${e.damage} damage$ago",
+            .Kill => "  ** Kill$ago",
+        })
+    }
+}
+
+/// The last `n` items.
+priv fn last<T>(items: [T], n: u64) -> [T] from { items } { items[items.len().saturating_sub(n)..items.len()] }
+
+/// The first `n` items.
+priv fn first<T>(items: [T], n: u64) -> [T] from { items } { items[0..std.num.min(items.len(), n)] }
+
+priv fn trade_open(s: WorldState) -> bool { match s.trade { .Some(t) => t.is_open, .None => false } }
+priv fn exchange_open(s: WorldState) -> bool { match s.ge { .Some(g) => g.is_open, .None => false } }
+
+/// What may block other actions: windows, dialogs and menus.
+priv fn push_windows(mut lines: Vec<str>, s: WorldState) {
+    if s.modal_open && !trade_open(s) {
+        lines.push("")
+        lines.push("## Modal Open (interface: ${s.modal_interface})")
+        if s.modal_interface == 3559 {
+            lines.push("(Character design screen - use bot.send_accept_design() to continue)")
+        }
+    }
+    if s.dialog.is_open {
+        lines.push("")
+        lines.push("## Dialog")
+        if s.dialog.is_waiting {
+            lines.push("(Waiting for server response...)")
+        } else if !s.dialog.options.is_empty() {
+            lines.push("Options (select with bot.send_click_dialog(N) using the N below, or bot.click_dialog(\"...\")):")
+            for o in s.dialog.options { lines.push("  ${o.index}. ${o.text}") }
+            lines.push("(NOTE: N is the number shown above — NOT a 0-based array position. 0 means \"continue\", not the first option.)")
+        } else {
+            lines.push("(Click to continue - use bot.send_click_dialog(0))")
+        }
+    }
+    if s.interface.is_open && !exchange_open(s) {
+        lines.push("")
+        lines.push("## Interface (id: ${s.interface.interface_id})")
+        if !s.interface.options.is_empty() {
+            lines.push("Options:")
+            for o in s.interface.options { lines.push("  ${o.index}. ${o.text}") }
+        }
+        if trade_open(s) {
+            lines.push("(This is the player-trade window - see the Trade section below. Drive it with bot.trade()/offer_items()/accept_trade(); closing it would DECLINE the trade.)")
+        } else if !s.shop.is_open && !s.bank.is_open {
+            lines.push("(This modal blocks most actions - close it with bot.close_interface() or bot.send_close_modal())")
+        }
+    }
+}
+
+priv fn push_exchange(mut lines: Vec<str>, s: WorldState) {
+    let ge = match s.ge { .Some(g) if g.is_open && s.modal_open => g, _ => return }
+    lines.push("")
+    lines.push("## Grand Exchange: ${plain(ge.screen)} (revision ${ge.revision})")
+    for o in ge.offers {
+        lines.push("Offer #${o.id}, slot ${o.slot}: ${plain(o.side)} ${o.quantity} ${o.name} @ ${o.price} gp; ${o.filled} filled, ${plain(o.state)}; collect ${o.items} items / ${o.coins} gp")
+    }
+    match ge.draft {
+        .Some(d) => lines.push("Draft: ${plain(d.side)} ${d.quantity} ${d.name} @ ${d.price} gp (item ${d.item})"),
+        .None => (),
+    }
+    match ge.search {
+        .Some(f) => {
+            lines.push("Search \"${f.query}\": ${f.total} matches, page ${f.page.to_i64() + 1}")
+            for r in f.results { lines.push("  ${r.item}: ${r.name}") }
+        }
+        .None => (),
+    }
+    match ge.input { .Some(i) => lines.push("Waiting for numeric ${plain(i)} input."), .None => () }
+    let error = ge.error.clone() ?? ""
+    if !error.is_empty() { lines.push("GE error: $error") } else if !ge.notice.is_empty() { lines.push(ge.notice.clone()) }
+    lines.push("Use bot.place_ge_offer / cancel_ge_offer / collect_ge_offer / collect_ge; bot.state.ge has full private state. Trading requires this physical exchange session.")
+}
+
+/// An enum value as it is in JSON.
+priv fn plain<T: std.Json>(x: T) -> str { std.json.encode(x).replace("\"", "") }
+
+priv fn push_shop(mut lines: Vec<str>, shop: ShopState) {
+    if !shop.is_open { return }
+    lines.push("")
+    lines.push("## Shop")
+    lines.push("Title: ${shop.title}")
+    lines.push("")
+    lines.push("**Items for sale:**")
+    if shop.shop_items.is_empty() { lines.push("  (Empty)") }
+    for i in shop.shop_items { lines.push("  [${i.slot}] ${i.name} x${i.count} - buy: ${i.buy_price}gp") }
+    lines.push("")
+    lines.push("**Your items (to sell):**")
+    if shop.player_items.is_empty() { lines.push("  (Empty)") }
+    for i in shop.player_items { lines.push("  [${i.slot}] ${i.name} x${i.count} - sell: ${i.sell_price}gp") }
+}
+
+priv fn push_trade(mut lines: Vec<str>, t: TradeState) {
+    lines.push("")
+    lines.push("## Trade (${trade_screen(t)} screen)")
+    lines.push("Trading with: ${t.partner.clone() ?? "Unknown"}")
+    if t.my_accepted { lines.push("You have accepted - waiting for partner.") }
+    if t.partner_accepted { lines.push("Partner has accepted.") }
+    push_offer(mut lines, "Your", t.my_offer)
+    push_offer(mut lines, "Their", t.their_offer)
+}
+
+priv fn trade_screen(t: TradeState) -> str { match t.screen { .Some(x) => plain(x), .None => "null" } }
+
+priv fn push_offer(mut lines: Vec<str>, whose: str, items: [TradeItem]) {
+    lines.push("**$whose offer:**")
+    if items.is_empty() { lines.push("  (Nothing)") }
+    for i in items { lines.push("  [${i.slot}] ${i.name} x${i.count}") }
+}
+
+priv fn push_skills(mut lines: Vec<str>, s: WorldState, brief: bool) {
+    lines.push("")
+    lines.push("## Skills")
+    let untrained: u64 = 0
+    for k in s.skills {
+        if is_unnamed_skill(k.name) { continue }
+        if brief && k.base_level <= 1 && k.level <= 1 && k.experience == 0 { untrained += 1; continue }
+        let boosted = if k.level != k.base_level { "${k.level}/" } else { "" }
+        let name = if k.name == "Hitpoints" { "HP" } else { k.name.clone() }
+        lines.push("$name: $boosted${k.base_level} (${with_commas(k.experience.to_i64())} xp)")
+    }
+    if untrained > 0 { lines.push("($untrained other skills at 1, 0 xp)") }
+}
+
+/// The inventory and what is worn.
+priv fn push_belongings(mut lines: Vec<str>, s: WorldState) {
+    lines.push("")
+    lines.push("## Inventory (${28 - s.inventory.len().to_i64()} empty slots)")
+    if s.inventory.is_empty() { lines.push("(Empty)") }
+    let counts = count_names(s.inventory)
+    for name in counts.keys_view() {
+        let options: Vec<str> = match s.inventory.find({ i => i.name == name }) {
+            .Some(i) => i.options_with_index.map({ o => o.text.clone() }),
+            .None => [],
+        }
+        lines.push("- $name x${counts.get_cloned(name) ?? 0}${listed(options)}")
+    }
+    if !s.equipment.is_empty() {
+        lines.push("")
+        lines.push("## Equipment")
+        for i in s.equipment { lines.push("- ${i.name}") }
+    }
+}
+
+/// How many there are of each name, in the order they are carried.
+priv fn count_names(items: [InventoryItem]) -> Map<str, i64> {
+    let counts: Map<str, i64> = Map.new()
+    for i in items { counts.insert(i.name.clone(), (counts.get_cloned(i.name) ?? 0) + i.count.to_i64()) }
+    counts
+}
+
+priv fn push_combat(mut lines: Vec<str>, s: WorldState) {
+    match s.combat_style {
+        .Some(c) => {
+            lines.push("")
+            lines.push("## Combat Style")
+            lines.push("Weapon: ${c.weapon_name}")
+            if c.current_style >= 0 {
+                match c.styles.get_cloned(c.current_style.to_u64()) {
+                    .Some(now) => {
+                        let trains = if now.trains_skills.is_empty() { "unknown" } else { std.text.join(now.trains_skills, "/") }
+                        lines.push("Style: ${now.name} (${now.kind}, ${now.damage_type}) - trains $trains")
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    match s.special_energy {
+        .Some(e) => lines.push("Special attack: $e%${if s.special_active == .Some(true) { " (on)" } else { "" }}"),
+        .None => (),
+    }
+    let active: Vec<str> = []
+    for p in PRAYERS {
+        if s.prayers.active_prayers.get_cloned(p.index().to_u64()) == .Some(true) { active.push(p.name()) }
+    }
+    if !active.is_empty() {
+        lines.push("")
+        lines.push("## Active Prayers")
+        lines.push("Points: ${s.prayers.prayer_points}/${s.prayers.prayer_level}")
+        lines.push("Active: ${std.text.join(active, ", ")}")
+    }
+}
+
+priv fn push_nearby(mut lines: Vec<str>, s: WorldState, brief: bool) {
+    if !s.nearby_npcs.is_empty() {
+        lines.push("")
+        lines.push("## Nearby NPCs")
+        for n in first(s.nearby_npcs, 10) {
+            let level = if n.combat_level > 0 { " (Lvl ${n.combat_level})" } else { "" }
+            let fighting = if n.in_combat { " [in combat]" } else { "" }
+            let more = if brief { "" } else { " (idx: ${n.index})${listed(n.options)}" }
+            lines.push("- ${n.name}$level${hitpoints_text(n.hp, n.max_hp)}$fighting${reach_mark(n.reachable)} - ${n.distance} tiles$more")
+        }
+        push_rest(mut lines, s.nearby_npcs.len(), 10)
+    }
+    if !s.nearby_players.is_empty() {
+        lines.push("")
+        lines.push("## Nearby Players")
+        for p in first(s.nearby_players, 5) {
+            lines.push("- ${p.name} (Combat ${p.combat_level}) - ${p.distance} tiles")
+        }
+        push_rest(mut lines, s.nearby_players.len(), 5)
+    }
+    if !s.nearby_locs.is_empty() {
+        lines.push("")
+        lines.push("## Nearby Objects")
+        for l in first(s.nearby_locs, 10) {
+            let more = if brief { "" } else { listed(l.options) }
+            lines.push("- ${l.name} at (${l.x}, ${l.z})${reach_mark(l.reachable)} - ${l.distance} tiles$more")
+        }
+        push_rest(mut lines, s.nearby_locs.len(), 10)
+    }
+    if !s.ground_items.is_empty() {
+        lines.push("")
+        lines.push("## Ground Items")
+        for g in first(s.ground_items, 10) {
+            lines.push("- ${g.name} x${g.count} at (${g.x}, ${g.z})${reach_mark(g.reachable)} - ${g.distance} tiles")
+        }
+        push_rest(mut lines, s.ground_items.len(), 10)
+    }
+}
+
+/// Whether another player said it.
+priv fn is_from_others(m: GameMessage) -> bool { is_player_chat(m.kind) && !m.sender.is_empty() && !m.from_self }
+
+priv fn is_private_message(m: GameMessage) -> bool { m.kind == 3 || m.kind == 7 }
+
+/// Players and the game apart, so that what players say is hard to miss.
+priv fn push_messages(mut lines: Vec<str>, s: WorldState, since_tick: i32) {
+    let fresh = s.game_messages.filter({ m => m.tick > since_tick })
+    let chat = fresh.filter({ m => is_from_others(m) })
+    if !chat.is_empty() {
+        lines.push("")
+        lines.push("## Player Chat")
+        for m in last(chat, 5) {
+            lines.push("- ${m.sender}${if is_private_message(m) { " [PM]" } else { "" }}: ${strip_colors(m.text)}")
+        }
+    }
+    let system = fresh.filter({ m => !is_player_chat(m.kind) })
+    if !system.is_empty() {
+        lines.push("")
+        lines.push("## Recent Messages")
+        for m in last(system, 5) { lines.push("- ${named_message(m)}") }
+    }
+}
+
+priv fn named_message(m: GameMessage) -> str {
+    let text = strip_colors(m.text)
+    if m.sender.is_empty() { text } else { "${m.sender}: $text" }
+}
+
+// --- A few lines ---
+
+/// What the character looks like in a few lines: place, health, experience since `xp_before`,
+/// inventory, what blocks the next action, and the last messages.
+pub fn format_summary(s: WorldState, age_ms: i64 = 0, xp_before: Option<Vec<SkillState>> = .None) -> str {
+    let lines: Vec<str> = []
+    let stale = if age_ms > 5000 { " | state ${format_age(age_ms)}" } else { "" }
+    match s.player {
+        .Some(p) => {
+            let floor = if p.level != 0 { " lvl ${p.level}" } else { "" }
+            let hp = match s.skills.find({ k => k.name == "Hitpoints" }) {
+                .Some(k) => " | HP ${k.level}/${k.base_level}",
+                .None => "",
+            }
+            let dead = if p.is_dead { " | DEAD" } else { "" }
+            let combat = if !p.combat.in_combat { "" } else {
+                match fight_target(s, p) {
+                    .Some(n) => " | fighting ${n.name}",
+                    .None => " | fighting idx ${p.combat.target_index}",
+                }
+            }
+            lines.push("Pos (${p.world_x}, ${p.world_z})$floor$hp$dead$combat$stale")
+        }
+        .None => lines.push("Not in game (tick ${s.tick})$stale"),
+    }
+    match xp_before { .Some(before) => lines.push(xp_line(s, before)), .None => () }
+
+    let counts = count_names(s.inventory)
+    let entries: Vec<str> = []
+    for name in counts.keys_view() {
+        let n = counts.get_cloned(name) ?? 0
+        entries.push(if n > 1 { "$name x$n" } else { name.clone() })
+    }
+    let more = if entries.len() > 8 { ", +${entries.len() - 8} more" } else { "" }
+    let shown = if entries.is_empty() { "(empty)" } else { std.text.join(first(entries, 8).to_vec(), ", ") }
+    lines.push("Inv ${s.inventory.len()}/28: $shown$more")
+
+    push_near(mut lines, "NPCs", s.nearby_npcs.map({ n => Near { name: n.name.clone(), distance: n.distance } }), 5)
+    push_near(mut lines, "Objs", s.nearby_locs.map({ l => Near { name: l.name.clone(), distance: l.distance } }), 5)
+    push_near(mut lines, "Ground", s.ground_items.map({ g =>
+        Near { name: if g.count > 1 { "${g.name} x${g.count}" } else { g.name.clone() }, distance: g.distance }
+    }), 4)
+    push_near(mut lines, "Players", s.nearby_players.map({ p => Near { name: p.name.clone(), distance: p.distance } }), 3)
+
+    let blockers = blocking_windows(s)
+    if !blockers.is_empty() { lines.push("[!] ${std.text.join(blockers, ", ")}") }
+    push_last_messages(mut lines, s)
+    std.text.join(lines, "\n")
+}
+
+priv fn xp_line(s: WorldState, before: [SkillState]) -> str {
+    let gains: Vec<str> = []
+    for k in s.skills {
+        for b in before {
+            if b.name != k.name { continue }
+            let gained = k.experience.to_i64() - b.experience.to_i64()
+            if gained > 0 { gains.push("${k.name} +${with_commas(gained)}") }
+        }
+    }
+    if gains.is_empty() { "XP: none gained" } else { "XP: ${std.text.join(gains, ", ")}" }
+}
+
+/// Things of one name around the character.
+priv struct Near {
+    name: str
+    distance: i32
+    count: u64 = 1
+}
+
+priv fn push_near(mut lines: Vec<str>, label: str, all: Vec<Near>, limit: u64) {
+    if all.is_empty() { return }
+    let places: Map<str, u64> = Map.new()
+    let groups: Vec<Near> = []
+    for n in all {
+        match places.get_cloned(n.name) {
+            .Some(i) => {
+                groups[i].count += 1
+                groups[i].distance = std.num.min(groups[i].distance, n.distance)
+            }
+            .None => { places.insert(n.name.clone(), groups.len()); groups.push(n.clone()) }
+        }
+    }
+    groups.sort_by({ a, b => a.distance.cmp(b.distance) })
+    let shown: Vec<str> = []
+    for g in first(groups, limit) {
+        shown.push("${g.name}${if g.count > 1 { " x${g.count}" } else { "" }} (${g.distance}t)")
+    }
+    let more = if groups.len() > limit { " +${groups.len() - limit} more" } else { "" }
+    lines.push("$label: ${std.text.join(shown, ", ")}$more")
+}
+
+/// The open windows that would get in the way of the next action.
+priv fn blocking_windows(s: WorldState) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.dialog.is_open {
+        let n = s.dialog.options.len()
+        out.push(if n > 0 { "dialog open ($n options)" } else { "dialog open" })
+    }
+    if s.bank.is_open { out.push("bank open") }
+    if s.shop.is_open { out.push("shop open (${s.shop.title})") }
+    match s.trade {
+        .Some(t) if t.is_open => {
+            // Closing this one declines the trade.
+            out.push("trade ${trade_screen(t)} screen open with ${t.partner.clone() ?? "unknown"}")
+            return out
+        }
+        _ => (),
+    }
+    if s.interface.is_open && !s.bank.is_open && !s.shop.is_open {
+        out.push("interface ${s.interface.interface_id} open")
+    } else if s.modal_open && !s.dialog.is_open {
+        out.push("modal ${s.modal_interface} open")
+    }
+    out
+}
+
+/// The last three different messages among the newest 40.
+priv fn push_last_messages(mut lines: Vec<str>, s: WorldState) {
+    let texts: Vec<str> = []
+    let counts: Vec<u64> = []
+    for m in last(s.game_messages, 40) {
+        if m.from_self { continue }
+        let text = strip_colors(m.text)
+        if is_player_chat(m.kind) && !m.sender.is_empty() { text = "${m.sender}: $text" }
+        let n = texts.len()
+        if n > 0 && texts[n - 1] == text { counts[n - 1] += 1 } else { texts.push(text); counts.push(1) }
+    }
+    for i in texts.len().saturating_sub(3)..texts.len() {
+        lines.push("> ${texts[i]}${if counts[i] > 1 { " (x${counts[i]})" } else { "" }}")
+    }
+}

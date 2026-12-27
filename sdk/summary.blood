@@ -1,0 +1,283 @@
+/// World states as short JSON, for programs that have to read them.
+namespace sdk
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WorldDetail {
+    /// At most 10 things of each kind nearby and 5 messages.
+    Brief
+    /// At most 50 of each.
+    Full
+}
+
+/// A list that was cut short and says how long it was.
+@derive(std.Json)
+pub struct WorldList<T> {
+    pub total: u64 = 0
+    pub items: Vec<T> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Player {
+    pub name: str
+    pub combat_level: i32
+    pub x: i32
+    pub z: i32
+    pub level: i32
+    pub hp: i32
+    pub max_hp: i32
+    pub run_energy: i32
+    pub is_dead: bool
+    pub in_combat: bool
+    pub combat_target_index: Option<i32>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Skill {
+    pub name: str
+    pub level: i32
+    pub base_level: i32
+    pub xp: i32
+}
+
+@derive(std.Json)
+pub struct WorldSummary.Item {
+    pub slot: i32
+    pub id: i32
+    pub name: str
+    pub count: i32
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Inventory {
+    pub free_slots: i64
+    pub items: Vec<WorldSummary.Item>
+}
+
+@derive(std.Json)
+pub struct WorldSummary.Worn {
+    pub slot: i32
+    pub id: i32
+    pub name: str
+}
+
+@derive(std.Json)
+pub struct WorldSummary.DialogOption {
+    pub index: i32
+    pub text: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Dialog {
+    pub text: Option<str>
+    pub is_waiting: bool
+    pub options: Vec<WorldSummary.DialogOption>
+}
+
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum WindowKind {
+    Shop
+    Bank
+    Trade
+    Ge
+    Interface
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Button {
+    pub component_id: i32
+    pub text: str
+}
+
+/// The window in the way. Its options are clicked by `component_id`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Window {
+    pub kind: WindowKind
+    pub interface_id: i32
+    pub options: Vec<WorldSummary.Button>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Npc {
+    pub index: i32
+    pub id: i32
+    pub name: str
+    pub combat_level: i32
+    pub x: i32
+    pub z: i32
+    pub distance: i32
+    pub hp: Option<i32>
+    pub max_hp: Option<i32>
+    pub in_combat: bool
+    pub reachable: Option<bool>
+    pub options: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.OtherPlayer {
+    pub index: i32
+    pub name: str
+    pub combat_level: i32
+    pub x: i32
+    pub z: i32
+    pub distance: i32
+}
+
+@derive(std.Json)
+pub struct WorldSummary.Loc {
+    pub id: i32
+    pub name: str
+    pub x: i32
+    pub z: i32
+    pub distance: i32
+    pub reachable: Option<bool>
+    pub options: Vec<str>
+}
+
+@derive(std.Json)
+pub struct WorldSummary.Drop {
+    pub id: i32
+    pub name: str
+    pub count: i32
+    pub x: i32
+    pub z: i32
+    pub distance: i32
+    pub reachable: Option<bool>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary.Nearby {
+    pub npcs: WorldList<WorldSummary.Npc>
+    pub players: WorldList<WorldSummary.OtherPlayer>
+    pub locs: WorldList<WorldSummary.Loc>
+    pub ground_items: WorldList<WorldSummary.Drop>
+}
+
+@derive(std.Json)
+pub struct WorldSummary.Chat {
+    pub from: str
+    pub text: str
+    pub private: bool
+}
+
+@derive(std.Json)
+pub struct WorldSummary.Messages {
+    pub chat: Vec<WorldSummary.Chat>
+    pub system: Vec<str>
+}
+
+/// A state cut down to what decisions need.
+///
+/// Every key is always there, and only `WorldDetail` limits the lists. So code written on a quiet
+/// tile also works on a crowded one.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldSummary {
+    pub tick: i32
+    pub in_game: bool
+    pub state_age_ms: Option<i64>
+    pub player: Option<WorldSummary.Player>
+    pub skills: Vec<WorldSummary.Skill>
+    pub inventory: WorldSummary.Inventory
+    pub equipment: Vec<WorldSummary.Worn>
+    pub dialog: Option<WorldSummary.Dialog>
+    pub modal: Option<WorldSummary.Window>
+    pub nearby: WorldSummary.Nearby
+    /// Messages after the tick asked for, oldest first.
+    pub messages: WorldSummary.Messages
+}
+
+pub fn summarize_state(s: WorldState, age_ms: Option<i64> = .None, since_tick: i32 = -1, detail: WorldDetail = .Brief) -> WorldSummary {
+    let (near, said): (u64, u64) = if detail is .Full { (50, 50) } else { (10, 5) }
+    let fresh = s.game_messages.filter({ m => m.tick > since_tick })
+    let chat = fresh.filter({ m => is_from_others(m) })
+    let system = fresh.filter({ m => !is_player_chat(m.kind) })
+    WorldSummary {
+        tick: s.tick,
+        in_game: s.in_game,
+        state_age_ms: age_ms,
+        player: s.player.clone().map({ move p => summarize_player(p) }),
+        skills: s.skills.filter({ k => !is_unnamed_skill(k.name) }).map({ k =>
+            WorldSummary.Skill { name: k.name.clone(), level: k.level, base_level: k.base_level, xp: k.experience }
+        }),
+        inventory: WorldSummary.Inventory {
+            free_slots: 28 - s.inventory.len().to_i64(),
+            items: s.inventory.map({ i => WorldSummary.Item { slot: i.slot, id: i.id, name: i.name.clone(), count: i.count } }),
+        },
+        equipment: s.equipment.map({ i => WorldSummary.Worn { slot: i.slot, id: i.id, name: i.name.clone() } }),
+        dialog: summarize_dialog(s.dialog),
+        modal: summarize_window(s),
+        nearby: WorldSummary.Nearby {
+            npcs: WorldList { total: s.nearby_npcs.len(), items: first(s.nearby_npcs, near).to_vec().map({ n => summarize_npc(n) }) },
+            players: WorldList { total: s.nearby_players.len(), items: first(s.nearby_players, near).to_vec().map({ p => summarize_other(p) }) },
+            locs: WorldList { total: s.nearby_locs.len(), items: first(s.nearby_locs, near).to_vec().map({ l => summarize_loc(l) }) },
+            ground_items: WorldList { total: s.ground_items.len(), items: first(s.ground_items, near).to_vec().map({ g => summarize_drop(g) }) },
+        },
+        messages: WorldSummary.Messages {
+            chat: last(chat, said).to_vec().map({ m =>
+                WorldSummary.Chat { from: m.sender.clone(), text: strip_colors(m.text), private: is_private_message(m) }
+            }),
+            system: last(system, said).to_vec().map({ m => named_message(m) }),
+        },
+    }
+}
+
+priv fn summarize_player(p: PlayerState) -> WorldSummary.Player {
+    WorldSummary.Player {
+        name: p.name.clone(), combat_level: p.combat_level, x: p.world_x, z: p.world_z, level: p.level,
+        hp: p.hp, max_hp: p.max_hp, run_energy: p.run_energy, is_dead: p.is_dead, in_combat: p.combat.in_combat,
+        combat_target_index: if p.combat.in_combat { .Some(p.combat.target_index) } else { .None },
+    }
+}
+
+priv fn summarize_dialog(d: DialogState) -> Option<WorldSummary.Dialog> {
+    if !d.is_open { return .None }
+    let options = d.options.map({ o => WorldSummary.DialogOption { index: o.index, text: o.text.clone() } })
+    .Some(WorldSummary.Dialog { text: d.text.clone(), is_waiting: d.is_waiting, options })
+}
+
+priv fn summarize_window(s: WorldState) -> Option<WorldSummary.Window> {
+    let kind: WindowKind = if trade_open(s) { .Trade }
+        else if exchange_open(s) { .Ge }
+        else if s.shop.is_open { .Shop }
+        else if s.bank.is_open { .Bank }
+        else if s.interface.is_open || s.modal_open { .Interface }
+        else { return .None }
+    if !s.interface.is_open { return .Some(WorldSummary.Window { kind, interface_id: s.modal_interface, options: [] }) }
+    let options = s.interface.options.map({ o => WorldSummary.Button { component_id: o.component_id, text: o.text.clone() } })
+    .Some(WorldSummary.Window { kind, interface_id: s.interface.interface_id, options })
+}
+
+priv fn summarize_npc(n: NearbyNpc) -> WorldSummary.Npc {
+    WorldSummary.Npc {
+        index: n.index, id: n.id, name: n.name.clone(), combat_level: n.combat_level, x: n.x, z: n.z, distance: n.distance,
+        hp: n.hp, max_hp: n.max_hp, in_combat: n.in_combat, reachable: n.reachable, options: n.options.clone(),
+    }
+}
+
+priv fn summarize_other(p: NearbyPlayer) -> WorldSummary.OtherPlayer {
+    WorldSummary.OtherPlayer {
+        index: p.index, name: p.name.clone(), combat_level: p.combat_level, x: p.x, z: p.z, distance: p.distance,
+    }
+}
+
+priv fn summarize_loc(l: NearbyLoc) -> WorldSummary.Loc {
+    WorldSummary.Loc {
+        id: l.id, name: l.name.clone(), x: l.x, z: l.z, distance: l.distance, reachable: l.reachable, options: l.options.clone(),
+    }
+}
+
+priv fn summarize_drop(g: GroundItem) -> WorldSummary.Drop {
+    WorldSummary.Drop {
+        id: g.id, name: g.name.clone(), count: g.count, x: g.x, z: g.z, distance: g.distance, reachable: g.reachable,
+    }
+}
