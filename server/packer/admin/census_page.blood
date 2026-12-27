@@ -1,62 +1,132 @@
 namespace packer.admin
 
-/// The row a page shows for one object.
-@derive(Copy)
+/// What the page shows of one object.
 priv struct CensusRow {
-    priv id: i32
-    priv held: Held
+    id: i32
+    held: Held
+    name: str
+    debugname: str = ""
+    tradeable: bool = false
+    members: bool = false
+    cost: i32 = 0
 }
 
-priv fn census_row(mut w: std.json.Writer, row: CensusRow, objs: rscache.Configs<rscache.ObjType>) {
-    let name = "obj${row.id}"
-    let debugname = ""
-    let (tradeable, cost, members) = (false, 0i32, false)
-    if objs.get(row.id) is .Some(o) {
-        if o.name is .Some(real) { name = real.clone() }
-        debugname = o.debugname.clone()
-        tradeable = o.tradeable
-        cost = o.cost
-        members = o.members
-    }
-    w.begin_array()
-    w.i64(row.id.to_i64())
-    w.str(name)
-    w.str(debugname)
-    w.i64(row.held.copies)
-    w.i64(row.held.holders)
-    w.i64(if tradeable { 1 } else { 0 })
-    w.i64(cost.to_i64())
-    w.i64(if members { 1 } else { 0 })
-    w.end_array()
+priv fn census_row(id: i32, held: Held, objs: rscache.Configs<rscache.ObjType>) -> CensusRow {
+    let .Some(o) = objs.get(id) else { return CensusRow { id, held, name: "obj$id" } }
+    CensusRow { id, held, name: o.name.clone() ?? "obj$id", debugname: o.debugname.clone(), tradeable: o.tradeable, members: o.members, cost: o.cost }
 }
 
-/// Text that goes between tags or into a script of a page.
+/// Text that goes between tags or into an attribute of a page.
 priv fn page_text(text: str) -> str {
-    std.text.replace(std.text.replace(std.text.replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+    let out = text.clone()
+    for (from, to) in [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("\"", "&quot;")] { out = std.text.replace(out, from, to) }
+    out
+}
+
+/// A number with a comma between thousands.
+priv fn commas(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "${n % 1000}"
+    "${commas(n / 1000)},${std.text.repeat("0", 3 - rest.len())}$rest"
+}
+
+priv fn counted(n: i64, one: str, many: str) -> str { "<b>${commas(n)}</b> ${if n == 1 { one } else { many }}" }
+
+/// The most copies of an object that each bar of the histogram counts. The last has no end.
+priv const BARS: [i64; 12] = [1, 2, 3, 5, 10, 25, 100, 1000, 10_000, 100_000, 1_000_000, i64.MAX]
+
+priv fn bar_of(copies: i64) -> u64 {
+    for i in 0..BARS.len() { if copies <= BARS[i] { return i } }
+    BARS.len() - 1
+}
+
+priv fn short_number(n: i64) -> str { if n >= 1_000_000 { "${n / 1_000_000}M" } else if n >= 1000 { "${n / 1000}K" } else { "$n" } }
+
+/// What stands under a bar, and in full.
+priv fn bar_names(i: u64) -> (str, str) {
+    let high = BARS[i]
+    let below = if i == 0 { 0i64 } else { BARS[i - 1] }
+    if high == i64.MAX { return ("${short_number(below)}+", "${commas(below + 1)}+ copies") }
+    if high == below + 1 { return ("$high", if high == 1 { "1 copy" } else { "$high copies" }) }
+    // From 1,001 on, a round number says it better.
+    let low = if below >= 1000 { short_number(below) } else { "${below + 1}" }
+    ("$low–${short_number(high)}", "${commas(below + 1)}–${commas(high)} copies")
+}
+
+priv fn per_cent(part: i64, whole: i64) -> str { "${part * 100 / whole}.${part * 1000 / whole % 10}%" }
+
+/// A radio button for each bar, and the first for all of them. They come before all that depends on them.
+priv fn bar_picks() -> str {
+    let out: Vec<str> = ["<input type=\"radio\" class=\"pick\" name=\"bar\" id=\"b-all\" autocomplete=\"off\" aria-label=\"Every number of copies\" checked>"]
+    for i in 0..BARS.len() { out.push("<input type=\"radio\" class=\"pick\" name=\"bar\" id=\"b$i\" autocomplete=\"off\" aria-label=\"${bar_names(i).1}\">") }
+    std.text.join(out, "\n")
+}
+
+/// The histogram. Each bar is the label of its radio button.
+priv fn census_chart(rows: [CensusRow]) -> str {
+    let counts: Vec<i64> = [0 for _ in 0..BARS.len()]
+    for row in rows { counts[bar_of(row.held.copies)] += 1 }
+    let most: i64 = 0
+    for n in counts { most = std.num.max(most, n) }
+    let step: i64 = if most > 200 { 100 } else if most > 80 { 50 } else { 20 }
+    let lines = std.num.max((most + step - 1) / step, 1)
+    let top = lines * step
+    let out = "<div class=\"chart\"><div class=\"lines\">"
+    for i in 0..lines + 1 { out.push("<i style=\"bottom:${per_cent(i * step, top)}\"><span>${commas(i * step)}</span></i>") }
+    out.push("</div><div class=\"bars\">\n")
+    for i in 0..BARS.len() {
+        let (short, full) = bar_names(i)
+        let n = counts[i]
+        let mark = if n == most { " class=\"most\"" } else { "" }
+        out.push("<label class=\"bar\" for=\"b$i\" style=\"--part:${per_cent(n, top)}\" title=\"${commas(n)} ${if n == 1 { "item" } else { "items" }} with $full\"><span class=\"room\"><i></i><b$mark>${commas(n)}</b></span><span class=\"name\">$short</span></label>\n")
+    }
+    out.push("</div></div>")
+    out
+}
+
+/// The style rules that choosing a bar sets off.
+priv fn bar_rules() -> str {
+    let out = "#b-all:not(:checked) ~ section .bar i { background: var(--series-1-soft); }\n#b-all:not(:checked) ~ section .controls .chip { display: inline-flex; }\n"
+    for i in 0..BARS.len() {
+        let on = "#b$i:checked ~ section"
+        out.push("$on .item:not(.b$i) { display: none !important; }\n$on .bar[for=b$i] .room i { background: var(--series-1); }\n$on .bar[for=b$i] .room b { visibility: visible; }\n")
+    }
+    out
+}
+
+/// Where each row comes when they are sorted by `key`. Equals keep their order.
+priv fn ranks<K: std.Ord>(rows: [CensusRow], key: |CensusRow| -> K) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    order.sort_by_key({ i => key(rows[i]) })
+    let out: Vec<u64> = [0 for _ in 0..rows.len()]
+    for at in 0..order.len() { out[order[at]] = at }
+    out
 }
 
 /// A page that shows a census, with the names of the objects in the build in `pack`.
 pub fn census_page(c: Census, objs: rscache.Configs<rscache.ObjType>, title: str, date: str, sprites: str) -> str {
     let rows: Vec<CensusRow> = []
-    for id in c.items.keys() { if c.items.get_cloned(id) is .Some(held) { rows.push(CensusRow { id, held }) } }
+    for id in c.items.keys() { if c.items.get_cloned(id) is .Some(held) { rows.push(census_row(id, held, objs)) } }
     rows.sort_by_key({ row => (row.held.copies, row.held.holders, row.id) })
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_object("meta", { w =>
-        w.field_str("title", title)
-        w.field_str("date", date)
-        w.field_i64("files", c.files)
-        w.field_i64("skipped", c.skipped)
-        w.field_i64("geItems", c.ge_items)
-        w.field_i64("distinct", rows.len().to_i64())
-        w.field_i64("defined", objs.count().to_i64())
-        w.field_str("sprites", sprites)
-    })
-    w.field_array("rows", { w => for row in rows { census_row(mut w, row, objs) } })
-    w.end_object()
-    // A script ends at the first "</script", even inside a string.
-    let data = std.text.replace(w.finish(), "<", "\\u003c")
-    census_html(page_text(title), page_text(date), data)
+    let common = ranks(rows, { row => (-row.held.copies, -row.held.holders) })
+    let holders = ranks(rows, { row => (row.held.holders, row.held.copies, row.id) })
+    let value = ranks(rows, { row => (-row.cost.to_i64(), row.held.copies) })
+    let names = ranks(rows, { row => (row.name.lower(), row.id) })
+    let sprite = page_text(sprites)
+    let items: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let kinds = "item b${bar_of(row.held.copies)}"
+        if row.debugname.starts_with("trail_clue") { kinds.push(" clue") }
+        if row.tradeable { kinds.push(" trade") }
+        let tags = if row.tradeable { "tradeable" } else { "untradeable" }
+        if row.members { tags.push(" · members") }
+        if row.cost > 1 { tags.push(" · ${commas(row.cost.to_i64())} gp") }
+        items.push("<div class=\"$kinds\" title=\"obj ${row.id}\" style=\"--common:${common[i]};--holders:${holders[i]};--value:${value[i]};--name:${names[i]}\"><img loading=\"lazy\" src=\"$sprite${row.id}.png\" alt=\"\" width=\"36\" height=\"32\"><span class=\"name\">${page_text(row.name)}</span><span class=\"dbg\">${page_text(row.debugname)} #${row.id}</span><span>${counted(row.held.copies, "copy", "copies")}</span><span>${counted(row.held.holders, "holder", "holders")}</span><span class=\"tags\">$tags</span></div>")
+    }
+    let count = commas(rows.len().to_i64())
+    let intro = "Scanned <b>${commas(c.files)}</b> player saves (backpack, worn, bank) plus Grand Exchange escrow on <b>${page_text(date)}</b>. <b>$count</b> of <b>${commas(objs.count().to_i64())}</b> item types exist with at least one copy; items with zero copies are omitted. Ground items are not counted."
+    census_html(page_text(title), page_text(date), intro, bar_rules(), bar_picks(), census_chart(rows), std.text.join(items, "\n"), count, sprite)
 }
 
 /// Reads the objects of the build in `pack` with everything the game works out about them.

@@ -52,8 +52,8 @@ pub fn Metrics.new() -> Metrics {
 pub fn Metrics.text(m: Metrics, node_id: i32) -> str {
     let world = "nodeId=\"$node_id\""
     let o = std.bytes.Bytes.new()
-    put_number(mut o, world, "active_players", "gauge", "Active player count.", m.players)
-    put_number(mut o, world, "active_npcs", "gauge", "Active NPC count.", m.npcs)
+    put_number(mut o, world, Metric { name: "active_players", kind: .Gauge, help: "Active player count." }, m.players)
+    put_number(mut o, world, Metric { name: "active_npcs", kind: .Gauge, help: "Active NPC count." }, m.npcs)
     put_histogram(mut o, world, "cycle_ms", "Overall", m.cycle)
     put_histogram(mut o, world, "cycle_world_ms", "World (not overall)", m.world)
     put_histogram(mut o, world, "cycle_client_in_ms", "Client In", m.client_in)
@@ -63,24 +63,30 @@ pub fn Metrics.text(m: Metrics, node_id: i32) -> str {
     put_histogram(mut o, world, "cycle_zone_ms", "Zone", m.zone)
     put_histogram(mut o, world, "cycle_login_ms", "Login", m.login)
     put_histogram(mut o, world, "cycle_logout_ms", "Logout", m.logout)
-    put_number(mut o, world, "cycle_bandwidth_in_bytes", "counter", "Total incoming bandwidth in bytes.", m.bytes_in)
-    put_number(mut o, world, "cycle_bandwidth_out_bytes", "counter", "Total outgoing bandwidth in bytes.", m.bytes_out)
-    put_number(mut o, world, "session_events_published", "counter", "Total number of session events published.", m.session_events)
+    put_number(mut o, world, Metric { name: "cycle_bandwidth_in_bytes", kind: .Counter, help: "Total incoming bandwidth in bytes." }, m.bytes_in)
+    put_number(mut o, world, Metric { name: "cycle_bandwidth_out_bytes", kind: .Counter, help: "Total outgoing bandwidth in bytes." }, m.bytes_out)
+    put_number(mut o, world, Metric { name: "session_events_published", kind: .Counter, help: "Total number of session events published." }, m.session_events)
     std.text.from_utf8_lossy(o.view_of())
 }
 
-priv fn put_head(mut o: std.bytes.Bytes, name: str, kind: str, help: str) {
+@derive(Copy)
+priv enum MetricKind { Gauge, Counter, Histogram }
+
+priv struct Metric { name: str, kind: MetricKind, help: str }
+
+priv fn put_head(mut o: std.bytes.Bytes, m: Metric) {
     if o.len() > 0 { o.push_byte('\n') }
-    o.push_str("# HELP lostcity_$name $help\n# TYPE lostcity_$name $kind\n")
+    let kind = match m.kind { .Gauge => "gauge", .Counter => "counter", .Histogram => "histogram" }
+    o.push_str("# HELP lostcity_${m.name} ${m.help}\n# TYPE lostcity_${m.name} $kind\n")
 }
 
-priv fn put_number(mut o: std.bytes.Bytes, world: str, name: str, kind: str, help: str, value: i64) {
-    put_head(mut o, name, kind, help)
-    o.push_str("lostcity_$name{$world} $value\n")
+priv fn put_number(mut o: std.bytes.Bytes, world: str, m: Metric, value: i64) {
+    put_head(mut o, m)
+    o.push_str("lostcity_${m.name}{$world} $value\n")
 }
 
 priv fn put_histogram(mut o: std.bytes.Bytes, world: str, name: str, what: str, h: Histogram) {
-    put_head(mut o, name, "histogram", "$what processing duration in milliseconds.")
+    put_head(mut o, Metric { name: name.clone(), kind: .Histogram, help: "$what processing duration in milliseconds." })
     for i in 0..h.limits.len() { o.push_str("lostcity_${name}_bucket{le=\"${h.limits[i]}\",$world} ${h.counts[i]}\n") }
     o.push_str("lostcity_${name}_bucket{le=\"+Inf\",$world} ${h.count}\n")
     o.push_str("lostcity_${name}_sum{$world} ${h.sum}\nlostcity_${name}_count{$world} ${h.count}\n")

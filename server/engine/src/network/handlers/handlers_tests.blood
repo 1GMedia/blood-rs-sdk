@@ -337,6 +337,48 @@ test "players set out for what they can see" {
     assert w.heard(1, [.UnsetMapFlag])
 }
 
+test "a click means the look of an npc or a loc that the player's variable picks" {
+    let d = hall(NodeConfig { debug: false })
+    // Each stands there as itself for scripts, and is seen as another or, where it is -1, not at all.
+    let npc = rscache.NpcType.blank(2)
+    npc.op = [.None, .None, .None, .None, .None]
+    npc.multivarp = 0
+    npc.multinpc = [0, -1]
+    d.cache.npcs.push(npc)
+    d.cache.varbits.push(rscache.VarBitType { id: 0, basevar: 0, startbit: 0, endbit: 1 })
+    let loc = rscache.LocType.blank(3)
+    loc.active = 1
+    loc.op = [.None, .None, .Some("Search"), .None, .None]
+    loc.multivarbit = 0
+    loc.multiloc = [1, -1]
+    d.cache.locs.push(loc)
+    let w = World.new(d)
+    w.invite(d, 1, "ann", HALL)
+    let _ = w.ground.place_loc(Loc.new(HALL, 1, 1, .Respawn, 3, 10, 0))
+    let .Some(kind) = d.cache.npcs.get(2) else { assert false; return }
+    let .Some(r) = w.add_npc(d, Npc.new(d.cache, HALL, kind, .Respawn), -1) else { assert false; return }
+    let slot = w.npcs[r.slot].nid
+    {
+        let area = SeenArea.new()
+        area.npcs.add(slot.to_u64())
+        w.infos.areas[1] = .Some(move area)
+    }
+    let talk = ClientMessage.OpNpc { op: 1, slot }
+    let open = ClientMessage.OpLoc { op: 1, x: HALL.x, z: HALL.z, loc: 3 }
+    let search = ClientMessage.OpLoc { op: 3, x: HALL.x, z: HALL.z, loc: 3 }
+    for (value, answers) in [(0i32, [true, true, false]), (1, [false, false, true]), (2, [false, false, true])] {
+        w.players[1].vars[0] = value
+        assert [w.ask(d, 1, talk), w.ask(d, 1, open), w.ask(d, 1, search)] == answers
+    }
+    w.players[1].vars[0] = 0
+    assert w.ask(d, 1, open)
+    // The script is that of the loc that stands there.
+    assert w.players[1].mob.target_op == engine.trigger.APLOC1
+    let .Loc(key) = w.players[1].mob.target else { assert false; return }
+    let .Some(l) = w.ground.loc(key) else { assert false; return }
+    assert l.look.kind == 3
+}
+
 test "a walk starts near the player" {
     let d = hall(NodeConfig { debug: false, client_routefinder: true })
     let w = World.new(d)
