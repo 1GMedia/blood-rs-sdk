@@ -220,10 +220,8 @@ and it doesn't take the bot over:
 
 ```blood
 let bot = sdk.connect(sdk.Config { username: "mybot", password: "secret", mode: .Observe })?
-loop {
-    // False if none came within the time, for example without a game client.
-    if bot.next_state(sdk.Link.now() + 10_000)? { sdk.Link.log("Tick ${bot.state.tick}") }
-}
+// Ends when no state came for ten seconds, for example without a game client.
+while bot.next_state(sdk.Link.now() + 10_000)? { sdk.Link.log("Tick ${bot.state.tick}") }
 ```
 
 A lost connection comes back by itself, and calls that wait go on after it. `bot.connection` tells how it
