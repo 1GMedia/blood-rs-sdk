@@ -1,0 +1,83 @@
+namespace sdk.api_docs
+
+priv const SOURCE: str = """
+    /// How to walk.
+    namespace sdk
+
+    /// Goes to a place,
+    /// slowly.
+    ///
+    /// Or not.
+    pub fn Bot.go<L: LocTarget, F: Named + std.Clone>(mut b: Bot, target: L, list: Vec<(i32, F)>, how: Map<str, i32> = Map.new(), o: Options = Options {}) -> Option<L>
+        needs { Link, std.sys.Fs } fails { Halt, std.NotFound } {
+        fail .OutOfTime
+    }
+    priv fn hidden() {}
+    pub fn Bot.x(b: Bot) -> i32 { 1 }
+
+    pub fn helper(text: str, f: (i32) -> bool) needs { Link } fails { Halt } { other(text)? }
+    /// Limits.
+    @derive(std.Eq)
+    pub struct Options {
+        /// Seen.
+        pub limit: i32 = 0
+        /// Not seen.
+        priv secret: str = ""
+        @std.Json(raw: true)
+        pub done: bool = false
+    }
+    pub bundle All = { Link.Live }
+    pub const MOST: i32 = 5
+    """
+
+test "the reference has every public call with its names, types, defaults and failures" {
+    let f = read_source("walk", SOURCE)
+    assert f.about == "How to walk."
+    assert f.functions.len() == 3
+    assert f.functions[0] == FunctionDoc {
+        owner: "Bot"
+        call: "bot.go(target: LocTarget, list: Vec<(i32, Named + std.Clone)>, how: Map<str, i32> = Map.new(), o: Options = Options {}) -> Option<LocTarget> fails { Halt, std.NotFound }"
+        about: "Goes to a place, slowly. Or not."
+    }
+    assert f.functions[1].call == "bot.x() -> i32"
+    assert f.functions[2].call == "sdk.helper(text: str, f: (i32) -> bool)"
+    assert f.constants == ["sdk.MOST"]
+}
+
+test "the reference shows types without their private parts" {
+    let f = read_source("walk", SOURCE)
+    assert f.types.len() == 2
+    assert f.types[0] == TypeDoc { name: "Options", about: "Limits.", code: "struct Options {\n    /// Seen.\n    limit: i32 = 0\n    done: bool = false\n}" }
+    assert f.types[1].name == "All" && f.types[1].code == "bundle All = { Link.Live }"
+}
+
+test "the reference follows its titles, and unknown files come last" {
+    let docs = render([read_source("new", "namespace sdk.new\npub fn a(x: A | B) {}\n"), read_source("walk", SOURCE), read_source("empty", "namespace sdk\n")])
+    let walk: Option<u64> = try docs.find("\n## Walking and doors\n\nHow to walk.\n")
+    let new: Option<u64> = try docs.find("\n## new\n\n| Call | What it does |\n|---|---|\n| `sdk.new.a(x: A \\| B)` |  |\n")
+    match (walk, new) { (.Some(a), .Some(b)) => assert a < b, _ => assert false }
+    assert !docs.contains("## empty")
+}
+
+test "odd source doesn't stop the reference" {
+    for text in ["pub fn ", "pub fn a(", "pub struct", "pub struct {", "pub fn a<T(b", "///", "pub const X", "pub fn é(é: é) -> {", "namespace "] {
+        let f = read_source("odd", text)
+        assert render([f]).len() > 0
+    }
+}
+
+test "--check fails until the reference is written again" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, sdk.programs.StageLink([]) } {
+        assert run([]) == 1
+        std.sys.Fs.make_dir_all("sdk/wire")?
+        std.sys.Fs.write("sdk/package.blood", std.bytes.of_str("Package {}"))?
+        std.sys.Fs.write("sdk/walk.blood", std.bytes.of_str(SOURCE))?
+        std.sys.Fs.write("sdk/walk_tests.blood", std.bytes.of_str("pub fn no() {}"))?
+        assert run(["--check"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("sdk/API.md is stale. Run `blood run sdk.api_docs.main` and commit the result.")
+        assert run([]) == 0 && run(["--check"]) == 0
+        assert !std.sys.Fs.read_text("sdk/API.md")?.contains("sdk.no(")
+        std.sys.Fs.write("sdk/walk.blood", std.bytes.of_str("$SOURCE\npub fn more() {}\n"))?
+        assert run(["--check"]) == 1
+    }
+}

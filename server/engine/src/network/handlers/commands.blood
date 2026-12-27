@@ -1,0 +1,356 @@
+namespace engine
+
+priv const STAT_NAMES: [str; 21] = [
+    "attack", "defence", "strength", "hitpoints", "ranged", "prayer", "magic", "cooking", "woodcutting", "fletching",
+    "fishing", "firemaking", "crafting", "smithing", "mining", "herblore", "agility", "thieving", "slayer", "stat19", "runecraft",
+]
+
+/// The number of a skill, by its lower-case name.
+priv fn stat_by_name(name: str) -> Option<u64> { STAT_NAMES.find_index { known => known == name } }
+
+/// What a member of staff typed after `::`.
+priv struct Command {
+    /// In lower case.
+    name: str
+    args: Vec<str>
+    /// As it was typed.
+    text: str
+}
+
+priv fn Command.arg(c: Command, i: u64) -> str { c.args.get_cloned(i) ?? "" }
+
+/// Argument `i` as a number, or `other` when it is none.
+priv fn Command.number(c: Command, i: u64, other: i32) -> i32 { if c.args.get_view(i) is .Some(text) { leading_int(text) ?? other } else { other } }
+
+/// Runs a chat command. What is there for whom: moderators (2) go places and discipline players,
+/// administrators (3) change the game, and developers (4) test scripts, but not on a live world.
+pub fn World.run_command(mut w: World, d: GameData, p: u64, text: str) -> bool needs { ScriptServices } {
+    if text.len() > 80 { return false }
+    let words: Vec<str> = [word.clone() for word in std.text.split(std.text.lower(text), " ")]
+    let c = Command { name: (try words.remove(0)).ok() ?? "", args: move words, text: text.clone() }
+    if c.name.is_empty() { return false }
+    let level = w.players[p].staff_level
+    if level >= 2 { w.log_session(p, .Moderator, "Ran cheat $text") }
+    let ran: Option<bool> = .None
+    if level >= 4 && !d.config.node.production { ran = w.run_developer_command(d, p, c) }
+    if ran.is_none() && level >= 3 { ran = w.run_admin_command(d, p, c) }
+    if ran.is_none() && level >= 2 { ran = w.run_moderator_command(d, p, c) }
+    ran ?? true
+}
+
+// Each of these returns none for a command that is not its own, and else whether it worked.
+
+priv fn World.run_developer_command(mut w: World, d: GameData, p: u64, c: Command) -> Option<bool> needs { ScriptServices } {
+    if !d.config.node.debug_proc_char.is_empty() && c.name.starts_with(d.config.node.debug_proc_char) { return .Some(w.run_debug_script(d, p, c)) }
+    match c.name {
+        "reload" => w.reload_wanted = true
+        "rebuild" => {
+            w.players[p].message_game("Rebuilding scripts...")
+            w.rebuild_wanted = true
+        }
+        "speed" => {
+            if c.args.is_empty() {
+                w.players[p].message_game("Usage: ::speed <ms>")
+                return .Some(false)
+            }
+            let ms = c.number(0, 20)
+            if ms < 20 {
+                w.players[p].message_game("::speed input was too low.")
+                return .Some(false)
+            }
+            w.players[p].message_game("World speed was changed to ${ms}ms")
+            w.tick_ms = ms
+        }
+        "fly" => {
+            let on = w.players[p].mob.strategy != .Fly
+            w.players[p].mob.strategy = if on { .Fly } else { .Smart }
+            w.players[p].message_game("Changed move strategy: ${if on { "fly" } else { "smart" }}")
+        }
+        "naive" => {
+            let on = w.players[p].mob.strategy != .Naive
+            w.players[p].mob.strategy = if on { .Naive } else { .Smart }
+            w.players[p].message_game("Naive move strategy: ${if on { "naive" } else { "smart" }}")
+        }
+        "random" => w.players[p].afk_event_ready = true
+        _ => return .None
+    }
+    .Some(true)
+}
+
+/// Runs a script from chat, such as `::~max` for `[debugproc,max]`, with the words after it as its
+/// arguments.
+priv fn World.run_debug_script(mut w: World, d: GameData, p: u64, c: Command) -> bool needs { ScriptServices } {
+    let name = c.name[1..].clone()
+    let .Some(script) = d.scripts.by_name("[debugproc,$name]") else { return false }
+    let args: Vec<ScriptArg> = []
+    let next: u64 = 0
+    for kind in d.scripts.get(script).params {
+        if kind == rscache.var_type.COORD {
+            args.push(.Int(typed_coord(c.text)))
+            continue
+        }
+        let word = c.arg(next)
+        next += 1
+        args.push(match kind {
+            rscache.var_type.STRING => .Text(word)
+            rscache.var_type.INT => .Int(leading_int(word) ?? 0)
+            rscache.var_type.OBJ | rscache.var_type.NAMEDOBJ => .Int(d.cache.objs.id_of(word))
+            rscache.var_type.NPC => .Int(d.cache.npcs.id_of(word))
+            rscache.var_type.LOC => .Int(d.cache.locs.id_of(word))
+            rscache.var_type.SEQ => .Int(d.cache.seqs.id_of(word))
+            rscache.var_type.STAT => .Int(if stat_by_name(word) is .Some(stat) { stat.to_i32() } else { -1 })
+            rscache.var_type.INV => .Int(d.cache.invs.id_of(word))
+            rscache.var_type.INTERFACE => .Int(d.cache.components.id_of(word))
+            rscache.var_type.SPOTANIM => .Int(d.cache.spotanims.id_of(word))
+            rscache.var_type.IDKIT => .Int(d.cache.idks.id_of(word))
+            _ => {
+                // Nobody can type one of these.
+                next -= 1
+                .Int(-1)
+            }
+        })
+    }
+    let state = w.new_script(d, script, .Player(w.player_ref(p)), .None, move args)
+    let _ = w.run_player_script(d, p, move state, false, false)
+    true
+}
+
+/// The coordinate in a command such as `~coord 0_50_50_22_18`.
+priv fn typed_coord(text: str) -> i32 {
+    let parts: Vec<i32> = []
+    for part in std.text.split(text, "_") { parts.push(leading_int(if parts.is_empty() && part.len() >= 6 && part.is_char_boundary(6) { part[6..] } else { part }) ?? 0) }
+    while parts.len() < 5 { parts.push(0) }
+    Coord { level: parts[0] & 3, x: ((parts[1] & 0xff) << 6) + (parts[3] & 63), z: ((parts[2] & 0xff) << 6) + (parts[4] & 63) }.pack()
+}
+
+/// Closes what a player has open and stops what they do. False when they still cannot be disturbed.
+priv fn World.interrupt(mut w: World, d: GameData, p: u64) -> bool needs { ScriptServices } {
+    w.close_modal(d, p, true)
+    if !w.can_access(p) { return false }
+    w.players[p].clear_interaction()
+    w.players[p].unset_map_flag()
+    true
+}
+
+/// The same for the player who typed the command, who is told.
+priv fn World.interrupt_self(mut w: World, d: GameData, p: u64) -> bool needs { ScriptServices } {
+    if w.interrupt(d, p) { return true }
+    w.players[p].message_game("Please finish what you are doing first.")
+    false
+}
+
+/// The player in the world whose name was typed. When there is none, the one who typed it is told.
+priv fn World.named_player(mut w: World, p: u64, name: str) -> Option<u64> {
+    if w.player_by_name(rsio.to_base37(name)) is .Some(other) { return .Some(other) }
+    w.players[p].message_game("$name is not logged in.")
+    .None
+}
+
+priv fn World.run_admin_command(mut w: World, d: GameData, p: u64, c: Command) -> Option<bool> needs { ScriptServices } {
+    // These act on other players, whom only a live world has.
+    if d.config.node.production {
+        match c.name {
+            "setvarother" | "getvarother" | "giveother" | "teleother" => return .Some(w.run_command_on_other(d, p, c))
+            "broadcast" => {
+                w.broadcast(d, if (try c.text.find(" ")).ok() is .Some(space) { c.text[space + 1..] } else { "" })
+                return .Some(true)
+            }
+            "reboot" => {
+                w.reboot_timer(0)
+                return .Some(true)
+            }
+            "slowreboot" => {
+                if c.args.is_empty() { return .Some(false) }
+                w.reboot_timer(ticks_in(c.number(0, 30)))
+                return .Some(true)
+            }
+            _ => {}
+        }
+    }
+    let needed: u64 = match c.name {
+        "setvar" | "setstat" => 2
+        "getvar" | "give" | "givemany" | "advancestat" | "locadd" | "npcadd" | "openmain" | "openoverlay" => 1
+        "givecrap" | "serverdrop" | "minme" | "closeoverlay" => 0
+        _ => return .None
+    }
+    if c.args.len() < needed { return .Some(false) }
+    let at = w.players[p].mob.at
+    match c.name {
+        "setvar" | "getvar" => return .Some(w.run_variable_command(d, p, c))
+        "give" | "givemany" => {
+            let obj = d.cache.objs.id_of(c.arg(0))
+            if obj == -1 { return .Some(false) }
+            w.give(d, p, obj, if c.name == "give" { std.num.max(c.number(1, 1), 1) } else { 1000 })
+        }
+        "givecrap" => {
+            let junk: Vec<i32> = []
+            for kind in d.cache.objs.all {
+                if (d.config.node.members || !kind.members) && kind.dummyitem == 0 && kind.certtemplate == -1 { junk.push(kind.id) }
+            }
+            if junk.is_empty() { return .Some(false) }
+            for _ in 0..28 { w.give(d, p, junk[w.dice.below(junk.len().to_i32()).to_u64()], 1) }
+        }
+        // Tries out what happens to a player whose connection breaks.
+        "serverdrop" => w.players[p].drop_connection()
+        "setstat" => {
+            let .Some(stat) = stat_by_name(c.arg(0)) else { return .Some(false) }
+            let .Some(level) = leading_int(c.arg(1)) else { return .Some(false) }
+            w.players[p].set_level(stat, level)
+        }
+        "advancestat" => {
+            let .Some(stat) = stat_by_name(c.arg(0)) else { return .Some(false) }
+            let level = c.number(1, 0)
+            if level < 1 || level > 99 { return .Some(false) }
+            w.players[p].stats[stat] = 0
+            w.players[p].base_levels[stat] = 1
+            w.players[p].levels[stat] = 1
+            w.add_xp(d, p, stat, xp_of_level(level), false)
+        }
+        "minme" => for stat in 0..STAT_COUNT { w.players[p].set_level(stat, if stat == 3 { 10 } else { 1 }) }
+        "locadd" => {
+            let .Some(kind) = d.cache.locs.by_name(c.arg(0)) else { return .Some(false) }
+            let _ = w.ground.add_loc(d.cache, Loc.new(at, kind.width, kind.length, .Despawn, kind.id, routefinder.loc_shape.CENTREPIECE_STRAIGHT, 0), 500)
+            w.players[p].message_game("Loc Added: ${c.arg(0)} (ID: ${kind.id})")
+        }
+        "npcadd" => {
+            let .Some(kind) = d.cache.npcs.by_name(c.arg(0)) else { return .Some(false) }
+            let _ = w.add_npc(d, Npc.new(d.cache, at, kind, .Despawn), 500)
+        }
+        "openmain" | "openoverlay" => {
+            let .Some(com) = d.cache.components.by_name(c.arg(0)) else { return .Some(false) }
+            if com.root_layer != com.id { return .Some(false) }
+            if c.name == "openmain" { w.players[p].open_main_modal(com.id) } else { w.open_main_overlay(d, p, com.id) }
+        }
+        _ => w.open_main_overlay(d, p, -1)
+    }
+    .Some(true)
+}
+
+/// The ticks of 600 ms that some seconds take, a started one included.
+priv fn ticks_in(seconds: i32) -> i32 {
+    let ms = seconds.to_i64() * 1000
+    std.num.min(if ms > 0 { (ms + 599) / 600 } else { ms / 600 }, 0x7fff_ffff).to_i32()
+}
+
+priv fn World.give(mut w: World, d: GameData, p: u64, obj: i32, count: i32) { let _ = try w.inv_add(d, p, d.cache.inv, obj, count) }
+
+/// Sets or tells one of the player's own variables, named as the scripts name it.
+priv fn World.run_variable_command(mut w: World, d: GameData, p: u64, c: Command) -> bool needs { ScriptServices } {
+    let name = c.arg(0)
+    let setting = c.name == "setvar"
+    let value = c.number(1, 0)
+    if d.cache.varbits.by_name(name) is .Some(bits) {
+        let .Some(base) = d.cache.varps.get(bits.basevar) else { return false }
+        if base.protect && !w.interrupt_self(d, p) { return false }
+        if setting { w.players[p].set_varbit(d.cache, bits.id, value) }
+        w.players[p].message_game(if setting { "set $name: to $value" } else { "get $name: ${w.players[p].get_varbit(d.cache, bits.id)}" })
+        return true
+    }
+    let .Some(varp) = d.cache.varps.by_name(name) else { return false }
+    if setting {
+        if varp.protect && !w.interrupt_self(d, p) { return false }
+        w.players[p].set_var(d.cache, varp.id, value)
+        w.players[p].message_game("set $name: to $value")
+    } else {
+        w.players[p].message_game("get $name: ${w.players[p].var_as_text(varp)}")
+    }
+    true
+}
+
+priv fn Player.var_as_text(me: Player, varp: rscache.VarPlayerType) -> str { if varp.var_type == rscache.var_type.STRING { me.get_text_var(varp.id) } else { "${me.get_var(varp.id)}" } }
+
+/// Commands whose first argument is another player.
+priv fn World.run_command_on_other(mut w: World, d: GameData, p: u64, c: Command) -> bool needs { ScriptServices } {
+    let needed: u64 = match c.name { "setvarother" => 3, "teleother" => 1, _ => 2 }
+    if c.args.len() < needed { return false }
+    let name = c.arg(0)
+    let .Some(other) = w.named_player(p, name) else { return false }
+    if c.name == "giveother" {
+        let obj = d.cache.objs.id_of(c.arg(1))
+        if obj == -1 { return false }
+        w.give(d, other, obj, std.num.max(c.number(2, 1), 1))
+        return true
+    }
+    let varp = d.cache.varps.by_name(c.arg(1))
+    if c.name == "getvarother" {
+        let .Some(kind) = varp else { return false }
+        w.players[p].message_game("get ${kind.debugname}: ${w.players[other].var_as_text(kind)} on ${w.players[other].username}")
+        return true
+    }
+    let guarded = if c.name == "teleother" { true } else if varp is .Some(kind) { kind.protect } else { return false }
+    if guarded && !w.interrupt(d, other) {
+        w.players[p].message_game("$name is busy right now.")
+        return false
+    }
+    if varp is .Some(kind) && c.name == "setvarother" {
+        let value = c.number(2, 0)
+        w.players[other].set_var(d.cache, kind.id, value)
+        w.players[p].message_game("set ${kind.debugname}: to $value on ${w.players[other].username}")
+    } else {
+        w.tele_jump(other, w.players[p].mob.at)
+    }
+    true
+}
+
+priv fn World.run_moderator_command(mut w: World, d: GameData, p: u64, c: Command) -> Option<bool> needs { ScriptServices } {
+    match c.name {
+        "getcoord" => w.players[p].message_game(w.players[p].mob.at.format(","))
+        "tele" => {
+            // As `getcoord` shows it: level, map square and, if given, the tile in it.
+            let parts: Vec<Option<i32>> = [leading_int(part) for part in std.text.split(c.arg(0), ",")]
+            if parts.len() < 3 || !w.interrupt_self(d, p) { return .Some(false) }
+            let level = parts[0] ?? 0
+            let mx = parts[1] ?? 50
+            let mz = parts[2] ?? 50
+            let lx = if parts.len() > 3 { parts[3] ?? 32 } else { 32 }
+            let lz = if parts.len() > 4 { parts[4] ?? 32 } else { 32 }
+            if level < 0 || level > 3 || mx < 0 || mx > 255 || mz < 0 || mz > 255 || lx < 0 || lx > 63 || lz < 0 || lz > 63 { return .Some(false) }
+            w.tele_jump(p, Coord { level, x: (mx << 6) + lx, z: (mz << 6) + lz })
+        }
+        "ban" => return .Some(w.run_sentence(d, p, c))
+        "kick" => {
+            if c.args.is_empty() {
+                w.players[p].message_game("Usage: ::kick <username>")
+                return .Some(false)
+            }
+            let name = c.arg(0)
+            if w.player_by_name(rsio.to_base37(name)) is .Some(other) {
+                std.sys.Stdio.eprintln("[LOGOUT DEBUG] Admin ::kick command: $name kicked by ${w.players[p].username}")
+                w.players[other].logging_out = true
+                w.players[other].hang_up()
+                w.players[p].message_game("Player '$name' has been kicked from the game.")
+            } else {
+                w.players[p].message_game("Player '$name' does not exist or is not logged in.")
+            }
+        }
+        "mute" | "teleto" | "setvis" => {
+            if !d.config.node.production { return .None }
+            if c.name == "mute" { return .Some(w.run_sentence(d, p, c)) }
+            if c.args.is_empty() { return .Some(false) }
+            if c.name == "teleto" {
+                let .Some(other) = w.named_player(p, c.arg(0)) else { return .Some(false) }
+                if !w.interrupt_self(d, p) { return .Some(false) }
+                w.tele_jump(p, w.players[other].mob.at)
+            } else {
+                w.set_visibility(p, match c.arg(0) { "0" => .Default, "1" => .Soft, "2" => .Hard, _ => return .Some(false) })
+            }
+        }
+        _ => return .None
+    }
+    .Some(true)
+}
+
+/// Bans or mutes a player for some minutes.
+priv fn World.run_sentence(mut w: World, d: GameData, p: u64, c: Command) -> bool needs { std.sys.Clock } {
+    if c.args.len() < 2 {
+        w.players[p].message_game("Usage: ::${c.name} <username> <minutes>")
+        return false
+    }
+    let name = c.arg(0)
+    let minutes = std.num.max(c.number(1, 60), 0)
+    let until = wall_ms() + minutes.to_i64() * 60_000
+    let staff = w.players[p].username.clone()
+    if c.name == "ban" { w.ban_player(staff, name, until) } else { w.mute_player(staff, name, until) }
+    w.players[p].message_game("Player '$name' has been ${if c.name == "ban" { "banned" } else { "muted" }} for $minutes minutes.")
+    true
+}

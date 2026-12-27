@@ -55,7 +55,8 @@ pub enum ScriptFileError {
 }
 
 priv const COMPILER_VERSION: i32 = 27
-priv const PUSH_TEXT: i32 = 3
+/// A script with more local variables than this is damaged.
+priv const MOST_LOCALS: u64 = 65535
 
 pub fn Scripts.new() -> Scripts { Scripts {} }
 
@@ -137,7 +138,7 @@ priv fn read_script(id: i32, move p: rsio.Packet) -> Option<Script> {
     let texts: Vec<str> = []
     while p.pos < code_end && !p.overrun {
         let code = p.g2()
-        let operand = if code == PUSH_TEXT {
+        let operand = if code == engine.op.PUSH_CONSTANT_STRING {
             texts.push(p.gstr_to(0))
             (texts.len() - 1).to_i32()
         } else if has_wide_operand(code) {
@@ -148,14 +149,24 @@ priv fn read_script(id: i32, move p: rsio.Packet) -> Option<Script> {
         ops.push(ScriptOp { code, operand })
     }
     if p.overrun { return .None }
+    int_locals = std.num.max(std.num.max(int_locals, int_args), locals_named(ops, engine.op.PUSH_INT_LOCAL, engine.op.POP_INT_LOCAL))
+    text_locals = std.num.max(std.num.max(text_locals, text_args), locals_named(ops, engine.op.PUSH_STRING_LOCAL, engine.op.POP_STRING_LOCAL))
+    if int_locals > MOST_LOCALS || text_locals > MOST_LOCALS { return .None }
     .Some(Script { id, name, path, key, params, lines, int_locals, text_locals, int_args, text_args, ops, texts, switches })
+}
+
+/// One more than the highest local that `push` and `pop` instructions name, declared or not.
+priv fn locals_named(ops: [ScriptOp], push: i32, pop: i32) -> u64 {
+    let most: i32 = -1
+    for o in ops { if o.code == push || o.code == pop { most = std.num.max(most, o.operand) } }
+    (most.to_i64() + 1).to_u64()
 }
 
 /// Whether an instruction's operand takes four bytes rather than one. Commands take one, as do
 /// return, the discards, and gosub and jump without arguments.
 priv fn has_wide_operand(code: i32) -> bool {
     match code {
-        21 | 22 | 23 | 38 | 39 => false
+        engine.op.RETURN | engine.op.GOSUB | engine.op.JUMP | engine.op.POP_INT_DISCARD | engine.op.POP_STRING_DISCARD => false
         _ => code <= 100
     }
 }

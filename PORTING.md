@@ -15,7 +15,8 @@ same commit that finishes the replacement.
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
 | `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
 | `engine` | `server/engine` | the rest of engine `src` |
-| `packer` | `server/packer` | engine `tools` |
+| `packer` | `server/packer` | engine `tools`, web client `rsa.ts`, the content's Git hook script |
+| `setup` | `server/setup` | engine `src/setup.ts`, `view/setup.ejs` |
 | `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
 | `sdk` | `sdk` | `sdk` |
 | `gateway` | `server/gateway` | `server/gateway` |
@@ -78,6 +79,17 @@ reference output. Print reference values from the original code and put them in 
 - `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
   threads are not listed as workers.
 - `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.
+- `engine` stops a script that still points at a player or npc who has left once someone else has the
+  place. The original went on with an object that was no longer in the world.
+- `engine` dates logs with the start of the tick.
+- `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
+  later. What it still sends is not read.
+- `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat` and
+  `::advancestat` refuse a level that is not a number from 1 to 99, and `::givecrap` picks among the items
+  that can be given instead of trying numbers until one fits.
+- `engine` removes an npc whose own walk trigger removes it. The original left it in its zone as a ghost.
+- `engine` starts a patrol from the first stop when an npc turns into a type with a shorter round, and a
+  hunt that asks for an inventory that does not exist finds nobody. Both stopped the original's cycle.
 - `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The
@@ -121,16 +133,19 @@ reference output. Print reference values from the original code and put them in 
   - Code for client scripts, such as hooks, is left out. The original's server compiler never
     reaches it.
   - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
-- `engine` waits when a packet's size bytes have not arrived. The original read whatever its buffer held
-  from before, and lost its place in the stream.
-- `engine` cuts a message that is too long for its one-byte size. The original sent a wrong size,
-  which broke everything after it.
-- `engine` frees a loc or item that a script added once it is gone. Its key then finds nothing, so a
-  script that still needs its type keeps a copy.
-- `engine` reports map files that name an unknown item. The original stopped with an error.
-- `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
-  threads are not listed as workers.
-- `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.
+- `web` runs the public site, the live connections and the management port in one process. The original
+  passed everything through a worker thread over loopback, which it called "WebTransport". That was HTTP
+  and WebSocket, never HTTP/3, and no client opens a browser WebTransport session, so nothing is lost.
+- `web` draws `/market` on the server. An item or list is chosen by query (`?item=1511&range=30`), not by
+  `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, shows times in UTC,
+  and has no figures that follow the pointer over a chart. `/api/market/*` returns the same data.
+- `web` refuses a request head above 8 KiB or 32 header lines with 431, and a path with a badly formed
+  escape or `%2F` with 400. The original took larger heads and answered such paths with 404.
+- `web` answers a missing pack file with an empty 500, not Bun's error page.
+- `web` has no `/profile` and `/memory/heap` on the management port. Both returned data that only the
+  JavaScript engine has. `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
+- `web` packs each WebSocket message by itself with its own encoder. The packed bytes differ from the
+  original's; the messages are the same.
 - The world map page asks again when the map archive is damaged. The original stopped with a dead page. It
   also refuses player positions and traces that make no sense, some of which hung the original.
 - The world map keeps time in steps of 14 ms, and one that falls behind skips what it missed. The original
@@ -141,3 +156,54 @@ reference output. Print reference values from the original code and put them in 
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
+- `lite` reads and drops what only matters for drawing: colours, models, animations and positions of
+  interface parts, scrolling, sounds and projectiles.
+- `lite` answers an action on an unknown loc with `target_not_found` or `invalid_target`, and an unknown
+  action at once. The original left the queue waiting for both. When an action runs out of time, its
+  unanswered number question is forgotten too.
+- `lite` refuses `::` commands over 254 characters, which don't fit their packet, and coordinates outside
+  the world. A damaged interface script counts as -1 instead of running for ever.
+- `lite` gives up a login step after 30 seconds. The original waited for ever.
+- `lite` puts the keys of its JSON in the order of the `sdk` types. The values are the same.
+- `lite` keeps the files of each server once per process, so the first login to a server decides the
+  chat filter for all. A cache that can't be written only causes a warning.
+- `lite.swarm` logs in up to eight bots at a time. `lite.bench` shows no JavaScript heap, and leaves out
+  the check that clients share no interface parts, which can't happen here.
+- `bench-browser.ts` has no replacement. It measures the original client in Chrome.
+- `server/webclient/src/lite` keeps the runner, which `CLAUDE.md` and the SDK's messages name, and the
+  files the bot bridge's tests use.
+- `packer build`:
+  - It keeps no `.stamps` files. Everything is made again when the `packer` program is newer than its
+    output. The original did that per packer when one of its own files changed.
+  - `maps-client` and `maps-server` have a manifest each. The original had one `maps` manifest.
+  - Files in the zip archives carry a fixed date, and gzip bytes differ as above. So `versionlist` differs
+    in its table of checksums, and `main_file_cache.*` and `ondemand.zip` in their compressed bytes.
+  - An image with more than 255 colours is refused. The original merged colours until they fitted.
+  - Errors in a config name the right line. The original's number was one too high.
+  - A `.env` file is read but not turned into `world.json`, and environment variables do not count.
+  - `worldmap.jag` is also made again when a loc, npc or floor changes.
+  - A map line that is not of the expected form is an error. The original skipped or misread some.
+- `packer` commands that unpack:
+  - PNG files are compressed differently. The pixels are the same.
+  - `show worldmap`, `show midi-index` and `show model-index` print names the original left empty.
+    `diff-caches` reports changes the original missed.
+  - Interface scripts without a name are numbered `script1op1`, `script2op1` and so on.
+  - A bad row in a table of spawns is an error with its file and line. Spawns outside every map are
+    listed as they stand in the table.
+  - `sounds render` replaces `Generate.ts`. `sounds rename` says why it does nothing.
+- `packer final-newlines` replaces the content's hook script. It works on the `scripts` folder beside the
+  hook. The original looked for `scripts` at the top of the repository, where this repository has none.
+- `packer.admin.main` replaces `tools/server`, `tools/telemetry` and `tools/bench`:
+  - `relocate`, `grant` and `remove` share one procedure and one wording. Each checks its arguments, makes
+    no change when the save is already as asked, and honours `QUIET_MS` and `VERIFY_MS`.
+  - `census` and `owners` skip a save that ends early. The original counted a part of it.
+  - `census-page` escapes the title and date.
+  - `backup-playtime` copies the ledger with its log, as `bsqlite` has neither `ATTACH` nor `VACUUM INTO`.
+    Stop the server first, as before.
+  - `new-keys` replaces `rsa.ts` in the engine and in the web client. It writes the pair to `data/config`
+    and the public key to `server/webclient/.env`, where it keeps the other lines.
+  - `bench frames` measures the gateway's frames without a socket, at the one compression level it uses.
+  - `bench/socket-memory.ts` has no replacement, as it tests Bun's own socket buffers. Of
+    `bench/network-hotpaths.ts`, the parts on `ClientSocket` and on a player's zones are not ported.
+- `setup` offers no MySQL and so no multi-world preset. Its page is drawn by the server and needs no script.
+  It refuses a form that another site sends, does not show MySQL's password, and keeps whole numbers only.

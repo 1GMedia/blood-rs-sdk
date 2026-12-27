@@ -1,0 +1,55 @@
+namespace engine
+
+/// How many public messages an account may send to the whole world in a day.
+pub const GLOBAL_CHAT_LIMIT: u64 = 100
+priv const DAY_MS: i64 = 86_400_000
+priv const HOUR_MS: i64 = 3_600_000
+
+priv struct ChatCount {
+    /// When its messages went to everyone, the oldest first.
+    sent: std.VecDeque<i64> = std.VecDeque.new()
+    notified: bool = false
+}
+
+/// Keeps one account from flooding everyone's chat. Past the limit only players nearby see what it
+/// says, until its oldest message is a day old. A new login does not reset that.
+pub struct GlobalChatThrottle {
+    priv counts: Map<str, ChatCount> = Map.new()
+    priv last_prune: i64 = 0
+}
+
+/// Who is to see a message.
+@derive(Copy, Eq, Show)
+pub enum ChatReach {
+    Everyone
+    Nearby
+    /// The first that only those nearby see, and the milliseconds until others see one again.
+    NearbyFrom { wait_ms: i64 }
+}
+
+pub fn GlobalChatThrottle.new() -> GlobalChatThrottle { GlobalChatThrottle {} }
+
+/// Counts a message sent at `now`, in milliseconds.
+pub fn GlobalChatThrottle.check(mut t: GlobalChatThrottle, account: str, now: i64) -> ChatReach {
+    t.prune(now)
+    let c = t.counts.remove(account) ?? ChatCount {}
+    while (c.sent.front() ?? now) <= now - DAY_MS { let _ = c.sent.pop_front() }
+    let reach: ChatReach = if c.sent.len() < GLOBAL_CHAT_LIMIT {
+        c.sent.push_back(now)
+        c.notified = false
+        .Everyone
+    } else if c.notified {
+        .Nearby
+    } else {
+        c.notified = true
+        .NearbyFrom { wait_ms: (c.sent.front() ?? now) + DAY_MS - now }
+    }
+    let _ = t.counts.insert(account.clone(), move c)
+    reach
+}
+
+priv fn GlobalChatThrottle.prune(mut t: GlobalChatThrottle, now: i64) {
+    if now - t.last_prune < HOUR_MS { return }
+    t.last_prune = now
+    t.counts.retain { _, c => if c.sent.back() is .Some(at) { at > now - DAY_MS } else { false } }
+}

@@ -1,0 +1,75 @@
+namespace setup
+
+/// Serves the settings page, and tries to open it in a browser.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess
+        std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let port = engine.WorldConfig.load().web.management_port
+        if port < 1 || port > 65535 {
+            std.sys.Stdio.eprintln("The management port cannot be $port")
+            return 1
+        }
+        try { serve(port.to_u16())? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("Port $port cannot be used: $kind")
+                return 1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("The routes conflict")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn serve(port: u16)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let url = "http://localhost:$port/setup"
+    let opened = false
+    provide { Site("db.sqlite") } {
+        // The first turn comes once the port is open.
+        http.serve_with(port, http.ServeOptions { addr: http.ANY_ADDR, tick_ms: .Some(100) }) { _ =>
+            if !opened {
+                opened = true
+                open_browser(url)
+                std.sys.Stdio.eprintln("Continue setup: Visit $url")
+            }
+            .Continue
+        }?
+    }
+}
+
+/// Leaves the browser running by itself. Without one, whoever runs this reads the address.
+priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let program = if std.os.linux() { "xdg-open" } else { "open" }
+    let cmd = std.sys.argv_command(["sh", "-c", "\"$$0\" \"$$1\" >/dev/null 2>&1 </dev/null &", program, url.clone()])
+    cmd.timeout_ns = 5_000_000_000
+    let started: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if started.is_none() { std.sys.Stdio.eprintln("The browser could not be started") }
+}
+
+priv const EVERY_METHOD: [http.Method; 7] = [.Get, .Head, .Post, .Put, .Delete, .Options, .Patch]
+
+/// `database` is the file the accounts are kept in.
+priv layer Site(database: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for m in EVERY_METHOD {
+            b.add(m, "/", b.len().to_u32() + 1)?
+            b.add(m, "/*rest", b.len().to_u32() + 1)?
+        }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        respond(Ask {
+            method: req.method()
+            path: std.text.from_utf8_lossy(req.path())
+            query: std.text.from_utf8_lossy(req.query())
+            origin: req.header("origin")
+            host: req.header("host") ?? ""
+            body: std.text.from_utf8_lossy(req.body_bytes())
+        }, database)
+    }
+}

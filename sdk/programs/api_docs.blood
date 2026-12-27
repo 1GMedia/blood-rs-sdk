@@ -1,0 +1,385 @@
+/// Writes `sdk/API.md`, the reference of the SDK, from the package's own source.
+///
+/// It relies on how this package is laid out: a declaration starts in the first column, and so does
+/// the brace that ends a longer one.
+namespace sdk.api_docs
+
+pub fn main() -> u8 {
+    provide { sdk.Online } { run(std.os.args()) }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { sdk.Link, std.sys.Fs, std.sys.Stdio } {
+    match try write_docs(args.contains("--check")) {
+        .Ok(_) => 0,
+        .Err(sdk.LinkError { why }) => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+    }
+}
+
+priv fn write_docs(check: bool) needs { sdk.Link, std.sys.Fs } fails { sdk.LinkError } {
+    let root = sdk.repository() ?? fail sdk.LinkError { why: "this folder is not in the repository" }
+    let files: Vec<SourceFile> = []
+    for (folder, prefix) in [("sdk", ""), ("sdk/wire", "wire/")] {
+        for name in list_sources("$root/$folder") {
+            let text: Option<str> = try std.sys.Fs.read_text("$root/$folder/$name.blood")
+            files.push(read_source("$prefix$name", text ?? fail sdk.LinkError { why: "could not read $folder/$name.blood" }))
+        }
+    }
+    let path = "$root/sdk/API.md"
+    let docs = render(files)
+    if check {
+        let old: Option<str> = try std.sys.Fs.read_text(path)
+        if old != .Some(docs) {
+            fail sdk.LinkError { why: "sdk/API.md is stale. Run `blood run sdk.api_docs.main` and commit the result." }
+        }
+        sdk.Link.log("Verified $path")
+    } else {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(docs).view_of()) catch { err => fail sdk.LinkError { why: "$path: $err" } }
+        sdk.Link.log("Generated $path")
+    }
+    let functions: u64 = 0
+    let types: u64 = 0
+    for f in files { functions += f.functions.len(); types += f.types.len() }
+    sdk.Link.log("  - $functions functions\n  - $types types")
+}
+
+/// The names of the `.blood` files in a folder that are part of the package, in order.
+priv fn list_sources(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let names: Vec<str> = []
+    for e in entries ?? [] {
+        if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") || e.name == "package.blood" { continue }
+        names.push(e.name[0..e.name.len() - 6].clone())
+    }
+    names.sort()
+    names
+}
+
+// --- Reading ---
+
+@derive(std.Eq, std.Show)
+pub struct FunctionDoc {
+    /// The type it belongs to, or empty text.
+    pub owner: str
+    /// How a call looks, with types for the values.
+    pub call: str
+    pub about: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TypeDoc {
+    pub name: str
+    pub about: str
+    /// The declaration without what is private.
+    pub code: str
+}
+
+pub struct SourceFile {
+    pub name: str
+    pub about: str = ""
+    pub functions: Vec<FunctionDoc> = []
+    pub types: Vec<TypeDoc> = []
+    /// Constants, as `sdk.spell.WIND_STRIKE`.
+    pub constants: Vec<str> = []
+}
+
+priv const TYPE_WORDS: [str; 5] = ["pub struct ", "pub enum ", "pub trait ", "pub service ", "pub bundle "]
+
+pub fn read_source(name: str, text: str) -> SourceFile {
+    let f = SourceFile { name: name.clone() }
+    let lines = text.split("\n").map({ l => l.clone() })
+    let space = "sdk"
+    let about: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        if line.starts_with("///") { about.push(line[3..line.len()].trim_end().clone()); continue }
+        if line.starts_with("@") { continue }
+        if line.starts_with("namespace ") {
+            space = line[10..line.len()].trim().clone()
+            f.about = join_about(about, "\n")
+        } else if line.starts_with("pub fn ") {
+            let whole = line[7..line.len()].clone()
+            let more = i
+            while more < lines.len() && goes_on(whole, lines[more].trim()) {
+                whole.push(" ${lines[more].trim()}")
+                more += 1
+            }
+            f.functions.push(read_function(whole, space, join_about(about, " ")))
+        } else if line.starts_with("pub const ") {
+            let end = line.find(":") ?? line.len()
+            f.constants.push("$space.${line[10..end]}")
+        } else if TYPE_WORDS.any({ w => line.starts_with(w) }) {
+            let code: Vec<str> = [line.clone()]
+            if !ends_here(line) {
+                while i < lines.len() && !lines[i].starts_with("}") { code.push(lines[i].clone()); i += 1 }
+                code.push("}")
+            }
+            f.types.push(TypeDoc { name: type_name(line), about: join_about(about, "\n"), code: public_part(code) })
+        }
+        about.clear()
+    }
+    f
+}
+
+/// The text of `///` lines without the space that starts each.
+priv fn join_about(lines: Vec<str>, between: str) -> str {
+    let texts: Vec<str> = lines.map({ l => if l.starts_with(" ") { l[1..l.len()].clone() } else { l.clone() } })
+    if between == " " { texts.retain({ l => !l.is_empty() }) }
+    std.text.join(texts, between)
+}
+
+/// Whether the signature so far continues on the next line.
+priv fn goes_on(whole: str, next: str) -> bool {
+    let open = place_of(whole, "(") ?? return false
+    if next.is_empty() || next.starts_with("///") { return false }
+    matching(whole, open) == whole.len() || ["needs {", "fails {", "from {", "->"].any({ w => next.starts_with(w) })
+}
+
+/// Whether a type is declared on this one line.
+priv fn ends_here(line: str) -> bool { !line.contains("{") || line.trim_end().ends_with("}") }
+
+/// The name after `pub struct` and its like.
+priv fn type_name(line: str) -> str {
+    let rest = line[(line[4..line.len()].find(" ") ?? 0) + 5..line.len()]
+    let end: u64 = 0
+    while end < rest.len() && is_name_byte(rest.byte(end)) { end += 1 }
+    rest[0..end].clone()
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+/// Leaves out private fields with their comments, and how fields are spelled in JSON.
+priv fn public_part(code: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let waiting: Vec<str> = []
+    for line in code {
+        let t = line.trim()
+        if t.starts_with("///") { waiting.push(line.clone()); continue }
+        if t.starts_with("@") { continue }
+        if !t.starts_with("priv ") && !t.starts_with("// ") {
+            out.append_cloned(waiting)
+            out.push(line.replace("pub ", ""))
+        }
+        waiting.clear()
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn place_of(text: str, word: str) -> Option<u64> {
+    let at: Option<u64> = try text.find(word)
+    at
+}
+
+priv fn last_dot(text: str) -> Option<u64> {
+    let at: Option<u64> = try text.rfind(".")
+    at
+}
+
+/// Reads a declaration from its name to its body.
+priv fn read_function(text: str, space: str, about: str) -> FunctionDoc {
+    let open = text.find("(") ?? text.len()
+    let name = text[0..open].clone()
+    let kinds: Vec<(str, str)> = []
+    if place_of(name, "<") is .Some(at) {
+        for part in split_list(name[at + 1..name.len() - 1]) {
+            let .Ok(pair) = try part.split_once(":") else { continue }
+            kinds.push((pair.before.trim().clone(), pair.after.trim().clone()))
+        }
+        name = name[0..at].clone()
+    }
+    let close = matching(text, open)
+    let values = split_list(text[std.num.min(open + 1, close)..close])
+    let tail = read_tail(text[std.num.min(close + 1, text.len())..text.len()])
+    let owner = match last_dot(name) { .Some(at) => name[0..at].clone(), .None => "" }
+    let method = !owner.is_empty() && !values.is_empty() && (values[0].ends_with(": $owner") || values[0].contains(": $owner<"))
+    let shown = "$space.$name"
+    if method {
+        values = values[1..values.len()].to_vec()
+        shown = "${receiver(owner)}.${name[owner.len() + 1..name.len()]}"
+    }
+    let said: Vec<str> = values.map({ v => with_kinds(v, kinds) })
+    FunctionDoc { owner, call: "$shown(${std.text.join(said, ", ")})${with_kinds(tail, kinds)}", about: about.clone() }
+}
+
+/// How a value of a type is called in the examples.
+priv fn receiver(owner: str) -> str {
+    let last = match last_dot(owner) { .Some(at) => owner[at + 1..owner.len()].clone(), .None => owner.clone() }
+    let out = ""
+    for i in 0..last.len() {
+        let b = last.byte(i)
+        if b >= 'A' && b <= 'Z' && i > 0 { out.push("_") }
+        out.push(last[i..i + 1].lower())
+    }
+    out
+}
+
+/// Writes what a type parameter stands for in its place: `target: LocTarget`, not `target: L`.
+priv fn with_kinds(text: str, kinds: Vec<(str, str)>) -> str {
+    let out = text.clone()
+    for (letter, meaning) in kinds {
+        let done = ""
+        for i in 0..out.len() {
+            let alone = out.byte(i) == letter.byte(0) && letter.len() == 1
+                && (i == 0 || !is_name_byte(out.byte(i - 1))) && (i + 1 == out.len() || !is_name_byte(out.byte(i + 1)))
+            if !out.is_char_boundary(i) { continue }
+            let next = i + 1
+            while !out.is_char_boundary(next) { next += 1 }
+            if alone { done.push(meaning) } else { done.push(out[i..next]) }
+        }
+        out = done
+    }
+    out
+}
+
+/// The index of the bracket that closes the one at `open`, or the end.
+priv fn matching(text: str, open: u64) -> u64 {
+    let depth: i32 = 0
+    for i in open..text.len() {
+        match text.byte(i) {
+            '(' | '[' | '{' => { depth += 1 }
+            ')' | ']' | '}' => { depth -= 1; if depth == 0 { return i } }
+            _ => (),
+        }
+    }
+    text.len()
+}
+
+/// Splits at the commas that aren't inside brackets.
+priv fn split_list(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: i32 = 0
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == '[' || b == '{' || b == '<' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' || (b == '>' && (i == 0 || text.byte(i - 1) != '-')) { depth -= 1 }
+        if b == ',' && depth == 0 { parts.push(text[from..i].trim().clone()); from = i + 1 }
+    }
+    let rest = text[from..text.len()].trim()
+    if !rest.is_empty() { parts.push(rest.clone()) }
+    parts
+}
+
+/// What a call returns, and how it fails unless it is with `Halt`, which nearly everything does.
+priv fn read_tail(text: str) -> str {
+    let end = text.len()
+    for word in [" needs {", " fails {", " from {", " {"] {
+        match place_of(text, word) { .Some(at) => { end = std.num.min(end, at) }, .None => () }
+    }
+    let out = text[0..end].trim_end().clone()
+    let head = std.num.min(matching_tail(text, end), text.len())
+    match place_of(text[end..head], "fails {") {
+        .Some(at) => {
+            let from = end + at + 6
+            let what = text[from + 1..matching(text, from)].trim()
+            if what != "Halt" { out.push(" fails { $what }") }
+        }
+        .None => (),
+    }
+    out
+}
+
+/// Where the body starts, after `needs { .. }`, `fails { .. }` and `from { .. }`.
+priv fn matching_tail(text: str, from: u64) -> u64 {
+    let at = from
+    loop {
+        let rest = text[at..text.len()]
+        let skipped = rest.len() - rest.trim_start().len()
+        let word = rest.trim_start()
+        if !word.starts_with("needs {") && !word.starts_with("fails {") && !word.starts_with("from {") { return at }
+        at = matching(text, at + skipped + (word.find("{") ?? 0)) + 1
+        if at >= text.len() { return text.len() }
+    }
+}
+
+// --- Writing ---
+
+/// The files in the order of the reference, with their titles. The rest follows by name.
+priv const TITLES: [(str, str); 32] = [
+    ("run", "Running a program"), ("walk", "Walking and doors"), ("items", "Items, trees, doors and talking"),
+    ("gathering", "Mining, scenery and NPCs"), ("combat", "Combat, food and prayers"), ("spells", "Spell ids"),
+    ("crafting", "Fletching, crafting and smithing"), ("bank", "Banking"), ("shop", "Shops"), ("trade", "Trading with players"),
+    ("exchange", "Grand Exchange"), ("market", "Market prices"), ("screens", "Windows, dialogs and the tutorial"),
+    ("waiting", "Waiting for something"), ("lookup", "Finding things in the state"), ("pattern", "Name patterns"),
+    ("bot", "The connection and the state"), ("send", "Single actions"), ("outcome", "Outcomes, and tools for your own actions"),
+    ("format", "The state as text"), ("summary", "The state as short JSON"), ("config", "Connecting by hand"),
+    ("bot_env", "bot.env"), ("world_map", "The map"), ("link", "What a bot needs from outside"),
+    ("wire/state", "The world state"), ("wire/ge", "Grand Exchange state"), ("wire/action", "Actions and their results"),
+    ("wire/prayer", "Prayers"), ("wire/chat_history", "Chat history"), ("wire/chunking", "Long messages"),
+    ("wire/message", "Messages of the gateway"),
+]
+
+priv const INTRO: str = """
+    # SDK API Reference
+
+    > Generated from the source. Do not edit it.
+    > `blood run sdk.api_docs.main` writes it, and with `-- --check` checks it.
+
+    ## How it works
+
+    - A bot program is a Blood program with the package `sdk`. `sdk.Run` finds the login, connects and reports the end; see "Running a program". In `execute_code` that is done already, and `bot`, `args`, `log` and `output` are there.
+    - `bot.state` is the newest state of the world. It changes only during calls that wait, so between two of them it stays as it is.
+    - Methods such as `bot.chop_tree` and `bot.walk_to` see a task through and watch for its effect. They return an `Outcome`: look at `success`, `reason` and `message`. That something didn't work is an outcome, not a failure.
+    - The `bot.send_...` methods do one thing in the game client. Success means that the client did it. It does **not** prove that the game server accepted it.
+    - Everything that waits needs `sdk.Link` and fails with `sdk.Halt`, so call it with `?`. This reference leaves both out. `Halt` means that nothing can go on: the connection is gone or the time is over.
+    - A target is a name pattern such as `"^oak"`, or something found before, such as `bot.npc("goblin")`. A pattern is a regular expression without regard to case.
+    - `bot.state.inventory.len()` counts used slots, and `count` of an item is the amount in its one slot. `bot.count(name)` adds up all slots.
+
+    ```blood
+    namespace mybot
+
+    pub fn main() -> u8 {
+        provide { sdk.Online } {
+            let run = sdk.Run.new("mybot")
+            let bot = run.connect() ?? return 1
+            run.finish(try play(mut bot), mut bot)
+        }
+    }
+
+    priv fn play(mut bot: sdk.Bot) needs { sdk.Online } fails { sdk.Halt } {
+        let r = bot.chop_tree("^tree$$")?
+        if !r.success { fail .Stopped { why: r.message } }
+        sdk.output(r)
+    }
+    ```
+    """
+
+pub fn render(files: Vec<SourceFile>) -> str {
+    let out = INTRO.trim_end().clone()
+    out.push("\n")
+    let done: Vec<str> = []
+    for (name, title) in TITLES {
+        match files.find({ f => f.name == name }) { .Some(f) => { render_file(mut out, f, title); done.push(name.clone()) }, .None => () }
+    }
+    for f in files { if !done.contains(f.name) { render_file(mut out, f, f.name) } }
+    out
+}
+
+priv fn render_file(mut out: str, f: SourceFile, title: str) {
+    if f.functions.is_empty() && f.types.is_empty() && f.constants.is_empty() { return }
+    out.push("\n## $title\n")
+    if !f.about.is_empty() { out.push("\n${f.about}\n") }
+    if !f.functions.is_empty() {
+        out.push("\n| Call | What it does |\n|---|---|\n")
+        for d in f.functions { out.push("| `${cell(d.call)}` | ${cell(d.about)} |\n") }
+    }
+    if !f.constants.is_empty() {
+        out.push("\n")
+        out.push(std.text.join(f.constants.map({ c => "`$c`" }), ", "))
+        out.push("\n")
+    }
+    for t in f.types {
+        out.push("\n### ${t.name}\n")
+        if !t.about.is_empty() { out.push("\n${t.about}\n") }
+        out.push("\n```blood\n${t.code}\n```\n")
+    }
+}
+
+/// Text for a table, where a bar would start the next column.
+priv fn cell(text: str) -> str { text.replace("|", "\\|") }
