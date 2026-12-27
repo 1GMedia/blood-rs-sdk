@@ -40,14 +40,21 @@ pub fn Sound.start(mut s: Sound) needs { webhost.Browser } { s.font_call = webho
 pub fn Sound.receive(mut s: Sound, call: i32, status: i32, bytes: [u8]) -> bool needs { webhost.Browser } {
     if s.font_call == -1 || call != s.font_call { return false }
     s.font_call = -1
-    let font: Option<rsaudio.SoundFont> = (try rsaudio.SoundFont.parse(bytes)).ok()
-    if match move font { .Some(f) => { s.music = .Some(rsaudio.Music.new(move f)); true }, .None => false } {
-        if !s.early.is_empty() {
-            let song = std.mem.take(mut s.early)
-            s.play_music(song)
-        }
-    } else {
+    if status != 200 {
         webhost.warn("no music: $FONT_URL answered $status")
+        return true
+    }
+    let font: Option<rsaudio.SoundFont> = (try rsaudio.SoundFont.parse(bytes)).ok()
+    match move font {
+        .Some(f) => s.music = .Some(rsaudio.Music.new(move f))
+        .None => {
+            webhost.warn("no music: $FONT_URL is damaged")
+            return true
+        }
+    }
+    if !s.early.is_empty() {
+        let song = std.mem.take(mut s.early)
+        s.play_music(song)
     }
     true
 }
