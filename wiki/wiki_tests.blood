@@ -1,0 +1,91 @@
+namespace wiki
+
+// Expected values come from the TypeScript generators this package replaced.
+
+test "names sort in dictionary order" {
+    let names = ["Zanaris", "adamant axe", "Adamant axe", "Adamant 2h sword", "'perfect' gold bar", "Al Kharid (south)", "Al Kharid", "1/2 anchovy pizza", "_x", "Al-Kharid"]
+    names.sort_by { a, b => wiki.collate(a, b) }
+    assert names == ["_x", "'perfect' gold bar", "1/2 anchovy pizza", "Adamant 2h sword", "adamant axe", "Adamant axe", "Al Kharid", "Al Kharid (south)", "Al-Kharid", "Zanaris"]
+    assert wiki.collate("a\u{1}b", "ab") == .Equal
+}
+
+test "numbers are read the way parseInt reads them" {
+    assert wiki.leading_int(" -12abc") == .Some(-12)
+    assert wiki.leading_int("5kg") == .Some(5)
+    assert wiki.leading_int("kg") == .None
+    assert wiki.leading_int("99999999999999999999999999") is .Some(_)
+}
+
+test "names become file names and titles" {
+    assert wiki.slugify("Bob's Brilliant Axes.") == "bobs-brilliant-axes"
+    assert wiki.slugify("(Dragon) longsword  +5") == "dragon-longsword-5"
+    assert wiki.prettify("rune_2h-sword") == "Rune 2h-Sword"
+    assert wiki.item_name("cert_oak_logs", Map.new()) == "Certificate Oak Logs"
+    assert wiki.item_name("~randomherb", Map.new()) == "Herbs (varies)"
+}
+
+test "a config file splits into sections and entries" {
+    let content = "// comment\n[bob]\nname= Bob \n\n/ note\nparam=owned_shop,axeshop\nparam=shop_title,Bob's Axes.\n[not a section] x\n[other]\nname=Other\n"
+    let npcs = wiki.shop_npcs(content)
+    assert npcs.len() == 1
+    assert npcs[0].config_name == "bob" && npcs[0].name == "Bob" && npcs[0].shop == "axeshop"
+    assert npcs[0].multiplier("shop_sell_multiplier", 1000) == 1000
+    assert wiki.without_full_stop(npcs[0].param("shop_title")) == "Bob's Axes"
+}
+
+test "script paths name their area" {
+    assert wiki.script_folder("scripts/areas/area_varrock/configs/varrock.npc") == .Some("area_varrock")
+    assert wiki.script_folder("scripts/quests/quest_cook/configs/cook.npc") == .Some("quests")
+    assert wiki.script_folder("scripts/drop tables/x.rs2") == .None
+    assert wiki.folder_area("area_varrock") == .Some("Varrock")
+    assert wiki.square_area("m50_50") == "Lumbridge" && wiki.square_area("m1_1") == "m1_1"
+}
+
+test "prices round down" {
+    assert wiki.price(33, 600) == 19
+    assert wiki.price(1, 1300) == 1
+}
+
+test "a drop script gives each trigger its table" {
+    let script = """
+        [ai_queue3,goblin] @goblin_drop;
+        [ai_queue3,_goblins] @goblin_drop;
+        [ai_queue3,nothing] @missing;
+        [ai_queue3,cow]
+        obj_add(npc_coord, npc_param(death_drop), 1, ^lootdrop_duration);
+        obj_add(npc_coord, raw_beef, 1, ^lootdrop_duration);
+        [label,goblin_drop]
+        gosub(npc_death);
+        obj_add(npc_coord, npc_param(death_drop), 1, ^lootdrop_duration);
+        def_int $$random = random(64);
+        if ($$random < 4) {
+            obj_add(npc_coord, bronze_axe, 1, ^lootdrop_duration);
+        } else if ($$random < 10) {
+            if (map_members = ^true) {
+                obj_add(npc_coord, ~randomherb, ^lootdrop_duration);
+                obj_add(npc_coord, coins, ~random_range(2, 12), ^lootdrop_duration);
+            } else {
+                obj_add(npc_coord, coins, 5, ^lootdrop_duration);
+            }
+        } else if ($$random < 11) {
+            ~trail_mediumcluedrop(1);
+        }
+        """
+    let tables = parse_drop_file(patterns()?, script)
+    assert tables.len() == 2
+    let goblin = tables[0]
+    assert goblin.triggers == ["goblin", "_goblins"]
+    assert goblin.clue_tier is .Some(.Medium)
+    let rows = [("${d.item} ${d.count} ${d.chance}/${d.out_of} ${d.members}") for d in goblin.entries]
+    assert rows == ["bronze_axe 1 4/64 false", "coins 2-12 6/64 true", "~randomherb 1 6/64 true", "coins 5 6/64 false"]
+    assert tables[1].always.len() == 1 && tables[1].always[0].item == "raw_beef"
+}
+
+test "an index section replaces the old one and keeps its place" {
+    let table = wiki.IndexTable { title: "## Shops", folder: "shops", header: ["| Shop | Location |", "|---|---|"], before: ["## NPCs"], noun: "shop" }
+    let rows: Vec<wiki.IndexRow> = [wiki.IndexRow { name: "Axes", file: "axes.md", detail: "Lumbridge" }]
+    let section = "## Shops\n\n| Shop | Location |\n|---|---|\n| [Axes](shops/axes.md) | Lumbridge |\n"
+    assert wiki.with_section("# W\n\n## Shops\n\nold\n\n## NPCs\nn\n", table, rows) == "# W\n\n$section\n## NPCs\nn\n"
+    assert wiki.with_section("# W\n\n## Shops\n\nold\n", table, rows) == "# W\n\n$section"
+    assert wiki.with_section("# W\n", table, rows) == "# W\n\n$section"
+}
