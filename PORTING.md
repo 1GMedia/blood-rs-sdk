@@ -92,6 +92,10 @@ variables and messages.
 
 ### World: `engine`, `previews`
 
+- New characters skip the tutorial: the login script of the content takes them to Lumbridge, with the
+  things and the bank that the end of the tutorial gives. This is wanted, not a limit of the port. The original
+  asks at the guide, and not at all with `NODE_PRODUCTION=true`. The window for the look does not open; the
+  make-over mage by Falador still changes it. `@start_tutorial` in `login.rs2` brings the tutorial back.
 - `engine` waits when a packet's size bytes have not arrived. The original read whatever its buffer held
   from before, and lost its place in the stream.
 - `engine` cuts a message that is too long for its one-byte size. The original sent a wrong size,
@@ -378,6 +382,8 @@ variables and messages.
 ### SDK, bots and tools: `sdk`, `bots`, `rsmcp`, `launcher`, `wiki`
 
 - `sdk`:
+  - `skip_tutorial` succeeds without doing anything when the character is not on Tutorial Island. The
+    original looked for a guide everywhere, and failed when it found none.
   - One type `sdk.Bot` replaces `BotSDK` and `BotActions`. Actions that see a task through return an
     `Outcome` with the original's reasons. `Halt` ends a program when the connection is gone, the time is
     over, or the script says so (`Halt.Stopped`).

@@ -619,7 +619,8 @@ struct MarketClient {
 | `bot.close_interface(timeout_ms: u64 = 5_000) -> Outcome` | Closes whatever window is open, such as a book, a scroll or the bank. |
 | `bot.close_bank(timeout_ms: u64 = 5_000) -> Outcome` |  |
 | `bot.close_shop(timeout_ms: u64 = 5_000) -> Outcome` |  |
-| `bot.skip_tutorial(randomize: bool = true) -> Outcome` | Gets a new character off Tutorial Island by talking to the guide. `randomize` gives it a random look when the game asks for one. |
+| `bot.on_tutorial_island() -> bool` | Whether the character is on Tutorial Island or in the caves below it. |
+| `bot.skip_tutorial(randomize: bool = true) -> Outcome` | Gets a new character off Tutorial Island by talking to the guide, and does nothing anywhere else. `randomize` gives it a random look when the game asks for one. This repository's own server takes new characters past the tutorial by itself. |
 
 ## Waiting for something
 

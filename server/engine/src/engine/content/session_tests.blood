@@ -529,3 +529,22 @@ test "sessions: a save holds the variables that last and are not zero, in as few
         }
     }
 }
+
+test "sessions: a new character starts in Lumbridge with what the tutorial gives, on a live world too" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.d.config.node.production = true
+        g.clear_ground(3222, 3222, 0)
+        g.arrive("newborn", 1, false)
+        g.w.process_logins(g.d)
+        assert g.w.players[1].slot == 1
+        assert g.w.players[1].mob.at == Coord { level: 0, x: 3222, z: 3222 }
+        assert g.var(1, "tutorial") == 1000
+        assert g.w.players[1].modal_main == -1 && g.w.players[1].modal_tutorial == -1
+        for (item, count) in [("bronze_axe", 1i32), ("bread", 1), ("bronze_arrow", 25), ("mindrune", 15)] {
+            let id = g.obj(item)
+            must(g.w.players[1].invs.any({ v => v.inv == g.d.cache.inv && v.count(id) == count }), "$item is missing")
+        }
+        assert complaints() == ""
+    }
+}

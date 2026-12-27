@@ -119,7 +119,7 @@ This shows: position, inventory, skills, nearby NPCs/objects, and more.
 
 **Exception**: Skip this if you just created the character and know it's at spawn.
 
-**Tutorial Check**: If the character is in the tutorial area, call `bot.skip_tutorial()?` before running any other scripts. The tutorial blocks normal gameplay.
+**Tutorial Check**: The server of this repository starts new characters in Lumbridge, past the tutorial. On another server a character can be in the tutorial area: call `bot.skip_tutorial()?` before running any other scripts there, as the tutorial blocks normal gameplay. Anywhere else the call does nothing.
 
 ### 2. Write Your Script
 
