@@ -1,0 +1,114 @@
+namespace sdk
+
+test "connecting logs in and waits for the game" {
+    let rule = Rule { on: "sdk_connect", say: [
+        r#"{"type":"sdk_connected","success":true,"maxMessageLength":400}"#, says_state("{\"tick\":1}"), says_state(STANDING),
+    ] }
+    provide { Link.Fake([rule], "") } {
+        let b = connect(test_config())?
+        assert b.is_connected() && b.state.tick == 5 && b.max_message_length == 400
+        let login = std.json.decode<SdkMessage>(FakeCtl.sent()[0])?
+        assert login.username == "tester" && login.password == .Some("pw") && login.mode == .Some(.Control)
+    }
+}
+
+test "a refused login fails at once and is not repeated" {
+    provide { Link.Fake([Rule { on: "sdk_connect", say: [r#"{"type":"sdk_error","error":"Wrong password"}"#] }], "") } {
+        let b = Bot.new(test_config())
+        let got = try b.connect()
+        assert got == .Err(.NotConnected { why: "Wrong password" })
+        assert FakeCtl.sent().len() == 1
+    }
+}
+
+test "a gateway that never answers fails after the connect timeout" {
+    provide { Link.Fake([], "") } {
+        let b = Bot.new(test_config())
+        let start = Link.now()
+        assert (try b.connect()) is .Err(.NotConnected { .. })
+        assert Link.now() - start == 30_000
+    }
+}
+
+test "an action returns the client's answer" {
+    let answer = r#"{"type":"sdk_action_result","actionId":"$ID","result":{"success":false,"message":"no way","reason":"cant_reach"}}"#
+    let other = r#"{"type":"sdk_action_result","actionId":"act-0","result":{"success":true}}"#
+    provide { Link.Fake([rule_login(), Rule { on: "walkTo", say: [other, "not json", answer] }], "") } {
+        let b = connect(test_config())?
+        let r = b.send_action(.WalkTo { x: 1, z: 2 })?
+        assert !r.success && r.message == "no way" && r.reason == .Some("cant_reach")
+    }
+}
+
+test "an action without an answer times out as a result" {
+    provide { Link.Fake([rule_login()], "") } {
+        let b = connect(test_config())?
+        let start = Link.now()
+        let r = b.send_action(.CloseModal {})?
+        assert !r.success && r.reason == .Some("timeout") && Link.now() - start == 60_000
+    }
+}
+
+test "a lost connection comes back with growing delays" {
+    provide { Link.Fake([rule_login(), Rule { on: "closeModal", say: ["!close"] }, rule_login(), Rule { on: "closeShop", say: [says_ok()] }], "") } {
+        let b = connect(test_config())?
+        FakeCtl.refuse_next(2)
+        let start = Link.now()
+        let cut = b.send_action(.CloseModal {})?
+        assert cut.reason == .Some("disconnected") && b.connection is .Reconnecting
+        let r = b.send_action(.CloseShop {})?
+        assert r.success && b.is_connected() && b.reconnect_attempt == 0
+        // 1 s, 2 s and 4 s, because the first two attempts were refused.
+        assert Link.now() - start == 7_000
+    }
+}
+
+test "a bot that another controller took over stays off" {
+    let taken = r#"{"type":"sdk_error","error":"Disconnected: another controller connected"}"#
+    provide { Link.Fake([rule_login(), Rule { on: "closeModal", say: [taken, "!close"] }], "") } {
+        let b = connect(test_config())?
+        assert b.send_action(.CloseModal {})?.reason == .Some("disconnected")
+        assert b.connection is .Disconnected
+        assert (try b.send_action(.CloseShop {})) is .Err(.NotConnected { .. })
+    }
+}
+
+test "waits end on the state, on their timeout or on the bot's time limit" {
+    provide { Link.Fake([rule_login()], "") } {
+        let b = connect(test_config())?
+        FakeCtl.say(["!wait 600", says_state("{\"tick\":6}"), "!wait 600", says_state("{\"tick\":7}")])
+        assert b.wait_ticks(2)? && b.state.tick == 7
+        let start = Link.now()
+        assert !b.wait_until(2_000, { s => s.tick > 100 })? && Link.now() - start == 2_000
+        let old = b.limit_time(1_000)
+        assert (try b.wait_until(5_000, { s => s.tick > 100 })) == .Err(.OutOfTime)
+        assert Link.now() - start == 3_000
+        b.restore_limit(old)
+        assert !b.wait_until(10, { s => s.tick > 100 })?
+    }
+}
+
+priv fn says_line(n: i32) -> str {
+    "{\"type\":2,\"text\":\"m$n\",\"sender\":\"Ann\",\"tick\":$n,\"observationId\":$n}"
+}
+
+test "chat is kept across states and read once" {
+    provide { Link.Fake([rule_login()], "") } {
+        let b = connect(test_config())?
+        FakeCtl.say([says_state("{\"tick\":6,\"gameMessages\":[${says_line(1)}]}"), says_state("{\"tick\":7,\"gameMessages\":[${says_line(1)},${says_line(2)}]}")])
+        assert b.wait_ticks(2)?
+        let texts = b.new_chat().map({ m => m.text.clone() })
+        assert texts == ["m1", "m2"]
+        assert b.new_chat().is_empty()
+    }
+}
+
+test "a screenshot for another session is not ours" {
+    let theirs = r#"{"type":"sdk_screenshot_response","screenshotId":"ss-x","dataUrl":"data:theirs"}"#
+    let ours = r#"{"type":"sdk_screenshot_response","screenshotId":"$ID","dataUrl":"data:ours"}"#
+    provide { Link.Fake([rule_login(), Rule { on: "sdk_screenshot_request", say: [theirs, ours] }], "") } {
+        let b = connect(test_config())?
+        assert b.screenshot()? == .Some("data:ours")
+        assert b.screenshot(100)? is .None
+    }
+}

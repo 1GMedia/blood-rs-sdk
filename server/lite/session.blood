@@ -1,0 +1,277 @@
+namespace lite
+
+/// How long a cycle lasts. The server's ticks are 300 to 600 ms.
+pub const CYCLE_MS: u64 = 20
+/// The server drops a client that sends nothing for a while.
+priv const KEEPALIVE_CYCLES: i32 = 50
+/// The server writes to every player on every tick, so a socket this long without a packet is dead
+/// even if nothing closed it. This is a minute.
+priv const IDLE_CYCLES: i32 = 3000
+/// How many times one cycle reads the socket at the most.
+priv const MAX_READS: i32 = 256
+priv const VERSION_TIMEOUT_MS: u64 = 5_000
+/// The server's answer to a client it takes for an old one.
+priv const REFUSED_OUTDATED: i32 = 6
+
+/// What the logins of a process have in common.
+pub struct Machine {
+    /// Where the server's files are kept.
+    pub cache_dir: str = "./.cache/rs-sdk-lite"
+    /// The most to wait before a login. By default 5 seconds, or nothing on this machine.
+    pub login_jitter_ms: Option<f64> = .None
+    pub rsa_modulus: str = RSA_MODULUS
+    pub rsa_exponent: str = RSA_EXPONENT
+}
+
+/// Reads the settings from `HOME`, `LITE_LOGIN_JITTER_MS`, `LOGIN_RSAN` and `LOGIN_RSAE`.
+pub fn Machine.from_env() -> Machine needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let jitter: Option<f64> = match std.sys.Env.var("LITE_LOGIN_JITTER_MS") {
+        .Some(raw) if raw.trim().is_empty() => .Some(0.0),
+        .Some(raw) => .Some(std.num.parse_f64(raw.trim()) ?? DEFAULT_JITTER_MS),
+        .None => .None,
+    }
+    Machine {
+        cache_dir: "$home/.cache/rs-sdk-lite",
+        login_jitter_ms: jitter,
+        rsa_modulus: std.sys.Env.var("LOGIN_RSAN") ?? RSA_MODULUS,
+        rsa_exponent: std.sys.Env.var("LOGIN_RSAE") ?? RSA_EXPONENT,
+    }
+}
+
+priv const DEFAULT_JITTER_MS: f64 = 5000.0
+
+pub struct SessionOptions {
+    /// The game server's host, with a port if it has an unusual one.
+    pub host: str
+    pub username: str
+    pub password: str
+    /// Whether to use TLS. By default every host but this machine does.
+    pub secured: Option<bool> = .None
+    pub members: bool = true
+    /// Whether to mask words in chat. The process's first login to a server decides for all.
+    pub censor: bool = true
+    /// The longest chat message the server takes.
+    pub chat_limit: u64 = DEFAULT_CHAT_LIMIT
+    pub machine: Machine = Machine {}
+    pub quiet: bool = false
+}
+
+/// Why a session ended. Only `Stopped` is by our own wish.
+@derive(Copy, std.Eq, std.Show)
+pub enum EndReason {
+    Stopped
+    /// The server logged the player out.
+    LoggedOut
+    /// The socket is gone.
+    Disconnected
+    /// The socket is open, but the server no longer writes.
+    Idle
+    /// The packets no longer make sense.
+    Error
+}
+
+/// The reason as it appears in logs.
+pub fn EndReason.text(r: EndReason) -> str {
+    match r {
+        .Stopped => "stopped",
+        .LoggedOut => "logged-out",
+        .Disconnected => "disconnected",
+        .Idle => "idle",
+        .Error => "error",
+    }
+}
+
+pub enum Step {
+    /// The server ended a game tick, and `client` shows the world as of then.
+    Tick
+    /// A cycle is over. Sleep for [[CYCLE_MS]] before the next.
+    Quiet
+    /// The session is over. It never resumes by itself.
+    Ended(EndReason)
+}
+
+/// One player in the game. End it with [[Session.stop]].
+pub struct Session {
+    pub client: Client
+    priv socket: u64
+    priv inbox: Inbox
+    priv open: bool
+    priv cycles: i32
+    priv idle: i32
+    priv seen_packets: u64
+}
+
+/// A new session, and the game files its functions need. Sessions of one server share the files.
+pub linear struct Started {
+    pub session: Session
+    pub game: std.sync.Shared<Game>
+}
+
+/// Calls `f` with the session and the game files, and leaves the game when it returns.
+pub fn Started.run(move s: Started, f: |mut Session, Game| -> ()) needs { Link } {
+    let Started { session, game } = move s
+    game.with({ g => f(mut session, g) })
+    Session.stop(move session)
+    std.sync.Shared.release(move game)
+}
+
+@derive(std.Json, Copy)
+priv struct ServerVersion {
+    revision: Option<i32> = .None
+}
+
+/// The server's revision. Older servers don't tell.
+priv fn server_revision(origin: str) -> Option<i32> needs { Link } {
+    let page = Link.get("$origin/api/version", VERSION_TIMEOUT_MS) catch { LinkError { .. } => return .None }
+    if page.status < 200 || page.status > 299 { return .None }
+    let version: ServerVersion = std.json.decode(std.text.from_utf8_lossy(page.body)) catch { std.json.Bad { .. } => return .None }
+    version.revision
+}
+
+pub fn is_local(host: str) -> bool { host.starts_with("localhost") || host.starts_with("127.") }
+
+/// Loads the server's files if `depot` lacks them, and logs in.
+pub fn start_session(depot: Depot, o: SessionOptions) -> Started
+    needs { Link, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SessionError } {
+    let secured = o.secured ?? !is_local(o.host)
+    let origin = if secured { "https://${o.host}" } else { "http://${o.host}" }
+    let revision = server_revision(origin)
+    if revision is .Some(r) && r != CLIENT_VERSION { fail outdated(origin, revision) }
+    let files = AssetOptions {
+        origin: origin.clone(),
+        cache_dir: o.machine.cache_dir.clone(),
+        members: o.members,
+        censor: o.censor,
+        quiet: o.quiet,
+    }
+    let assets = depot.load(files)?
+    let first = try enter(o, secured, assets.checksums)
+    match move first {
+        .Ok(player) => return begin(o, move player, move assets)?,
+        .Err(err) => {
+            let stale = assets.checksums.clone()
+            Assets.release(move assets)
+            if !(err is .Refused { code, .. } && code == REFUSED_OUTDATED) { fail err }
+            // A server that restarted with new content refuses the old checksums the same way.
+            depot.forget()
+            let fresh = depot.load(files)?
+            if fresh.checksums == stale {
+                Assets.release(move fresh)
+                if revision is .None { fail outdated(origin, .None) }
+                fail err
+            }
+            complain("[lite] ${o.username}: stale archive CRCs after server redeploy, re-fetched /crc and retrying login")
+            let second = try enter(o, secured, fresh.checksums)
+            match move second {
+                .Ok(player) => begin(o, move player, move fresh)?,
+                .Err(again) => {
+                    Assets.release(move fresh)
+                    fail again
+                }
+            }
+        }
+    }
+}
+
+priv fn begin(o: SessionOptions, move player: LoggedIn, move assets: Assets) -> Started needs { std.sys.Clock, std.sys.Stdio } fails { SessionError } {
+    let Assets { checksums: _, game } = move assets
+    let client = Client.new(o.username, std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now())
+    client.chat_limit = o.chat_limit
+    client.out = move player.out
+    let session = Session { client, socket: player.socket, inbox: move player.inbox, open: true, cycles: 0, idle: 0, seen_packets: 0 }
+    Started { session, game }
+}
+
+/// Waits a random moment, so that a fleet's logins spread out, and logs in.
+priv fn enter(o: SessionOptions, secured: bool, checksums: [i32]) -> LoggedIn
+    needs { Link, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let most = o.machine.login_jitter_ms ?? (if secured { DEFAULT_JITTER_MS } else { 0.0 })
+    std.sys.Clock.sleep(std.time.millis(login_jitter_ms(most, random_fraction()).to_i64()))
+    let scheme = if secured { "wss" } else { "ws" }
+    let login = Login {
+        url: "$scheme://${o.host}/",
+        username: o.username.clone(),
+        password: o.password.clone(),
+        checksums: checksums.to_vec(),
+        rsa_modulus: o.machine.rsa_modulus.clone(),
+        rsa_exponent: o.machine.rsa_exponent.clone(),
+    }
+    log_in(login)?
+}
+
+/// From 0 up to 1. Without random numbers a fleet only logs in at once.
+pub fn random_fraction() -> f64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) catch { _ => return 0.0 }
+    let p = rsio.Packet.of(bytes)
+    p.g4().to_f64() / 4_294_967_296.0
+}
+
+/// Moves the session on. Call it again at once after `Tick`, and a cycle later after `Quiet`.
+pub fn Session.step(mut s: Session, game: Game) -> Step needs { Link, std.sys.Clock, std.sys.Stdio } {
+    if !s.open { return .Ended(.Stopped) }
+    for _ in 0..MAX_READS {
+        if s.client.logged_out { return s.end(.LoggedOut, "") }
+        if !s.client.in_game { return s.end(.Disconnected, "") }
+        let ticked = s.receive(game)
+        s.print_notes()
+        if s.client.broken is .Some(why) { return s.end(.Error, why.clone()) }
+        if ticked { return .Tick }
+        match move Link.receive(s.socket, 0) {
+            .Bytes(bytes) => s.inbox.push(bytes),
+            .Text(_) => (),
+            .Quiet => break,
+            .Closed { .. } => { s.client.in_game = false }
+        }
+    }
+    s.finish_cycle(game)
+}
+
+priv fn Session.receive(mut s: Session, game: Game) -> bool needs { std.sys.Clock } {
+    let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+    s.client.receive(game, mut s.inbox, now)
+}
+
+priv fn Session.finish_cycle(mut s: Session, game: Game) -> Step needs { Link, std.sys.Clock, std.sys.Stdio } {
+    s.client.settle()
+    s.cycles += 1
+    if s.cycles % KEEPALIVE_CYCLES == 0 { s.client.out.op(lite.client_prot.NO_TIMEOUT) }
+    if !s.flush() { return s.end(.Disconnected, "") }
+    s.client.next_cycle(game)
+    s.print_notes()
+    if s.client.packets_received != s.seen_packets {
+        s.seen_packets = s.client.packets_received
+        s.idle = 0
+    } else {
+        s.idle += 1
+        if s.idle > IDLE_CYCLES { return s.end(.Idle, "") }
+    }
+    .Quiet
+}
+
+/// Sends the waiting packets. False when the socket is gone.
+pub fn Session.flush(mut s: Session) -> bool needs { Link } {
+    let bytes = s.client.out.take()
+    if bytes.is_empty() { return true }
+    let sent = try Link.send(s.socket, bytes)
+    sent is .Ok(_)
+}
+
+priv fn Session.print_notes(mut s: Session) needs { std.sys.Stdio } {
+    for line in std.mem.take(mut s.client.notes) { complain(line) }
+}
+
+priv fn Session.end(mut s: Session, reason: EndReason, why: str) -> Step needs { Link, std.sys.Stdio } {
+    s.open = false
+    s.client.in_game = false
+    Link.close(s.socket)
+    let after = if why.is_empty() { "" } else { " $why" }
+    // A bot that leaves without a word only looks idle in a fleet.
+    complain("[lite] ${s.client.username}: session ended (${reason.text()})$after")
+    .Ended(reason)
+}
+
+/// Leaves the game if the session has not ended.
+pub fn Session.stop(move s: Session) needs { Link } {
+    if s.open { Link.close(s.socket) }
+}

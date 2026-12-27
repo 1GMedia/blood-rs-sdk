@@ -1,0 +1,83 @@
+namespace packer
+
+/// Records under construction: opcodes in `dat`, and in `idx` the count and each record's length.
+pub struct Records {
+    pub dat: rsio.Packet = rsio.Packet.new()
+    pub idx: rsio.Packet = rsio.Packet.new()
+    priv start: u64 = 2
+}
+
+pub fn Records.new(count: i32) -> Records {
+    let r = Records {}
+    r.dat.p2(count)
+    r.idx.p2(count)
+    r
+}
+
+/// Ends a record.
+pub fn Records.next(mut r: Records) {
+    r.dat.p1(0)
+    r.idx.p2((r.dat.pos - r.start).to_i32())
+    r.start = r.dat.pos
+}
+
+/// The two halves of a config type: what the client sees and what only the server knows.
+pub struct Halves {
+    pub client: Records
+    pub server: Records
+}
+
+/// Writes opcode `code` with a one-byte value.
+pub fn Records.op1(mut r: Records, code: i32, value: i32) {
+    r.dat.p1(code)
+    r.dat.p1(value)
+}
+
+/// Writes opcode `code` with a two-byte value.
+pub fn Records.op2(mut r: Records, code: i32, value: i32) {
+    r.dat.p1(code)
+    r.dat.p2(value)
+}
+
+pub fn Records.op4(mut r: Records, code: i32, value: i32) {
+    r.dat.p1(code)
+    r.dat.p4(value)
+}
+
+pub fn Records.op_str(mut r: Records, code: i32, value: str) {
+    r.dat.p1(code)
+    r.dat.pjstr(value)
+}
+
+/// Writes opcode `code` on its own when `on`.
+pub fn Records.op(mut r: Records, code: i32, on: bool = true) { if on { r.dat.p1(code) } }
+
+/// Writes a list behind its one-byte length.
+pub fn Records.op_list(mut r: Records, code: i32, values: Numbered) {
+    if values.len() == 0 { return }
+    r.op1(code, values.len().to_i32())
+    for i in 0..values.len() { r.dat.p2(values.at(i)) }
+}
+
+/// Writes a script value of any type.
+pub fn Records.value(mut r: Records, value: rscache.Value) {
+    match value {
+        .Str(s) => r.dat.pjstr(s)
+        .Int(n) => r.dat.p4(n)
+    }
+}
+
+/// Writes every `param` property of a record as opcode 249.
+pub fn Records.params(mut r: Records, properties: [Property]) {
+    let count: i32 = 0
+    for p in properties { if p.value is .Param { .. } { count += 1 } }
+    if count == 0 { return }
+    r.op1(249, count)
+    for p in properties {
+        if p.value is .Param { id, value } {
+            r.dat.p3(id)
+            r.dat.pbool(value is .Str(_))
+            r.value(value)
+        }
+    }
+}

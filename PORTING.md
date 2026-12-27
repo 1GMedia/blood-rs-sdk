@@ -64,3 +64,16 @@ reference output. Print reference values from the original code and put them in 
 - `rscache` filters each chat message when asked. The original kept the last answer, because it
   filtered once per listener; callers now filter once per message.
 - `rscache.unpack_sprites` compresses PNG files differently. The pixels are the same.
+- `routefinder` leaves out the route-blocker flags of the WASM build (`breakroutefinding`). The
+  engine's own copy had dropped them, and the SDK always passed false. The bots' long search
+  matches the WASM build, and everything else matches the engine's copy.
+- `routefinder` takes the random direction of a naive path as a number, so the caller owns the dice.
+- `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
+  the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
+- The engine's sound render tool used an older synthesiser that cannot read the current effects. The
+  `rsaudio` program uses the client's, so its WAV files hold what players hear.
+- Music plays two seconds ahead of the clock. The original rendered a whole song within seconds and kept
+  it. The samples are the same, apart from how much of a song's last notes ring into the next one.
+- The synthesiser stops at 512 notes sounding at once. The original grew without limit.
+- MIDI tracks merge in time order. The original could lose a track whose first message came late; no
+  shipped song depends on that.

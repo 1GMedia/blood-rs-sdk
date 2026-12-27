@@ -1,0 +1,62 @@
+namespace sdk
+
+/// The `action` of the last message the bot sent.
+priv fn last_action() -> str needs { FakeCtl } {
+    let sent = FakeCtl.sent()
+    match try std.json.decode<SdkMessage>(sent[sent.len() - 1]) { .Ok(m) => m.action.clone(), .Err(_) => "" }
+}
+
+priv fn login_with(state: str) -> Rule { Rule { on: "sdk_connect", say: [r#"{"type":"sdk_connected"}"#, says_state(state)] } }
+
+priv fn quick() -> Config { Config { username: "t", launch_browser: .Never, ready_timeout: 0, action_timeout: 10 } }
+
+test "calls put the original's actions on the wire" {
+    provide { Link.Fake([login_with("{\"tick\":1}")], "") } {
+        let b = connect(quick())?
+        let _ = b.send_walk(3200, 3201)?
+        assert last_action() == r#"{"type":"walkTo","x":3200,"z":3201,"running":true,"reason":"SDK"}"#
+        let _ = b.send_use_item(3)?
+        assert last_action() == r#"{"type":"useInventoryItem","slot":3,"optionIndex":1,"reason":"SDK"}"#
+        let _ = b.send_toggle_prayer(.ThickSkin)?
+        assert last_action() == r#"{"type":"togglePrayer","prayerIndex":0,"reason":"SDK"}"#
+        let _ = b.send_offer(4, -1)?
+        assert last_action() == r#"{"type":"clickComponentWithOption","componentId":3322,"optionIndex":4,"slot":4,"reason":"SDK"}"#
+    }
+}
+
+test "a dialog click names the page it was meant for" {
+    let state = r#"{"dialog":{"isOpen":true,"pageId":"p7","options":[{"index":1,"text":"No."},{"index":2,"text":"Yes, please.","componentId":2495}],"isWaiting":false,"allComponents":[]}}"#
+    provide { Link.Fake([login_with(state)], "") } {
+        let b = connect(quick())?
+        assert b.wait_for_update()?
+        let _ = b.click_dialog("yes")?
+        assert last_action() == r#"{"type":"clickDialogOption","optionIndex":2,"reason":"SDK","guard":{"pageId":"p7","componentId":2495}}"#
+        assert b.click_dialog("no")?.reason == .Some("unsupported_client")
+        let none = b.click_dialog("maybe")?
+        assert none.reason == .Some("no_match") && none.message.contains("\"No.\", \"Yes, please.\"")
+    }
+}
+
+test "bad calls are refused before anything is sent" {
+    provide { Link.Fake([login_with(r#"{"shop":{"isOpen":true,"title":"","shopItems":[],"playerItems":[]}}"#)], "") } {
+        let b = connect(quick())?
+        assert b.wait_for_update()?
+        let before = FakeCtl.sent().len()
+        assert b.send_use_item_on_item(1, 2)?.reason == .Some("modal_open")
+        assert b.send_offer(1, 0)?.reason == .Some("invalid_amount")
+        assert b.send_accept_trade()?.reason == .Some("not_open")
+        assert b.send_spell_on_loc(70_000, 1, 1, 1)?.reason == .Some("invalid_argument")
+        assert b.click_dialog("x")?.reason == .Some("no_dialog")
+        assert FakeCtl.sent().len() == before
+    }
+}
+
+test "a long text is said in several lines" {
+    provide { Link.Fake([login_with("{\"tick\":1}")], "") } {
+        let b = connect(quick())?
+        let words = std.text.repeat("word ", 40)
+        assert b.say(words)?.len() == 3
+        let said = FakeCtl.sent().filter({ m => m.contains("\"say\"") })
+        assert said.len() == 3
+    }
+}

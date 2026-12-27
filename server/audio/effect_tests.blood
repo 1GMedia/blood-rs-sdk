@@ -1,0 +1,82 @@
+namespace rsaudio
+
+// Expected values come from the TypeScript client, run with its noise drawn from the same generator
+// (seed 0x2545f491).
+
+priv const SEED: u32 = 0x2545_f491
+
+priv fn load(path: str) -> Sounds needs { std.sys.Fs } fails { std.sys.IoError, Truncated } {
+    let p = rsio.Packet.load("server/content/synth/$path.synth")?
+    let s = Sounds.new(SEED)
+    s.set(7, Effect.parse(mut p)?)
+    s
+}
+
+priv fn digest(s: Sounds, loops: i32) -> str { std.enc.hex_str(std.crypto.sha256(s.wav(7, loops) ?? [])) }
+
+test "a plain effect gives the original samples, and loops do not change it" {
+    let s = provide { std.sys.SystemFs } { load("skills/runecrafting/bind_runes")? }
+    assert s.delay(7) == 12
+    assert (s.wav(7, 1) ?? []).len() == 52082
+    assert digest(s, 1) == "b902355b8007f9f086b2f63613e2ff0a1620055093d72c1904ff61819990c085"
+    assert digest(s, 0) == digest(s, 1)
+    assert digest(s, 3) == digest(s, 1)
+}
+
+test "noise, filters, gates, reverb and modulation give the original samples" {
+    // Filtered noise.
+    assert digest(provide { std.sys.SystemFs } { load("glassblowing")? }, 1) == "a95e4ae8f1f12e0fcdf929d2824bfe77f33fc821d3f284bba56119eefd442989"
+    // Sine and noise with reverb, vibrato and tremolo.
+    assert digest(provide { std.sys.SystemFs } { load("npc/troll/rock_impact")? }, 1) == "e121ec24f48cbe9b4fdfe574c89c91470dfff181fc24a03b929a34cd0e184488"
+    // A moving filter behind a gate.
+    assert digest(provide { std.sys.SystemFs } { load("quest/werewolfagilityarea/skullball_roll")? }, 1) == "eaa3af1f519c27445008f285ac7a50dd524220be437b8f22651b2439653a723d"
+}
+
+test "the looped part repeats" {
+    assert digest(provide { std.sys.SystemFs } { load("quest/werewolfagilityarea/skullball_roll")? }, 3) == "96e166320ce08de474d654442e1004e673ecd33929c4089aee3320852577a768"
+    let s = provide { std.sys.SystemFs } { load("npc/kingblackdragon/dragonbreath")? }
+    assert s.delay(7) == 17
+    assert digest(s, 1) == "3befa94e217869c3e8541b27d8cf590f383475bc6ab6e2df5c68cde18eafef52"
+    assert digest(s, 3) == "798959438dbb6b14682143628731ed7228853a34d685247a79cc898036098fb0"
+}
+
+test "an archive is read by id, and a cut one is refused" {
+    let one = provide { std.sys.SystemFs } { std.sys.Fs.read("server/content/synth/glassblowing.synth")? }
+    let p = rsio.Packet.new()
+    p.p2(300)
+    p.pdata(one)
+    p.p2(65535)
+    let whole = p.written().to_vec()
+    let s = Sounds.parse(mut rsio.Packet.of(whole), SEED)?
+    assert s.has(300)
+    assert !s.has(7)
+    assert !s.has(-1)
+    assert s.samples(301, 1) == Option<Vec<u8>>.None
+    assert s.delay(301) == 0
+    for size in [0u64, 1, 2, 40, whole.len() - 1] {
+        let error = try Sounds.parse(mut rsio.Packet.of(whole[..size]), SEED)
+        assert error.is_err()
+    }
+}
+
+test "any bytes make an effect or an error, never a trap" {
+    let state: u32 = 1
+    let made: u32 = 0
+    for round in 0u32..12 {
+        let bytes = Vec.from_fn<u8>(150_000) { _ =>
+            state = state ^ (state << 13)
+            state = state ^ (state >> 17)
+            state = state ^ (state << 5)
+            // Small values make more tones that hold together.
+            if round % 2 == 0 { (state >> 8).to_u8() } else { (state >> 8).to_u8() & 3 }
+        }
+        let parsed: Option<Effect> = (try Effect.parse(mut rsio.Packet.of(bytes))).ok()
+        if parsed is .Some(_) {
+            made += 1
+            let s = Sounds.new(SEED)
+            s.set(0, Effect.parse(mut rsio.Packet.of(bytes))?)
+            assert (s.samples(0, 1000) ?? []).len() <= 440_956
+        }
+    }
+    assert made == 12
+}

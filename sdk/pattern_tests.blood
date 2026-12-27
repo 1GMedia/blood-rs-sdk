@@ -1,0 +1,38 @@
+namespace sdk
+
+priv fn npc(name: str, reachable: Option<bool>) -> NearbyNpc { NearbyNpc { name: name.clone(), reachable } }
+
+test "the shortest name wins" {
+    let npcs = [npc("Hopper controls", .None), npc("Hopper", .None), npc("hopper", .None)]
+    let found = best_match(npcs, Pattern.new("hopper")) ?? fail std.NotFound {}
+    assert found.name == "Hopper"
+    assert best_match(npcs, Pattern.new("lever")) is .None
+}
+
+test "a reachable match beats a shorter one behind a wall" {
+    let npcs = [npc("Man", .Some(false)), npc("Man in black", .Some(true))]
+    let found = best_match(npcs, Pattern.new("man")) ?? fail std.NotFound {}
+    assert found.name == "Man in black"
+    let shut = best_match([npc("Man", .Some(false))], Pattern.new("man")) ?? fail std.NotFound {}
+    assert shut.reachable == .Some(false)
+}
+
+test "a pattern is an expression, and plain text if that finds nothing" {
+    let items = [InventoryItem { name: "Cake (1/3)" }, InventoryItem { name: "Oak logs" }]
+    let cake = best_match(items, Pattern.new("cake (1/3)")) ?? fail std.NotFound {}
+    assert cake.name == "Cake (1/3)"
+    let logs = best_match(items, Pattern.new("^(oak|willow) LOGS$$")) ?? fail std.NotFound {}
+    assert logs.name == "Oak logs"
+    assert Pattern.new("(").matches("a (b") && !Pattern.new("(").matches("ab")
+    assert Pattern.exactly("Cake (1/3)").matches("cake (1/3)")
+    assert !Pattern.exactly("Cake").matches("Cake (1/3)")
+}
+
+test "players are found by their shown name or their login name" {
+    let players = [NearbyPlayer { name: "Acct 74e9ad" }]
+    for text in ["acct_74e9ad", "Acct 74e9ad", "74e"] {
+        assert best_player(players, Pattern.new(text)) is .Some { .. }
+        assert matches_player_name(text, "Acct 74e9ad")
+    }
+    assert best_player(players, Pattern.new("acct-7")) is .None
+}

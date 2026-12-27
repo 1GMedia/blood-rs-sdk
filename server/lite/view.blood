@@ -1,0 +1,219 @@
+namespace lite
+
+/// How deep the reports about open interfaces look.
+priv const REPORT_DEPTH: i32 = 10
+priv const DEBUG_DEPTH: i32 = 6
+
+/// What a placeholder shows when its value is unlimited.
+priv const UNLIMITED: i32 = 999_999_999
+
+/// The buttons of the open dialog, numbered from 1.
+pub fn Client.dialog_options(c: Client, game: Game) -> Vec<sdk.DialogOption> {
+    let out: Vec<sdk.DialogOption> = []
+    if c.chat_modal == -1 { return out }
+    walk(
+        game
+        c.chat_modal
+        REPORT_DEPTH
+        { com, _ =>
+            let label = button_text(com)
+            if (com.button_type == rscache.com_button.NORMAL || com.button_type == rscache.com_button.PAUSE) && !label.is_empty() {
+                // The text names the product in skill dialogs. Next to it, on "Make 5" and such, it is
+                // only padding.
+                let shown = plain_text(c.ui.text(game, com.id))
+                out.push(
+                    sdk.DialogOption {
+                        index: out.len().to_i32() + 1
+                        text: if shown.is_empty() { plain_text(label) } else { shown }
+                        component_id: .Some(com.id)
+                        button_type: .Some(com.button_type)
+                    }
+                )
+            }
+            true
+        }
+    )
+    out
+}
+
+/// The lines of the open dialog, without its instructions.
+pub fn Client.dialog_text(c: Client, game: Game) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.chat_modal == -1 { return out }
+    walk(
+        game
+        c.chat_modal
+        REPORT_DEPTH
+        { com, _ =>
+            if com.com_type == rscache.com_type.TEXT {
+                let text = c.filled_text(game, com).trim()
+                if !text.is_empty() && text != "Please wait..." && text != "Click here to continue" && !text.starts_with("Select an Option") {
+                    let clean = strip_codes(text, true)
+                    if !clean.is_empty() { out.push(move clean) }
+                }
+            }
+            true
+        }
+    )
+    out
+}
+
+/// A component's text with `%1` to `%5` replaced by what its scripts compute.
+priv fn Client.filled_text(c: Client, game: Game, com: rscache.Component) -> str {
+    let text = c.ui.text(game, com.id)
+    if !text.contains("%") { return text }
+    for i in 0u64..5 {
+        let mark = "%${i + 1}"
+        if !text.contains(mark) { continue }
+        let value = c.script_value(game, com, i)
+        text = text.replace(mark, if value < UNLIMITED { "$value" } else { "*" })
+    }
+    text
+}
+
+/// The buttons of the open interface, numbered from 1.
+pub fn Client.interface_options(c: Client, game: Game) -> Vec<sdk.InterfaceOption> {
+    let out: Vec<sdk.InterfaceOption> = []
+    if c.main_modal == -1 { return out }
+    walk(
+        game
+        c.main_modal
+        REPORT_DEPTH
+        { com, _ =>
+            if com.com_type == rscache.com_type.LAYER && c.ui.hidden(game, com.id) {
+                false
+            } else {
+                let clickable = com.button_type == rscache.com_button.NORMAL || com.button_type == rscache.com_button.TARGET || com.button_type == rscache.com_button.SELECT
+                if clickable && com.width > 0 && com.height > 0 {
+                    let shown = plain_text(c.ui.text(game, com.id))
+                    let text = if shown.is_empty() { plain_text(button_text(com)) } else { shown }
+                    if !text.is_empty() { out.push(sdk.InterfaceOption { index: out.len().to_i32() + 1, text, component_id: com.id }) }
+                }
+                true
+            }
+        }
+    )
+    out
+}
+
+/// Every part of the open dialog.
+pub fn Client.dialog_components(c: Client, game: Game) -> Vec<sdk.DialogComponent> {
+    let out: Vec<sdk.DialogComponent> = []
+    if c.chat_modal == -1 { return out }
+    walk(
+        game
+        c.chat_modal
+        REPORT_DEPTH
+        { com, _ =>
+            out.push(sdk.DialogComponent { id: com.id, kind: com.com_type, button_type: com.button_type, option: button_text(com), text: c.ui.text(game, com.id) })
+            true
+        }
+    )
+    out
+}
+
+/// Every part of an interface, one line each, indented by depth.
+pub fn Client.interface_lines(c: Client, game: Game, id: i32) -> Vec<str> {
+    let out: Vec<str> = []
+    walk(
+        game
+        id
+        DEBUG_DEPTH
+        { com, depth =>
+            let indent = "  ".repeat(depth.to_u64())
+            let text = std.json.encode(plain_text(c.ui.text(game, com.id)))
+            out.push("$indent#${com.id} type=${com.com_type} btn=${com.button_type} text=$text")
+            true
+        }
+    )
+    out
+}
+
+/// Remembers the open dialog's text, once per interface.
+pub fn Client.capture_dialog(mut c: Client, game: Game) {
+    if c.chat_modal == -1 || c.chat_modal == c.last_dialog { return }
+    let text = c.dialog_text(game)
+    if text.is_empty() { return }
+    c.dialogs.push(DialogPage { text, interface_id: c.chat_modal })
+    if c.dialogs.len() > MAX_DIALOGS { c.dialogs.drop_front(1) }
+    c.last_dialog = c.chat_modal
+}
+
+/// Skills that count towards the total level. The rest are not in the game.
+priv fn skill_used(skill: u64) -> bool { skill < 18 || skill == 20 }
+
+/// Runs one of a component's scripts, which compute what it shows. -2 if it has no such script and
+/// -1 if the script is damaged.
+@overflow(wrap)
+pub fn Client.script_value(c: Client, game: Game, com: rscache.Component, index: u64) -> i32 {
+    let .Some(script) = com.scripts.get_view(index) else { return -2 }
+    let total: i32 = 0
+    let pc: u64 = 0
+    // What joins the next value to the total: 0 adds, 1 subtracts, 2 divides and 3 multiplies.
+    let join: i32 = 0
+    loop {
+        let .Some(op) = script.get_cloned(pc) else { return -1 }
+        let a = script.get_cloned(pc + 1) ?? -1
+        let b = script.get_cloned(pc + 2) ?? -1
+        pc += 1 + script_operands(op)
+        if op == 0 { return total }
+        if op >= 15 && op <= 17 {
+            join = op - 14
+            continue
+        }
+        let value = match op {
+            1 => stat_at(c.levels, a)
+            2 => stat_at(c.base_levels, a)
+            3 => stat_at(c.xp, a)
+            4 => c.count_item(a, b)
+            5 => var_at(c.vars, a)
+            6 => {
+                let level = stat_at(c.base_levels, a)
+                if level >= 1 && level <= MAX_LEVEL { xp_for(level) } else { 0 }
+            }
+            7 => (var_at(c.vars, a).to_i64() * 100 / 46875).to_i32()
+            8 => c.me.combat_level
+            9 => c.total_level()
+            10 => if c.count_item(a, b) != 0 { UNLIMITED } else { 0 }
+            11 => c.run_energy
+            12 => c.run_weight
+            13 => if b >= 0 && b < 32 { (var_at(c.vars, a) >> b) & 1 } else { 0 }
+            14 => game.varbit(a, c.vars) ?? 0
+            18 => c.position().0
+            19 => c.position().1
+            20 => a
+            _ => 0
+        }
+        match join {
+            0 => total += value
+            1 => total -= value
+            2 => if value != 0 { total = (total.to_i64() / value.to_i64()).to_i32() }
+            _ => total *= value
+        }
+        join = 0
+    }
+}
+
+priv fn script_operands(op: i32) -> u64 {
+    match op {
+        1 | 2 | 3 | 5 | 6 | 7 | 14 | 20 => 1
+        4 | 10 | 13 => 2
+        _ => 0
+    }
+}
+
+priv fn stat_at(stats: [i32], skill: i32) -> i32 { var_at(stats, skill) }
+
+priv fn Client.total_level(c: Client) -> i32 {
+    let sum: i32 = 0
+    for i in 0..SKILL_COUNT { if skill_used(i) { sum += c.base_levels[i] } }
+    sum
+}
+
+/// How many of an item an inventory holds, over all its slots.
+@overflow(wrap)
+pub fn Client.count_item(c: Client, inventory: i32, item: i32) -> i32 {
+    let sum: i32 = 0
+    for s in c.ui.slots(inventory) { if s.item == item + 1 && s.item > 0 { sum += s.count } }
+    sum
+}

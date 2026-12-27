@@ -1,0 +1,31 @@
+namespace sdk
+
+test "the gateway address follows from SERVER" {
+    let cases = [
+        ("", "ws://localhost:7780"),
+        ("localhost", "ws://localhost:7780"),
+        ("localhost:9000", "ws://localhost:9000"),
+        ("ws://10.0.0.1:1", "ws://10.0.0.1:1"),
+        ("wss://a.example/x", "wss://a.example/x"),
+        ("play.example", "wss://play.example/gateway"),
+        ("localhost.example", "wss://localhost.example/gateway"),
+    ]
+    for (server, url) in cases { assert derive_gateway_url(server) == url }
+    assert derive_gateway_url("localhost:8888", "ws://localhost:7780") == "ws://localhost:7780"
+}
+
+test "web addresses follow from the gateway's" {
+    let remote = Config { username: "a b", password: "p&q", gateway_url: "wss://play.example/gateway" }
+    assert remote.status_url() == "https://play.example/status/a%20b"
+    assert remote.client_url() == "https://play.example/bot?bot=a%20b&password=p%26q"
+    let local = Config { username: "bob" }
+    assert local.status_url() == "http://localhost:7780/status/bob"
+    assert local.client_url() == "http://localhost:8888/bot?bot=bob&password="
+}
+
+test "credentials are hidden" {
+    assert redact_credentials("open http://h/bot?bot=a&password=hunter2&x=1 now")
+        == "open http://h/bot?bot=a&password=[REDACTED]&x=1 now"
+    assert redact_credentials("wss://me:pw@host/x?API_KEY=1") == "wss://[REDACTED]@host/x?API_KEY=[REDACTED]"
+    assert redact_credentials("nothing here") == "nothing here"
+}

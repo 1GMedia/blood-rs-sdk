@@ -1,0 +1,129 @@
+/// The bits of a tile's collision. A wall is named by the side of the tile it stands on. The blocks
+/// with several directions are what stops a walker entering the tile while heading that way.
+namespace routefinder.flag
+
+pub const OPEN: u32 = 0
+pub const WALL_NORTH_WEST: u32 = 0x1
+pub const WALL_NORTH: u32 = 0x2
+pub const WALL_NORTH_EAST: u32 = 0x4
+pub const WALL_EAST: u32 = 0x8
+pub const WALL_SOUTH_EAST: u32 = 0x10
+pub const WALL_SOUTH: u32 = 0x20
+pub const WALL_SOUTH_WEST: u32 = 0x40
+pub const WALL_WEST: u32 = 0x80
+pub const LOC: u32 = 0x100
+/// The same nine for things that also stop missiles: each is nine bits above its walking one.
+pub const WALL_NORTH_WEST_SIGHT: u32 = 0x200
+pub const WALL_NORTH_SIGHT: u32 = 0x400
+pub const WALL_NORTH_EAST_SIGHT: u32 = 0x800
+pub const WALL_EAST_SIGHT: u32 = 0x1000
+pub const WALL_SOUTH_EAST_SIGHT: u32 = 0x2000
+pub const WALL_SOUTH_SIGHT: u32 = 0x4000
+pub const WALL_SOUTH_WEST_SIGHT: u32 = 0x8000
+pub const WALL_WEST_SIGHT: u32 = 0x10000
+pub const LOC_SIGHT: u32 = 0x20000
+pub const FLOOR_DECORATION: u32 = 0x40000
+/// An npc stands here.
+pub const NPC: u32 = 0x80000
+/// Something here stops both npcs and players.
+pub const EVERYONE: u32 = 0x100000
+pub const FLOOR: u32 = 0x200000
+/// A player stands here.
+pub const PLAYER: u32 = 0x400000
+pub const ROOF: u32 = 0x8000_0000
+
+pub const FLOOR_BLOCKED: u32 = 0x240000
+pub const WALK_BLOCKED: u32 = 0x240100
+pub const BLOCK_WEST: u32 = 0x240108
+pub const BLOCK_EAST: u32 = 0x240180
+pub const BLOCK_SOUTH: u32 = 0x240102
+pub const BLOCK_NORTH: u32 = 0x240120
+pub const BLOCK_SOUTH_WEST: u32 = 0x24010e
+pub const BLOCK_SOUTH_EAST: u32 = 0x240183
+pub const BLOCK_NORTH_WEST: u32 = 0x240138
+pub const BLOCK_NORTH_EAST: u32 = 0x2401e0
+pub const BLOCK_NORTH_AND_SOUTH_EAST: u32 = 0x24013e
+pub const BLOCK_NORTH_AND_SOUTH_WEST: u32 = 0x2401e3
+pub const BLOCK_NORTH_EAST_AND_WEST: u32 = 0x24018f
+pub const BLOCK_SOUTH_EAST_AND_WEST: u32 = 0x2401f8
+/// What a tile outside every allocated zone reads as.
+pub const NULL: u32 = 0x7fff_ffff
+
+/// The shapes of a loc.
+namespace routefinder.loc_shape
+
+pub const WALL_STRAIGHT: i32 = 0
+pub const WALL_DIAGONAL_CORNER: i32 = 1
+pub const WALL_L: i32 = 2
+pub const WALL_SQUARE_CORNER: i32 = 3
+pub const WALLDECOR_STRAIGHT_NOOFFSET: i32 = 4
+pub const WALLDECOR_STRAIGHT_OFFSET: i32 = 5
+pub const WALLDECOR_DIAGONAL_OFFSET: i32 = 6
+pub const WALLDECOR_DIAGONAL_NOOFFSET: i32 = 7
+pub const WALLDECOR_DIAGONAL_BOTH: i32 = 8
+pub const WALL_DIAGONAL: i32 = 9
+pub const CENTREPIECE_STRAIGHT: i32 = 10
+pub const CENTREPIECE_DIAGONAL: i32 = 11
+pub const ROOF_STRAIGHT: i32 = 12
+pub const ROOF_DIAGONAL_WITH_ROOFEDGE: i32 = 13
+pub const ROOF_DIAGONAL: i32 = 14
+pub const ROOF_L_CONCAVE: i32 = 15
+pub const ROOF_L_CONVEX: i32 = 16
+pub const ROOF_FLAT: i32 = 17
+pub const ROOFEDGE_STRAIGHT: i32 = 18
+pub const ROOFEDGE_DIAGONAL_CORNER: i32 = 19
+pub const ROOFEDGE_L: i32 = 20
+pub const ROOFEDGE_SQUARE_CORNER: i32 = 21
+pub const GROUND_DECOR: i32 = 22
+
+namespace routefinder
+
+/// The four sides of a tile, which are also the angles of a loc.
+pub const WEST: i32 = 0
+pub const NORTH: i32 = 1
+pub const EAST: i32 = 2
+pub const SOUTH: i32 = 3
+
+/// The layers of a tile. Each holds at most one loc.
+@derive(Copy, Eq, Show)
+pub enum LocLayer {
+    Wall
+    WallDecor
+    Ground
+    GroundDecor
+}
+
+/// The layer of a loc with this shape. `.None` when there is no such shape.
+pub fn loc_layer(shape: i32) -> Option<LocLayer> {
+    if shape < 0 || shape > routefinder.loc_shape.GROUND_DECOR { return .None }
+    if shape <= routefinder.loc_shape.WALL_SQUARE_CORNER { return .Some(.Wall) }
+    if shape <= routefinder.loc_shape.WALLDECOR_DIAGONAL_BOTH { return .Some(.WallDecor) }
+    if shape < routefinder.loc_shape.GROUND_DECOR { return .Some(.Ground) }
+    .Some(.GroundDecor)
+}
+
+/// Which tiles a walker may enter.
+@derive(Copy, Eq, Show)
+pub enum Terrain {
+    /// Any tile that is not blocked.
+    Normal
+    /// Only blocked floor, for things that swim or fly over it.
+    Blocked
+    /// Only tiles under a roof.
+    Indoors
+    /// Only tiles without a roof.
+    Outdoors
+    /// Any tile that a missile can cross.
+    Sight
+}
+
+/// Whether a walker stopped by `block` may enter a tile with the flags `tile`.
+pub fn Terrain.can_enter(t: Terrain, tile: u32, block: u32) -> bool {
+    match t {
+        .Normal => tile & block == 0
+        .Blocked => tile & block & ~routefinder.flag.FLOOR == 0 && tile & routefinder.flag.FLOOR != 0
+        .Indoors => tile & block == 0 && tile & routefinder.flag.ROOF != 0
+        .Outdoors => tile & (block | routefinder.flag.ROOF) == 0
+        .Sight => tile & ((block & 0x1ff) << 9) == 0
+    }
+}

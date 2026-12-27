@@ -1,0 +1,77 @@
+/// Non-blocking socket calls on descriptor numbers, which is what the poller deals in.
+namespace gateway
+
+/// The most bytes one read takes, so that a busy client can't hold up the others.
+priv const READ_SIZE: u64 = 65536
+
+@derive(Copy)
+priv enum Moved {
+    Bytes(u64)
+    /// Nothing now.
+    Later
+    /// The other end closed, or the socket broke.
+    Gone
+}
+
+priv fn stuck(e: std.sys.IoError) -> Moved {
+    let code = http.errno_of(e)
+    if code == std.os.EAGAIN || code == std.os.EINTR { .Later } else { .Gone }
+}
+
+/// Reads what is there onto the end of `rx`.
+priv fn read_socket(raw: i32, mut rx: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let n = std.sys.Net.recv_upto(fd, mut rx, READ_SIZE) catch { e => return stuck(e) }
+    if n == 0 { .Gone } else { .Bytes(n) }
+}
+
+/// Writes what the socket takes of `tx` after `from`.
+priv fn write_socket(raw: i32, tx: std.bytes.Bytes, from: u64) -> Moved needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let n = std.sys.Net.send_from(fd, tx, from) catch { e => return stuck(e) }
+    .Bytes(n)
+}
+
+priv fn close_socket(raw: i32) needs { std.sys.Net } { std.sys.Net.close(move std.os.from_raw(raw)) ?? () }
+
+/// Tells the other end that nothing more comes.
+priv fn end_socket(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.shutdown_write(fd) ?? ()
+}
+
+/// Starts to connect. `.None` if that can't work.
+priv fn start_connect(address: std.sys.SocketAddr) -> Option<i32> needs { std.sys.Net } {
+    let started = std.sys.Net.connect_start(address) catch { std.sys.IoError { .. } => return .None }
+    match move started {
+        .Connected { fd } => .Some(std.os.into_raw(move fd))
+        .InProgress { fd } => .Some(std.os.into_raw(move fd))
+    }
+}
+
+/// Whether a socket that became writable is connected.
+priv fn finish_connect(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The addresses of a host name or a written address. It waits for the name server.
+priv fn addresses(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let names: Vec<str> = [host.clone()]
+    if !is_address(host) { names = std.sys.Dns.resolve(host) ?? [] }
+    let out: Vec<std.sys.SocketAddr> = []
+    for name in names {
+        let ip = std.sys.IpAddr.parse(name) catch { std.Malformed => continue }
+        out.push(match ip {
+            .V4(v4) => .V4 { ip: v4, port }
+            .V6(v6) => .V6 { ip: v6, port }
+        })
+    }
+    out
+}
+
+priv fn is_address(text: str) -> bool { try { let _ = std.sys.IpAddr.parse(text)?; true } catch { std.Malformed => false } }

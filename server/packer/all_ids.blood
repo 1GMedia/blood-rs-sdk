@@ -1,0 +1,239 @@
+namespace packer
+
+/// Every id list. Lists the client also knows (`flo`, `idk`, `loc`, `npc`, `obj`, `seq`, `spotanim`,
+/// `varbit`, `varp`) and those of models, maps, music and sprites are kept by hand. The rest are the
+/// server's own, so new names get ids by themselves.
+pub struct AllIds {
+    pub animset: Ids
+    pub anim: Ids
+    pub base: Ids
+    pub category: Ids
+    pub dbrow: Ids
+    pub dbtable: Ids
+    pub enums: Ids
+    pub flo: Ids
+    pub hunt: Ids
+    pub idk: Ids
+    pub interface: Ids
+    pub inv: Ids
+    pub loc: Ids
+    pub mesanim: Ids
+    pub map: Ids
+    pub midi: Ids
+    pub model: Ids
+    pub npc: Ids
+    pub obj: Ids
+    pub param: Ids
+    pub script: Ids
+    pub seq: Ids
+    pub synth: Ids
+    pub spotanim: Ids
+    pub structs: Ids
+    pub texture: Ids
+    pub varp: Ids
+    pub varn: Ids
+    pub vars: Ids
+    pub varbit: Ids
+}
+
+/// Loads every list, checks it against the content where either changed, and saves new ids.
+pub fn AllIds.load(files: Files, s: Settings) -> AllIds needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    AllIds {
+        animset: file_ids(files, s, "animset", ["${s.src}/models"], ".anim", true)?
+        anim: file_ids(files, s, "anim", ["${s.src}/models"], ".frame", false)?
+        base: file_ids(files, s, "base", ["${s.src}/models"], ".base", false)?
+        category: category_ids(files, s)?
+        dbrow: config_ids(files, s, "dbrow", false)?
+        dbtable: config_ids(files, s, "dbtable", false)?
+        enums: config_ids(files, s, "enum", false)?
+        flo: config_ids(files, s, "flo", true)?
+        hunt: config_ids(files, s, "hunt", false)?
+        idk: config_ids(files, s, "idk", true)?
+        interface: interface_ids(files, s)?
+        inv: config_ids(files, s, "inv", false)?
+        loc: config_ids(files, s, "loc", true)?
+        mesanim: config_ids(files, s, "mesanim", false)?
+        map: file_ids(files, s, "map", ["${s.src}/maps"], ".jm2", false)?
+        midi: file_ids(files, s, "midi", ["${s.src}/jingles", "${s.src}/songs"], ".mid", true)?
+        model: file_ids(files, s, "model", ["${s.src}/models"], ".ob2", true)?
+        npc: config_ids(files, s, "npc", true)?
+        obj: config_ids(files, s, "obj", true)?
+        param: config_ids(files, s, "param", false)?
+        script: script_ids(files, s)?
+        seq: config_ids(files, s, "seq", true)?
+        synth: file_ids(files, s, "synth", ["${s.src}/synth"], ".synth", true)?
+        spotanim: config_ids(files, s, "spotanim", true)?
+        structs: config_ids(files, s, "struct", false)?
+        texture: texture_ids(files, s)?
+        varp: config_ids(files, s, "varp", true)?
+        varn: config_ids(files, s, "varn", false)?
+        vars: config_ids(files, s, "vars", false)?
+        varbit: config_ids(files, s, "varbit", true)?
+    }
+}
+
+/// Whether the list on disk is older than the program or than a source file that ends in `ext`.
+priv fn is_stale(files: Files, ids: Ids, src: str, dirs: [str], ext: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    let path = ids.path(src)
+    if files.older_than([], path)? { return true }
+    for dir in dirs { if files.outdated(dir, ext, path)? { return true } }
+    false
+}
+
+/// The file name of `path` without `ext`.
+pub fn stem(path: str, ext: str) -> str {
+    let name = std.path.file_name(path) ?? path
+    if name.ends_with(ext) { name[0..name.len() - ext.len()].clone() } else { name }
+}
+
+/// The name of the directory `up` levels above the file at `path`, or an empty string.
+priv fn folder(path: str, up: u64) -> str {
+    let parts = path.split("/")
+    if parts.len() < up + 1 { return "" }
+    parts[parts.len() - 1 - up].clone()
+}
+
+/// The ids of assets that are one file each.
+priv fn file_ids(files: Files, s: Settings, kind: str, dirs: [str], ext: str, listed: bool) -> Ids needs { std.sys.Fs } fails { PackError } {
+    let ids = Ids.load(kind, s.src)?
+    if !is_stale(files, ids, s.src, dirs, ext)? { return ids }
+    if listed {
+        for dir in dirs { for path in files.with_ext(dir, ext) { require_id(ids, stem(path, ext), s.src)? } }
+    }
+    ids.save(s.src)?
+    ids
+}
+
+priv fn require_id(ids: Ids, name: str, src: str) fails { PackError } {
+    if ids.has(name) { return }
+    fail PackError { message: "${ids.kind}: $name is missing an ID line, you may need to edit ${ids.path(src)}" }
+}
+
+priv fn texture_ids(files: Files, s: Settings) -> Ids needs { std.sys.Fs } fails { PackError } {
+    let dir = "${s.src}/textures"
+    let ids = Ids.load("texture", s.src)?
+    if !is_stale(files, ids, s.src, [dir.clone()], ".png")? { return ids }
+    let present: Set<str> = Set.new()
+    for path in files.with_ext(dir, ".png") {
+        let name = stem(path, ".png")
+        if folder(path, 1) != "meta" { require_id(ids, name, s.src)? }
+        present.insert(name)
+    }
+    if s.verify_pack {
+        for name in ids.names.values_view() {
+            if !present.contains(name) {
+                fail PackError { message: "texture: $name was not found on your disk, you may need to edit ${ids.path(s.src)}" }
+            }
+        }
+    }
+    ids.save(s.src)?
+    ids
+}
+
+/// The ids of a config type. `fixed` ones are shared with the client and never given out here.
+priv fn config_ids(files: Files, s: Settings, kind: str, fixed: bool) -> Ids needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let ext = ".$kind"
+    let ids = Ids.load(kind, s.src)?
+    if !is_stale(files, ids, s.src, ["${s.src}/scripts"], ext)? { return ids }
+    let names = config_names(files, s, ext)?
+    if !fixed || !s.verify {
+        ids.add_missing(names)
+        ids.save(s.src)?
+        return ids
+    }
+    let missing = [name.clone() for name in names if !ids.has(name) && !name.starts_with("cert_")]
+    if !missing.is_empty() {
+        log(.Error, "Missing $kind pack ${if missing.len() > 1 { "IDs" } else { "ID" }} for:")
+        for name in missing { log(.Debug, "[$name]") }
+        fail PackError { message: "You may need to edit ${ids.path(s.src)}" }
+    }
+    let present: Set<str> = Set.new()
+    for name in names { present.insert(name.clone()) }
+    for name in ids.names.values_view() {
+        if !present.contains(name) && !name.starts_with("cert_") {
+            fail PackError { message: "$kind: $name was not found in any $ext files, you may need to edit ${ids.path(s.src)}" }
+        }
+    }
+    ids
+}
+
+/// The names in `[brackets]` in every config file that ends in `ext`, each once.
+pub fn config_names(files: Files, s: Settings, ext: str) -> Vec<str> needs { std.sys.Fs } fails { PackError } {
+    let names: Set<str> = Set.new()
+    for path in files.with_ext("${s.src}/scripts", ext) {
+        for line in source_lines(path)? {
+            if !line.starts_with("[") { continue }
+            if s.verify_folder { check_folder(path, ext)? }
+            // Parsing the file reports a missing bracket, with its line.
+            if (try line.find("]")).ok() is .Some(at) { names.insert(line[1..at].clone()) }
+        }
+    }
+    names.items()
+}
+
+priv fn check_folder(path: str, ext: str) fails { PackError } {
+    if folder(path, 1) == "_unpack" || folder(path, 2) == "_unpack" || folder(path, 3) == "_unpack" || ext == ".flo" { return }
+    let (what, dir): (str, str) = if ext == ".rs2" { ("Script", "scripts") } else { ("Config", "configs") }
+    if folder(path, 1) == dir || folder(path, 2) == dir { return }
+    fail PackError { message: "$what file $path must be located inside a \"$dir\" directory." }
+}
+
+/// The ids of scripts, whose names keep their brackets (`[proc,add_xp]`).
+priv fn script_ids(files: Files, s: Settings) -> Ids needs { std.sys.Fs } fails { PackError } {
+    let ids = Ids.load("script", s.src)?
+    // `engine.rs2` only declares the engine's commands.
+    let engine = "${s.src}/scripts/engine.rs2"
+    let names: Vec<str> = []
+    for path in files.with_ext("${s.src}/scripts", ".rs2") {
+        if path == engine { continue }
+        for line in source_lines(path)? {
+            if !line.starts_with("[") { continue }
+            if s.verify_folder { check_folder(path, ".rs2")? }
+            if (try line.find("]")).ok() is .Some(at) { names.push(line[..at + 1].clone()) }
+        }
+    }
+    ids.add_missing(names)
+    ids.save(s.src)?
+    ids
+}
+
+/// The ids of categories, numbered afresh in the order locs, npcs and objs name them.
+priv fn category_ids(files: Files, s: Settings) -> Ids needs { std.sys.Fs } fails { PackError } {
+    let dir = "${s.src}/scripts"
+    let ids = Ids.new("category")
+    let path = ids.path(s.src)
+    let stale = files.older_than([], path)? || files.outdated(dir, ".loc", path)? || files.outdated(dir, ".npc", path)? || files.outdated(dir, ".obj", path)?
+    if !stale { return Ids.load("category", s.src)? }
+    for ext in [".loc", ".npc", ".obj"] {
+        for file in files.with_ext(dir, ext) {
+            for line in source_lines(file)? {
+                if !line.starts_with("category=") { continue }
+                let name = line["category=".len()..].clone()
+                if !ids.has(name) { ids.set(ids.max, name) }
+            }
+        }
+    }
+    ids.save(s.src)?
+    ids
+}
+
+/// The ids of interfaces (`bank`) and their components (`bank:title`).
+priv fn interface_ids(files: Files, s: Settings) -> Ids needs { std.sys.Fs } fails { PackError } {
+    let dir = "${s.src}/scripts"
+    let ids = Ids.load("interface", s.src)?
+    if !is_stale(files, ids, s.src, [dir.clone()], ".if")? { return ids }
+    let list = ids.path(s.src)
+    for path in files.with_ext(dir, ".if") {
+        if s.verify_folder && folder(path, 1) != "interfaces" && folder(path, 2) != "interfaces" {
+            fail PackError { message: "Interface file $path must be located inside an \"interfaces\" directory." }
+        }
+        let root = stem(path, ".if")
+        if !ids.has(root) { fail PackError { message: "$list is missing ID for interface $root from $path" } }
+        for line in source_lines(path)? {
+            if !line.starts_with("[") { continue }
+            let name = "$root:${line[1..std.num.max(line.len() - 1, 1)]}"
+            if !ids.has(name) { fail PackError { message: "$list is missing ID for component $name from $path" } }
+        }
+    }
+    ids
+}
