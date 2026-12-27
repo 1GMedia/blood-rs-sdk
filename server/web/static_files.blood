@@ -1,0 +1,112 @@
+namespace web
+
+priv fn static_page(config: Config, ask: Ask) -> Option<http.Response> {
+    if ask.is_at("/disclaimer") { return .Some(html_reply(DISCLAIMER.clone())) }
+    if ask.is_at("/mapview") { return .Some(html_reply(MAPVIEW.clone())) }
+    let _ = config
+    .None
+}
+
+/// A file of the site: ours in the public directory, or else the built web client's.
+priv fn public_file(config: Config, ask: Ask) -> Option<http.Response> needs { std.sys.Fs } {
+    if is_unsafe_path(ask.path) { return .None }
+    let candidates: Vec<str> = ["${config.public_dir}${ask.path}"]
+    if ask.path.starts_with("/client/") { candidates.push("${config.webclient_out}/standard/${ask.path[8..]}") }
+    if ask.path.starts_with("/bot/") { candidates.push("${config.webclient_out}/bot/${ask.path[5..]}") }
+    for path in candidates {
+        if read_file(path) is .Some(bytes) { return .Some(http.Response.bytes(200, bytes).with_content_type(site_mime(ask.path))) }
+    }
+    .None
+}
+
+/// Whether a path could name something outside the directory it is looked up in.
+priv fn is_unsafe_path(path: str) -> bool { path.contains("/../") || path.ends_with("/..") || path.contains("\0") || path.contains("\\") }
+
+/// The bytes of a regular file.
+priv fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else { return .None }
+    if st.kind is .File { (try std.sys.Fs.read(path)).ok() } else { .None }
+}
+
+priv const DISCLAIMER: str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Disclaimer</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0a0a0a;
+            color: #ccc;
+            margin: 0;
+            padding: 40px 20px;
+            line-height: 1.6;
+        }
+        .container {
+            max-width: 700px;
+            margin: 0 auto;
+            background: rgba(255,255,255,0.03);
+            padding: 40px;
+            border-radius: 8px;
+        }
+        h1 {
+            color: #5bf;
+            margin-bottom: 24px;
+        }
+        p {
+            margin-bottom: 16px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Disclaimer</h1>
+        <p>This is a free, open-source, community-run project.</p>
+        <p>The goal is strictly education and scientific research.</p>
+        <p>LostCity Server was written from scratch after many hours of research and peer review. Everything you see is completely and transparently open source.</p>
+        <p>We have not been endorsed by, authorized by, or officially communicated with Jagex Ltd. on our efforts here.</p>
+        <p>You cannot play Old School RuneScape here, buy RuneScape gold, or access any of the official game's services!</p>
+    </div>
+</body>
+</html>"#
+
+priv const MAPVIEW: str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>World Map</title>
+    <style>
+        * { box-sizing: border-box; }
+        html, body {
+            margin: 0;
+            padding: 0;
+            background: black;
+            overflow: hidden;
+            width: 100%;
+            height: 100%;
+            position: fixed;
+            touch-action: none;
+            -webkit-overflow-scrolling: none;
+            overscroll-behavior: none;
+        }
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            touch-action: none;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas"></canvas>
+    <script type="module">
+        import { MapView } from '/client/mapview.js';
+        const canvas = document.getElementById('canvas');
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        new MapView();
+    </script>
+</body>
+</html>"#

@@ -1,0 +1,179 @@
+namespace web
+
+/// What a player looks like: worn things by slot, and the colours of hair, torso, legs, feet and skin.
+@derive(std.Eq)
+pub struct Appearance {
+    pub gender: i32
+    pub colors: [i32; 5]
+    pub slots: [i32; 12]
+}
+
+pub enum SpriteJob {
+    Player { look: Appearance, width: i32, height: i32 }
+    Item { id: i32, count: i32 }
+}
+
+/// A drawn sprite, row by row, with colours as 0xRRGGBB and 0 for transparent.
+pub struct Sprite {
+    pub width: i32
+    pub height: i32
+    pub pixels: Vec<i32>
+}
+
+pub enum Drawing {
+    Done(Sprite)
+    /// There is no such thing to draw, now or later.
+    Nothing
+    /// It did not work this time.
+    Failed(str)
+}
+
+/// Draws sprites from the game's models. The site asks for one at a time.
+pub shareable service SpritePainter default SpritePainter.None {
+    fn draw(job: SpriteJob) -> Drawing;
+}
+
+/// Without models no sprite can be drawn.
+pub layer SpritePainter.None: SpritePainter {
+    fn draw(_job: SpriteJob) -> Drawing { .Failed("no models") }
+}
+
+/// Drawn sprites as PNG files, dropping those nobody asked for in the longest time. A sprite that
+/// cannot be drawn is remembered as well, so that a bad id costs nothing the second time.
+pub struct SpriteCache {
+    priv max: u64
+    priv turn: u64 = 0
+    priv entries: std.Map<str, SpriteEntry> = std.Map.new()
+}
+
+priv struct SpriteEntry {
+    used: u64
+    png: Option<Vec<u8>>
+}
+
+priv const MAX_SPRITE: i64 = 256
+
+pub fn SpriteCache.new(max: u64) -> SpriteCache { SpriteCache { max } }
+
+pub fn SpriteCache.get(mut c: SpriteCache, key: str, draw: () -> Drawing) -> Option<Vec<u8>> {
+    c.turn += 1
+    let turn = c.turn
+    let png: Option<Vec<u8>> = .None
+    let hit = c.entries.modify(key) { mut e =>
+        e.used = turn
+        png = e.png.clone()
+    }
+    if hit { return png }
+    match draw() {
+        .Done(s) => {
+            let .Some(made) = sprite_png(s) else { return .None }
+            png = .Some(made)
+        }
+        .Nothing => {}
+        .Failed(_) => return .None
+    }
+    c.entries.insert(key.clone(), SpriteEntry { used: turn, png: png.clone() })
+    if c.entries.len() > c.max { drop_oldest(mut c) }
+    png
+}
+
+pub fn SpriteCache.len(c: SpriteCache) -> u64 { c.entries.len() }
+
+priv fn drop_oldest(mut c: SpriteCache) {
+    let oldest = c.turn + 1
+    let key = ""
+    c.entries.for_each { k, e => if e.used < oldest {
+        oldest = e.used
+        key = k.clone()
+    } }
+    let _ = c.entries.remove(key)
+}
+
+/// A sprite as a PNG file with a transparent background.
+pub fn sprite_png(s: Sprite) -> Option<Vec<u8>> {
+    if s.width <= 0 || s.height <= 0 || s.pixels.len() != s.width.to_u64() * s.height.to_u64() { return .None }
+    let rgba: Vec<u8> = std.Vec.with_capacity(s.pixels.len() * 4)
+    for p in s.pixels {
+        rgba.push(((p >> 16) & 0xff).to_u8())
+        rgba.push(((p >> 8) & 0xff).to_u8())
+        rgba.push((p & 0xff).to_u8())
+        rgba.push(if p == 0 { 0 } else { 0xff })
+    }
+    (try image.png_encode(image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: rgba })).ok()
+}
+
+/// The address of a player's picture, for an `<img>` on a page.
+pub fn player_sprite_url(look: Appearance, width: i32, height: i32) -> str {
+    let colors: Vec<str> = []
+    for c in look.colors { colors.push("${std.num.clamp(c, 0, 255)}") }
+    let slots: Vec<str> = []
+    for s in look.slots { slots.push("${std.num.clamp(s, 0, 0xffff)}") }
+    "/sprite/player/${std.num.clamp(width, 1, 256)}x${std.num.clamp(height, 1, 256)}/${look.gender & 1}/${std.text.join(colors, ".")}/${std.text.join(slots, ".")}.png"
+}
+
+/// The address of an item's 32 by 32 icon.
+pub fn item_sprite_url(id: i32, count: i32 = 1) -> str {
+    if count > 1 { "/sprite/item/$id-$count.png" } else { "/sprite/item/$id.png" }
+}
+
+/// Reads the address of a sprite: its name in one agreed spelling, so that `007` and `7` are the
+/// same picture, and what to draw.
+priv fn parse_sprite(path: str) -> Option<(str, SpriteJob)> {
+    if !path.ends_with(".png") { return .None }
+    let stem = path[..path.len() - 4]
+    if stem.starts_with("/sprite/item/") {
+        let tail = stem[13..].clone()
+        let parts = tail.split("-")
+        if parts.len() > 2 { return .None }
+        let id = digits(parts[0], 6)?
+        let count = if parts.len() == 2 { digits(parts[1], 10)? } else { 1 }
+        if count < 1 || count > 0x7fffffff { return .None }
+        return .Some((item_sprite_url(id.to_i32(), count.to_i32()), .Item { id: id.to_i32(), count: count.to_i32() }))
+    }
+    if !stem.starts_with("/sprite/player/") { return .None }
+    let tail = stem[15..].clone()
+    let parts = tail.split("/")
+    if parts.len() != 4 || (parts[1] != "0" && parts[1] != "1") { return .None }
+    let size = numbers(parts[0], "x", 2, 3, MAX_SPRITE)?
+    if size[0] < 1 || size[1] < 1 { return .None }
+    let c = numbers(parts[2], ".", 5, 3, 255)?
+    let s = numbers(parts[3], ".", 12, 5, 0xffff)?
+    let look = Appearance {
+        gender: if parts[1] == "1" { 1 } else { 0 }
+        colors: [c[0], c[1], c[2], c[3], c[4]]
+        slots: [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]]
+    }
+    .Some((player_sprite_url(look, size[0], size[1]), .Player { look, width: size[0], height: size[1] }))
+}
+
+/// Exactly `count` numbers of at most `width` digits, none over `max`.
+priv fn numbers(text: str, separator: str, count: u64, width: u64, max: i64) -> Option<Vec<i32>> {
+    let out: Vec<i32> = []
+    for part in text.split(separator) {
+        let n = digits(part, width)?
+        if n > max { return .None }
+        out.push(n.to_i32())
+    }
+    if out.len() == count { .Some(out) } else { .None }
+}
+
+/// A number written in one to `width` digits and nothing else.
+priv fn digits(text: str, width: u64) -> Option<i64> {
+    let bytes: [u8] = text
+    if bytes.is_empty() || bytes.len() > width { return .None }
+    let n: i64 = 0
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+priv fn sprite_reply(ask: Ask) -> Option<http.Response> needs { Site } {
+    if !ask.path.starts_with("/sprite/") { return .None }
+    let .Some((key, job)) = parse_sprite(ask.path) else { return .Some(plain_reply(400, "Bad sprite request")) }
+    .Some(match Site.sprite(key, job) {
+        .Some(png) => http.Response.bytes(200, png).with_content_type("image/png").with_header("Cache-Control", "public, max-age=86400")
+        .None => http.Response.empty(404).with_header("Cache-Control", "public, max-age=300")
+    })
+}

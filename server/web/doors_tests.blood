@@ -1,0 +1,53 @@
+namespace web
+
+priv fn door() -> DoorLoc { DoorLoc { blockwalk: true, blockrange: true, width: 1, length: 1, opens: true } }
+
+test "openable straight and corner walls are doors" {
+    for shape in 0..4 { assert is_routable_door(shape.to_i32(), door()) }
+}
+
+test "diagonal doors of one tile count, larger ones do not" {
+    assert is_routable_door(9, door())
+    assert !is_routable_door(9, DoorLoc { width: 2, length: 2, ..door() })
+}
+
+test "locs that do not open, do not block or are not walls are no doors" {
+    assert !is_routable_door(0, DoorLoc { opens: false, ..door() })
+    assert !is_routable_door(0, DoorLoc { blockwalk: false, ..door() })
+    assert !is_routable_door(10, door())
+    assert !is_routable_door(22, door())
+}
+
+priv fn loc_file(id: i32, coord: i32, info: i32) -> Vec<u8> {
+    let p = rsio.Packet.zeroed(16)
+    p.psmart_unsigned(id + 1)
+    p.psmart_unsigned(coord + 1)
+    p.p1(info)
+    p.p1(0)
+    p.p1(0)
+    p.written().to_vec()
+}
+
+priv fn only_forty(id: i32) -> Option<DoorLoc> { if id == 40 { .Some(door()) } else { .None } }
+
+test "the scan finds doors, and moves those on a bridge a level down" {
+    let at = (1 << 12) | (5 << 6) | 9
+    let plain = scan_doors(50, 51, loc_file(40, at, (0 << 2) | 3), [], { id => only_forty(id) })
+    assert plain == [Door { level: 1, x: 3205, z: 3273, shape: 0, angle: 3, blockrange: true }]
+    assert scan_doors(50, 51, loc_file(41, at, 3), [], { id => only_forty(id) }).is_empty()
+
+    let ground: Vec<u8> = std.Vec.filled(4096 + 5 * 64 + 9, 0)
+    ground.push(49 + 2)
+    ground.push(0)
+    let bridge = scan_doors(50, 51, loc_file(40, at, 3), ground, { id => only_forty(id) })
+    assert bridge.len() == 1 && bridge[0].level == 0
+    assert scan_doors(50, 51, loc_file(40, (5 << 6) | 9, 3), ground, { id => only_forty(id) }).is_empty()
+}
+
+test "a cut off loc file ends the scan" {
+    for n in 0..5 {
+        let bytes = loc_file(40, 4, 3)
+        let _ = scan_doors(0, 0, bytes[..n], [1], { _ => .Some(door()) })
+    }
+    assert scan_doors(0, 0, [], [], { _ => .Some(door()) }).is_empty()
+}

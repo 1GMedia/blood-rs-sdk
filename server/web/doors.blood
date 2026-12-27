@@ -1,0 +1,89 @@
+namespace web
+
+/// The loc fields the door scan reads.
+pub struct DoorLoc {
+    pub blockwalk: bool
+    pub blockrange: bool
+    pub width: i32
+    pub length: i32
+    /// Whether one of its options is `Open`.
+    pub opens: bool
+}
+
+/// A door as `/api/exportCollision` lists it.
+@derive(Copy, std.Eq, std.Show)
+pub struct Door {
+    pub level: i32
+    pub x: i32
+    pub z: i32
+    pub shape: i32
+    pub angle: i32
+    pub blockrange: bool
+}
+
+priv const LAST_WALL_SHAPE: i32 = 3
+priv const DIAGONAL_WALL: i32 = 9
+priv const LINK_BELOW: u8 = 0x2
+priv const TILES: u64 = 4 * 64 * 64
+
+/// Whether a loc of this shape is a door the SDK should route through.
+///
+/// A diagonal wall, like the inner door of the Wizards' Tower, blocks its tile the way a loc of one
+/// tile does. Only diagonal doors of one tile count, because the SDK clears them as one tile.
+pub fn is_routable_door(shape: i32, loc: DoorLoc) -> bool {
+    if !loc.blockwalk || !loc.opens { return false }
+    if shape >= 0 && shape <= LAST_WALL_SHAPE { return true }
+    shape == DIAGONAL_WALL && loc.width == 1 && loc.length == 1
+}
+
+/// The doors and gates of one mapsquare, from its packed locs and ground. A door on a bridge counts
+/// for the level below, as it does in the game.
+pub fn scan_doors(mx: i32, mz: i32, locs: [u8], ground: [u8], find: (i32) -> Option<DoorLoc>) -> Vec<Door> {
+    let doors: Vec<Door> = []
+    let lands = ground_flags(ground)
+    let p = rsio.Packet.of(locs)
+    let id: i64 = -1
+    loop {
+        let step = p.gsmart_unsigned()
+        if step == 0 || p.overrun { break }
+        id += step.to_i64()
+        let coord: i64 = 0
+        loop {
+            let jump = p.gsmart_unsigned()
+            if jump == 0 || p.overrun { break }
+            coord += jump.to_i64() - 1
+            let info = p.g1()
+            let level = ((coord >> 12) & 3).to_i32()
+            let x = ((coord >> 6) & 0x3f).to_i32()
+            let z = (coord & 0x3f).to_i32()
+            let tile = if level == 1 { coord } else { (coord & 0xfff) | 0x1000 }
+            let bridged = tile >= 0 && tile < TILES.to_i64() && lands[tile.to_u64()] & LINK_BELOW != 0
+            let actual = if bridged { level - 1 } else { level }
+            if actual < 0 { continue }
+            let shape = info >> 2
+            if find(id.to_i32()) is .Some(loc) && is_routable_door(shape, loc) {
+                doors.push(Door { level: actual, x: (mx << 6) + x, z: (mz << 6) + z, shape, angle: info & 3, blockrange: loc.blockrange })
+            }
+        }
+    }
+    doors
+}
+
+/// The land flags of every tile, by level, x and z.
+priv fn ground_flags(ground: [u8]) -> Vec<u8> {
+    let lands: Vec<u8> = std.Vec.filled(TILES, 0)
+    let at: u64 = 0
+    for tile in 0..TILES {
+        while at < ground.len() {
+            let opcode = ground[at]
+            at += 1
+            if opcode == 0 { break }
+            if opcode == 1 {
+                at += 1
+                break
+            }
+            if opcode <= 49 { at += 1 } else if opcode <= 81 { lands[tile] = opcode - 49 }
+        }
+    }
+    lands
+}

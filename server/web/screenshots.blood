@@ -1,0 +1,93 @@
+namespace web
+
+/// The gallery of screenshots that players uploaded, and the pictures in it.
+priv fn screenshot_page(config: Config, ask: Ask) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = config.screenshots_dir
+    if ask.is_at("/screenshots") {
+        let _ = (try std.sys.Fs.make_dir_all(dir))
+        return .Some(html_reply(gallery(dir)))
+    }
+    if !ask.path.starts_with("/screenshots/") { return .None }
+    let name = ask.path[13..]
+    if is_unsafe_path(ask.path) { return .Some(http.Response.empty(404)) }
+    .Some(match read_file("$dir/$name") {
+        .Some(bytes) => http.Response.bytes(200, bytes).with_content_type("image/png")
+        .None => http.Response.empty(404)
+    })
+}
+
+priv fn gallery(dir: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let files: Vec<(str, i64)> = []
+    for entry in ((try std.sys.Fs.list(dir)).ok() ?? []) {
+        if !entry.name.ends_with(".png") && !entry.name.ends_with(".jpg") { continue }
+        if (try std.sys.Fs.stat("$dir/${entry.name}")) is .Ok(st) { files.push((entry.name.clone(), st.modified.ns / 1_000_000)) }
+    }
+    files.sort_by { a, b => b.1.cmp(a.1) }
+    let now = now_ms()
+    let items = ""
+    for (name, at) in files {
+        let shown = escape_html(name)
+        items.push("<a href=\"/screenshots/$shown\" target=\"_blank\" class=\"item\">\n<img src=\"/screenshots/$shown\">\n<span class=\"time\">${time_ago(at, now)}</span>\n<span class=\"name\">$shown</span>\n</a>")
+    }
+    let none = if files.is_empty() { "<p>No screenshots yet</p>" } else { "" }
+    "$GALLERY_HEAD<body><h1>Screenshots (${files.len()})</h1>\n<div class=\"grid\">$items</div>\n$none\n</body></html>"
+}
+
+/// Saves an uploaded screenshot: a `data:image/png` address, or its base64 part alone.
+priv fn screenshot_upload(config: Config, ask: Ask) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    if ask.path != "/api/screenshot" || !(ask.method is .Post) { return .None }
+    let body: [u8] = ask.body
+    let prefix: [u8] = b"data:image/png;base64,"
+    let start: u64 = if body.len() >= prefix.len() && body[..prefix.len()] == prefix { prefix.len() } else { 0 }
+    let filename = "screenshot-${now_ms()}.png"
+    let saved = (try std.sys.Fs.write("${config.screenshots_dir}/$filename", decode_base64(body[start..])))
+    let o = std.json.object()
+    o.push("success", .Bool { value: saved is .Ok(_) })
+    .Some(match saved {
+        .Ok(_) => {
+            o.push("filename", .Str { value: filename })
+            own_json(200, (move o).finish().encode())
+        }
+        .Err(e) => {
+            o.push("error", .Str { value: "$e" })
+            own_json(500, (move o).finish().encode())
+        }
+    })
+}
+
+/// Decodes base64 of either alphabet, skipping any other character and stopping at the padding.
+priv fn decode_base64(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity(text.len() / 4 * 3 + 3)
+    let bits: u32 = 0
+    let count: u32 = 0
+    for c in text {
+        if c == '=' { break }
+        let v: u8 = if c >= 'A' && c <= 'Z' { c - 'A' }
+            else if c >= 'a' && c <= 'z' { c - 'a' + 26 }
+            else if c >= '0' && c <= '9' { c - '0' + 52 }
+            else if c == '+' || c == '-' { 62 }
+            else if c == '/' || c == '_' { 63 }
+            else { continue }
+        bits = ((bits & 0x3ffff) << 6) | v.to_u32()
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push(((bits >> count) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+priv const GALLERY_HEAD: str = r#"<!DOCTYPE html>
+<html><head><title>Screenshots</title>
+<style>
+body{background:#000;color:#04A800;font-family:monospace;padding:20px}
+a{color:#04A800;text-decoration:none}
+.grid{display:flex;flex-wrap:wrap;gap:15px}
+.item{display:flex;flex-direction:column;align-items:center}
+.item img{max-width:300px;max-height:200px;border:1px solid #04A800}
+.item img:hover{border-color:#fff}
+.time{font-size:11px;color:#888;margin-top:4px}
+.name{font-size:10px;color:#666;max-width:300px;overflow:hidden;text-overflow:ellipsis}
+</style></head>
+"#

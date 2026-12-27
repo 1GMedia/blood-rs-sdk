@@ -1,0 +1,63 @@
+namespace web
+
+test "text is escaped for HTML" {
+    assert escape_html("<a href=\"x\">Tom & Jerry's</a>") == "&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#039;s&lt;/a&gt;"
+    assert escape_html("plain é") == "plain é"
+}
+
+test "ages and durations" {
+    assert time_ago(0, 59_999) == "59s ago"
+    assert time_ago(0, 3_599_000) == "59m ago"
+    assert time_ago(0, 86_399_000) == "23h ago"
+    assert time_ago(0, 200_000_000) == "2d ago"
+    assert format_duration(45_000) == "45s"
+    assert format_duration(200_000) == "3m 20s"
+    assert format_duration(18_720_000) == "5h 12m"
+}
+
+test "file kinds come from the last extension" {
+    assert site_mime("/client/client.js") == "application/javascript"
+    assert site_mime("/img/a.b/c") == "text/plain"
+    assert site_mime("/.png") == "text/plain"
+    assert site_mime("/favicon.ico") == "text/plain"
+    assert file_mime("x.json") == "application/json"
+    assert file_mime("x.bin") == "application/octet-stream"
+}
+
+test "numbers are read the way parseInt reads them" {
+    assert parse_int(" 12px") == .Some(12)
+    assert parse_int("-7") == .Some(-7)
+    assert parse_int("x1").is_none()
+    assert parse_int("").is_none()
+    assert parse_int("99999999999999999999999999").is_some()
+    assert parse_i32("99999999999", 5) == 5
+}
+
+test "lengths count UTF-16 units" {
+    assert utf16_len("aé€😀") == 5
+    assert utf16_prefix("aé€😀b", 4) == "aé€"
+    assert utf16_prefix("ab", 4) == "ab"
+}
+
+test "base 36 and timestamps" {
+    assert base36(0) == "0"
+    assert base36(35) == "z"
+    assert base36(1767225600000) == "mjuohs00"
+    assert iso_time(1767225600007) == "2026-01-01T00:00:00.007Z"
+}
+
+test "query strings decode like a browser's" {
+    assert query_value("a=1&b=two+words%21&a=2", "a") == .Some("1")
+    assert query_value("a=1&b=two+words%21&a=2", "b") == .Some("two words!")
+    assert query_value("a", "a") == .Some("")
+    assert query_value("a=1", "c").is_none()
+    assert query_text("x=100%&y=%zz", "x") == "100%"
+    assert query_names("b=1&a=2&&b") == ["b", "a", "b"]
+}
+
+test "dot segments cannot climb out of the root" {
+    assert clean_path("/a/../b") == "/b"
+    assert clean_path("/../../etc/passwd") == "/etc/passwd"
+    assert clean_path("/a/./b/..") == "/a/"
+    assert clean_path("/.env") == "/.env"
+}
