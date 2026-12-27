@@ -1,0 +1,20 @@
+namespace engine
+
+/// Prints a line. A closed output is no reason for a script to fail.
+priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+/// Runs the debugging command `op`. False when it is none.
+priv fn run_debug_op(op: i32, mut s: ScriptState) -> bool needs { std.sys.Clock, std.sys.Stdio } fails { ScriptFault } {
+    match op {
+        engine.op.ERROR => fail ScriptFault { why: s.pop_text() }
+        engine.op.CONSOLE => print_line(s.pop_text())
+        engine.op.TIMESPENT => s.stopwatch = std.sys.Clock.now()
+        engine.op.GETTIMESPENT => {
+            let passed = std.sys.Clock.now() - s.stopwatch
+            let unit = if s.pop_int() == 1 { 1000 } else { 1_000_000 }
+            s.push_int((passed / unit).to_i32())
+        }
+        _ => return false
+    }
+    true
+}
