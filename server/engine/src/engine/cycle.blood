@@ -43,6 +43,8 @@ pub fn World.cycle(mut w: World, d: GameData) needs { CycleServices } fails { Wo
     w.ground.compute_shared()
     at = w.figures.end_phase(engine.phase.ZONE, at)
     w.compute_infos(d)
+    // The time that took counts for the whole tick, but for no part of it.
+    at = std.sys.Clock.now()
     for p in w.online() { if w.players[p].is_connected() { w.update_client(d, p) } }
     w.flush_clients()
     let _ = w.figures.end_phase(engine.phase.CLIENT_OUT, at)
@@ -181,7 +183,11 @@ pub fn World.flush_clients(mut w: World) needs { web.Sockets } {
     for p in w.online() {
         let .Some(c) = w.players[p].client.take() else { continue }
         let client = move c
-        if client.flush(mut sent) { w.players[p].client = .Some(move client) } else { w.log_session(p, .Engine, "Socket closed") }
+        if client.flush(mut sent) {
+            w.players[p].client = .Some(move client)
+        } else {
+            w.partings.insert(client.socket, Parting { session: w.players[p].session.clone(), at: w.players[p].mob.at })
+        }
     }
     let leaving = std.mem.replace(mut w.leaving, [])
     for c in move leaving {

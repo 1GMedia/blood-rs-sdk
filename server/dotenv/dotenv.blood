@@ -1,4 +1,4 @@
-/// A program that provides `dotenv.Live` in place of `std.sys.SystemEnv` can be set up with a file:
+/// A program that provides `dotenv.Files` over `std.sys.SystemEnv` can be set up with a file:
 /// every variable it reads may stand in a `.env` file of the folder it starts in. The rules are Bun's,
 /// which ran these programs before, so that old files keep their meaning.
 namespace dotenv
@@ -14,26 +14,19 @@ pub fn file_names(mode: str) -> Vec<str> {
 }
 
 /// The environment, with the `.env` files under it: a variable that is set, even to nothing, wins over
-/// the files. They are read once, when this is provided.
-pub layer Live: std.sys.Env {
-    let all: std.sys.EnvMap = everything()
+/// the files. They are read once, when this is provided, as in `provide { std.sys.Host, dotenv.Files }`.
+pub layer Files: std.sys.Env needs { std.sys.Env, std.sys.Fs } {
+    let all: std.sys.EnvMap = with_files(".")
 
     fn var(name: str) -> Option<str> { all.get(name) }
     fn var_bytes(name: str) -> Option<std.bytes.Bytes> { all.get_bytes(name) }
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { all.entries_bytes() }
-    fn arg(i: u64) -> Option<str> { provide { std.sys.SystemEnv } { std.sys.Env.arg(i) } }
-    fn arg0_bytes() -> Option<std.bytes.Bytes> { provide { std.sys.SystemEnv } { std.sys.Env.arg0_bytes() } }
-    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { provide { std.sys.SystemEnv } { std.sys.Env.arg_bytes(i) } }
-    fn hostname() -> str fails { std.sys.IoError } { provide { std.sys.SystemEnv } { std.sys.Env.hostname()? } }
+    ..
 }
 
 /// The environment for a program this one starts, as `std.sys.Command.env` takes it. Without it, that
 /// program gets only what was set before.
 pub fn for_child() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }
-
-priv fn everything() -> std.sys.EnvMap {
-    provide { std.sys.SystemEnv, std.sys.SystemFs } { with_files(".") }
-}
 
 /// The environment with the files of `folder` under it.
 pub fn with_files(folder: str) -> std.sys.EnvMap needs { std.sys.Env, std.sys.Fs } {

@@ -14,12 +14,15 @@ pub fn Table.at<T>(t: Table<T>, id: i32) -> view T {
 
 pub fn Table.has<T>(t: Table<T>, id: i32) -> bool { id.to_u64() < t.rows.len() }
 
-/// A file of the config archive, empty when it is not there.
-priv fn config_file(jag: rsio.Jagfile, name: str) -> rsio.Packet { jag.read(name) ?? rsio.Packet.new() }
+/// An archive lacks a file the game needs, or holds one that does not unpack.
+@derive(Show)
+pub struct MissingFile { pub name: str }
+
+priv fn config_file(jag: rsio.Jagfile, name: str) -> rsio.Packet fails { MissingFile } { jag.read(name) catch { _ => fail MissingFile { name: name.clone() } } }
 
 /// Where each entry of `name`.dat starts, from `name`.idx.
-priv fn offsets(jag: rsio.Jagfile, name: str) -> Vec<u64> {
-    let idx = config_file(jag, "$name.idx")
+priv fn offsets(jag: rsio.Jagfile, name: str) -> Vec<u64> fails { MissingFile } {
+    let idx = config_file(jag, "$name.idx")?
     let count = idx.g2()
     let starts: Vec<u64> = []
     let at: u64 = 2

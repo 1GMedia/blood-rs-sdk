@@ -51,29 +51,27 @@ pub fn store_log_message(mut s: LogStore, text: str) needs { std.sys.Fs, std.sys
             _ => {}
         }
     } catch {
-        e => fail LogRefusal { why: "$e" }
+        e => {
+            s.recover()
+            fail LogRefusal { why: "$e" }
+        }
     }
 }
 
 pub struct LogRefusal { pub why: str }
 
 /// One row per item, all or none. Dates are turned into the stored form, and lists into JSON text.
+/// After a failure the caller recovers `db`.
 priv fn add_rows(mut db: bsqlite.Database, log: QueryLog, table: str, columns: Vec<str>, items: [std.json.Value]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     if items.len() == 0 { return }
     let marks = std.text.join(["?" for _ in 0..columns.len()], ",")
     let sql = "INSERT INTO $table (${std.text.join(columns, ",")}) VALUES ($marks)"
-    let ran = try {
-        db_script(mut db, "BEGIN IMMEDIATE")?
-        for item in items {
-            let row: Vec<bsqlite.OwnedVal> = [if c == "timestamp" { json_date(item, c) } else { json_cell(item, c) } for c in columns]
-            let _ = log.run(mut db, sql, row)?
-        }
-        db_script(mut db, "COMMIT")?
+    db_script(mut db, "BEGIN IMMEDIATE")?
+    for item in items {
+        let row: Vec<bsqlite.OwnedVal> = [if c == "timestamp" { json_date(item, c) } else { json_cell(item, c) } for c in columns]
+        let _ = log.run(mut db, sql, row)?
     }
-    if ran is .Err(e) {
-        db_rollback(mut db)
-        fail e
-    }
+    db_script(mut db, "COMMIT")?
 }
 
 /// Packs the movement samples older than `age_hours` of the newest two day files into segments,
@@ -99,11 +97,7 @@ pub fn compact_telemetry(dir: str, age_hours: f64) -> (u64, u64) needs { std.sys
                 tracks.push(key, i)
             }
             for track in tracks.groups {
-                let ran = try { pack_track(mut db, rows, track)? }
-                if ran is .Err(e) {
-                    db_rollback(mut db)
-                    fail e
-                }
+                pack_track(mut db, rows, track)?
                 total.0 += track.len()
                 total.1 += 1
                 std.time.sleep(std.time.millis(COMPACT_PAUSE_MS))
@@ -114,13 +108,18 @@ pub fn compact_telemetry(dir: str, age_hours: f64) -> (u64, u64) needs { std.sys
     total
 }
 
-/// Replaces the rows numbered in `track` by one segment, in one transaction.
+/// Replaces the rows numbered in `track` by one segment, in one transaction. After a failure the
+/// caller closes `db`, which undoes it.
 priv fn pack_track(mut db: bsqlite.Database, rows: bsqlite.RowSet, track: [u64]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let samples: Vec<TelemetrySample> = [
         TelemetrySample { epoch: epoch_of(rows, i, 4), x: cell_int(rows, i, 5), z: cell_int(rows, i, 6), level: cell_int(rows, i, 7), xp: cell_int(rows, i, 8) } for i in track
     ]
-    // Rows the format cannot hold, such as a clock that ran backwards, stay as they are.
-    let data = try { encode_segment(samples)? } catch { _ => return }
+    let data = try { encode_segment(samples)? } catch {
+        // Rows the format cannot hold, such as after a clock that ran backwards, stay as they are.
+        SegmentError.Empty | SegmentError.OutOfRange => return
+        // Only reading fails with these.
+        SegmentError.Truncated | SegmentError.UnknownVersion { .. } => return
+    }
     let first = track[0]
     let last = track[track.len() - 1]
     db_script(mut db, "BEGIN IMMEDIATE")?

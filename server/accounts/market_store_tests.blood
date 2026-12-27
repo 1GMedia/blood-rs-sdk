@@ -45,17 +45,17 @@ impl MarketAccount<()> for Wallet {
     }
 }
 
-priv fn buy(mut s: MarketStore, mut w: Wallet, quantity: i64, price: i64) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+priv fn buy(mut s: MarketStore, mut w: Wallet, quantity: i64, price: i64) -> Offer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { MarketError } {
     ready(mut w)
     s.place(mut w, (), ITEM, .Buy, quantity, price, COINS, .None)?
 }
 
-priv fn sell(mut s: MarketStore, mut w: Wallet, quantity: i64, price: i64) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+priv fn sell(mut s: MarketStore, mut w: Wallet, quantity: i64, price: i64) -> Offer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { MarketError } {
     ready(mut w)
     s.place(mut w, (), ITEM, .Sell, quantity, price, COINS, .None)?
 }
 
-priv fn collect(mut s: MarketStore, mut w: Wallet, ids: [i64]) -> Collected needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+priv fn collect(mut s: MarketStore, mut w: Wallet, ids: [i64]) -> Collected needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { MarketError } {
     ready(mut w)
     let claims: Vec<Claim> = [Claim { id } for id in ids]
     s.collect(mut w, (), claims, COINS)?
@@ -84,7 +84,7 @@ test "market: identical checkpoints skip writes without losing enrollment or rol
         assert s.db.total_changes() == enrolled
         db_script(mut s.db, "BEGIN IMMEDIATE")?
         s.checkpoint("new", next, true)?
-        db_rollback(mut s.db)
+        db_script(mut s.db, "ROLLBACK")?
         assert s.saved("new")? == .Some(first.clone())
         s.checkpoint("new", next, true)?
         assert s.saved("new")? == .Some(next.clone())
@@ -513,7 +513,7 @@ priv fn buy_value(mut s: MarketStore) -> i64 needs { std.sys.Fs, std.sys.Clock }
     value
 }
 
-test "market overview: a period counts its own trades and compares with the price before it" {
+test "market overview: a period counts its own trades and names the price before it" {
     provide { std.sys.Host } {
         let s = MarketStore.open(":memory:")?
         defer MarketStore.close(move s)
@@ -526,40 +526,35 @@ test "market overview: a period counts its own trades and compares with the pric
         let row = only_row(mut s, 1000, 2000)?
         assert row.quote.volume == 6
         assert row.quote.gross == 850
-        assert row.quote.vwap() == .Some(850.0 / 6.0)
         assert row.quote.trades == 3
         assert row.reference_price == .Some(100)
         assert row.quote.last_price == .Some(160)
         assert row.quote.last_trade_at == .Some(1500)
-        assert row.change() == .Some(60)
-        assert row.change_percent() == .Some(60.0)
-        // Seven units on sale; what buyers want doesn't count.
-        assert row.market_cap() == .Some(1120.0)
+        assert row.quote.sell_quantity == 7
         assert row.quote.ask == .Some(200)
         assert row.quote.bid == .Some(50)
         assert row.quote.buy_quantity == 2
     }
 }
 
-test "market overview: items without an earlier price claim no change" {
+test "market overview: items without an earlier price name none" {
     provide { std.sys.Host } {
         let s = MarketStore.open(":memory:")?
         defer MarketStore.close(move s)
         let a = wallet("seller", 0, 10)
         let _ = sell(mut s, mut a, 10, 100)?
         let row = only_row(mut s, 0, now_ms() + 1)?
-        assert row.market_cap() is .None
         assert row.quote.last_price is .None
-        assert row.change_percent() is .None
+        assert row.reference_price is .None
         let b = wallet("buyer", 500, 0)
         let _ = buy(mut s, mut b, 5, 100)?
         row = only_row(mut s, 0, now_ms() + 1)?
-        assert row.change_percent() is .None
+        assert row.reference_price is .None
         assert row.quote.volume == 5
     }
 }
 
-test "market: a locked ledger defers a checkpoint and keeps the final save of who left" {
+test "market: a locked ledger takes no save of a checkpoint, and all of the next one" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("market-busy")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -571,26 +566,13 @@ test "market: a locked ledger defers a checkpoint and keeps the final save of wh
         let other = open_db(path, 50)?
         defer bsqlite.Database.close(move other)
 
-        let c = Checkpoints.new()
-        let stayer = PlayerSave { owner: "stayer", bytes: [1] }
-        let leaver = PlayerSave { owner: "leaver", bytes: [2] }
-        assert c.store(mut s, [], [stayer.clone(), leaver])?
+        s.checkpoint_all([PlayerSave { owner: "stayer", bytes: [1] }, PlayerSave { owner: "leaver", bytes: [2] }])?
+        let later = [PlayerSave { owner: "stayer", bytes: [4] }, PlayerSave { owner: "leaver", bytes: [3] }]
         db_script(mut other, "BEGIN IMMEDIATE")?
-        let gone = PlayerSave { owner: "leaver", bytes: [3] }
-        assert !c.store(mut s, [gone], [stayer.clone()])?
-        assert s.saved("leaver")? == .Some([2])
-        assert c.owed_save("leaver") == .Some([3])
-        assert c.owed_save("stayer") is .None
-        assert !c.store(mut s, [], [stayer])?
-        assert c.is_due()
-        assert c.owed_save("leaver") == .Some([3])
-
+        assert (try s.checkpoint_all(later)) is .Err(.Store(.Busy))
+        assert s.saved("stayer")? == .Some([1]) && s.saved("leaver")? == .Some([2])
         db_script(mut other, "ROLLBACK")?
-        let moved = PlayerSave { owner: "stayer", bytes: [4] }
-        assert c.store(mut s, [], [moved])?
-        assert s.saved("leaver")? == .Some([3])
-        assert s.saved("stayer")? == .Some([4])
-        assert c.owed_save("leaver") is .None
-        assert !c.is_due()
+        s.checkpoint_all(later)?
+        assert s.saved("stayer")? == .Some([4]) && s.saved("leaver")? == .Some([3])
     }
 }
