@@ -196,7 +196,7 @@ pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
         .Textures => {
             c.show_progress("Unpacking textures", 83)
             c.r.load_textures(c.load.files[TEXTURE_FILE])
-            c.r.set_brightness(0.8)
+            c.brighten(0.8)
             c.load.step = .Config
         }
         .Config => {
@@ -380,12 +380,17 @@ priv fn Client.plan_prefetches(mut c: Client) {
     for i in 1..c.demand.count(2) { if c.demand.is_jingle(i) { c.demand.prefetch_priority(MIDIS, i, 1) } }
 }
 
-/// Hands out the files that came.
-pub fn Client.demand_turn(mut c: Client) needs { webhost.Browser } {
+/// Asks for the models that were missing.
+pub fn Client.request_models(mut c: Client) needs { webhost.Browser } {
     for id in c.cast.lib.files.wanted { c.demand.request(MODELS, id) }
     c.cast.lib.files.wanted.clear()
-    c.demand.ingame = c.ingame
     c.demand.step(c.now)
+}
+
+/// Hands out the files that came.
+pub fn Client.demand_turn(mut c: Client) needs { webhost.Browser } {
+    c.demand.ingame = c.ingame
+    c.request_models()
     while true {
         let .Some(got) = c.demand.next() else { return }
         match got.archive {
