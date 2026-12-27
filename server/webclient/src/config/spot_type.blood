@@ -1,0 +1,47 @@
+namespace client
+
+/// A short effect, such as a spell landing.
+pub struct SpotType {
+    pub model: i32 = 0
+    /// -1 for one that holds still.
+    pub anim: i32 = -1
+    recolours: [Recolour; 6] = [Recolour {}; 6]
+    pub resizeh: i32 = 128
+    pub resizev: i32 = 128
+    pub angle: i32 = 0
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+}
+
+pub fn SpotType.table(jag: rsio.Jagfile, seqs: Table<SeqType>) -> Table<SpotType> {
+    let p = config_file(jag, "spotanim.dat")
+    let t = Table { blank: SpotType {} }
+    for _ in 0..p.g2() {
+        let s = SpotType {}
+        while true {
+            let code = p.g1()
+            match code {
+                0 => { break }
+                1 => { s.model = p.g2() }
+                2 => {
+                    s.anim = p.g2()
+                    if !seqs.has(s.anim) { s.anim = -1 }
+                }
+                4 => { s.resizeh = p.g2() }
+                5 => { s.resizev = p.g2() }
+                6 => { s.angle = p.g2() }
+                7 => { s.ambient = p.g1() }
+                8 => { s.contrast = p.g1() }
+                _ => {
+                    let i = (code % 10).to_u64()
+                    if code >= 40 && code < 60 {
+                        let rgb = p.g2()
+                        if i < 6 { if code < 50 { s.recolours[i].from = rgb } else { s.recolours[i].to = rgb } }
+                    }
+                }
+            }
+        }
+        t.rows.push(move s)
+    }
+    t
+}

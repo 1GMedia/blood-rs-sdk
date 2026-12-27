@@ -1,0 +1,85 @@
+namespace accounts
+
+test "links: every logger order is stored" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = seeded_accounts(temp.path(), [])?
+        let store = LogStore.open(path, std.path.join(temp.path(), "logs"))?
+        defer LogStore.close(move store)
+        let c = LoggerLinkConfig { enabled: true, node_id: 10, profile: "main" }
+        let at: i64 = 1_798_362_669_123
+        let orders = [
+            LoggerOrder.Sessions { events: [SessionEvent { session: "u", at, coord: 7, text: "said \"hi\"", kind: 2 }] },
+            LoggerOrder.Wealth { events: [WealthEvent {
+                at, session: "u", coord: 7, kind: 0, items: [WealthItem { id: .Some(995), name: .Some("coins"), count: 5 }], value: 5,
+                other_session: .Some("v"), other_items: .Some([]), other_value: .Some(0),
+            }] },
+            LoggerOrder.Movement { samples: [MovementSample { at, username: "amy", session: .None, x: 1, z: 2, level: 0, ip: .None, total_xp: 9, skills: .None }] },
+            LoggerOrder.Runite { at, username: "amy" },
+            LoggerOrder.Report { session: "u", coord: 7, offender: "eve", reason: 3 },
+            LoggerOrder.InputTrack { session: "u", at, data: b"\x01\x02".to_vec() },
+        ]
+        for order in orders { store_log_message(mut store, "{${logger_message(c, order, at)}}")? }
+        assert cell_text(db_query(mut store.current, "SELECT event || timestamp FROM session_log", [])?, 0, 0) == "said \"hi\"2026-12-27 09:11:09"
+        let wealth = db_query(mut store.current, "SELECT account_items, recipient_session, recipient_items FROM session_wealth", [])?
+        assert cell_text(wealth, 0, 0) == "[{\"id\":995,\"name\":\"coins\",\"count\":5}]"
+        assert cell_text(wealth, 0, 1) == "v" && cell_text(wealth, 0, 2) == "[]"
+        assert cell_int(db_query(mut store.current, "SELECT total_xp FROM player_telemetry WHERE ip IS NULL", [])?, 0, 0) == 9
+        assert cell_text(db_query(mut store.main, "SELECT username FROM runite_mine", [])?, 0, 0) == "amy"
+        assert cell_text(db_query(mut store.main, "SELECT offender FROM report", [])?, 0, 0) == "eve"
+        assert cell_blob(db_query(mut store.main, "SELECT data FROM input_report", [])?, 0, 0) == .Some(b"\x01\x02".to_vec())
+    }
+}
+
+test "links: friend orders reach the server and its news come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = seeded_accounts(temp.path(), ["amy", "bob"])?
+        let port: u16 = {
+            let probe = Hub.listen(0)?
+            defer Hub.close(mut probe)
+            probe.port()?
+        }
+        let orders: std.sync.Channel<FriendOrder> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move orders)
+        let news: std.sync.Channel<FriendNews> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let config = FriendLinkConfig { enabled: true, host: "127.0.0.1", port, node_id: 10, profile: "main" }
+        scope {
+            let server = fork { try { run_friend_server(port, path, "main")? } catch { _ => {} } }
+            defer server.cancel()
+            std.time.sleep(std.time.millis(300))
+            let client = fork { try { run_friend_link(config, orders, news)? } catch { _ => {} } }
+            defer {
+                orders.close()
+                client.join_ok()
+            }
+            let (amy, bob) = (rsio.to_base37("amy"), rsio.to_base37("bob"))
+            for order in [
+                FriendOrder.Connect,
+                FriendOrder.Login { username: "amy", chat: 0, staff_level: 0 },
+                FriendOrder.Login { username: "bob", chat: 0, staff_level: 0 },
+                FriendOrder.AddFriend { username: "amy", target: bob },
+                FriendOrder.PublicMessage { session: "u", coord: 1, chat: "hello" },
+                FriendOrder.PrivateMessage { username: "amy", staff_level: 0, pm_id: 3, target: bob, chat: "psst", coord: 1 },
+            ] { let _ = orders.send(order.clone()) }
+            assert news.recv()? is .Friends { player, .. } && player == amy
+            assert news.recv()? is .Ignored { player, .. } && player == amy
+            assert news.recv()? is .Friends { player, .. } && player == bob
+            let _ = news.recv()?
+            assert news.recv()? is .Friends { player, friends } && player == amy && friends == [(10, bob)]
+            assert news.recv()? is .PrivateMessage { from, target, staff_level: _, pm_id: 3, chat } && from == amy && target == bob && chat == "psst"
+        }
+    }
+}
+
+test "links: moderators' commands are told apart" {
+    let news = friend_news(std.json.Value.parse("{\"type\":3,\"username\":\"eve\",\"muted_until\":\"2027-01-01T00:00:00.000Z\"}")?)
+    assert news is .Some(.Mute { username: "eve", until: .Some(_) })
+    assert friend_news(std.json.Value.parse("{\"type\":6,\"message\":\"news\"}")?) is .Some(.Broadcast { message: "news" })
+    assert friend_news(std.json.Value.parse("{\"type\":11,\"scriptName\":\"s\",\"username\":\"eve\"}")?) is .Some(.QueueScript { script: "s", username: "eve" })
+    assert friend_news(std.json.Value.parse("{\"type\":12}")?) is .None
+    assert friend_news(std.json.Value.parse("{}")?) is .None
+}

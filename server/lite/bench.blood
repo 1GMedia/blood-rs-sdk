@@ -1,0 +1,118 @@
+/// Measures what a bot costs: logs `litetest1` to `litetestN` in one after another, and prints the
+/// memory and processor time they take.
+namespace lite.bench
+
+priv const SETTLE_MS: i64 = 8_000
+priv const MEASURE_MS: i64 = 10_000
+priv const PAUSE_MS: i64 = 1_500
+priv const MOST: i32 = 1000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let n = if args.is_empty() { 8 } else { std.num.parse_i32(args[0]) ?? 0 }
+        if n < 1 || n > MOST {
+            lite.complain("Usage: lite-bench [number of bots, 8 by default]")
+            return 1
+        }
+        provide { std.tasks.PoolTasks, http.DnsLookup, lite.Link.Live, lite.GameFiles.Live, lite.Gate.Live } {
+            match try run(n.to_u64()) {
+                .Ok(_) => 0,
+                .Err(err) => {
+                    lite.complain("[bench] ${err.text()}")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn run(n: u64)
+    needs { lite.Link, lite.Gate, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { lite.SessionError } {
+        lite.say("baseline rss=${megabytes()}MB")
+        let machine = lite.Machine.from_env()
+        let fleet = lite.Fleet.new()
+        let failure: Option<lite.SessionError> = .None
+        let first = 0.0
+        let last = 0.0
+        scope {
+            let logins = [fork { lite.Gate.work() } for _ in 0..1]
+            for i in 0..n {
+                match try login_of(i, machine) {
+                    .Ok(options) => lite.Gate.ask(i, options),
+                    .Err(err) => failure = .Some(err),
+                }
+                while failure is .None && fleet.size() <= i {
+                    for entered in fleet.admit() { if entered.failure is .Some(err) { failure = .Some(err.clone()) } }
+                    hold(mut fleet, lite.CYCLE_MS.to_i64())
+                }
+                if failure is .Some(_) { break }
+                hold(mut fleet, PAUSE_MS)
+                last = rss()
+                if i == 0 { first = last }
+                lite.say("  ${i + 1} bot(s) connected: rss=${megabytes()}MB")
+            }
+            for t in move logins { t.cancel() }
+        }
+        if failure is .None {
+            lite.say("\nsettling 8s...")
+            hold(mut fleet, SETTLE_MS)
+            let cpu = cpu_seconds()
+            let begun = std.sys.Clock.now()
+            hold(mut fleet, MEASURE_MS)
+            let wall = (std.sys.Clock.now() - begun).to_f64() / 1e9
+            let percent = if cpu_seconds() is .Some(after) && cpu is .Some(before) { Option.Some((after - before) / wall * 100.0) } else { Option<f64>.None }
+            let live: u64 = 0
+            for (i, state) in fleet.states() {
+                let .Some(me) = state.player else { continue }
+                if state.in_game { live += 1 }
+                if i < 3 {
+                    lite.say("  bot${i + 1}: ${me.name} @${me.world_x},${me.world_z} npcs=${state.nearby_npcs.len()} locs=${state.nearby_locs.len()} inv=${state.inventory.len()}")
+                }
+            }
+            let bots = n.to_f64()
+            lite.say("\n=== $n bots, one process ===")
+            lite.say("live sessions   : $live/$n")
+            lite.say("rss             : ${megabytes()} MB total")
+            lite.say("marginal per bot: ${std.text.fmt_f64_fixed((last - first) / (bots - 1.0).max(1.0), 1)} MB")
+            match percent {
+                .Some(p) => lite.say("cpu             : ${std.text.fmt_f64_fixed(p, 1)}% of one core for all $n (${std.text.fmt_f64_fixed(p / bots, 2)}%/bot)"),
+                .None => lite.say("cpu             : only known on Linux"),
+            }
+        }
+        lite.Fleet.close(move fleet)
+        if failure is .Some(err) { fail err }
+    }
+
+priv fn login_of(i: u64, machine: lite.Machine) -> lite.SessionOptions needs { std.sys.Fs } fails { lite.SessionError } {
+    let options = lite.BotEnv.find("litetest${i + 1}")?.session()?
+    options.machine = machine.clone()
+    options
+}
+
+/// Keeps everyone in the game for a while.
+priv fn hold(mut fleet: lite.Fleet, ms: i64) needs { lite.Link, std.sys.Clock, std.sys.Stdio } {
+    let end = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    loop {
+        for (i, reason) in fleet.step({ _, _, _ => () }) { lite.complain("[bench] bot${i + 1}: session ended (${reason.text()})") }
+        if std.sys.Clock.now() >= end { return }
+        std.sys.Clock.sleep(std.time.millis(lite.CYCLE_MS.to_i64()))
+    }
+}
+
+/// The processor time this process has used, on systems that tell it in `/proc`.
+priv fn cpu_seconds() -> Option<f64> needs { std.sys.Fs } {
+    let text = lite.read_text("/proc/self/stat")?
+    let .Ok(pair) = try text.rsplit_once(") ") else { return .None }
+    let fields = [f.clone() for f in pair.after.split(" ")]
+    if fields.len() < 13 { return .None }
+    // In hundredths of a second, for the program and for the system on its behalf.
+    let user = std.num.parse_f64(fields[11]) ?? 0.0
+    let system = std.num.parse_f64(fields[12]) ?? 0.0
+    .Some((user + system) / 100.0)
+}
+
+priv fn rss() -> f64 { (std.perf.rss_bytes() ?? 0).to_f64() / 1_048_576.0 }
+
+priv fn megabytes() -> str { std.text.fmt_f64_fixed(rss(), 1) }

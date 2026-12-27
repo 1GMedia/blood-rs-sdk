@@ -1,0 +1,554 @@
+/// The login server: checks passwords, registers new players, keeps the saves and knows which world
+/// each player is on. The SDK gateway asks it too whether a password is right.
+///
+/// One thread owns the database and answers every message. Only the bcrypt work runs elsewhere; a
+/// login that needs it is set aside until its result comes back.
+namespace accounts
+
+pub struct LoginServerConfig {
+    pub port: u16 = 43500
+    /// The account database.
+    pub database: str
+    pub players_dir: str = "data/players"
+    pub pack_dir: str = "data/pack"
+    /// `NODE_MEMBERS`: whether the item data is read as a members' world reads it.
+    pub members: bool = true
+    /// Whether players must register on the website. Otherwise an unknown name becomes an account.
+    pub website_registration: bool = false
+    /// `BANNED_USERNAME_WORDS`, in lower case: a new name may not contain them.
+    pub banned_words: Vec<str> = []
+    /// `NODE_AUTO_SUBSCRIBE_MEMBERS`: makes a member of whoever logs in to a members' world.
+    pub auto_subscribe: bool = true
+    /// `NODE_HOP_TIME`: how long after a logout a player may not enter another world.
+    pub hop_ms: i64 = 45_000
+    /// `LOGIN_TAKEOVER_MIN_MS`. Scripts that crash and log in again every 300 ms would otherwise
+    /// have the world save, reload and drop the player each time.
+    pub takeover_ms: i64 = 10_000
+}
+
+/// The cost of new bcrypt hashes.
+priv const HASH_COST: u32 = 10
+/// The gateway gives up on a question after 15 s; a bcrypt for an older one is wasted.
+priv const SDK_PATIENCE_MS: i64 = 14_000
+
+// The replies that refuse a login, by the numbers the game client knows.
+priv const WRONG_PASSWORD: i64 = 1
+priv const ALREADY_IN: i64 = 3
+priv const BANNED: i64 = 5
+priv const TRY_AGAIN: i64 = 7
+priv const LOGIN_RUNNING: i64 = 8
+priv const NOT_A_MEMBER: i64 = 9
+priv const HOPPED: i64 = 10
+
+/// bcrypt work for another thread.
+pub enum PasswordJob {
+    Check { id: u64, password: str, hash: str }
+    Hash { id: u64, password: str }
+}
+
+pub enum PasswordResult {
+    Checked { id: u64, right: bool }
+    /// None when the system gave no random salt.
+    Hashed { id: u64, hash: Option<str> }
+}
+
+/// Does the work of one job.
+pub fn work_on(job: PasswordJob) -> PasswordResult needs { std.sys.Random } {
+    match job {
+        .Check { id, password, hash } => PasswordResult.Checked { id, right: bcrypt_verify(password, hash) }
+        .Hash { id, password } => {
+            let hash = try { Option.Some(bcrypt_hash(password, HASH_COST)?) } catch { _ => .None }
+            PasswordResult.Hashed { id, hash }
+        }
+    }
+}
+
+/// A login or an SDK question that waits for bcrypt.
+priv struct Held {
+    priv peer: u64
+    priv msg: std.json.Value
+    priv name: str
+    priv password: str
+    /// The stored hash the password is being checked against.
+    priv hash: str
+}
+
+pub linear struct LoginServer {
+    pub db: bsqlite.Database,
+    priv config: LoginServerConfig,
+    priv game: GameData,
+    priv cache: PasswordCache,
+    /// Names, in their safe form, whose login is not finished.
+    priv busy: Vec<str>,
+    priv held: std.OrderedMap<u64, Held>,
+    priv next: u64,
+    /// When each account last took over its own session, in monotonic milliseconds.
+    priv takeovers: Map<i64, i64>,
+    /// Messages to send, as connection and text.
+    pub outbox: Vec<(u64, str)>,
+    pub jobs: Vec<PasswordJob>,
+}
+
+pub fn LoginServer.open(config: LoginServerConfig, move game: GameData) -> LoginServer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    LoginServer {
+        db: open_account_db(config.database)?,
+        config: config.clone(),
+        game: move game,
+        cache: PasswordCache.new(),
+        busy: [],
+        held: std.OrderedMap.new(),
+        next: 1,
+        takeovers: Map.new(),
+        outbox: [],
+        jobs: [],
+    }
+}
+
+pub fn LoginServer.close(move s: LoginServer) needs { std.sys.Fs } {
+    let LoginServer { db, config: _, game: _, cache: _, busy: _, held: _, next: _, takeovers: _, outbox: _, jobs: _ } = move s
+    bsqlite.Database.close(move db)
+}
+
+pub enum LoginFault {
+    Malformed { why: str }
+    Store(bsqlite.Error)
+    Files(std.sys.IoError)
+    /// The save on disk cannot be read, so nothing may replace it unseen.
+    BadSave { name: str, why: SaveError }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn now_cell() -> bsqlite.OwnedVal needs { std.sys.Clock } { sql_text(db_date(std.time.Timestamp { ns: std.sys.Clock.wall().ns })) }
+
+priv fn LoginServer.reply(mut s: LoginServer, peer: u64, msg: std.json.Value, members: str) {
+    let to = if msg.get_view("replyTo") is .Some(id) { "\"replyTo\":${id.encode()}," } else { "" }
+    s.outbox.push((peer, "{$to$members}"))
+}
+
+priv fn LoginServer.refuse(mut s: LoginServer, peer: u64, msg: std.json.Value, response: i64) { s.reply(peer, msg, "\"response\":$response") }
+
+/// Acts on one message from `peer`. Answers go to `outbox` and password work to `jobs`.
+pub fn LoginServer.receive(mut s: LoginServer, peer: u64, text: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    let msg = std.json.Value.parse(text) ?? fail LoginFault.Malformed { why: "not JSON" }
+    let name = json_text(msg, "username")
+    match json_text(msg, "type") {
+        "world_startup" => s.change("UPDATE account_login SET logged_in = 0, login_time = NULL WHERE logged_in = ? AND profile = ?",
+            [json_cell(msg, "nodeId"), json_cell(msg, "profile")])?
+        "player_login" => s.login(peer, msg)?
+        "player_logout" => s.logout(peer, msg)?
+        "player_autosave" => s.autosave(msg)?
+        "player_force_logout" => s.change("UPDATE account_login SET logged_in = 0, login_time = NULL WHERE account_id IN (SELECT id FROM account WHERE username = ?) AND profile = ?",
+            [sql_text(name), json_cell(msg, "profile")])?
+        "player_ban" => s.change("UPDATE account SET banned_until = ? WHERE username = ?", [json_date(msg, "until"), sql_text(name)])?
+        "player_mute" => s.change("UPDATE account SET muted_until = ? WHERE username = ?", [json_date(msg, "until"), sql_text(name)])?
+        "sdk_auth" => s.sdk_auth(peer, msg)?
+        _ => {}
+    }
+}
+
+/// Goes on with whatever waited for a job.
+pub fn LoginServer.job_done(mut s: LoginServer, result: PasswordResult)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    match result {
+        .Checked { id, right } => {
+            let held = s.held.remove(id) ?? return
+            s.cache.remember(held.password, held.hash, right)
+            s.checked(held, right)?
+        }
+        .Hashed { id, hash } => {
+            let held = s.held.remove(id) ?? return
+            s.register(held, hash)?
+        }
+    }
+}
+
+priv fn LoginServer.change(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+    let _ = try { db_run(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
+}
+
+priv fn LoginServer.rows(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+    try { db_query(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
+}
+
+/// An account, with where it is logged in on one profile.
+priv struct Account {
+    priv id: i64
+    priv password: str
+    priv staff_level: i64
+    priv members: i64
+    priv muted_until: str
+    priv banned_until: Option<std.time.Timestamp>
+    /// Whether the account ever logged in on this profile.
+    priv known: bool
+    /// The world it is on, or 0.
+    priv logged_in: i64
+    priv logged_out: i64
+    priv logout_time: Option<std.time.Timestamp>
+}
+
+priv fn LoginServer.account(mut s: LoginServer, name: str, profile: str) -> Option<Account> needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+    let rows = s.rows("SELECT a.id, a.password, a.staffmodlevel, a.members, a.muted_until, a.banned_until, l.account_id, l.logged_in, l.logged_out, l.logout_time FROM account AS a LEFT JOIN account_login AS l ON l.account_id = a.id AND l.profile = ? WHERE a.username = ?",
+        [sql_text(profile), sql_text(name)])?
+    if rows.len() == 0 { return .None }
+    let muted = match rows.cell(0, 4) {
+        .Some(.Null) | .None => "null"
+        .Some(.Int(n)) => "$n"
+        _ => json_quote(cell_text(rows, 0, 4))
+    }
+    .Some(Account {
+        id: cell_int(rows, 0, 0),
+        password: cell_text(rows, 0, 1),
+        staff_level: cell_int(rows, 0, 2),
+        members: cell_int(rows, 0, 3),
+        muted_until: muted,
+        banned_until: date_at(rows, 5),
+        known: cell_int_opt(rows, 0, 6) is .Some(_),
+        logged_in: cell_int(rows, 0, 7),
+        logged_out: cell_int(rows, 0, 8),
+        logout_time: date_at(rows, 9),
+    })
+}
+
+priv fn date_at(rows: bsqlite.RowSet, column: u64) -> Option<std.time.Timestamp> {
+    if cell_int_opt(rows, 0, column) is .Some(ms) { return parse_db_date(.Int(ms)) }
+    parse_db_date(sql_text(cell_text_opt(rows, 0, column)?))
+}
+
+priv fn is_banned(a: Account) -> bool needs { std.sys.Clock } {
+    let until = a.banned_until ?? return false
+    until.ns > std.sys.Clock.wall().ns
+}
+
+priv fn is_sdk(msg: std.json.Value) -> bool { json_text(msg, "type") == "sdk_auth" }
+
+priv fn LoginServer.login(mut s: LoginServer, peer: u64, msg: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    let safe = rsio.to_safe_name(json_text(msg, "username"))
+    if s.busy.contains(safe) {
+        s.refuse(peer, msg, LOGIN_RUNNING)
+        return
+    }
+    if s.rows("SELECT ip FROM ipban WHERE ip = ?", [json_cell(msg, "remoteAddress")])?.len() > 0 {
+        s.refuse(peer, msg, TRY_AGAIN)
+        return
+    }
+    s.busy.push(safe)
+    s.check_password(peer, msg, json_text(msg, "username"))?
+}
+
+/// Checks the password of `name`, or registers the name when it is new.
+priv fn LoginServer.check_password(mut s: LoginServer, peer: u64, msg: std.json.Value, name: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    let password = json_text(msg, "password")
+    errdefer s.finish(msg)
+    let account = s.account(name, json_text(msg, "profile"))?
+    let held = Held { peer, msg: msg.clone(), name: name.clone(), password: password.clone(), hash: "" }
+    if account is .Some(a) {
+        held.hash = a.password.clone()
+        if s.cache.look_up(password, a.password) is .Some(right) {
+            s.checked(held, right)?
+            return
+        }
+        s.held.insert(s.next, held)
+        s.jobs.push(PasswordJob.Check { id: s.next, password, hash: a.password.clone() })
+        s.next += 1
+        return
+    }
+    if s.config.website_registration || password.is_empty() {
+        s.turn_away(held, WRONG_PASSWORD, "Invalid username or password")
+        return
+    }
+    let lower = name.lower()
+    for word in s.config.banned_words {
+        if lower.contains(word) {
+            s.turn_away(held, WRONG_PASSWORD, "Username contains inappropriate language")
+            return
+        }
+    }
+    s.held.insert(s.next, held)
+    s.jobs.push(PasswordJob.Hash { id: s.next, password })
+    s.next += 1
+}
+
+/// The login of this message is over, whatever came of it.
+priv fn LoginServer.finish(mut s: LoginServer, msg: std.json.Value) {
+    if is_sdk(msg) { return }
+    let safe = rsio.to_safe_name(json_text(msg, "username"))
+    s.busy.retain({ name => name != safe })
+}
+
+/// Refuses in the words of whoever asked.
+priv fn LoginServer.turn_away(mut s: LoginServer, held: Held, response: i64, error: str) {
+    if is_sdk(held.msg) {
+        s.reply(held.peer, held.msg, "\"success\":false,\"error\":${json_quote(error)}")
+    } else {
+        s.refuse(held.peer, held.msg, response)
+    }
+    s.finish(held.msg)
+}
+
+/// Makes an account of a new name, now that its password is hashed.
+priv fn LoginServer.register(mut s: LoginServer, held: Held, hash: Option<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    let failure = "Failed to create account. Username may already be taken."
+    let stored = hash.clone() ?? {
+        std.sys.Stdio.eprintln("[LoginServer] cannot hash a password: no randomness")
+        s.turn_away(held, TRY_AGAIN, failure)
+        return
+    }
+    let from = if is_sdk(held.msg) { sql_text("sdk") } else { json_cell(held.msg, "remoteAddress") }
+    let made = try { db_run(mut s.db, "INSERT INTO account (username, password, registration_ip, registration_date) VALUES (?, ?, ?, ?)",
+        [sql_text(held.name), sql_text(stored), from, now_cell()])? }
+    if made is .Err(e) {
+        errdefer s.finish(held.msg)
+        // The game and the SDK can register the same name at once. The later one is checked against
+        // the account the first one made.
+        if s.account(held.name, "")? is .Some(_) {
+            s.check_password(held.peer, held.msg, held.name)?
+            return
+        }
+        std.sys.Stdio.eprintln("[LoginServer] cannot register ${held.name}: $e")
+        s.turn_away(held, TRY_AGAIN, failure)
+        return
+    }
+    s.cache.remember(held.password, stored, true)
+    s.checked(held, true)?
+}
+
+/// Goes on once it is known whether the password was right.
+priv fn LoginServer.checked(mut s: LoginServer, held: Held, right: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    let msg = held.msg
+    defer s.finish(msg)
+    let account = s.account(held.name, json_text(msg, "profile"))?
+    let .Some(a) = account else {
+        s.turn_away(held, WRONG_PASSWORD, "Invalid username or password")
+        return
+    }
+    if !right {
+        s.turn_away(held, WRONG_PASSWORD, "Invalid username or password")
+        return
+    }
+    if is_banned(a) {
+        s.turn_away(held, BANNED, "Account is banned")
+        return
+    }
+    if is_sdk(msg) {
+        s.reply(held.peer, msg, "\"success\":true,\"account_id\":${a.id}")
+        return
+    }
+    s.enter(held.peer, msg, held.name, a)?
+}
+
+/// Lets a player whose password was right into the world that asked, or says why not.
+priv fn LoginServer.enter(mut s: LoginServer, peer: u64, msg: std.json.Value, name: str, a: Account)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+    let profile = json_text(msg, "profile")
+    let node = json_int(msg, "nodeId") ?? 0
+    let members = a.members
+    if json_true(msg, "nodeMembers") && members == 0 {
+        if !s.config.auto_subscribe {
+            s.refuse(peer, msg, NOT_A_MEMBER)
+            return
+        }
+        s.change("UPDATE account SET members = 1 WHERE id = ?", [.Int(a.id)])?
+        members = 1
+    }
+    let path = save_path(s.config.players_dir, profile, name) ?? {
+        s.refuse(peer, msg, WRONG_PASSWORD)
+        return
+    }
+    let facts = "\"account_id\":${a.id},\"staffmodlevel\":${a.staff_level},\"muted_until\":${a.muted_until}"
+
+    if json_true(msg, "reconnecting") && a.logged_in == node && a.known {
+        s.add_session(msg, a.id)?
+        let save = ""
+        if !json_true(msg, "hasSave") {
+            let bytes = sound_save(path) ?? {
+                std.sys.Stdio.eprintln("on reconnect, account_id ${a.id} had invalid save data on disk")
+                s.refuse(peer, msg, TRY_AGAIN)
+                return
+            }
+            save = ",\"save\":\"${std.enc.base64_str(bytes, .Standard)}\""
+        }
+        s.reply(peer, msg, "\"response\":2,$facts$save,\"members\":$members,\"messageCount\":0")
+        return
+    }
+    if a.logged_in != 0 {
+        // The newer login wins. The old world notices when its connection goes.
+        let now = hub_now_ms()
+        if s.takeovers.get_cloned(a.id) is .Some(last) && now - last < s.config.takeover_ms {
+            s.refuse(peer, msg, ALREADY_IN)
+            return
+        }
+        s.takeovers.insert(a.id, now)
+        std.sys.Stdio.eprintln("[LOGIN] Account $name already logged in on world ${a.logged_in}, new login taking over")
+        s.change("UPDATE account_login SET logged_in = 0, login_time = NULL WHERE account_id = ? AND profile = ?", [.Int(a.id), sql_text(profile)])?
+    }
+    if a.staff_level < 2 && a.logged_out != 0 && a.logged_out != node && a.logout_time is .Some(left) {
+        let remaining = left.ns / 1_000_000 - (wall_ms() - s.config.hop_ms)
+        if remaining > 0 {
+            s.reply(peer, msg, "\"response\":$HOPPED,\"remaining\":$remaining")
+            return
+        }
+    }
+    s.add_session(msg, a.id)?
+
+    let saved = try { std.sys.Fs.exists(path)? } catch { e => fail LoginFault.Files(e) }
+    if saved {
+        let bytes = sound_save(path) ?? {
+            std.sys.Stdio.eprintln("on login, account_id ${a.id} had invalid save data on disk!")
+            s.refuse(peer, msg, TRY_AGAIN)
+            return
+        }
+        s.reply(peer, msg, "\"response\":0,$facts,\"save\":\"${std.enc.base64_str(bytes, .Standard)}\",\"members\":$members,\"messageCount\":0")
+    } else {
+        // Only a player who has never logged out may lack a save. Letting others in would start
+        // them over.
+        if a.logout_time is .Some(_) {
+            std.sys.Stdio.eprintln("on login, account_id ${a.id} had no save data on disk!")
+            s.refuse(peer, msg, TRY_AGAIN)
+            return
+        }
+        s.reply(peer, msg, "\"response\":4,$facts,\"messageCount\":0")
+        // A new account starts out as an iron man.
+        s.change("INSERT INTO account_ironman (account_id, profile, ironman, disqualified_reason, pvp_xp, shop_advantage_gp) VALUES (?, ?, 1, 'none', 0, 0) ON CONFLICT DO NOTHING", [.Int(a.id), sql_text(profile)])?
+    }
+    if a.known {
+        s.change("UPDATE account_login SET logged_in = ?, login_time = ? WHERE account_id = ? AND profile = ?", [.Int(node), now_cell(), .Int(a.id), sql_text(profile)])?
+    } else {
+        s.change("INSERT INTO account_login (account_id, profile, logged_in, login_time) VALUES (?, ?, ?, ?)", [.Int(a.id), sql_text(profile), .Int(node), now_cell()])?
+    }
+}
+
+priv fn LoginServer.add_session(mut s: LoginServer, msg: std.json.Value, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+    s.change("INSERT INTO session (uuid, account_id, profile, world, timestamp, uid, ip) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        json_cell(msg, "socket"), .Int(id), json_cell(msg, "profile"), json_cell(msg, "nodeId"),
+        json_date(msg, "nodeTime"), json_cell(msg, "uid"), json_cell(msg, "remoteAddress"),
+    ])?
+}
+
+/// The save at `path`, if it is whole.
+priv fn sound_save(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    if save_is_valid(bytes) { .Some(bytes) } else { .None }
+}
+
+/// Stores the save in `msg` unless it is damaged or would set the player back: ticks played never
+/// go down. Returns what the save says when it was stored.
+priv fn LoginServer.keep_save(mut s: LoginServer, msg: std.json.Value) -> Option<SavedPlayer> needs { std.sys.Fs, std.sys.Stdio } fails { LoginFault } {
+    let name = json_text(msg, "username")
+    let bytes = std.enc.base64_decode_vec(json_text(msg, "save"), .Standard) ?? []
+    let path = save_path(s.config.players_dir, json_text(msg, "profile"), name) ?? fail LoginFault.Malformed { why: "bad name" }
+    if !save_is_valid(bytes) {
+        std.sys.Stdio.eprintln("$name: Invalid save file")
+        return .None
+    }
+    let new = try { read_save(bytes, s.game.invs, s.game.varps)? } catch { e => fail LoginFault.BadSave { name: name.clone(), why: e } }
+    let has_old = try { std.sys.Fs.exists(path)? } catch { e => fail LoginFault.Files(e) }
+    if has_old {
+        let raw = try { std.sys.Fs.read(path)? } catch { e => fail LoginFault.Files(e) }
+        let old = try { read_save(raw, s.game.invs, s.game.varps)? } catch { e => fail LoginFault.BadSave { name: name.clone(), why: e } }
+        if old.playtime > new.playtime || old.playtime_ms > new.playtime_ms {
+            std.sys.Stdio.eprintln("$name: Invalid save file")
+            return .None
+        }
+    }
+    try { store_save(path, bytes)? } catch { e => fail LoginFault.Files(e) }
+    .Some(new)
+}
+
+priv fn score_account(a: Account) -> ScoreAccount { ScoreAccount { id: a.id, staff_level: a.staff_level, banned_until: a.banned_until } }
+
+priv fn LoginServer.logout(mut s: LoginServer, peer: u64, msg: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+    let kept = s.keep_save(msg)?
+    let name = json_text(msg, "username")
+    let profile = json_text(msg, "profile")
+    let account = s.account(name, profile)?
+    if account is .Some(a) && a.known {
+        s.change("UPDATE account_login SET logged_in = 0, login_time = NULL, logged_out = ?, logout_time = ? WHERE account_id = ? AND profile = ?",
+            [json_cell(msg, "nodeId"), now_cell(), .Int(a.id), sql_text(profile)])?
+    }
+    s.refuse(peer, msg, 0)
+
+    // The boards follow what was sent even when an older playtime kept it off the disk.
+    let bytes = std.enc.base64_decode_vec(json_text(msg, "save"), .Standard) ?? []
+    let player = kept ?? (read_save(bytes, s.game.invs, s.game.varps) ?? return)
+    if account is .Some(a) {
+        try { update_hiscores(mut s.db, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
+    }
+}
+
+priv fn LoginServer.autosave(mut s: LoginServer, msg: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+    let player = s.keep_save(msg)? ?? return
+    let profile = json_text(msg, "profile")
+    let a = s.account(json_text(msg, "username"), profile)? ?? return
+    try { update_extras(mut s.db, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
+}
+
+/// Answers whether a name and password go together, for bots that are run from elsewhere.
+priv fn LoginServer.sdk_auth(mut s: LoginServer, peer: u64, msg: std.json.Value)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    if json_int(msg, "sentAt") is .Some(at) && wall_ms().saturating_sub(at) > SDK_PATIENCE_MS { return }
+    s.check_password(peer, msg, rsio.to_safe_name(json_text(msg, "username")))?
+}
+
+priv fn report(fault: LoginFault) needs { std.sys.Stdio } {
+    match fault {
+        .Malformed { why } => std.sys.Stdio.eprintln("[LoginServer] message ignored: $why")
+        .Store(e) => std.sys.Stdio.eprintln("[LoginServer] $e")
+        .Files(e) => std.sys.Stdio.eprintln("[LoginServer] $e")
+        .BadSave { name, why } => std.sys.Stdio.eprintln("[LoginServer] save of $name cannot be read: $why")
+    }
+}
+
+priv fn work_forever(jobs: std.sync.Channel<PasswordJob>, results: std.sync.Channel<PasswordResult>) needs { std.sys.Random } {
+    while (try jobs.recv()) is .Ok(job) { let _ = results.send(work_on(job)) }
+}
+
+/// Runs the login server until its task scope is cancelled.
+pub fn run_login_server(config: LoginServerConfig)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bsqlite.Error, rscache.CacheError } {
+    let game = GameData.load(config.pack_dir, config.members)?
+    if !game.keeps_quest_points() {
+        std.sys.Stdio.eprintln("qp varp is not scope=perm - the quest points hiscore will not update")
+    }
+    let server = LoginServer.open(config, move game)?
+    defer LoginServer.close(move server)
+    let hub = Hub.listen(config.port)?
+    defer Hub.close(mut hub)
+    std.sys.Stdio.eprintln("Login server listening on port ${config.port}")
+    let jobs: std.sync.Channel<PasswordJob> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let results: std.sync.Channel<PasswordResult> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move results)
+    scope {
+        let a = fork { work_forever(jobs, results) }
+        let b = fork { work_forever(jobs, results) }
+        let c = fork { work_forever(jobs, results) }
+        let d = fork { work_forever(jobs, results) }
+        defer {
+            jobs.close()
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+            d.join_ok()
+        }
+        while !std.tasks.scope_cancelled() {
+            // Results come through a channel, which cannot end the wait, so it is short meanwhile.
+            for event in hub.wait(if server.held.is_empty() { 1000 } else { 5 })? {
+                if event is .Text { peer, text } {
+                    try { server.receive(peer, text)? } catch { e => report(e) }
+                }
+            }
+            while results.try_recv() is .Ok(result) {
+                try { server.job_done(result)? } catch { e => report(e) }
+            }
+            for job in std.mem.replace(mut server.jobs, []) { let _ = jobs.send(job.clone()) }
+            for (peer, text) in std.mem.replace(mut server.outbox, []) { hub.send(peer, text) }
+        }
+    }
+}

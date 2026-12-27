@@ -1,0 +1,116 @@
+/// The game's end of the connection to a login, friend or logger server. It connects when there is
+/// something to send, and reconnects after a loss with the next message.
+namespace accounts
+
+/// How long a question may stay unanswered. The other side may have answered a lost reply already.
+priv const REPLY_MS: i64 = 10_000
+
+pub enum LinkEvent {
+    /// The answer to the question with this number.
+    Reply { id: u64, msg: std.json.Value }
+    /// The question got no answer: no connection, a lost one, or no reply in time.
+    Lost { id: u64 }
+    /// A message that answers nothing.
+    News { msg: std.json.Value }
+}
+
+priv struct Question {
+    priv id: u64
+    priv until: i64
+}
+
+pub struct Link {
+    priv hub: Hub
+    priv host: str
+    priv port: u16
+    priv peer: Option<u64>
+    /// Messages that wait for the connection to open.
+    priv queue: Vec<str>
+    priv questions: Vec<Question>
+    priv next: u64
+    priv lost: Vec<u64>
+}
+
+pub fn Link.new(host: str, port: u16) -> Link needs { std.sys.Poll } fails { std.sys.IoError } {
+    Link { hub: Hub.new()?, host: host.clone(), port, peer: .None, queue: [], questions: [], next: 1, lost: [] }
+}
+
+pub fn Link.close(mut l: Link) needs { std.sys.Poll, std.sys.Net } { l.hub.close() }
+
+/// How many questions are still open.
+pub fn Link.waiting(l: Link) -> u64 { l.questions.len() }
+
+/// Sends an object with these members, written as JSON without the braces. It is dropped when the
+/// server cannot be reached.
+pub fn Link.tell(mut l: Link, members: str)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Dns } {
+    let peer = l.peer ?? {
+        let dialed = l.dial() ?? {
+            l.drop_all()
+            return
+        }
+        l.peer = .Some(dialed)
+        dialed
+    }
+    if l.hub.is_open(peer) { l.hub.send(peer, "{$members}") } else { l.queue.push("{$members}") }
+}
+
+/// Like `tell`, for a message that gets an answer. Returns the number the answer will carry; a
+/// `Reply` or a `Lost` with it always follows.
+pub fn Link.ask(mut l: Link, members: str) -> u64
+    needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Dns } {
+    let id = l.next
+    l.next += 1
+    l.questions.push(Question { id, until: hub_now_ms() + REPLY_MS })
+    l.tell("$members,\"replyTo\":\"id_$id\"")
+    id
+}
+
+priv fn Link.dial(mut l: Link) -> Option<u64> needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Dns } {
+    let ips = std.sys.Dns.resolve(l.host) ?? return .None
+    // The servers listen on IPv4, and `localhost` often lists its IPv6 address first.
+    let ip = ips.get_cloned(0)?
+    for candidate in ips { if candidate.contains(".") { ip = candidate.clone() } }
+    let addr = std.sys.SocketAddr.parse_ip(ip, l.port) ?? return .None
+    let peer = l.hub.dial(addr) ?? return .None
+    .Some(peer)
+}
+
+priv fn Link.drop_all(mut l: Link) {
+    l.peer = .None
+    l.queue = []
+    for q in l.questions { l.lost.push(q.id) }
+    l.questions = []
+}
+
+/// Waits at most `timeout_ms` and returns what came.
+pub fn Link.wait(mut l: Link, timeout_ms: i64) -> Vec<LinkEvent>
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let out: Vec<LinkEvent> = []
+    for event in l.hub.wait(if l.lost.is_empty() { timeout_ms } else { 0 })? {
+        match event {
+            .Opened { peer } => for text in std.mem.replace(mut l.queue, []) { l.hub.send(peer, text) }
+            .Text { peer: _, text } => if (try std.json.Value.parse(text)) is .Ok(msg) { out.push(l.sort(move msg)) }
+            .Closed { peer } => if l.peer == .Some(peer) { l.drop_all() }
+            .Request { peer: _, target: _ } => {}
+        }
+    }
+    let now = hub_now_ms()
+    for q in l.questions { if now >= q.until { l.lost.push(q.id) } }
+    l.questions.retain({ q => now < q.until })
+    for id in std.mem.replace(mut l.lost, []) { out.push(LinkEvent.Lost { id }) }
+    out
+}
+
+/// Matches a message with the question it answers. A late answer counts as nothing.
+priv fn Link.sort(mut l: Link, move msg: std.json.Value) -> LinkEvent {
+    let to = json_text(msg, "replyTo")
+    for i in 0..l.questions.len() {
+        let id = l.questions[i].id
+        if to == "id_$id" {
+            let _ = try l.questions.remove(i)
+            return LinkEvent.Reply { id, msg }
+        }
+    }
+    LinkEvent.News { msg }
+}

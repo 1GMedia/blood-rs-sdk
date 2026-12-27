@@ -1,0 +1,93 @@
+namespace engine
+
+/// A value handed to a script.
+@derive(Eq, Show)
+pub enum ScriptArg {
+    Int(i32)
+    Text(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Execution {
+    Running
+    Finished
+    Aborted
+    /// Waits for its player's delay to end, for a click on "continue", or for a number.
+    Suspended
+    PauseButton
+    CountDialog
+    /// Waits for its npc's delay to end.
+    NpcSuspended
+    /// Waits in the world's queue.
+    WorldSuspended
+}
+
+/// The entities a script holds and may use. Bits of `ScriptState.pointers`; the second of a kind is
+/// the bit after the first.
+namespace engine.pointer
+
+pub const PLAYER: u32 = 1
+pub const PLAYER2: u32 = 1 << 1
+/// The player, with the right to change what it does.
+pub const PROTECTED_PLAYER: u32 = 1 << 2
+pub const PROTECTED_PLAYER2: u32 = 1 << 3
+pub const NPC: u32 = 1 << 4
+pub const NPC2: u32 = 1 << 5
+pub const LOC: u32 = 1 << 6
+pub const LOC2: u32 = 1 << 7
+pub const OBJ: u32 = 1 << 8
+pub const OBJ2: u32 = 1 << 9
+
+namespace engine
+
+/// A loc or item a script holds, and how it last was. A script may ask about one that is gone.
+pub struct HeldLoc {
+    pub key: LocKey
+    pub last: Loc
+}
+
+pub struct HeldObj {
+    pub key: ObjKey
+    pub last: Obj
+}
+
+/// Where a script goes on after a call.
+pub struct ScriptFrame {
+    pub script: ScriptRef
+    pub pc: i32
+    pub ints: Vec<i32>
+    pub texts: Vec<str>
+}
+
+/// A script that runs or waits.
+pub struct ScriptState {
+    /// Unlike that of any other in the world.
+    pub id: u64
+    pub script: ScriptRef
+    /// The trigger that started it.
+    pub trigger: i32
+    pub execution: Execution = .Running
+    /// The instruction it is at. -1 before the first.
+    pub pc: i32 = -1
+    pub op_count: i32 = 0
+    pub ints: Vec<i32> = []
+    pub texts: Vec<str> = []
+    pub int_locals: Vec<i32> = []
+    pub text_locals: Vec<str> = []
+    pub frames: Vec<ScriptFrame> = []
+    /// The scripts and instructions that led here, for error messages.
+    pub trail: Vec<(ScriptRef, i32)> = []
+    /// Of `engine.pointer`.
+    pub pointers: u32 = 0
+    /// Whom it runs for, and the first and second active entity of each kind.
+    pub on: Target = .None
+    pub players: [Option<PlayerRef>; 2] = [.None; 2]
+    pub npcs: [Option<NpcRef>; 2] = [.None; 2]
+    pub locs: [Option<HeldLoc>; 2] = [.None, .None]
+    pub objs: [Option<HeldObj>; 2] = [.None, .None]
+    pub last_int: i32 = 0
+}
+
+/// Why a script had to stop.
+@derive(Show)
+pub struct ScriptFault { pub why: str }

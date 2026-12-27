@@ -1,0 +1,280 @@
+namespace client
+
+/// Every kind of thing in the game.
+pub struct Kinds {
+    pub locs: Table<LocType>
+    pub npcs: Table<NpcType>
+    pub objs: Table<ObjType>
+    pub idks: Table<IdkType>
+    pub seqs: Table<SeqType>
+    pub spots: Table<SpotType>
+    pub flos: Table<FloType>
+    pub varps: Table<VarpType>
+    pub bits: Table<VarBitType>
+}
+
+pub fn Kinds.read(jag: rsio.Jagfile, members: bool, mut random: JavaRandom) -> Kinds {
+    let seqs = SeqType.table(jag)
+    Kinds {
+        locs: LocType.table(jag)
+        flos: FloType.table(jag, mut random)
+        objs: ObjType.table(jag, members)
+        npcs: NpcType.table(jag)
+        idks: IdkType.table(jag)
+        spots: SpotType.table(jag, seqs)
+        seqs: move seqs
+        varps: VarpType.table(jag)
+        bits: VarBitType.table(jag)
+    }
+}
+
+/// The kinds of things, the files their models come from, and the models made lately.
+pub struct Library {
+    pub kinds: Kinds
+    pub files: ModelFiles
+    pub frames: Frames = Frames {}
+    pub loc_parts: Cache<Model> = Cache.new(500)
+    pub loc_models: Cache<Model> = Cache.new(30)
+    pub npc_models: Cache<Model> = Cache.new(30)
+    pub obj_models: Cache<Model> = Cache.new(50)
+    pub obj_icons: Cache<Pix32> = Cache.new(100)
+    pub player_models: Cache<Model> = Cache.new(260)
+    pub spot_models: Cache<Model> = Cache.new(30)
+    pub widget_models: Cache<Model> = Cache.new(30)
+}
+
+/// Drops every model made, for one that must be made anew or to save memory.
+pub fn Library.forget_models(mut lib: Library) {
+    lib.loc_parts.clear()
+    lib.loc_models.clear()
+    lib.npc_models.clear()
+    lib.obj_models.clear()
+    lib.obj_icons.clear()
+    lib.player_models.clear()
+    lib.spot_models.clear()
+}
+
+/// A loc's model on ground with these heights, in animation frame `frame` or -1.
+pub fn Library.loc_model(mut lib: Library, r: Raster, id: i32, shape: i32, angle: i32, y: Corners, frame: i32) -> Option<Model> {
+    let .Some(at) = lib.flat_loc(r, id, shape, angle, frame) else { return .None }
+    let m = lib.loc_models.at(at).to_owned()
+    if lib.kinds.locs.at(id).hillskew { m.lay_on(y) }
+    .Some(move m)
+}
+
+/// Bends the model to follow the ground.
+@overflow(wrap)
+priv fn Model.lay_on(mut m: Model, y: Corners) {
+    let mean = (y.sw + y.se + y.ne + y.nw) / 4
+    for p in mut m.points {
+        let south = y.sw + (y.se - y.sw) * (p.x + 64) / 128
+        let north = y.nw + (y.ne - y.nw) * (p.x + 64) / 128
+        p.y += south + (north - south) * (p.z + 64) / 128 - mean
+    }
+    m.measure_height()
+}
+
+/// Where the loc's model on flat ground is in `loc_models`.
+priv fn Library.flat_loc(mut lib: Library, r: Raster, id: i32, shape: i32, angle: i32, frame: i32) -> Option<u64> {
+    let l: view LocType = lib.kinds.locs.at(id)
+    let part: u64 = 0
+    if l.shapes.is_empty() {
+        if shape != CENTREPIECE { return .None }
+    } else {
+        while part < l.shapes.len() && l.shapes[part] != shape { part += 1 }
+        if part == l.shapes.len() { return .None }
+    }
+    let key = ((frame.to_i64() + 1) << 32) + (id.to_i64() << 6) + (part.to_i64() << 3) + angle.to_i64()
+    if lib.loc_models.find(key) is .Some(at) { return .Some(at) }
+
+    let flip = l.mirror != (angle > 3)
+    let ids: Vec<i32> = if l.shapes.is_empty() { l.models.clone() } else { [l.models[part]] }
+    if ids.is_empty() { return .None }
+    let parts: Vec<Model> = []
+    for file in ids {
+        let .Some(at) = loc_part(mut lib.loc_parts, mut lib.files, file, flip) else { return .None }
+        parts.push(lib.loc_parts.at(at).to_owned())
+    }
+    let m = if parts.len() == 1 { parts.swap_remove(0) catch { _ => Model {} } } else { Model.join(parts) }
+    if frame != -1 {
+        m.gather_labels()
+        m.pose(lib.frames, r, frame)
+    }
+    for _ in 0..angle { m.turn() }
+    m.recolour_all(l.recolours)
+    if l.resizex != 128 || l.resizey != 128 || l.resizez != 128 { m.scale(l.resizex, l.resizey, l.resizez) }
+    m.shift(l.offsetx, l.offsety, l.offsetz)
+    m.light(l.ambient + 64, l.contrast * 5 + 768, -50, -10, -50, l.sharelight)
+    if l.raiseobject { m.obj_raise = m.height }
+    .Some(lib.loc_models.put(key, move m))
+}
+
+priv fn loc_part(mut parts: Cache<Model>, mut files: ModelFiles, file: i32, flip: bool) -> Option<u64> {
+    let key = file.to_i64() + if flip { 65536 } else { 0 }
+    if parts.find(key) is .Some(at) { return .Some(at) }
+    match move files.load(file) {
+        .Some(m) => {
+            let part = move m
+            if flip { part.mirror() }
+            .Some(parts.put(key, move part))
+        }
+        .None => .None
+    }
+}
+
+/// An npc's model. `first` and `second` are frames or -1; the parts in `mask` follow `second`.
+pub fn Library.npc_model(mut lib: Library, r: Raster, id: i32, first: i32, second: i32, mask: [i32]) -> Option<Model> {
+    let n: view NpcType = lib.kinds.npcs.at(id)
+    let found = lib.npc_models.find(id.to_i64())
+    if found.is_none() {
+        if n.models.is_empty() || !lib.files.all_ready(n.models) { return .None }
+        let .Some(m) = lib.files.load_joined(n.models) else { return .None }
+        m.recolour_all(n.recolours)
+        m.gather_labels()
+        m.light(n.ambient + 64, n.contrast + 850, -30, -50, -30)
+        found = .Some(lib.npc_models.put(id.to_i64(), move m))
+    }
+    let .Some(at) = found else { return .None }
+    let m = lib.npc_models.at(at).to_owned()
+    m.pose_both(lib.frames, r, first, second, mask)
+    if n.resizeh != 128 || n.resizev != 128 { m.scale(n.resizeh, n.resizev, n.resizeh) }
+    m.measure()
+    if n.size == 1 { m.pick_box = true }
+    .Some(move m)
+}
+
+pub fn Model.pose_both(mut m: Model, frames: Frames, r: Raster, first: i32, second: i32, mask: [i32]) {
+    if first != -1 && second != -1 { m.pose_mixed(frames, r, first, second, mask) } else if first != -1 { m.pose(frames, r, first) }
+}
+
+/// An object's model before lighting, as a widget shows it.
+pub fn Library.obj_model(mut lib: Library, id: i32, count: i32) -> Option<Model> {
+    let o: view ObjType = lib.kinds.objs.at(lib.kinds.objs.at(id).like(count))
+    let .Some(m) = lib.files.load(o.model) else { return .None }
+    let q = m.clone()
+    q.recolour_all(o.recolours)
+    .Some(move q)
+}
+
+/// Where the model of `count` objects on the ground is in `obj_models`.
+pub fn Library.lit_obj(mut lib: Library, id: i32, count: i32) -> Option<u64> {
+    let like = lib.kinds.objs.at(id).like(count)
+    if lib.obj_models.find(like.to_i64()) is .Some(at) { return .Some(at) }
+    let o: view ObjType = lib.kinds.objs.at(like)
+    match move lib.files.load(o.model) {
+        .Some(found) => {
+            let m = move found
+            if o.resizex != 128 || o.resizey != 128 || o.resizez != 128 { m.scale(o.resizex, o.resizey, o.resizez) }
+            m.recolour_all(o.recolours)
+            m.light(o.ambient + 64, o.contrast + 768, -50, -10, -50)
+            m.pick_box = true
+            .Some(lib.obj_models.put(like.to_i64(), move m))
+        }
+        .None => .None
+    }
+}
+
+/// The effect's model before animation and light.
+pub fn Library.spot_model(mut lib: Library, id: i32) -> Option<Model> {
+    if lib.spot_models.find(id.to_i64()) is .Some(at) { return .Some(lib.spot_models.at(at).to_owned()) }
+    let s: view SpotType = lib.kinds.spots.at(id)
+    match move lib.files.load(s.model) {
+        .Some(found) => {
+            let m = move found
+            if s.recolours[0].from != 0 { m.recolour_all(s.recolours) }
+            .Some(lib.spot_models.at(lib.spot_models.put(id.to_i64(), move m)).to_owned())
+        }
+        .None => .None
+    }
+}
+
+/// What the edge of an object's picture looks like.
+pub const SHADOWED: i32 = 0
+/// The small picture drawn on a bank note.
+priv const ON_NOTE: i32 = -1
+priv const ICON: i32 = 32
+priv const SHADOW: i32 = 0x302020
+
+/// The 32 by 32 picture of `count` objects, or `.None` while its model is on its way. `outline` is
+/// the colour of a line around it, or `SHADOWED`. `full_w` is 33 for one that stacks, and `full_h`
+/// is the count it shows, or -1.
+pub fn Library.icon(mut lib: Library, mut r: Raster, mut s: Stage, id: i32, count: i32, outline: i32) -> Option<Pix32> {
+    if outline == SHADOWED && lib.obj_icons.find(id.to_i64()) is .Some(at) {
+        let shows = lib.obj_icons.at(at).full_h
+        if shows == count || shows == -1 { return .Some(lib.obj_icons.at(at).to_owned()) }
+    }
+    let shown = if lib.kinds.objs.at(id).counts.is_empty() { -1 } else { count }
+    let look = lib.kinds.objs.at(id).like(shown)
+    let .Some(model) = lib.lit_obj(look, 1) else { return .None }
+    let model_y = lib.obj_models.at(model).height
+    let certlink = lib.kinds.objs.at(look).certlink
+    let on_note: Option<Pix32> = .None
+    if lib.kinds.objs.at(look).certtemplate != -1 {
+        on_note = lib.icon(mut r, mut s, certlink, 10, ON_NOTE)
+        if on_note.is_none() { return .None }
+        // Drawing it may have pushed the note's own model out of the cache.
+        let _ = lib.lit_obj(look, 1)
+    }
+    let .Some(at) = lib.lit_obj(look, 1) else { return .None }
+    let o: view ObjType = lib.kinds.objs.at(look)
+
+    let canvas = Canvas.new(ICON, ICON)
+    let origin_x = r.origin_x
+    let origin_y = r.origin_y
+    r.swap(mut canvas)
+    r.centre()
+    r.low_detail = false
+    let zoom = o.zoom2d
+    if outline == ON_NOTE { zoom = (zoom.to_f64() * 1.5).to_i32() } else if outline > 0 { zoom = (zoom.to_f64() * 1.04).to_i32() }
+    let sin = turn_part(r.sin, o.xan2d, zoom)
+    let cos = turn_part(r.cos, o.xan2d, zoom)
+    lib.obj_models.at(at).draw(mut r, mut s, 0, o.yan2d, o.zan2d, o.xan2d, o.xof2d, sin + model_y / 2 + o.yof2d, cos + o.yof2d)
+    r.low_detail = true
+    r.swap(mut canvas)
+    r.origin_x = origin_x
+    r.origin_y = origin_y
+
+    edge(mut canvas.px, 1, 2, 0x7fff_ffff)
+    if outline > 0 { edge(mut canvas.px, outline, 1, 1) } else if outline == SHADOWED { shade_edge(mut canvas.px) }
+    if on_note is .Some(note) {
+        let small = note.clone()
+        small.full_w = ICON
+        small.full_h = ICON
+        small.plot(mut canvas, 0, 0)
+    }
+    let icon = Pix32.of_canvas(move canvas)
+    icon.full_w = if o.stackable { 33 } else { 32 }
+    icon.full_h = shown
+    if outline == SHADOWED { let _ = lib.obj_icons.put(id.to_i64(), icon.clone()) }
+    .Some(move icon)
+}
+
+@overflow(wrap)
+priv fn turn_part(table: [i32], angle: i32, zoom: i32) -> i32 { (cell(table, angle) * zoom) >> 16 }
+
+/// Gives every empty pixel beside one between `low` and `high` the colour `rgb`.
+priv fn edge(mut px: [i32], rgb: i32, low: i32, high: i32) {
+    for i in 0..32 {
+        let x: u64 = 31 - i
+        for j in 0..32 {
+            let y: u64 = 31 - j
+            let at = x + y * 32
+            if px[at] != 0 { continue }
+            if x > 0 && px[at - 1] >= low && px[at - 1] <= high || y > 0 && px[at - 32] >= low && px[at - 32] <= high
+                || x < 31 && px[at + 1] >= low && px[at + 1] <= high || y < 31 && px[at + 32] >= low && px[at + 32] <= high {
+                px[at] = rgb
+            }
+        }
+    }
+}
+
+priv fn shade_edge(mut px: [i32]) {
+    for i in 0..31 {
+        let x: u64 = 31 - i
+        for j in 0..31 {
+            let y: u64 = 31 - j
+            let at = x + y * 32
+            if px[at] == 0 && px[at - 33] > 0 { px[at] = SHADOW }
+        }
+    }
+}

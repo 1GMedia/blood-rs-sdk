@@ -1,0 +1,318 @@
+namespace client
+
+/// What a component is.
+pub const LAYER: i32 = 0
+pub const UNUSED: i32 = 1
+pub const INVENTORY: i32 = 2
+pub const RECT: i32 = 3
+pub const TEXT: i32 = 4
+pub const GRAPHIC: i32 = 5
+pub const MODEL: i32 = 6
+pub const INVENTORY_TEXT: i32 = 7
+
+/// What a click on one does.
+pub const BUTTON_OK: i32 = 1
+pub const BUTTON_TARGET: i32 = 2
+pub const BUTTON_CLOSE: i32 = 3
+pub const BUTTON_TOGGLE: i32 = 4
+pub const BUTTON_SELECT: i32 = 5
+pub const BUTTON_CONTINUE: i32 = 6
+
+/// Where a component's model comes from.
+pub const MODEL_FILE: i32 = 1
+pub const MODEL_NPC_HEAD: i32 = 2
+pub const MODEL_OWN_HEAD: i32 = 3
+pub const MODEL_OBJECT: i32 = 4
+/// One that the client puts together itself.
+pub const MODEL_MADE: i32 = 5
+
+/// More slots than any inventory has.
+priv const MAX_SLOTS: i32 = 65536
+
+@derive(Copy, Eq)
+pub struct ModelRef { pub kind: i32 = 0, pub id: i32 = 0 }
+
+@derive(Copy)
+pub struct Child { pub id: i32, pub x: i32, pub y: i32 }
+
+/// One slot of an inventory. `obj` is one more than the object's id, or 0 when it is empty.
+@derive(Copy, Eq)
+pub struct Slot { pub obj: i32 = 0, pub count: i32 = 0 }
+
+/// Where one of the first slots is off its place in the grid, and the sprite an empty one shows.
+@derive(Copy)
+pub struct SlotLook { pub x: i32 = 0, pub y: i32 = 0, pub sprite: i32 = -1 }
+
+/// One piece of an interface. Sprites are places in `Components.sprites`, or -1.
+pub struct Component {
+    /// -1 for an id that nothing uses.
+    pub id: i32 = -1
+    pub layer: i32 = -1
+    pub kind: i32 = -1
+    pub button: i32 = -1
+    pub client_code: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub trans: i32 = 0
+    /// Hidden until the mouse is over this component, or -1.
+    pub over_layer: i32 = -1
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub scripts: Vec<Vec<i32>> = []
+    /// How and to what each script's value is compared to tell whether the component is active.
+    pub compares: Vec<(i32, i32)> = []
+    pub scroll_height: i32 = 0
+    pub scroll: i32 = 0
+    pub hide: bool = false
+    pub children: Vec<Child> = []
+    pub slots: Vec<Slot> = []
+    pub can_swap: bool = false
+    pub can_op: bool = false
+    pub can_use: bool = false
+    /// Dragging puts the object in the slot instead of trading places.
+    pub replaces: bool = false
+    pub margin_x: i32 = 0
+    pub margin_y: i32 = 0
+    pub looks: Vec<SlotLook> = []
+    /// Five, "" for none.
+    pub ops: Vec<str> = []
+    pub fill: bool = false
+    pub centre: bool = false
+    pub font: i32 = 0
+    pub shadow: bool = false
+    pub text: str = ""
+    pub text_on: str = ""
+    pub colour: i32 = 0
+    pub colour_on: i32 = 0
+    pub colour_over: i32 = 0
+    pub colour_on_over: i32 = 0
+    pub graphic: i32 = -1
+    pub graphic_on: i32 = -1
+    pub model: ModelRef = ModelRef {}
+    pub model_on: ModelRef = ModelRef {}
+    pub anim: i32 = 0
+    pub anim_on: i32 = 0
+    pub anim_frame: i32 = 0
+    pub anim_cycle: i32 = 0
+    pub zoom: i32 = 0
+    pub xan: i32 = 0
+    pub yan: i32 = 0
+    pub target_verb: str = ""
+    pub target_base: str = ""
+    pub target_mask: i32 = 0
+    pub button_text: str = ""
+}
+
+pub struct Components {
+    pub all: Table<Component>
+    pub sprites: Vec<Pix32> = []
+    priv names: std.Map<str, i32> = std.Map.new()
+}
+
+/// Reads every interface. Their sprites are in `media`.
+pub fn Components.read(jag: rsio.Jagfile, media: rsio.Jagfile) -> Components {
+    let c = Components { all: Table { blank: Component {} } }
+    let p = config_file(jag, "data")
+    let count = p.g2()
+    c.all.rows.reserve(count.to_u64())
+    for _ in 0..count { c.all.rows.push(Component {}) }
+    let layer: i32 = -1
+    while p.available() > 0 {
+        let id = p.g2()
+        if id == 65535 {
+            layer = p.g2()
+            id = p.g2()
+        }
+        let one = c.read_one(mut p, media, id, layer)
+        if c.all.rows.len() <= id.to_u64() { c.all.rows.reserve(id.to_u64() + 1 - c.all.rows.len()) }
+        while c.all.rows.len() <= id.to_u64() { c.all.rows.push(Component {}) }
+        c.all.rows[id.to_u64()] = move one
+    }
+    c
+}
+
+priv fn Components.read_one(mut all: Components, mut p: rsio.Packet, media: rsio.Jagfile, id: i32, layer: i32) -> Component {
+    let c = Component { id, layer }
+    c.kind = p.g1()
+    c.button = p.g1()
+    c.client_code = p.g2()
+    c.width = p.g2()
+    c.height = p.g2()
+    c.trans = p.g1b()
+    c.over_layer = take_link(mut p)
+    c.compares = [(p.g1(), p.g2()) for _ in 0..p.g1()]
+    for _ in 0..p.g1() {
+        let script: Vec<i32> = []
+        for _ in 0..p.g2() {
+            if p.overrun { break }
+            script.push(p.g2())
+        }
+        c.scripts.push(move script)
+    }
+    match c.kind {
+        LAYER => {
+            c.scroll_height = p.g2()
+            c.hide = p.g1() == 1
+            for _ in 0..p.g2() {
+                if p.overrun { break }
+                c.children.push(Child { id: p.g2(), x: p.g2s(), y: p.g2s() })
+            }
+        }
+        UNUSED => { p.skip(3) }
+        INVENTORY => {
+            c.slots = empty_slots(c.width, c.height)
+            c.can_swap = p.g1() == 1
+            c.can_op = p.g1() == 1
+            c.can_use = p.g1() == 1
+            c.replaces = p.g1() == 1
+            c.margin_x = p.g1()
+            c.margin_y = p.g1()
+            for _ in 0..20 {
+                let look = SlotLook {}
+                if p.g1() == 1 {
+                    look.x = p.g2s()
+                    look.y = p.g2s()
+                    look.sprite = all.sprite(media, p.gjstr())
+                }
+                c.looks.push(look)
+            }
+            c.ops = [p.gjstr() for _ in 0..5]
+        }
+        RECT => { c.fill = p.g1() == 1 }
+        _ => {}
+    }
+    if c.kind == TEXT || c.kind == UNUSED { c.read_font(mut p) }
+    if c.kind == TEXT {
+        c.text = p.gjstr()
+        c.text_on = p.gjstr()
+    }
+    if c.kind == UNUSED || c.kind == RECT || c.kind == TEXT { c.colour = p.g4s() }
+    if c.kind == RECT || c.kind == TEXT {
+        c.colour_on = p.g4s()
+        c.colour_over = p.g4s()
+        c.colour_on_over = p.g4s()
+    }
+    if c.kind == GRAPHIC {
+        c.graphic = all.sprite(media, p.gjstr())
+        c.graphic_on = all.sprite(media, p.gjstr())
+    }
+    if c.kind == MODEL {
+        let off = take_link(mut p)
+        if off != -1 { c.model = ModelRef { kind: MODEL_FILE, id: off } }
+        let on = take_link(mut p)
+        if on != -1 { c.model_on = ModelRef { kind: MODEL_FILE, id: on } }
+        c.anim = take_link(mut p)
+        c.anim_on = take_link(mut p)
+        c.zoom = p.g2()
+        c.xan = p.g2()
+        c.yan = p.g2()
+    }
+    if c.kind == INVENTORY_TEXT {
+        c.slots = empty_slots(c.width, c.height)
+        c.read_font(mut p)
+        c.colour = p.g4s()
+        c.margin_x = p.g2s()
+        c.margin_y = p.g2s()
+        c.can_op = p.g1() == 1
+        c.ops = [p.gjstr() for _ in 0..5]
+    }
+    if c.button == BUTTON_TARGET || c.kind == INVENTORY {
+        c.target_verb = p.gjstr()
+        c.target_base = p.gjstr()
+        c.target_mask = p.g2()
+    }
+    if c.button == BUTTON_OK || c.button == BUTTON_TOGGLE || c.button == BUTTON_SELECT || c.button == BUTTON_CONTINUE {
+        c.button_text = p.gjstr()
+        if c.button_text.is_empty() {
+            c.button_text = match c.button { BUTTON_OK => "Ok", BUTTON_CONTINUE => "Continue", _ => "Select" }
+        }
+    }
+    c
+}
+
+/// An id stored in two bytes with the high one off by one, or -1 for a single 0.
+priv fn take_link(mut p: rsio.Packet) -> i32 {
+    let high = p.g1()
+    if high == 0 { -1 } else { ((high - 1) << 8) + p.g1() }
+}
+
+priv fn empty_slots(width: i32, height: i32) -> Vec<Slot> {
+    let n = width.to_i64() * height.to_i64()
+    Vec.filled(if n > MAX_SLOTS.to_i64() { 0 } else { n.to_u64() }, Slot {})
+}
+
+priv fn Component.read_font(mut c: Component, mut p: rsio.Packet) {
+    c.centre = p.g1() == 1
+    c.font = p.g1()
+    c.shadow = p.g1() == 1
+}
+
+/// Where the sprite called `label`, a name and a number with a comma between, is in `sprites`.
+priv fn Components.sprite(mut c: Components, media: rsio.Jagfile, move label: str) -> i32 {
+    if c.names.get_cloned(label) is .Some(at) { return at }
+    let comma = label.rfind(",") ?? return -1
+    let number = std.num.parse_u64(label[comma + 1..]) ?? 0
+    let at = match move read_sprite(media, label[..comma], number) {
+        .Some(p) => {
+            c.sprites.push(move p)
+            c.sprites.len().to_i32() - 1
+        }
+        .None => -1
+    }
+    c.names.insert(move label, at)
+    at
+}
+
+/// The sprite, or `.None` where the archive has none.
+priv fn read_sprite(media: rsio.Jagfile, name: str, number: u64) -> Option<Pix32> {
+    let found = Pix32.read(media, name, number) catch { BadSprite.Missing => return .None, BadSprite.Truncated => return .None }
+    .Some(move found)
+}
+
+/// Swaps the objects in two slots.
+pub fn Component.swap_slots(mut c: Component, a: i32, b: i32) {
+    if a.to_u64() >= c.slots.len() || b.to_u64() >= c.slots.len() { return }
+    let was = c.slots[a.to_u64()]
+    c.slots[a.to_u64()] = c.slots[b.to_u64()]
+    c.slots[b.to_u64()] = was
+}
+
+/// The component's model in these animation frames, lit.
+pub fn Library.widget_model(mut lib: Library, r: Raster, vars: [i32], own: Option<Player>, which: ModelRef, first: i32, second: i32) -> Option<Model> {
+    let key = (which.kind.to_i64() << 16) + which.id.to_i64()
+    let found = lib.widget_models.find(key)
+    if found.is_none() {
+        let made: Option<Model> = match which.kind {
+            MODEL_FILE => lib.files.load(which.id)
+            MODEL_NPC_HEAD => lib.npc_head(vars, which.id)
+            MODEL_OWN_HEAD => if own is .Some(p) { lib.player_head(p) } else { .None }
+            MODEL_OBJECT => lib.obj_model(which.id, 50)
+            _ => .None
+        }
+        match move made {
+            .Some(m) => { found = .Some(lib.widget_models.put(key, move m)) }
+            .None => { return .None }
+        }
+    }
+    let .Some(at) = found else { return .None }
+    let m = lib.widget_models.at(at).to_owned()
+    if first != -1 || second != -1 { m.gather_labels() }
+    if first != -1 { m.pose(lib.frames, r, first) }
+    if second != -1 { m.pose(lib.frames, r, second) }
+    m.light(64, 768, -50, -10, -50)
+    .Some(move m)
+}
+
+/// The head of an npc of this kind, in the form the variables give it.
+priv fn Library.npc_head(mut lib: Library, vars: [i32], kind: i32) -> Option<Model> {
+    let multi: view Multi = lib.kinds.npcs.at(kind).multi
+    let shown = if multi.is_none() { kind } else { multi.choose(lib.kinds.bits, vars) }
+    if shown == -1 { return .None }
+    lib.kinds.npcs.at(shown).head(mut lib.files)
+}
+
+/// Shows `m` for `which` from now on, and forgets all others.
+pub fn Library.set_widget_model(mut lib: Library, which: ModelRef, move m: Model) {
+    lib.widget_models.clear()
+    if which.kind != MODEL_OBJECT { let _ = lib.widget_models.put((which.kind.to_i64() << 16) + which.id.to_i64(), move m) }
+}
