@@ -135,7 +135,9 @@ priv fn upgrade(config: Config, req: http.Request) -> http.Outcome needs { Socke
     let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
     if accept.is_empty() { return .Reply(plain_reply(400, "WebSocket upgrade failed")) }
     let deflate = offers_deflate(req.header("sec-websocket-extensions") ?? "")
-    let head = upgrade_head(accept, deflate, req.header("sec-websocket-protocol")) catch { _ => return .Reply(plain_reply(400, "WebSocket upgrade failed")) }
+    let head = upgrade_head(accept, deflate, req.header("sec-websocket-protocol")) catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return .Reply(plain_reply(400, "WebSocket upgrade failed"))
+    }
     let ip = trusted_ip(ask.real_ip, config.trust_proxy) ?? ""
     let flight = Sockets.expect(Terms {
         kind
