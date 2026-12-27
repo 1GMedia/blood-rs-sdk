@@ -1,0 +1,66 @@
+namespace rsaudio
+
+/// Truncates like JavaScript's `| 0`: towards zero, keeping the low 32 bits.
+priv fn trunc32(x: f64) -> i32 { x.to_i64().to_i32() }
+
+/// A value that moves through a list of points over a sound's length, between `start` and `end`.
+/// `form` picks the waveform when the envelope drives an oscillator.
+pub struct Envelope {
+    pub form: i32 = 0
+    pub start: i32 = 0
+    pub end: i32 = 0
+    priv times: Vec<i32> = []
+    priv peaks: Vec<i32> = []
+    priv threshold: i32 = 0
+    priv position: u64 = 0
+    priv delta: i32 = 0
+    priv amplitude: i32 = 0
+    priv ticks: i32 = 0
+}
+
+pub fn Envelope.parse(mut p: rsio.Packet) -> Envelope {
+    let e = Envelope { form: p.g1(), start: p.g4s(), end: p.g4s() }
+    e.read_points(mut p)
+    e
+}
+
+pub fn Envelope.read_points(mut e: Envelope, mut p: rsio.Packet) {
+    e.times.clear()
+    e.peaks.clear()
+    for _ in 0..p.g1() {
+        e.times.push(p.g2())
+        e.peaks.push(p.g2())
+    }
+}
+
+/// `end - start`, which can need 33 bits.
+pub fn Envelope.span(e: Envelope) -> i64 { e.end.to_i64() - e.start.to_i64() }
+
+/// Goes back to the first point.
+pub fn Envelope.rewind(mut e: Envelope) {
+    e.threshold = 0
+    e.position = 0
+    e.delta = 0
+    e.amplitude = 0
+    e.ticks = 0
+}
+
+/// The next value of an envelope stretched over `length` samples.
+@overflow(wrap)
+pub fn Envelope.next(mut e: Envelope, length: i32) -> i32 {
+    let points = e.peaks.len()
+    if points == 0 { return 0 }
+    if e.ticks >= e.threshold {
+        e.amplitude = e.peaks[e.position] << 15
+        e.position = std.num.min(e.position + 1, points - 1)
+        e.threshold = trunc32(e.times[e.position].to_f64() / 65536.0 * length.to_f64())
+        if e.threshold > e.ticks {
+            let rise = (e.peaks[e.position] << 15).to_i64() - e.amplitude.to_i64()
+            e.delta = (rise / (e.threshold.to_i64() - e.ticks.to_i64())).to_i32()
+        }
+    }
+    let value = e.amplitude >> 15
+    e.amplitude += e.delta
+    e.ticks += 1
+    value
+}
