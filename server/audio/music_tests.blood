@@ -115,3 +115,40 @@ test "a fade steps down 36 dB, then the next song starts at its own volume" {
     }
     assert started == Option.Some(1000.0 + 143.0 * 50.0)
 }
+
+/// Overwrites `count` of the bytes from `from` on.
+priv fn damage(mut bytes: Vec<u8>, from: u64, count: u32, mut state: u32) {
+    for _ in 0..count {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        let at = from + (state >> 4).to_u64() % (bytes.len() - from)
+        bytes[at] = state.to_u8()
+    }
+}
+
+test "a song or font with damage anywhere plays or is refused, never a trap" {
+    let notes = provide { std.sys.SystemFs } { std.sys.Fs.read("server/content/songs/shine.mid")? }
+    let sf = provide { std.sys.SystemFs } { std.sys.Fs.read("server/engine/public/client/SCC1_Florestan.sf2")? }
+    let state: u32 = 99
+    let r = Renderer.new(provide { std.sys.SystemFs } { font()? })
+    for _ in 0..20 {
+        let bytes = notes.clone()
+        damage(mut bytes, 22, 40, mut state)
+        r.start(Song.parse(bytes))
+        assert r.render(12800).len() == 25600
+    }
+    // The tables that describe the instruments are the last 80 kB.
+    let played: u32 = 0
+    for _ in 0..40 {
+        let bytes = sf.clone()
+        damage(mut bytes, sf.len() - 80_000, 12, mut state)
+        let parsed: Option<SoundFont> = (try SoundFont.parse(bytes)).ok()
+        if parsed is .None { continue }
+        let odd = Renderer.new(SoundFont.parse(bytes)?)
+        odd.start(Song.parse(notes))
+        assert odd.render(25600).len() == 51200
+        played += 1
+    }
+    assert played > 0
+}
