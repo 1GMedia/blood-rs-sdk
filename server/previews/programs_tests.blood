@@ -97,6 +97,21 @@ priv layer ToRoom(hall: Hall): sdk.Link needs { engine.ScriptServices, webhost.B
     fn map_file() -> str fails { sdk.LinkError } { fail sdk.LinkError { why: "nobody walks here" } }
 }
 
+/// Makes it another player's turn.
+priv fn Desk.turn(mut s: Desk, p: u64) {
+    if p == s.p { return }
+    let .Some(c) = s.others.remove(p) else { return }
+    let before = std.mem.replace(mut s.c, move c)
+    s.others.insert(s.p, move before)
+    s.p = p
+}
+
+/// How many of an item a player has in the backpack.
+priv fn Desk.holds(mut s: Desk, p: u64, obj: i32) -> i32 {
+    let .Some(at) = s.w.find_inv(s.d, p, s.d.cache.inv) else { return 0 }
+    s.w.inv_at(p, at).count(obj)
+}
+
 /// Opens the exchange for a new player with 1000 coins and 20 noted logs.
 priv fn Desk.trader(mut s: Desk, name: str) -> u64 needs { engine.ScriptServices, webhost.Browser } fails { BadFiles, engine.ScriptFault } {
     let p = s.join(name)?

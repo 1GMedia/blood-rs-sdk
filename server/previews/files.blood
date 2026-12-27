@@ -25,7 +25,7 @@ pub fn Files.jag(f: Files, name: str) -> rsio.Jagfile needs { std.sys.Fs } fails
 /// The file `id` of `archive`: 1 has models, 2 animations and 4 maps. Its version follows the
 /// compressed bytes.
 pub fn Files.entry(f: Files, archive: i32, id: i32) -> Option<Vec<u8>> {
-    let packed: Vec<u8> = f.archive.bytes("$archive.$id", zip.Options.default()) catch { _ => return .None }
+    let .Ok(packed) = (try f.archive.bytes("$archive.$id", zip.Options.default())) else { return .None }
     if packed.len() < 2 { .None } else { rsio.gunzip(packed[..packed.len() - 2]) }
 }
 
@@ -52,8 +52,8 @@ pub fn Files.supply(f: Files, mut lib: client.Library) -> bool {
 /// A picture and what to call it.
 pub struct Picture { pub name: str, pub image: client.Canvas }
 
-/// The picture's red, green and blue bytes.
-priv fn Picture.bytes(p: Picture, alpha: bool) -> Vec<u8> {
+/// The picture's red, green and blue bytes, each followed by a full 255 with `alpha`.
+pub fn Picture.bytes(p: Picture, alpha: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(p.image.px.len() * 4)
     for rgb in p.image.px {
         out.push((rgb >> 16 & 255).to_u8())
@@ -63,9 +63,6 @@ priv fn Picture.bytes(p: Picture, alpha: bool) -> Vec<u8> {
     }
     out
 }
-
-/// A checksum of what the picture looks like.
-pub fn Picture.digest(p: Picture) -> u32 { std.hash.crc32(p.bytes(false)) }
 
 /// Writes the picture to `dir` as a PNG.
 pub fn Picture.write(p: Picture, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
