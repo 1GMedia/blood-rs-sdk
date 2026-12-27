@@ -73,7 +73,7 @@ priv fn run_game(config: engine.WorldConfig) -> u8 needs { AppServices } {
         engine.Window(window), engine.WindowOnPlayers(window), web.painter.FromModels(site.pack_dir.clone()), web.Mounts.Hiscores(boards)
     } {
         if !accounts.market_store_wanted(ledger_path, config.extra.exchange) {
-            return provide { web.Market.None, web.Site.Live(site), engine.ExchangeLedger.Closed } { run_threads(config, side, window, bell, site) }
+            return provide { web.Market.None, web.Site.Live(site), engine.ExchangeLedger.Closed } { run_threads(config, side, window, boards, bell, site) }
         }
         let book = engine.ExchangeBook.open(ledger_path) catch { e => {
             std.sys.Stdio.eprintln("Cannot open $ledger_path: $e")
@@ -86,18 +86,23 @@ priv fn run_game(config: engine.WorldConfig) -> u8 needs { AppServices } {
             return 1
         } }
         defer pages.release()
-        provide { web.Market.Ledger(pages), web.Site.Live(site), engine.ExchangeLedger.Open(book) } { run_threads(config, side, window, bell, site) }
+        provide { web.Market.Ledger(pages), web.Site.Live(site), engine.ExchangeLedger.Open(book) } { run_threads(config, side, window, boards, bell, site) }
     }
 }
 
 /// Runs the world, and the web server beside it.
-priv fn run_threads(config: engine.WorldConfig, side: app.SideServers, window: engine.WorldWindow, bell: i32, site: web.Config) -> u8
+priv fn run_threads(config: engine.WorldConfig, side: app.SideServers, window: engine.WorldWindow, boards: web.HiscoreBoards, bell: i32, site: web.Config) -> u8
     needs { AppServices, engine.ExchangeLedger, web.Sockets, web.Site, web.World, web.Market, web.Mounts, http.Client } {
     scope {
         let game = fork { run_world(config, side, window, bell) }
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let reader = fork { boards.refresh({ => stop.load(.Relaxed) }) }
         // The web server needs this thread, and ends when the world does.
         run_web(site)
-        game.join_ok()
+        let code = game.join_ok()
+        stop.store(true, .Relaxed)
+        reader.join_ok()
+        code
     }
 }
 
