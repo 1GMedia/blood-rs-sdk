@@ -1,0 +1,494 @@
+namespace runescript
+
+// Looks ahead in the tokens for the alternative that fits, following all of them at once. This is
+// how ANTLR parses, which matters for the error messages: they name the token where the last
+// alternative stopped fitting.
+
+/// The stack of no rules at all.
+const BOTTOM: u32 = 0
+/// Going back here from a rule means that all uses of the rule are possible, or that the source ends.
+const ANYWHERE: u32 = NONE
+
+/// One or more stacks of rules to go back to. Equal stacks have equal ids.
+@derive(Copy, Eq, Hash)
+priv struct StackNode {
+    /// The state to go back to. In a list, they ascend.
+    back: u32
+    /// The stack after that.
+    below: u32
+    /// The other stacks, or `NONE`.
+    rest: u32
+}
+
+priv struct Stacks {
+    nodes: Vec<StackNode>
+    /// How high each stack is.
+    heights: Vec<u64> = []
+    ids: Map<StackNode, u32>
+    /// Joined stacks by the two that were joined.
+    joined: Map<(u32, u32), u32> = Map.new()
+    /// The steps taken so far, to stop when a source needs too many.
+    work: u64 = 0
+}
+
+priv fn stacks_new() -> Stacks {
+    let s = Stacks { nodes: [], ids: Map.new() }
+    stack_id(mut s, StackNode { back: ANYWHERE, below: NONE, rest: NONE })
+    s
+}
+
+priv fn stack_id(mut s: Stacks, n: StackNode) -> u32 {
+    if s.ids.index_of_opt(n) is .Some(i) { return i.to_u32() }
+    let id = s.nodes.len().to_u32()
+    let height = if n.below == NONE { 0 } else { s.heights[n.below.to_u64()] + 1 }
+    if n.rest != NONE { height = std.num.max(height, s.heights[n.rest.to_u64()]) }
+    // Walking down a stack recurses, so one that is too high must not come into use.
+    if height > MAX_HEIGHT { s.work = MAX_WORK }
+    s.nodes.push(n)
+    s.heights.push(height)
+    s.ids.insert(n, id)
+    id
+}
+
+priv fn push_stack(mut s: Stacks, stack: u32, back: u32) -> u32 { stack_id(mut s, StackNode { back, below: stack, rest: NONE }) }
+
+/// The stacks of both `a` and `b`. With `loose`, `BOTTOM` stands for every stack.
+priv fn join_stacks(mut s: Stacks, a: u32, b: u32, loose: bool) -> u32 {
+    s.work += 1
+    if a == b { return a }
+    let x = s.nodes[a.to_u64()]
+    let y = s.nodes[b.to_u64()]
+    let single = x.rest == NONE && y.rest == NONE
+    if !single && loose && (a == BOTTOM || b == BOTTOM) { return BOTTOM }
+    if s.joined.lookup((a, b)) is .Some(id) { return id }
+    if s.joined.lookup((b, a)) is .Some(id) { return id }
+    let id = if loose && (a == BOTTOM || b == BOTTOM) {
+        BOTTOM
+    } else if single && x.back == y.back {
+        let below = join_stacks(mut s, x.below, y.below, loose)
+        if below == x.below { return a }
+        if below == y.below { return b }
+        push_stack(mut s, below, x.back)
+    } else {
+        join_lists(mut s, a, b, loose)
+    }
+    s.joined.insert((a, b), id)
+    id
+}
+
+priv fn join_lists(mut s: Stacks, a: u32, b: u32, loose: bool) -> u32 {
+    let entries: Vec<StackNode> = []
+    let i = a
+    let k = b
+    while i != NONE || k != NONE {
+        if k == NONE || (i != NONE && s.nodes[i.to_u64()].back < s.nodes[k.to_u64()].back) {
+            entries.push(s.nodes[i.to_u64()])
+            i = s.nodes[i.to_u64()].rest
+        } else if i == NONE || s.nodes[k.to_u64()].back < s.nodes[i.to_u64()].back {
+            entries.push(s.nodes[k.to_u64()])
+            k = s.nodes[k.to_u64()].rest
+        } else {
+            let x = s.nodes[i.to_u64()]
+            let y = s.nodes[k.to_u64()]
+            let below = if x.below == y.below { x.below } else { join_stacks(mut s, x.below, y.below, loose) }
+            entries.push(StackNode { back: x.back, below, rest: NONE })
+            i = x.rest
+            k = y.rest
+        }
+    }
+    let list = NONE
+    let n = entries.len()
+    while n > 0 {
+        n -= 1
+        list = stack_id(mut s, StackNode { rest: list, ..entries[n] })
+    }
+    list
+}
+
+/// Whether one of the stacks is empty.
+priv fn has_bottom(s: Stacks, stack: u32) -> bool {
+    let at = stack
+    while s.nodes[at.to_u64()].rest != NONE { at = s.nodes[at.to_u64()].rest }
+    s.nodes[at.to_u64()].back == ANYWHERE
+}
+
+/// One way the parser could stand after some tokens.
+@derive(Copy, Eq, Hash)
+priv struct Path {
+    state: u32
+    alternative: u32
+    stack: u32
+    /// How tightly operators must bind for this path to be allowed, or 0.
+    binding: u32 = 0
+    /// It has left the rule that is being parsed.
+    outside: bool = false
+    /// It must stay even if another alternative covers it.
+    kept: bool = false
+}
+
+priv struct Paths {
+    list: Vec<Path> = []
+    places: Map<(u32, u32, u32), u64> = Map.new()
+    /// Whether stacks are exact. If not, `BOTTOM` stands for every stack.
+    exact: bool
+}
+
+/// A choice the parser has to make.
+priv struct Choice {
+    stacks: Stacks
+    /// How tightly operators must bind in the current rule.
+    binding: u32
+    /// The rule whose operator loop this is, or `NONE`.
+    loop_rule: u32 = NONE
+    seen: Set<Path> = Set.new()
+}
+
+/// No alternative fits the tokens up to the one at `at`.
+@derive(Copy)
+priv struct NoAlternative { at: u64 }
+
+/// The choice would take too long.
+@derive(Copy)
+priv struct TooMuchWork {}
+
+/// How far choices have looked, and at what cost.
+@derive(Copy)
+priv struct Effort {
+    /// The last token looked at.
+    seen: u64
+    /// The steps that all choices took.
+    work: u64
+}
+
+/// The steps that the choices in one source may take, some seconds of work. A source of 90 kB with an
+/// error in its first line needs 3 million.
+const MAX_WORK: u64 = 100_000_000
+/// How high stacks may get.
+const MAX_HEIGHT: u64 = 3000
+
+/// Counts looking at token `i`.
+priv fn look_further(mut e: Effort, i: u64, mut s: Stacks) fails { TooMuchWork } {
+    e.seen = std.num.max(e.seen, i)
+    e.work += s.work + 1
+    s.work = 0
+    if e.work > MAX_WORK { fail TooMuchWork {} }
+}
+
+priv fn add_path(mut c: Choice, mut into: Paths, p: Path) {
+    let key = (p.state, p.alternative, p.binding)
+    if into.places.lookup(key) is .Some(i) {
+        let old = into.list[i]
+        let stack = join_stacks(mut c.stacks, old.stack, p.stack, !into.exact)
+        into.list[i] = Path { stack, outside: old.outside || p.outside, kept: old.kept || p.kept, ..old }
+        return
+    }
+    into.places.insert(key, into.list.len())
+    into.list.push(p)
+}
+
+/// Adds the states that `p` reaches without reading a token. `depth` counts the rules entered since
+/// the decision, and `at_end` says that no token is left.
+priv fn follow_path(g: Grammar, mut c: Choice, mut into: Paths, p: Path, first: bool, depth: i64, at_end: bool) {
+    c.stacks.work += 1
+    if c.stacks.work > MAX_WORK { return }
+    let is_end = g.states[p.state.to_u64()].kind is .End
+    if is_end {
+        if p.stack == BOTTOM && into.exact {
+            add_path(mut c, mut into, p)
+            return
+        }
+        if p.stack != BOTTOM {
+            let at = p.stack
+            while at != NONE {
+                let n = c.stacks.nodes[at.to_u64()]
+                at = n.rest
+                if n.back != ANYWHERE {
+                    let next = Path { state: n.back, stack: n.below, kept: false, ..p }
+                    follow_path(g, mut c, mut into, next, first, depth - 1, at_end)
+                } else if into.exact {
+                    add_path(mut c, mut into, Path { stack: BOTTOM, ..p })
+                } else {
+                    follow_edges(g, mut c, mut into, p, first, depth, at_end)
+                }
+            }
+            return
+        }
+    }
+    follow_edges(g, mut c, mut into, p, first, depth, at_end)
+}
+
+priv fn follow_edges(g: Grammar, mut c: Choice, mut into: Paths, p: Path, first: bool, depth: i64, at_end: bool) {
+    if is_resting(g.states[p.state.to_u64()]) { add_path(mut c, mut into, p) }
+    for i in 0..g.states[p.state.to_u64()].edges.len() {
+        if i == 0 && returns_to_loop(g, c.stacks, p) { continue }
+        let below = depth
+        let next = match g.states[p.state.to_u64()].edges[i] {
+            .Skip { to } => Path { state: to, ..p }
+            .Read { set, to } => {
+                if !at_end || set & EOF_BIT == 0 { continue }
+                let q = Path { state: to, ..p }
+                if !c.seen.insert(Path { outside: false, ..q }) { continue }
+                q
+            }
+            .Enter { rule, follow, .. } => {
+                if depth >= 0 { below += 1 }
+                Path { state: g.starts[rule.to_u64()], stack: push_stack(mut c.stacks, p.stack, follow), ..p }
+            }
+            .Admit { binding, to } => {
+                if !first || depth != 0 {
+                    Path { state: to, ..p }
+                } else if into.exact {
+                    if binding < c.binding { continue }
+                    Path { state: to, ..p }
+                } else {
+                    Path { state: to, binding: if p.binding == 0 { binding } else { std.num.min(p.binding, binding) }, ..p }
+                }
+            }
+            .Leave { to, outer } => {
+                let kept = p.kept || (outer != NONE && outer == c.loop_rule)
+                let q = Path { state: to, outside: true, kept, ..p }
+                if !c.seen.insert(Path { outside: false, ..q }) { continue }
+                below -= 1
+                q
+            }
+        }
+        follow_path(g, mut c, mut into, next, first, below, at_end)
+    }
+}
+
+/// Whether `p` stands at the loop over a rule's operators and every stack goes back to the end of a
+/// round of that loop. Another round is then found from there as well.
+priv fn returns_to_loop(g: Grammar, s: Stacks, p: Path) -> bool {
+    let end = g.states[p.state.to_u64()].round_end
+    if end == NONE || p.stack == BOTTOM || has_bottom(s, p.stack) { return false }
+    let at = p.stack
+    while at != NONE {
+        let n = s.nodes[at.to_u64()]
+        let edges = g.states[n.back.to_u64()].edges.view_of()
+        if edges.len() != 1 { return false }
+        let .Skip { to } = edges[0] else { return false }
+        if to != end { return false }
+        at = n.rest
+    }
+    true
+}
+
+/// The paths into each alternative of a decision.
+priv fn first_paths(g: Grammar, mut c: Choice, decision: u32, stack: u32, exact: bool) -> Paths {
+    let out = Paths { exact }
+    let alternative: u32 = 0
+    for edge in g.states[decision.to_u64()].edges {
+        let .Skip { to } = edge else { continue }
+        alternative += 1
+        c.seen.clear()
+        follow_path(g, mut c, mut out, Path { state: to, alternative, stack }, true, 0, false)
+    }
+    out
+}
+
+/// For an operator loop: drops the operators that bind too loosely, and what the first alternative
+/// covers.
+priv fn filter_operators(mut c: Choice, paths: Paths) -> Paths {
+    let out = Paths { exact: paths.exact }
+    let covered: Map<u32, u32> = Map.new()
+    for p in paths.list {
+        if p.alternative != 1 || (p.binding != 0 && p.binding < c.binding) { continue }
+        covered.insert(p.state, p.stack)
+        add_path(mut c, mut out, Path { binding: 0, ..p })
+    }
+    for p in paths.list {
+        if p.alternative == 1 { continue }
+        if !p.kept && covered.lookup(p.state) is .Some(stack) && stack == p.stack { continue }
+        add_path(mut c, mut out, p)
+    }
+    out
+}
+
+/// The paths after one more token.
+priv fn next_paths(g: Grammar, mut c: Choice, paths: Paths, kind: u8) -> Paths {
+    let read = Paths { exact: paths.exact }
+    let done: Vec<Path> = []
+    let bit = token_bit(kind)
+    for p in paths.list {
+        if g.states[p.state.to_u64()].kind is .End {
+            if paths.exact || kind == EOF { done.push(p) }
+            continue
+        }
+        for edge in g.states[p.state.to_u64()].edges {
+            if edge is .Read { set, to } && set & bit != 0 { add_path(mut c, mut read, Path { state: to, ..p }) }
+        }
+    }
+    if done.len() == 0 && kind != EOF && only_alternative(read) != 0 { return read }
+    let out = Paths { exact: paths.exact }
+    c.seen.clear()
+    for p in read.list { follow_path(g, mut c, mut out, p, false, 0, kind == EOF) }
+    if kind == EOF {
+        let ended = Paths { exact: paths.exact }
+        for p in out.list {
+            if g.states[p.state.to_u64()].kind is .End { add_path(mut c, mut ended, p) }
+        }
+        out = ended
+    }
+    if done.len() > 0 && !(paths.exact && any_ended(g, out)) {
+        for p in done { add_path(mut c, mut out, p) }
+    }
+    out
+}
+
+priv fn any_ended(g: Grammar, paths: Paths) -> bool {
+    for p in paths.list {
+        if g.states[p.state.to_u64()].kind is .End { return true }
+    }
+    false
+}
+
+/// The alternative that all paths are in, or 0.
+priv fn only_alternative(paths: Paths) -> u32 {
+    if paths.list.len() == 0 { return 0 }
+    let a = paths.list[0].alternative
+    for p in paths.list {
+        if p.alternative != a { return 0 }
+    }
+    a
+}
+
+/// The alternatives, as masks, that stand at the same place, for each place.
+priv fn shared_places(paths: Paths) -> Vec<u64> {
+    let places: Map<(u32, u32), u64> = Map.new()
+    let out: Vec<u64> = []
+    for p in paths.list {
+        let bit = 1u64 << p.alternative.to_u64()
+        if places.lookup((p.state, p.stack)) is .Some(i) {
+            out[i] |= bit
+        } else {
+            places.insert((p.state, p.stack), out.len())
+            out.push(bit)
+        }
+    }
+    out
+}
+
+/// Whether more tokens would not tell the alternatives apart without exact stacks.
+priv fn is_stuck(g: Grammar, paths: Paths) -> bool {
+    let all_ended = true
+    let counts: Map<u32, u32> = Map.new()
+    for p in paths.list {
+        if !(g.states[p.state.to_u64()].kind is .End) { all_ended = false }
+        counts.insert(p.state, (counts.get(p.state) ?? 0) + 1)
+    }
+    if all_ended { return true }
+    let shared = false
+    for mask in shared_places(paths) {
+        if mask & (mask - 1) != 0 { shared = true }
+    }
+    if !shared { return false }
+    let n = counts.values_view()
+    for i in 0..n.len() {
+        if n[i] == 1 { return false }
+    }
+    true
+}
+
+/// The first alternative of every place if it is the same for all, or 0.
+priv fn common_alternative(paths: Paths) -> u32 {
+    let found: u64 = 0
+    for mask in shared_places(paths) {
+        let a = mask.trailing_zeros()
+        if found != 0 && found != a { return 0 }
+        found = a
+    }
+    found.to_u32()
+}
+
+/// The alternatives, as a mask, whose operators are admitted.
+priv fn admitted(c: Choice, paths: Paths) -> u64 {
+    let out: u64 = 0
+    for p in paths.list {
+        if p.binding == 0 || p.binding >= c.binding { out |= 1u64 << p.alternative.to_u64() }
+    }
+    out
+}
+
+/// The first alternative that had already ended when the tokens stopped fitting, or 0.
+priv fn ended_alternative(g: Grammar, c: Choice, paths: Paths) -> u32 {
+    for allowed in [true, false] {
+        let found: u32 = 0
+        for p in paths.list {
+            if (p.binding == 0 || p.binding >= c.binding) != allowed { continue }
+            let ended = p.outside || (g.states[p.state.to_u64()].kind is .End && has_bottom(c.stacks, p.stack))
+            if ended && (found == 0 || p.alternative < found) { found = p.alternative }
+        }
+        if found != 0 { return found }
+    }
+    0
+}
+
+/// Chooses an alternative of `decision` for the tokens from `at` on. `calls` are the states that
+/// entered the current rules, outermost first. 
+priv fn choose(g: Grammar, tokens: [Token], at: u64, decision: u32, calls: [u32], binding: u32, exact_too: bool, mut effort: Effort) -> u32
+    fails { NoAlternative, TooMuchWork } {
+    let operators = g.states[decision.to_u64()].round_end != NONE
+    let c = Choice { stacks: stacks_new(), binding }
+    if operators { c.loop_rule = g.states[decision.to_u64()].rule }
+    let paths = first_paths(g, mut c, decision, BOTTOM, false)
+    if operators { paths = filter_operators(mut c, paths) }
+    let i = at
+    loop {
+        look_further(mut effort, i, mut c.stacks)?
+        let kind = tokens[i].kind
+        let next = next_paths(g, mut c, paths, kind)
+        if next.list.len() == 0 {
+            let ended = ended_alternative(g, c, paths)
+            if ended != 0 { return ended }
+            fail NoAlternative { at: i }
+        }
+        let only = only_alternative(next)
+        if only != 0 || is_stuck(g, next) {
+            let allowed = admitted(c, next)
+            if only == 0 && exact_too {
+                if allowed & (allowed - 1) == 0 && allowed != 0 { return allowed.trailing_zeros().to_u32() }
+                break
+            }
+            if allowed == 0 { fail NoAlternative { at } }
+            return allowed.trailing_zeros().to_u32()
+        }
+        paths = next
+        if kind != EOF { i += 1 }
+    }
+    choose_exactly(g, mut c, tokens, at, decision, calls, mut effort)?
+}
+
+/// Chooses again, now taking into account which rules the parser is in.
+priv fn choose_exactly(g: Grammar, mut c: Choice, tokens: [Token], at: u64, decision: u32, calls: [u32], mut effort: Effort) -> u32 fails { NoAlternative, TooMuchWork } {
+    let stack = stack_of(g, mut c.stacks, calls)
+    let paths = first_paths(g, mut c, decision, stack, true)
+    let i = at
+    loop {
+        look_further(mut effort, i, mut c.stacks)?
+        let kind = tokens[i].kind
+        let next = next_paths(g, mut c, paths, kind)
+        if next.list.len() == 0 {
+            let ended = ended_alternative(g, c, paths)
+            if ended != 0 { return ended }
+            fail NoAlternative { at: i }
+        }
+        let found = only_alternative(next)
+        if found == 0 { found = common_alternative(next) }
+        if found != 0 { return found }
+        paths = next
+        if kind != EOF { i += 1 }
+    }
+    0
+}
+
+/// The stack of rules that `calls` entered.
+priv fn stack_of(g: Grammar, mut s: Stacks, calls: [u32]) -> u32 {
+    let stack = BOTTOM
+    for call in calls { stack = push_stack(mut s, stack, call_follow(g, call)) }
+    stack
+}
+
+/// Where the parser goes on after the rule that the state `call` enters.
+priv fn call_follow(g: Grammar, call: u32) -> u32 {
+    if g.states[call.to_u64()].edges[0] is .Enter { follow, .. } { follow } else { call }
+}

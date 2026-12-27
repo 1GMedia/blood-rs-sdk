@@ -48,3 +48,18 @@ reference output. Print reference values from the original code and put them in 
 ## Differences
 
 - `rsio.gzip` writes different compressed bytes than zlib. The unpacked bytes are the same.
+- `runescript` (replaces the npm package `@lostcityrs/runescript` 0.9.7):
+  - Sources are read in the order of their paths. The original takes the order of the file system,
+    which decides the order of its messages when several files have errors.
+  - Hostile sources are refused with an error where the original runs out of stack, memory or time:
+    nesting deeper than 1000 levels, where each operator in a chain and each `else if` counts; macros
+    that use each other more than 200 deep or expand to more than 16 MB in all; constants that refer to
+    each other more than 400 deep; calls between scripts nested more than 2000 deep in the pointer
+    check; and syntax errors that need too many steps to analyse.
+  - Where the original stops with a JavaScript exception, the compiler reports an error with a place
+    in the source if there is one: an unknown `switch_` type, a jump inside a constant, a character
+    outside the basic plane, string keys in a `switch`, a missing type code or opcode, and a script
+    that is too large for the format.
+  - Code for client scripts, such as hooks, is left out. The original's server compiler never
+    reaches it.
+  - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
