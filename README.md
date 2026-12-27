@@ -3,13 +3,13 @@
 [RS-SDK](https://github.com/MaxBittker/rs-sdk) by Max Bittker, rewritten in [Blood](https://github.com/anomalyco/blood): the game engine, the servers, the browser client, the SDK and all the tools. Works out of the box - tell it what to automate!
 
 <div align="center">
-    <img src="docs/media/promo.gif" alt="RS-SDK Demo" width="800">
+    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@96926c7e771822d6b01c44d8d784fc87d666b691/docs/media/blood-rs-sdk.mp4"><img src="docs/media/blood-rs-sdk.jpg" alt="Watch the Blood RS SDK video, 90 seconds with sound" width="800"></a>
+    <br>
+    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@96926c7e771822d6b01c44d8d784fc87d666b691/docs/media/blood-rs-sdk.mp4">Watch the Blood RS SDK video (90 seconds, with sound)</a>
 </div>
 
 <div align="center">
-    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@main/docs/media/blood-rs-sdk.mp4"><img src="docs/media/blood-rs-sdk.jpg" alt="Watch the Blood RS SDK video, 90 seconds with sound" width="800"></a>
-    <br>
-    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@main/docs/media/blood-rs-sdk.mp4">Watch the Blood RS SDK video (90 seconds, with sound)</a>
+    <img src="docs/media/promo.gif" alt="RS-SDK Demo" width="800">
 </div>
 
 [![Discord](docs/media/discord.svg)](https://discord.gg/3DcuU5cMJN)
