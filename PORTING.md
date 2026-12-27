@@ -89,6 +89,11 @@ reference output. Print reference values from the original code and put them in 
 - `engine` removes an npc whose own walk trigger removes it. The original left it in its zone as a ghost.
 - `engine` starts a patrol from the first stop when an npc turns into a type with a shorter round, and a
   hunt that asks for an inventory that does not exist finds nobody. Both stopped the original's cycle.
+- The engine's tests run the content's own scripts against a world without sockets, in
+  `server/engine/src/engine/content`. Where an original replaced a script or an engine function with a
+  stand-in, the real one runs. These parts of the originals mean nothing in Blood: buffers that share
+  bytes with what is read from them, guard bytes around them, removing from a list while something walks
+  it, and a memory log that starts its worker again.
 - `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The
