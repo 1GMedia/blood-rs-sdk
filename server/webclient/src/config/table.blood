@@ -1,0 +1,91 @@
+namespace client
+
+/// Things from the cache by id. An id without one gives `blank`.
+pub struct Table<T> {
+    pub rows: Vec<T> = []
+    blank: T
+}
+
+@inline
+pub fn Table.at<T>(t: Table<T>, id: i32) -> view T {
+    let at = id.to_u64()
+    if at < t.rows.len() { t.rows[at] } else { t.blank }
+}
+
+pub fn Table.has<T>(t: Table<T>, id: i32) -> bool { id.to_u64() < t.rows.len() }
+
+/// A file of the config archive, empty when it is not there.
+priv fn config_file(jag: rsio.Jagfile, name: str) -> rsio.Packet { jag.read(name) catch { _ => rsio.Packet.new() } }
+
+/// Where each entry of `name`.dat starts, from `name`.idx.
+priv fn offsets(jag: rsio.Jagfile, name: str) -> Vec<u64> {
+    let idx = config_file(jag, "$name.idx")
+    let count = idx.g2()
+    let starts: Vec<u64> = []
+    let at: u64 = 2
+    for _ in 0..count {
+        starts.push(at)
+        at += idx.g2().to_u64()
+    }
+    starts
+}
+
+/// An id, where 65535 is none.
+priv fn take_id(mut p: rsio.Packet) -> i32 {
+    let id = p.g2()
+    if id == 65535 { -1 } else { id }
+}
+
+priv fn take_ids(mut p: rsio.Packet) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for _ in 0..p.g1() { ids.push(p.g2()) }
+    ids
+}
+
+/// Colours to swap: from, to.
+@derive(Copy)
+pub struct Recolour { pub from: i32 = 0, pub to: i32 = 0 }
+
+priv fn take_recolours(mut p: rsio.Packet) -> Vec<Recolour> {
+    let swaps: Vec<Recolour> = []
+    for _ in 0..p.g1() {
+        let from = p.g2()
+        swaps.push(Recolour { from, to: p.g2() })
+    }
+    swaps
+}
+
+pub fn Model.recolour_all(mut m: Model, swaps: [Recolour]) { for s in swaps { m.recolour(s.from, s.to) } }
+
+/// The five things a right click offers; "" for none. Empty when the thing never had any.
+priv fn set_op(mut ops: Vec<str>, i: i32, move name: str) {
+    if ops.is_empty() { ops = Vec.filled(5, "") }
+    if i < 5 { ops[i.to_u64()] = if name.lower() == "hidden" { "" } else { name } }
+}
+
+/// A thing that looks like one of several others, depending on a variable.
+pub struct Multi {
+    pub varbit: i32 = -1
+    pub varp: i32 = -1
+    /// Ids, -1 for nothing to see. Empty for a thing that is only itself.
+    pub ids: Vec<i32> = []
+}
+
+pub fn Multi.take(mut p: rsio.Packet) -> Multi {
+    let m = Multi { varbit: take_id(mut p), varp: take_id(mut p) }
+    for _ in 0..p.g1() + 1 { m.ids.push(take_id(mut p)) }
+    m
+}
+
+pub fn Multi.is_none(m: Multi) -> bool { m.ids.is_empty() }
+
+/// Which id someone with these variables sees, or -1.
+pub fn Multi.choose(m: Multi, bits: Table<VarBitType>, vars: [i32]) -> i32 {
+    let i: i32 = -1
+    if m.varbit != -1 {
+        i = bits.at(m.varbit).read(vars)
+    } else if m.varp != -1 {
+        i = cell(vars, m.varp)
+    }
+    if i.to_u64() < m.ids.len() { m.ids[i.to_u64()] } else { -1 }
+}

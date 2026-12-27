@@ -1,0 +1,67 @@
+namespace client
+
+/// A part of a player's body: a head, a beard, arms and so on.
+pub struct IdkType {
+    pub part: i32 = -1
+    pub models: Vec<i32> = []
+    recolours: [Recolour; 6] = [Recolour {}; 6]
+    pub heads: [i32; 5] = [-1; 5]
+    /// Not offered when designing a character.
+    pub disable: bool = false
+}
+
+pub fn IdkType.table(jag: rsio.Jagfile) -> Table<IdkType> {
+    let p = config_file(jag, "idk.dat")
+    let t = Table { blank: IdkType {} }
+    for _ in 0..p.g2() {
+        let k = IdkType {}
+        while true {
+            let code = p.g1()
+            match code {
+                0 => { break }
+                1 => { k.part = p.g1() }
+                2 => { k.models = take_ids(mut p) }
+                3 => { k.disable = true }
+                _ => {
+                    let i = (code % 10).to_u64()
+                    if code >= 40 && code < 60 {
+                        let rgb = p.g2()
+                        if i < 6 { if code < 50 { k.recolours[i].from = rgb } else { k.recolours[i].to = rgb } }
+                    } else if code >= 60 && code < 70 {
+                        let head = p.g2()
+                        if i < 5 { k.heads[i] = head }
+                    }
+                }
+            }
+        }
+        t.rows.push(move k)
+    }
+    t
+}
+
+/// The recolours up to the first unused one.
+pub fn IdkType.paint(k: IdkType, mut m: Model) {
+    for s in k.recolours {
+        if s.from == 0 { return }
+        m.recolour(s.from, s.to)
+    }
+}
+
+pub fn IdkType.ready(k: IdkType, mut files: ModelFiles) -> bool { files.all_ready(k.models) }
+
+pub fn IdkType.model(k: IdkType, mut files: ModelFiles) -> Option<Model> {
+    if k.models.is_empty() { return .None }
+    let .Some(m) = files.load_joined(k.models) else { return .None }
+    k.paint(mut m)
+    .Some(move m)
+}
+
+pub fn IdkType.head_ready(k: IdkType, mut files: ModelFiles) -> bool { files.all_ready(k.heads) }
+
+pub fn IdkType.head(k: IdkType, mut files: ModelFiles) -> Model {
+    let parts: Vec<Model> = []
+    for id in k.heads { if id != -1 && files.load(id) is .Some(m) { parts.push(m.clone()) } }
+    let m = Model.join(parts)
+    k.paint(mut m)
+    m
+}
