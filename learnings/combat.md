@@ -4,20 +4,17 @@ Successful patterns for combat training.
 
 ## Attacking NPCs
 
-Use `bot.attack()` for cleaner code, or raw SDK for more control:
+Use `bot.attack` for cleaner code, or single actions for more control:
 
-```typescript
-// Porcelain method (recommended)
-const attack = await bot.attack(/cow/i);
-if (!attack.success) console.warn(attack.reason, attack.message);
+```blood
+// The whole task (recommended)
+let r = bot.attack("cow")?
+if !r.success { log("${r.reason} ${r.message}") }
 
-// Raw SDK dispatch (observe combat state afterwards)
-const state = sdk.getState();
-const npc = state?.nearbyNpcs.find(n => /cow/i.test(n.name));
-const attackOpt = npc?.optionsWithIndex.find(o => /attack/i.test(o.text));
-if (npc && attackOpt) {
-    await sdk.sendInteractNpc(npc.index, attackOpt.opIndex);
-    await sdk.waitForCondition(s => s.player?.combat.inCombat === true, 5_000);
+// A single action (observe the fight afterwards)
+if bot.npc("cow") is .Some(npc) && sdk.find_option(npc.options_with_index, sdk.Pattern.new("attack")) is .Some(attack) {
+    let _ = bot.send_interact_npc(npc.index, attack.op_index)?
+    let _ = bot.wait_until(5_000, { s => s.player is .Some(p) && p.combat.in_combat })?
 }
 ```
 
@@ -26,30 +23,24 @@ if (npc && attackOpt) {
 Combat-style indices depend on the equipped weapon the SDK reads
 the table from the combat tab the server installed, so resolve indices from state
 
-```typescript
-const targetSkill = 'Defence';
-// A controlled style lists every skill it trains, so match against trainsSkills.
-const style = sdk.getState()?.combatStyle?.styles.find(
-    candidate => candidate.trainsSkills.includes(targetSkill),
-);
-if (!style) {
-    throw new Error(`No ${targetSkill} style is available for the equipped weapon`);
-}
-await sdk.sendSetCombatStyle(style.index);
-await sdk.waitForCondition(
-    state => state.combatStyle?.currentStyle === style.index,
-    5_000,
-);
+```blood
+let wanted = "Defence"
+// A controlled style lists every skill it trains, so look through trains_skills.
+let table = bot.state.combat_style ?? fail .Stopped { why: "No combat styles yet" }
+let style = table.styles.find({ s => s.trains_skills.contains(wanted) }) ?? fail .Stopped { why: "No $wanted style for the equipped weapon" }
+let index = style.index
+let _ = bot.send_set_combat_style(index)?
+let _ = bot.wait_until(5_000, { s => s.combat_style is .Some(now) && now.current_style == index })?
 ```
 
 ## Checking Combat State
 
-```typescript
-const state = sdk.getState();
-const inCombat = state?.player?.combat.inCombat ?? false;
-
-// Animation is a useful heuristic, but is not specific to combat.
-const isAnimating = (state?.player?.animId ?? -1) !== -1;
+```blood
+if bot.state.player is .Some(player) {
+    let in_combat = player.combat.in_combat
+    // Animation is a useful heuristic, but is not specific to combat.
+    let is_animating = player.anim_id != -1
+}
 ```
 
 ## Safe Training Locations
@@ -68,86 +59,64 @@ The cow field is fenced with a gate on the south side:
 - **South gate position**: (3253, 3266)
 - **Inside cow pen**: x between 3242-3265, z between 3255-3298
 
-```typescript
-function isInsideCowPen(x, z) {
-    return x >= 3242 && x <= 3265 && z >= 3255 && z <= 3298;
-}
+```blood
+let is_inside = bot.state.player is .Some(p) && p.world_x >= 3242 && p.world_x <= 3265 && p.world_z >= 3255 && p.world_z <= 3298
 ```
 
 ## Opening Gates
 
 Cow field and chicken coop have fenced gates:
 
-```typescript
-// Check for gate blocking path
-const gate = sdk.getState()?.nearbyLocs.find(l => /gate/i.test(l.name));
-if (gate) {
-    const openOpt = gate.optionsWithIndex.find(o => /^open$/i.test(o.text));
-    if (openOpt) {
-        await bot.openDoor(gate);
-    }
-}
+```blood
+if bot.loc("gate", "^open$$") is .Some(gate) { let _ = bot.open_door(gate)? }
 ```
 
 ## Finding New Targets
 
 After killing an NPC, find the next one quickly:
 
-```typescript
-async function findTarget(pattern) {
-    const state = sdk.getState();
-    if (!state) return null;
-
-    return state.nearbyNpcs
-        .filter(n => pattern.test(n.name))
-        .filter(n => n.optionsWithIndex.some(o => /attack/i.test(o.text)))
-        .sort((a, b) => a.distance - b.distance)[0] ?? null;
-}
+```blood
+let attack = sdk.Pattern.new("attack")
+let targets = bot.state.nearby_npcs.filter({ n => sdk.find_option(n.options_with_index, attack) is .Some(_) && !n.in_combat })
+let next = sdk.best_match(targets, sdk.Pattern.new("goblin"))
 ```
 
 ## Looting Ground Items
 
-**CRITICAL**: Use `sdk.scanGroundItems()` NOT `state.nearbyLocs` for dropped items!
+**CRITICAL**: Use `bot.scan_ground_items()` NOT `bot.state.nearby_locs` for dropped items!
 
-```typescript
-// WRONG - nearbyLocs is for static objects (trees, rocks, etc.)
-const wrongLoot = sdk.getState()?.nearbyLocs.filter(i => /hide/i.test(i.name));  // Won't work!
+```blood
+// WRONG - nearby_locs is for static objects (trees, rocks, etc.)
+let nothing = bot.loc("hide")
 
-// CORRECT - scanGroundItems() for drops
-const groundItems = await sdk.scanGroundItems();
-const loot = groundItems.filter(i => /hide|bones|coins/i.test(i.name));
+// CORRECT - scan_ground_items for drops
+let loot = sdk.Pattern.new("hide|bones|coins")
+let drops = bot.scan_ground_items()?.filter({ i => loot.matches(i.name) })
 ```
 
 ### Limit Pickups Per Loop
 
 Pick up a few items (e.g. 3), then return to combat. Prevents getting stuck in infinite loot loops:
 
-```typescript
-const MAX_PICKUPS = 3;
-const groundItems = await sdk.scanGroundItems();
-const loot = groundItems
-    .filter(i => /hide|bones/i.test(i.name))
-    .filter(i => i.distance < 5)
-    .slice(0, MAX_PICKUPS);
-
-for (const item of loot) {
-    await bot.pickupItem(item);
-    await new Promise(r => setTimeout(r, 500));
-}
+```blood
+let loot = sdk.Pattern.new("hide|bones")
+let near = bot.scan_ground_items(5)?.filter({ i => loot.matches(i.name) })
+for i in 0..std.num.min(near.len(), 3) { let _ = bot.pickup_item(near[i])? }
 // Back to combat
 ```
 
 ## Error Handling for Long Runs (Critical!)
 
-Timeouts and errors are frequent in crowded areas. Wrap attacks in try/catch:
+Timeouts are frequent in crowded areas:
 
-```typescript
-// This pattern enabled consistent 10-minute runs
-try {
-    await bot.attack(/cow/i);
-} catch (err) {
-    console.log(`Attack timed out, trying next cow`);
-    continue;  // Don't crash - just find another target
+```blood
+// A target that died or ran away is no failure of the program. Look at `success` and go on.
+for _ in 0..100 {
+    let r = bot.attack("cow")?
+    if !r.success {
+        log("${r.message}, trying next cow")
+        let _ = bot.wait_ticks(1)?
+    }
 }
 ```
 
@@ -163,18 +132,11 @@ try {
 
 Browser glitches sometimes return invalid positions. Validate state before acting:
 
-```typescript
-const player = sdk.getState()?.player;
-if (!player || player.worldX === 0 || player.worldZ === 0) {
-    console.log('Invalid state - waiting for sync');
-    await new Promise(r => setTimeout(r, 2000));
-    continue;
-}
-
-// Also catch impossible position changes (>500 tiles = glitch)
-if (Math.abs(player.worldX - lastX) > 500) {
-    console.log('Position glitch detected, skipping action');
-    continue;
+```blood
+let is_valid = bot.state.player is .Some(p) && p.world_x != 0 && p.world_z != 0
+if !is_valid {
+    log("Invalid state - waiting for sync")
+    bot.pause(2000)?
 }
 ```
 
@@ -182,25 +144,20 @@ if (Math.abs(player.worldX - lastX) > 500) {
 
 For balanced progression, automatically train whichever stat is lowest:
 
-```typescript
-function getLowestCombatStat(state) {
-    const skills = state.skills;
-    const atk = skills.find(s => s.name === 'Attack')?.baseLevel ?? 1;
-    const str = skills.find(s => s.name === 'Strength')?.baseLevel ?? 1;
-    const def = skills.find(s => s.name === 'Defence')?.baseLevel ?? 1;
-
-    if (def <= atk && def <= str) return 'Defence';
-    if (str <= atk) return 'Strength';
-    return 'Attack';
+```blood
+let lowest = ""
+let least: i32 = 100
+for name in ["Defence", "Strength", "Attack"] {
+    if bot.state.skill(name) is .Some(s) && s.base_level < least {
+        lowest = name.clone()
+        least = s.base_level
+    }
 }
 
-const state = sdk.getState();
-if (!state) throw new Error('No world state');
-const stat = getLowestCombatStat(state);
-const style = state.combatStyle?.styles.find(option => option.trainsSkills.includes(stat));
-if (!style) throw new Error(`No style trains ${stat} with the equipped weapon`);
-await sdk.sendSetCombatStyle(style.index);
-console.log(`Training ${stat} with ${style.name}`);
+let table = bot.state.combat_style ?? fail .Stopped { why: "No combat styles yet" }
+let style = table.styles.find({ s => s.trains_skills.contains(lowest) }) ?? fail .Stopped { why: "No style trains $lowest with the equipped weapon" }
+let _ = bot.send_set_combat_style(style.index)?
+log("Training $lowest with ${style.name}")
 ```
 
 This pattern enabled balanced 60+ in all melee stats.

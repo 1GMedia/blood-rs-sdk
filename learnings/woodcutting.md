@@ -6,22 +6,20 @@ Successful patterns for woodcutting automation.
 
 Trees are **locations** with "Chop down" option:
 
-```typescript
-const tree = sdk.getState()?.nearbyLocs
-    .filter(loc => /^tree$/i.test(loc.name))
-    .filter(loc => loc.optionsWithIndex.some(o => /chop/i.test(o.text)))
-    .sort((a, b) => a.distance - b.distance)[0];
+```blood
+let tree = bot.loc("^tree$$", "chop")
 ```
 
 ## Chopping Action
 
-```typescript
-// Using porcelain method
-const result = await bot.chopTree();
+```blood
+// The whole task
+let r = bot.chop_tree("^tree$$")?
 
-// Or raw SDK
-const chopOpt = tree.optionsWithIndex.find(o => /chop/i.test(o.text));
-await sdk.sendInteractLoc(tree.x, tree.z, tree.id, chopOpt.opIndex);
+// Or a single action
+if bot.loc("^tree$$", "chop") is .Some(tree) && sdk.find_option(tree.options_with_index, sdk.Pattern.new("chop")) is .Some(chop) {
+    let _ = bot.send_interact_loc(tree.x, tree.z, tree.id, chop.op_index)?
+}
 ```
 
 ## Tree Locations
@@ -36,48 +34,27 @@ await sdk.sendInteractLoc(tree.x, tree.z, tree.id, chopOpt.opIndex);
 
 Stay within a reasonable area:
 
-```typescript
-const TREE_AREA = { x: 3195, z: 3220 };
-const MAX_DRIFT = 15;
+```blood
+let (x, z): (i32, i32) = (3195, 3220)
+let max_drift = 15
 
-const player = sdk.getState()?.player;
-if (!player) throw new Error('No player state');
-const dist = Math.sqrt(
-    Math.pow(player.worldX - TREE_AREA.x, 2) +
-    Math.pow(player.worldZ - TREE_AREA.z, 2)
-);
-
-if (dist > MAX_DRIFT) {
-    await bot.walkTo(TREE_AREA.x, TREE_AREA.z);
-}
+let drift = bot.distance_to(x, z)
+if drift > max_drift { let _ = bot.walk_to(x, z)? }
 ```
 
 ## Drop Logs When Full
 
-```typescript
-const state = sdk.getState();
-if (!state) throw new Error('No world state');
-if (state.inventory.length >= 28) {
-    const logs = state.inventory.filter(i => /logs$/i.test(i.name));
-    for (const log of logs) {
-        await sdk.sendDropItem(log.slot);
-        await new Promise(r => setTimeout(r, 100));
-    }
-}
+```blood
+if bot.is_full() { let _ = bot.drop_item("logs$$")? }
 ```
 
 ## Firemaking Combo
 
 Burn logs for additional XP (requires tinderbox):
 
-```typescript
-const logs = sdk.findInventoryItem(/logs/i);
-const tinderbox = sdk.findInventoryItem(/tinderbox/i);
-
-if (logs && tinderbox) {
-    const result = await bot.burnLogs();
-    if (result.success) {
-        console.log(`Burned logs, gained ${result.xpGained} FM XP`);
-    }
+```blood
+if bot.item("tinderbox") is .Some(_) {
+    let r = bot.burn_logs("logs$$")?
+    if r.success { log("Burned logs, gained ${r.xp_gained} FM XP") }
 }
 ```

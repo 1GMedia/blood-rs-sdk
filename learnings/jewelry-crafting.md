@@ -6,9 +6,9 @@ Jewelry crafting uses gold/silver bars + moulds at a furnace. Enchanting uses ma
 
 ### Full Pipeline: Bar → Jewelry → String → Enchant
 
-1. **Craft** jewelry at furnace: `bot.craftJewelry({ product: 'amulet', gem: 'ruby' })`
-2. **String** amulets with ball of wool: `bot.stringAmulet(/ruby amulet/i)`
-3. **Enchant** with magic: `bot.enchantItem(/ruby amulet/i, 3)`
+1. **Craft** jewelry at furnace: `bot.craft_jewelry("amulet", "ruby")`
+2. **String** amulets with ball of wool: `bot.string_amulet("ruby amulet")`
+3. **Enchant** with magic: `bot.enchant_item("ruby amulet", 3)`
 
 ## Crafting Jewelry at a Furnace
 
@@ -20,7 +20,7 @@ Jewelry crafting uses gold/silver bars + moulds at a furnace. Enchanting uses ma
 
 ### Interface: 4161 (Gold Jewelry)
 
-Uses `sendUseItemOnLoc` with bar on furnace → opens interface 4161 → click component with INV_BUTTON.
+Uses `send_use_item_on_loc` with bar on furnace → opens interface 4161 → click component with INV_BUTTON.
 
 **Component mapping** (confirmed via testing):
 
@@ -30,7 +30,7 @@ Uses `sendUseItemOnLoc` with bar on furnace → opens interface 4161 → click c
 | **4239** | Necklace |
 | **4245** | Amulet |
 
-**Gem slot mapping** (the `slot` parameter in `sendClickComponentWithOption`):
+**Gem slot mapping** (the `slot` parameter in `send_click_component_option`):
 
 | Slot | Gem |
 |------|-----|
@@ -40,19 +40,19 @@ Uses `sendUseItemOnLoc` with bar on furnace → opens interface 4161 → click c
 | 3 | Ruby |
 | 4 | Diamond |
 
-Example: Ruby amulet = `sendClickComponentWithOption(4245, 1, 3)`
+Example: Ruby amulet = `send_click_component_option(4245, 1, 3)`
 
 ### Usage
 
-```typescript
+```blood
 // Craft a gold ring (Crafting level 5)
-const result = await bot.craftJewelry({ product: 'ring' });
+let ring = bot.craft_jewelry("ring")?
 
 // Craft a ruby amulet (Crafting level 50)
-const result = await bot.craftJewelry({ product: 'amulet', gem: 'ruby' });
+let amulet = bot.craft_jewelry("amulet", "ruby")?
 
 // Auto-detect product from mould, gem from inventory
-const result = await bot.craftJewelry();
+let any = bot.craft_jewelry()?
 ```
 
 ### Furnace Locations
@@ -75,11 +75,11 @@ const result = await bot.craftJewelry();
 Unstrung amulets need a **ball of wool** (id 1759) to complete.
 Gives 100 Crafting XP.
 
-```typescript
-const result = await bot.stringAmulet(/ruby amulet/i);
+```blood
+let r = bot.string_amulet("ruby amulet")?
 ```
 
-Uses `sendUseItemOnItem` (ball of wool + amulet).
+Uses `send_use_item_on_item` (ball of wool + amulet).
 
 ## Enchanting Jewelry
 
@@ -95,25 +95,25 @@ Uses `sendUseItemOnItem` (ball of wool + amulet).
 
 ### Usage
 
-```typescript
+```blood
 // Enchant sapphire ring → ring of recoil
-const result = await bot.enchantItem(/sapphire ring/i, 1);
+let ring = bot.enchant_item("sapphire ring", 1)?
 
 // Enchant ruby amulet → amulet of strength (confirmed: +1475 Magic XP)
-const result = await bot.enchantItem(/ruby amulet/i, 3);
+let amulet = bot.enchant_item("ruby amulet", 3)?
 ```
 
-Uses `sendSpellOnItem(slot, spellComponent)` — no furnace needed, just runes + cosmic rune (id 564).
+Uses `send_spell_on_item(slot, spell)` — no furnace needed, just runes + cosmic rune (id 564).
 
 ## Low-Level API Reference
 
 | Method | Purpose |
 |--------|---------|
-| `sdk.sendUseItemOnLoc(slot, x, z, id)` | Bar on furnace |
-| `sdk.sendUseItemOnItem(src, dst)` | Wool on amulet |
-| `sdk.sendSpellOnItem(slot, spellComponent)` | Enchant spell on item |
-| `sdk.sendClickComponentWithOption(comp, 1, slot)` | Select product from jewelry interface |
-| `sdk.waitForCondition(pred, timeout)` | Wait for interface/XP |
+| `bot.send_use_item_on_loc(slot, x, z, id)` | Bar on furnace |
+| `bot.send_use_item_on_item(src, dst)` | Wool on amulet |
+| `bot.send_spell_on_item(slot, spell)` | Enchant spell on item |
+| `bot.send_click_component_option(comp, 1, slot)` | Select product from jewelry interface |
+| `bot.wait_until(timeout_ms, { s => .. })` | Wait for interface/XP |
 
 ## TODO
 - Test silver bar jewelry (holy symbol, tiara, etc.)

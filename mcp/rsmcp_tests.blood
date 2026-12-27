@@ -1,0 +1,359 @@
+namespace rsmcp
+
+test "a console keeps the first and the last lines and marks the gap" {
+    let all = Console { first_most: 3, last_most: 3 }
+    for line in ["a", "b", "c", "d"] { all.push(line) }
+    assert all.lines() == ["a", "b", "c", "d"]
+
+    let c = Console { first_most: 2, last_most: 3 }
+    for i in 1..11 { c.push("line $i") }
+    let lines = c.lines()
+    assert lines[0..2] == ["line 1", "line 2"]
+    assert lines[2].contains("5 line(s) omitted")
+    assert lines[3..6] == ["line 8", "line 9", "line 10"]
+
+    let headed = Console { first_most: 1, last_most: 0 }
+    for line in ["a", "b", "c"] { headed.push(line) }
+    assert headed.lines().len() == 2 && headed.lines()[1].contains("2 line(s) omitted")
+}
+
+test "a console cuts long lines and stays small" {
+    let c = Console { line_most: 10 }
+    c.push(std.text.repeat("x", 25))
+    assert c.lines()[0] == "${std.text.repeat("x", 10)} … [15 more chars]"
+    for i in 0..20_000 { c.feed(std.bytes.of_str("error $i\n").view_of()) }
+    let lines = c.lines()
+    assert lines.len() == 601
+    assert lines[600] == "error 1999 … [1 more chars]"
+}
+
+test "output arrives in pieces" {
+    let c = Console {}
+    let text = std.bytes.of_str("one\ntwo ü\n\nthree")
+    for i in 0..text.len() { c.feed(text.view_of()[i..i + 1]) }
+    assert c.lines() == ["one", "two ü", ""]
+    c.close()
+    assert c.lines() == ["one", "two ü", "", "three"]
+
+    // One line without an end must not grow without limit either.
+    let endless = Console {}
+    let chunk = std.bytes.of_str(std.text.repeat("y", 10_000))
+    for _ in 0..10 { endless.feed(chunk.view_of()) }
+    endless.close()
+    assert endless.lines()[0].ends_with("[98000 more chars]")
+}
+
+test "credentials do not reach the agent" {
+    let c = Console {}
+    c.push("opening https://example.com/bot?bot=test&password=abc123")
+    assert c.lines()[0].contains("password=[REDACTED]") && !c.lines()[0].contains("abc123")
+
+    let value = std.json.decode<std.json.Value>(r#"{"url":"wss://h/x?password=hunter2","password":"p","list":[{"Token":"t"}],"note":"a@b:c","n":1}"#)?
+    assert std.json.encode(redact_value(value)) == r#"{"url":"wss://h/x?password=[REDACTED]","password":"[REDACTED]","list":[{"Token":"[REDACTED]"}],"note":"a@b:c","n":1}"#
+}
+
+test "a newer run of a bot stops the older one and waits for it" {
+    let desk = Desk.new()
+    defer desk.release()
+    let first = desk.begin("Test")
+    let other = desk.begin("other")
+    assert !desk.must_wait(first) && !desk.must_wait(other)
+    let second = desk.begin("test")
+    assert desk.stop_reason(first) == .Some(.Superseded)
+    assert desk.stop_reason(other) == .None && desk.stop_reason(second) == .None
+    assert desk.must_wait(second)
+    desk.finish(first)
+    assert !desk.must_wait(second)
+    desk.stop(second, "client interrupted")
+    // The first reason counts.
+    desk.stop(second, "again")
+    let _ = desk.begin("TEST")
+    assert desk.stop_reason(second) == .Some(.Cancelled { why: "client interrupted" })
+}
+
+test "every run waits until the SDK is compiled" {
+    let desk = Desk.new()
+    defer desk.release()
+    let warm = desk.begin("")
+    let run = desk.begin("a")
+    assert desk.must_wait(run)
+    desk.finish(warm)
+    assert !desk.must_wait(run)
+}
+
+test "the desk remembers bots and what they were shown" {
+    let desk = Desk.new()
+    defer desk.release()
+    desk.remember(KnownBot { name: "a", username: "a", connected: false })
+    desk.remember(KnownBot { name: "A", username: "a", connected: true })
+    assert desk.bots() == [KnownBot { name: "a", username: "a", connected: true }]
+    assert desk.forget("A") && !desk.forget("a")
+
+    assert desk.see_messages("a", .Some(5)) == -1
+    assert desk.see_messages("A", .Some(9)) == 5
+    assert desk.see_messages("a", .None) == 9
+    // The game started again and counts from 0.
+    assert desk.see_messages("a", .Some(2)) == -1
+}
+
+priv fn refused(raw: str) -> str {
+    match try read_order(raw) {
+        .Ok(_) => "",
+        .Err(Trouble { kind, message }) => { assert kind == .InvalidInput; message }
+    }
+}
+
+test "the arguments of a run" {
+    let plain = read_order(r#"{"bot_name":"mybot","code":"log(1)"}"#)?
+    assert plain.bot == "mybot" && plain.limit_ms == 120_000 && plain.args == "null"
+    assert plain.source is .Code { text } && text == "log(1)"
+    assert plain.world is .Some(.Brief)
+
+    let full = read_order(r#"{"bot_name":"mybot","script":"bots/a/b.blood","args":{"x":[1]},"world":"none","timeout":0.5}"#)?
+    assert full.source is .Script { path } && path == "bots/a/b.blood"
+    assert full.world is .None && full.args == r#"{"x":[1]}"# && full.limit_ms == 30_000
+    assert read_order(r#"{"bot_name":"b","code":"x","timeout":1e300}"#)?.limit_ms == 3_600_000
+    assert read_order(r#"{"bot_name":"b","code":"x","timeout":-5}"#)?.limit_ms == 6_000
+
+    assert refused("{}") == "bot_name is required"
+    assert refused("nonsense") == "bot_name is required"
+    assert refused(r#"{"bot_name":"b"}"#) == "Provide exactly one of code or script"
+    assert refused(r#"{"bot_name":"b","code":"x","script":"y"}"#) == "Provide exactly one of code or script"
+    assert refused(r#"{"bot_name":"b","code":""}"#) == "code must be a non-empty string"
+    assert refused(r#"{"bot_name":"b","script":7}"#) == "script must be a non-empty path"
+    assert refused(r#"{"bot_name":"b","code":"x","world":"huge"}"#) == "world must be none, brief or full"
+}
+
+test "a program inherits the environment, but not another bot's login" {
+    let order = Order { bot: "a", source: .Code { text: "x" }, limit_ms: 5_000 }
+    let inherited = [("PATH", "/bin"), ("PASSWORD", "other"), ("AUTO_LAUNCH_BROWSER", "false"), ("GATEWAY_URL", "ws://elsewhere")]
+    let env = run_environment(inherited, order, sdk.BotEnv.parse("PASSWORD=mine\n"), "/run")
+    for line in ["PATH=/bin", "PASSWORD=mine", "BOT_USERNAME=a", "AUTO_LAUNCH_BROWSER=false", "GATEWAY_URL=", "RS_RUN_LIMIT_MS=5000", "RS_RUN_FOLDER=/run"] { assert env.contains(line) }
+    assert !env.contains("PASSWORD=other")
+    let own = run_environment(inherited, order, sdk.BotEnv.parse("BOT_USERNAME=Ann\nAUTO_LAUNCH_BROWSER=true\n"), "/run")
+    assert own.contains("AUTO_LAUNCH_BROWSER=true") && !own.contains("AUTO_LAUNCH_BROWSER=false") && own.contains("BOT_USERNAME=Ann")
+}
+
+test "why a run failed" {
+    let done = sdk.RunReport { connected: true, finished: true }
+    assert judge(.Exited(.Code(0)), done, 1_000) == .None
+    assert judge(.Exited(.Code(0)), sdk.RunReport { connected: true }, 1_000) is .Some((.Exception, _))
+    assert judge(.OutOfTime, done, 90_000) == .Some((.Timeout, "Code execution timed out after 1.5 minute(s)"))
+    assert judge(.Exited(.Code(1)), sdk.RunReport { connected: true, finished: true, timed_out: true }, 1_000) is .Some((.Timeout, _))
+    assert judge(.Exited(.Code(1)), sdk.RunReport { finished: true, error: .Some("no gateway") }, 1_000) == .Some((.NotConnected, "no gateway"))
+    assert judge(.Exited(.Code(1)), sdk.RunReport { connected: true, finished: true, error: .Some("boom") }, 1_000) == .Some((.Exception, "boom"))
+    assert judge(.Stopped(.Superseded), done, 1_000) is .Some((.Superseded, _))
+    assert judge(.Stopped(.Cancelled { why: "client interrupted" }), done, 1_000) == .Some((.Cancelled, "client interrupted"))
+}
+
+test "the answer reads well and has its parts as data" {
+    let order = Order { bot: "a", source: .Code { text: "x" } }
+    let a = describe(order, ["walking started"], .None, .Some(.Bool { value: true }), .None, 12)
+    assert a.text == "── Console ──\nwalking started\n\n── Result ──\ntrue"
+    assert a.result.ok
+    assert describe(order, [], .None, .None, .None, 1).text == "(no output)"
+    let long = Order { bot: "a", source: .Code { text: std.text.repeat("x", 2_001) } }
+    assert describe(long, [], .None, .None, .None, 1).text.contains("bots/a/")
+    let failed = describe(order, [], .Some(RunError { kind: .CompileError, message: "no" }), .None, .None, 3)
+    assert !failed.result.ok
+    assert std.json.encode(failed.result) == r#"{"ok":false,"result":null,"logs":[],"error":{"kind":"compile_error","message":"no","activeActions":[]},"elapsedMs":3,"world":null}"#
+}
+
+/// Where a value breaks its schema. Members that the schema doesn't name count too, so that a member
+/// that the answer gained is found.
+priv fn misfit(schema: std.json.Value, v: std.json.Value, place: str) -> Option<str> {
+    if member(schema, "anyOf") is .Some(.List { items }) {
+        let last: Option<str> = .None
+        for i in 0..items.len() {
+            last = misfit(items.get(i), v, place)
+            if last is .None { return .None }
+        }
+        return last
+    }
+    if member(schema, "enum") is .Some(.List { items }) {
+        let found = false
+        for i in 0..items.len() { if std.json.encode(items.get(i)) == std.json.encode(v) { found = true } }
+        if !found { return .Some("$place is ${std.json.encode(v)}") }
+    }
+    let wanted = text_member(schema, "type") ?? return .None
+    match (wanted, v) {
+        ("object", .Object { keys, .. }) => {
+            let known = member(schema, "properties") ?? .Null
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                let kind = member(known, key) ?? return .Some("$place.$key is not in the schema")
+                if misfit(kind, member(v, key) ?? .Null, "$place.$key") is .Some(why) { return .Some(why) }
+            }
+            if member(schema, "required") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    if items.get(i) is .Str { value } && member(v, value) is .None { return .Some("$place.$value is missing") }
+                }
+            }
+            .None
+        }
+        ("array", .List { items }) => {
+            let kind = member(schema, "items") ?? .Null
+            for i in 0..items.len() { if misfit(kind, items.get(i), "$place[$i]") is .Some(why) { return .Some(why) } }
+            .None
+        }
+        ("string", .Str { .. }) | ("boolean", .Bool { .. }) | ("null", .Null) => .None,
+        ("number", _) => {
+            let n: Option<f64> = try std.json.decode<f64>(std.json.encode(v))
+            if n is .Some(_) { .None } else { .Some("$place is no number") }
+        }
+        _ => .Some("$place is not of type $wanted"),
+    }
+}
+
+priv const BUSY_STATE: str = r#"{"tick":1,"inGame":true,"player":{"name":"test","worldX":3200,"worldZ":3200,"hp":10,"maxHp":10},
+"skills":[{"name":"Attack","level":1,"baseLevel":1,"experience":0}],
+"inventory":[{"slot":0,"id":1511,"name":"Logs","count":1}],"equipment":[{"slot":3,"id":1351,"name":"Bronze axe","count":1}],
+"nearbyNpcs":[{"index":1,"id":1,"name":"Man","combatLevel":2,"x":3201,"z":3200,"distance":1,"hp":null,"maxHp":null,"options":["Talk-to"],"reachable":true}],
+"nearbyPlayers":[{"index":2,"name":"friend","combatLevel":3,"x":3201,"z":3200,"distance":1}],
+"nearbyLocs":[{"id":1276,"name":"Tree","x":3202,"z":3200,"distance":2,"options":["Chop down"]}],
+"groundItems":[{"id":995,"name":"Coins","count":3,"x":3201,"z":3201,"distance":1}],
+"dialog":{"isOpen":true,"isWaiting":false,"text":"Hello","options":[{"index":1,"text":"Yes"}]},
+"interface":{"isOpen":true,"interfaceId":2400,"options":[{"index":1,"text":"Make","componentId":2401}]},
+"gameMessages":[{"type":0,"text":"You can't reach that!","sender":"","tick":1},{"type":3,"text":"@red@hi","sender":"friend","tick":1}]}"#
+
+test "an answer about a busy place fits the schema that the tool promises" {
+    let schema = std.json.decode<std.json.Value>(run_output())?
+    let state = std.json.decode<sdk.WorldState>(BUSY_STATE)?
+    let world = std.json.decode<std.json.Value>(std.json.encode(sdk.summarize_state(state, .Some(100))))?
+    let answer = RunResult { ok: false, world: world.clone(), error: .Some(RunError { kind: .Timeout, message: "late", active_actions: ["User code"] }), logs: ["a"] }
+    let value = std.json.decode<std.json.Value>(std.json.encode(answer))?
+    let wrong = misfit(schema, value, "answer")
+    if wrong is .Some(why) { dbg(why.clone()) }
+    assert wrong is .None
+    // The state has something of every kind, or the check would miss it.
+    assert !std.json.encode(world).contains("\"items\":[]") && !std.json.encode(world).contains("\"modal\":null")
+    let quiet = std.json.decode<std.json.Value>(std.json.encode(RunResult { ok: true }))?
+    assert misfit(schema, quiet, "answer") is .None
+}
+
+test "the schema knows every kind of error" {
+    let schema = run_output()
+    for kind in [ErrorKind.Exception, .CompileError, .Timeout, .Superseded, .Cancelled, .NotConnected, .InvalidInput] {
+        assert schema.contains(std.json.encode(kind))
+        assert INSTRUCTIONS.contains(std.json.encode(kind).replace("\"", ""))
+    }
+}
+
+priv fn ask(mut s: mcp.Session, text: str) -> Option<mcp.Event> { s.feed(std.bytes.of_str(text).view_of()) }
+
+test "a session lists the tools and guides and takes a call" {
+    let session = open_session()?
+    let _ = ask(mut session, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = ask(mut session, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = ask(mut session, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+    let _ = ask(mut session, r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)
+    let said = ""
+    for m in session.take_outbound() { said.push(std.text.from_utf8_lossy(m.bytes.view_of())) }
+    for word in ["rs-agent-bot", "\"get_market\"", "\"execute_code\"", "\"disconnect_bot\"", "\"list_bots\"", "outputSchema", API_GUIDE, MARKET_GUIDE] { assert said.contains(word) }
+
+    let called = ask(mut session, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"execute_code","arguments":{"bot_name":"b","code":"x"}}}"#)
+    let .Some(.CallTool { call }) = called else { assert false; return }
+    assert read_order(call.arguments_raw)?.bot == "b"
+    let _ = session.reply_tool(call.id, tool_result(refuse(.NotConnected, "no such bot")))
+    let reply = ""
+    for m in session.take_outbound() { reply.push(std.text.from_utf8_lossy(m.bytes.view_of())) }
+    assert reply.contains("\"isError\":true") && reply.contains("\"kind\":\"not_connected\"")
+}
+
+/// The web without a gateway. It gives every page the same answer and logs the addresses.
+priv layer OnePage(status: i32, body: str): sdk.Link needs { std.sys.Stdio } {
+    fn open(_url: str, _timeout_ms: u64) fails { sdk.LinkError } { fail sdk.LinkError { why: "nothing here" } }
+    fn is_open() -> bool { false }
+    fn send(_text: str) fails { sdk.LinkError } { fail sdk.LinkError { why: "nothing here" } }
+    fn receive(_deadline: u64) -> sdk.LinkEvent { .Quiet }
+    fn close() {}
+    fn get(url: str, _timeout_ms: u64) -> sdk.Fetched fails { sdk.LinkError } {
+        if !url.starts_with("http://localhost:1/api/market/") { fail sdk.LinkError { why: "asked for $url" } }
+        sdk.Fetched { status, body: body.clone() }
+    }
+    fn now() -> u64 { 0 }
+    fn unix_ms() -> i64 { 1_700_000_000_000 }
+    fn sleep(_ms: u64) {}
+    fn env(_name: str) -> Option<str> { .None }
+    fn log(_line: str) {}
+    fn browse(_url: str) -> bool { false }
+    fn map_file() -> str fails { sdk.LinkError } { fail sdk.LinkError { why: "no map" } }
+}
+
+priv fn market_answer(raw: str) -> str needs { sdk.Link } {
+    match try read_market(raw) { .Ok(text) => text, .Err(Trouble { message, .. }) => "Error: $message" }
+}
+
+test "market questions need no bot" {
+    provide { std.sys.SystemStdio, OnePage(200, r#"{"items":[],"total":0}"#) } {
+        assert market_answer(r#"{"origin":"http://localhost:1","operation":"items","query":"logs"}"#).contains("\"total\": 0")
+        assert market_answer(r#"{"operation":"items"}"#) == "Error: Provide the game HTTP origin."
+        assert market_answer(r#"{"origin":"http://localhost:1","operation":"item"}"#) == "Error: item_id is required for item/history reads."
+        assert market_answer(r#"{"origin":"http://localhost:1","operation":"buy"}"#) == "Error: Use operation status, items, item or history."
+        assert market_answer(r#"{"origin":"http://localhost:1","operation":"items","limit":"many"}"#).contains("schema")
+    }
+    provide { std.sys.SystemStdio, OnePage(503, r#"{"error":"Grand Exchange is not available on this server.","reason":"ge_unavailable"}"#) } {
+        assert market_answer(r#"{"origin":"http://localhost:1","operation":"items"}"#) == "Error: Grand Exchange is not available on this server."
+    }
+}
+
+test "errors point at the lines of the code as it was sent" {
+    let text = """
+        error[type]: no `foo`
+          --> job/code.blood:7:9
+           |
+         7 |     bot.foo()?
+           |         ^^^
+        """
+    let shown = explain_errors(text, .Code { text: "" })
+    assert shown.contains("--> code:2:9") && shown.contains(" 2 |     bot.foo()?") && !shown.contains("job/")
+    assert explain_errors("--> job/chop.blood:7:9", .Script { path: "bots/me/chop.blood" }) == "--> bots/me/chop.blood:7:9"
+    assert explain_errors("codegen: UseUninit", .Code { text: "" }).contains("a function of its own")
+    assert !shown.contains("Hint")
+}
+
+test "the code starts on the line that errors are counted from" {
+    assert std.text.split(BEFORE_CODE, "\n").len() == CODE_LINE
+    assert BEFORE_CODE.ends_with("\n")
+}
+
+priv fn locked(name: str, deps: str = "") -> str { "    LockedDep {\n      name: \"$name\"\n${if deps.is_empty() { "" } else { "      deps: [$deps]\n" }}    }\n" }
+
+test "the lock file of a program names only what the program needs" {
+    let head = "Lock {\n    deps: [\n"
+    let all = "$head${locked("bsqlite")}${locked("html")}${locked("http", "\"html\", \"tls\"")}${locked("mcp", "\"jsonrpc\"")}${locked("regex")}${locked("tls")}    ]\n}\n"
+    assert cut_lock(all) == "$head${locked("html")}${locked("http", "\"html\", \"tls\"")}${locked("regex")}${locked("tls")}    ]\n}\n"
+    // `html` follows a tag for another package only.
+    let tagged = "    LockedDep {\n      name: \"html\"\n      ref: \"refs/tags/v1\"\n    }\n"
+    assert cut_lock("$head$tagged${locked("http", "\"html\"")}") == "$head${locked("html")}${locked("http", "\"html\"")}"
+    // A form that it doesn't know stays as it is.
+    assert cut_lock("Lock {}\n") == "Lock {}\n"
+    assert cut_lock("$head    LockedDep {\n") == "$head    LockedDep {\n"
+}
+
+test "a workspace holds the code, and a program's folder without its tests" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-mcp-test-${std.os.current_pid()}"
+        defer { let _ = (try std.sys.Fs.remove_tree(base)) }
+        let shop = Workshop { root: "$base/repo", folder: "$base/shop", compiler: "blood" }
+        for part in PARTS { std.sys.Fs.make_dir_all("${shop.root}/$part")? }
+        std.sys.Fs.write("${shop.root}/package.lock", std.bytes.of_str("Lock {}\n"))?
+        std.sys.Fs.write("${shop.root}/sdk/bot.blood", std.bytes.of_str("namespace sdk\n"))?
+        std.sys.Fs.write("${shop.root}/sdk/bot_tests.blood", std.bytes.of_str("namespace sdk\n"))?
+
+        assert shop.lay_out("Me", .Code { text: "log(1)" })? == "job.main"
+        let place = shop.place("me")
+        let code = std.sys.Fs.read_text("$place/job/code.blood")?
+        assert code.contains("\nlog(1)\n")
+        assert std.sys.Fs.exists("$place/sdk/bot.blood")? && !std.sys.Fs.exists("$place/sdk/bot_tests.blood")?
+
+        std.sys.Fs.make_dir_all("${shop.root}/bots/me")?
+        std.sys.Fs.write("${shop.root}/bots/me/chop.blood", std.bytes.of_str("namespace bots.me\n\npub fn main() {}\n"))?
+        std.sys.Fs.write("${shop.root}/bots/me/bare.blood", std.bytes.of_str("pub fn main() {}\n"))?
+        std.sys.Fs.write("${shop.root}/bots/me/bot.env", std.bytes.of_str("PASSWORD=x\n"))?
+        assert shop.lay_out("me", .Script { path: "bots/me/chop.blood" })? == "bots.me.main"
+        assert std.sys.Fs.exists("$place/job/chop.blood")? && !std.sys.Fs.exists("$place/job/code.blood")? && !std.sys.Fs.exists("$place/job/bot.env")?
+        assert (try shop.lay_out("me", .Script { path: "bots/me/bare.blood" })) is .Err(Trouble { kind: .InvalidInput, .. })
+        assert (try shop.lay_out("me", .Script { path: "bots/me/gone.blood" })) is .Err(Trouble { kind: .InvalidInput, .. })
+    }
+}
