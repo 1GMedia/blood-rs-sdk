@@ -72,9 +72,6 @@ pub const MAX_MESSAGE: u64 = 16777216
 /// The largest message from a socket that hasn't said who it is.
 pub const MAX_FIRST_MESSAGE: u64 = 1048576
 
-/// Messages shorter than this aren't worth compressing.
-priv const MIN_PACKED: u64 = 128
-
 pub fn Link.unsent(l: Link) -> u64 { l.tx.len() - l.sent }
 
 pub fn Link.is_open(l: Link) -> bool { l.phase == .Open }
@@ -91,13 +88,11 @@ pub fn Link.wrote(mut l: Link, n: u64) {
     }
 }
 
-/// A text message as the bytes of a WebSocket frame, plain or compressed.
+/// A text message as the bytes of a WebSocket frame, plain or compressed. A connection gets all its messages
+/// one way: WebKit drops one that mixes them.
 pub fn text_frame(text: str, packed: bool) -> std.bytes.Bytes {
-    if !packed || text.len() < MIN_PACKED { return http.ws_encode_frame(true, http.WS_OPCODE_TEXT, text, .None) }
-    let body = std.compress.deflate.deflate_level(text, 1)
-    // The stream ends with a final block, so an empty byte follows it (RFC 7692, 7.2.3.4).
-    body.push(0)
-    let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, body, .None)
+    if !packed { return http.ws_encode_frame(true, http.WS_OPCODE_TEXT, text, .None) }
+    let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, wsdeflate.pack(std.bytes.of_str(text)), .None)
     out.set(0, out.byte(0) | 0x40)
     out
 }

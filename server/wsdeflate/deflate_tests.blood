@@ -1,0 +1,42 @@
+namespace wsdeflate
+
+/// What a client makes of a packed message, which it completes as RFC 7692 says. A final block follows, so
+/// that the decoder here sees an end.
+priv fn unpack(packed: [u8]) -> Vec<u8> {
+    let whole = packed.to_vec()
+    whole.push_bytes([0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff])
+    std.compress.deflate.inflate_raw(whole, 1_000_000) catch { _ => [255, 255, 255] }
+}
+
+priv fn round_trip(input: [u8]) -> bool { unpack(pack(input)) == input.to_vec() }
+
+test "compressed messages come back the same" {
+    let mixed: Vec<u8> = []
+    let seed: u32 = 1
+    for i in 0..70_000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        mixed.push(if (i / 1000) % 2 == 0 { (seed >> 24).to_u8() } else { (i % 7).to_u8() })
+    }
+    assert round_trip(mixed)
+    assert round_trip([])
+    assert round_trip([7])
+    assert round_trip([7, 7])
+    assert round_trip(std.Vec.filled(100_000, 65u8))
+    let json = ""
+    for i in 0..3000 { json.push("{\"name\":\"bot$i\",\"x\":${3200 + i % 50},\"z\":${i * 7 % 6400}},") }
+    assert round_trip(json)
+    assert pack(json).len() * 4 < json.len()
+}
+
+test "a code never gets too long, however uneven the uses" {
+    let uses: Vec<u32> = [1, 1]
+    for i in 2..40 { uses.push(uses[i - 1] + uses[i - 2]) }
+    for limit in [15u8, 7] {
+        let room: u64 = 0
+        for n in code_lengths(uses, limit) {
+            assert n > 0 && n <= limit
+            room += 1 << (limit - n).to_u64()
+        }
+        assert room == 1 << limit.to_u64()
+    }
+}
