@@ -1,0 +1,423 @@
+/// Small text messages over WebSocket between the game world and the login, friend and logger
+/// servers, and the few plain requests they answer. One `Hub` serves every connection of a program from one thread; nothing here waits
+/// except `Hub.wait`.
+namespace accounts
+
+priv const LISTENER: u64 = 0
+
+/// The largest message a peer may send; the same limit the TypeScript servers had.
+priv const MAX_MESSAGE: u64 = 104_857_600
+priv const MAX_HEAD: u64 = 16_384
+priv const READ_BYTES: u64 = 65_536
+/// How long a connection may take to finish its handshake.
+priv const HANDSHAKE_MS: i64 = 10_000
+
+priv const TEXT_FRAME: u8 = 1
+priv const BINARY_FRAME: u8 = 2
+priv const CLOSE_FRAME: u8 = 8
+priv const PING_FRAME: u8 = 9
+priv const PONG_FRAME: u8 = 10
+
+@derive(Eq, Show)
+pub enum HubEvent {
+    /// The handshake is done; messages can go both ways.
+    Opened { peer: u64 }
+    Text { peer: u64, text: str }
+    /// A plain request to a `listen_http` hub. It waits for `Hub.respond`.
+    Request { peer: u64, target: str }
+    /// The connection is gone, whether or not it ever opened.
+    Closed { peer: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Connecting, Handshake, Open, Serving, Closing }
+
+priv struct Peer {
+    priv id: u64,
+    priv fd: i32,
+    priv phase: Phase,
+    /// The key this side sent, when it made the connection.
+    priv key: Option<str>,
+    priv host: str,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv sent: u64,
+    /// The parts of a message split over several frames, once its first frame is in.
+    priv parts: Option<Vec<u8>>,
+    /// When to stop waiting for a handshake or a close; 0 while there is no limit.
+    priv give_up: i64,
+    /// Whether plain requests are answered instead of WebSockets.
+    priv web: bool,
+    priv broken: bool,
+}
+
+pub struct Hub {
+    priv poll: std.sys.Poller,
+    priv listener: i32,
+    priv web: bool,
+    priv peers: Vec<Peer>,
+    priv next: u64,
+    priv events: Vec<HubEvent>,
+}
+
+/// A hub that only makes connections.
+pub fn Hub.new() -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
+    Hub { poll: std.sys.Poll.open()?, listener: -1, web: false, peers: [], next: 1, events: [] }
+}
+
+/// A hub that accepts connections on `port` of every address; port 0 picks a free one.
+pub fn Hub.listen(port: u16) -> Hub needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {})?
+    let raw = std.os.into_raw(move fd)
+    errdefer close_raw(raw)
+    set_blocking(raw, false)?
+    let hub = Hub.new()?
+    std.sys.Poll.register(mut hub.poll, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    hub.listener = raw
+    hub
+}
+
+/// A hub that answers plain `GET` requests on `port`, one for each connection.
+pub fn Hub.listen_http(port: u16) -> Hub needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let hub = Hub.listen(port)?
+    hub.web = true
+    hub
+}
+
+/// The port `listen` got.
+pub fn Hub.port(h: Hub) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(h.listener)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+/// Starts connecting to `addr`. An `Opened` or a `Closed` event says how it went.
+pub fn Hub.dial(mut h: Hub, addr: std.sys.SocketAddr) -> u64
+    needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let seed = try { std.sys.Random.bytes(16)? } catch { _ => fail std.sys.io_of(std.os.EIO, "random") }
+    let key = std.enc.base64_str(seed, .Standard)
+    let raw = match std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => std.os.into_raw(move fd),
+        .InProgress { fd } => std.os.into_raw(move fd),
+    }
+    h.adopt(raw, .Connecting, .Some(key), addr.text())?
+}
+
+/// Whether messages can be sent to `peer` now.
+pub fn Hub.is_open(h: Hub, peer: u64) -> bool {
+    for p in h.peers { if p.id == peer { return p.phase is .Open && !p.broken } }
+    false
+}
+
+/// Queues `text` for `peer`. A message to a connection that has gone is dropped.
+pub fn Hub.send(mut h: Hub, peer: u64, text: str) needs { std.sys.Random } {
+    for i in 0..h.peers.len() {
+        if h.peers[i].id == peer && h.peers[i].phase is .Open { push_frame(mut h.peers[i], TEXT_FRAME, text) }
+    }
+}
+
+/// Ends the connection to `peer` once what is queued for it has gone out.
+pub fn Hub.cut(mut h: Hub, peer: u64) needs { std.sys.Random } {
+    for i in 0..h.peers.len() {
+        if h.peers[i].id != peer { continue }
+        if h.peers[i].phase is .Open { push_frame(mut h.peers[i], CLOSE_FRAME, []) }
+        h.peers[i].phase = .Closing
+    }
+}
+
+/// Answers a request and closes its connection.
+pub fn Hub.respond(mut h: Hub, peer: u64, status: str, kind: str, body: [u8]) {
+    for i in 0..h.peers.len() {
+        if h.peers[i].id != peer || !(h.peers[i].phase is .Serving) { continue }
+        let head = if kind.is_empty() { "" } else { "Content-Type: $kind\r\n" }
+        h.peers[i].tx.push_str("HTTP/1.1 $status\r\n${head}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+        h.peers[i].tx.push_bytes(body)
+        h.peers[i].phase = .Closing
+    }
+}
+
+/// Waits at most `timeout_ms` for something to happen, moves what bytes it can, and says what came.
+pub fn Hub.wait(mut h: Hub, timeout_ms: i64) -> Vec<HubEvent>
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    for i in 0..h.peers.len() { flush(mut h.peers[i]) }
+    h.sweep()
+    for p in h.peers {
+        let interest = std.sys.Interest.of(.Readable)
+        let wants = if p.phase is .Connecting || p.sent < p.tx.len() { interest.with(.Writable) } else { interest }
+        std.sys.Poll.modify(mut h.poll, p.fd, std.sys.Token { raw: p.id }, wants)?
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    let wait = if h.events.is_empty() { std.num.max(timeout_ms, 0).to_u64() * 1_000_000 } else { 0 }
+    let _ = std.sys.Poll.wait(mut h.poll, mut ready, .Some(wait))?
+    for e in ready {
+        if e.token.raw == LISTENER {
+            h.accept()
+            continue
+        }
+        for i in 0..h.peers.len() {
+            if h.peers[i].id == e.token.raw { step(mut h.peers[i], mut h.events) }
+        }
+    }
+    let now = hub_now_ms()
+    for i in 0..h.peers.len() {
+        flush(mut h.peers[i])
+        if h.peers[i].phase is .Closing && h.peers[i].give_up == 0 { h.peers[i].give_up = now + HANDSHAKE_MS }
+        if h.peers[i].give_up != 0 && now >= h.peers[i].give_up { h.peers[i].broken = true }
+    }
+    h.sweep()
+    std.mem.replace(mut h.events, [])
+}
+
+pub fn Hub.close(mut h: Hub) needs { std.sys.Poll, std.sys.Net } {
+    for p in h.peers { close_raw(p.fd) }
+    h.peers = []
+    if h.listener >= 0 { close_raw(h.listener) }
+    h.listener = -1
+    let _ = try std.sys.Poll.close(mut h.poll)
+}
+
+pub fn hub_now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn set_blocking(raw: i32, on: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.set_nonblocking(fd, !on)?
+}
+
+priv fn Hub.adopt(mut h: Hub, raw: i32, phase: Phase, key: Option<str>, host: str) -> u64
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    errdefer close_raw(raw)
+    let id = h.next
+    h.next += 1
+    std.sys.Poll.register(mut h.poll, raw, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable).with(.Writable))?
+    h.peers.push(Peer {
+        id,
+        fd: raw,
+        phase,
+        key: key.clone(),
+        host: host.clone(),
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        sent: 0,
+        parts: .None,
+        give_up: hub_now_ms() + HANDSHAKE_MS,
+        web: h.web && key is .None,
+        broken: false,
+    })
+    id
+}
+
+/// Takes every waiting connection. One that fails, or finds no free descriptor, is left out.
+priv fn Hub.accept(mut h: Hub) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..64 {
+        let raw = try { accept_raw(h.listener)? } catch { _ => return }
+        let _ = try h.adopt(raw, .Handshake, .None, "")
+    }
+}
+
+priv fn accept_raw(listener: i32) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move l) }
+    let fd = std.sys.Net.accept_nonblocking(l)?
+    std.os.into_raw(move fd)
+}
+
+/// Drops the connections that ended.
+priv fn Hub.sweep(mut h: Hub) needs { std.sys.Poll, std.sys.Net } {
+    let i: u64 = 0
+    while i < h.peers.len() {
+        let p = h.peers[i]
+        if p.broken || (p.phase is .Closing && p.sent >= p.tx.len()) {
+            let (id, fd) = (p.id, p.fd)
+            let _ = try std.sys.Poll.deregister(mut h.poll, fd)
+            close_raw(fd)
+            h.events.push(HubEvent.Closed { peer: id })
+            let _ = try h.peers.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn flush(mut p: Peer) needs { std.sys.Net } {
+    if p.broken || p.phase is .Connecting || p.sent >= p.tx.len() { return }
+    let fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    while p.sent < p.tx.len() {
+        p.sent += try { std.sys.Net.send_from(fd, p.tx, p.sent)? } catch {
+            std.sys.IoError { path: _, kind } => {
+                if !(kind is .WouldBlock) { p.broken = true }
+                return
+            }
+        }
+    }
+    p.tx = std.bytes.Bytes.new()
+    p.sent = 0
+}
+
+priv fn step(mut p: Peer, mut events: Vec<HubEvent>) needs { std.sys.Net, std.sys.Random } {
+    if p.phase is .Connecting {
+        let fd = std.os.from_raw(p.fd)
+        defer { let _ = std.os.into_raw(move fd) }
+        try { std.sys.Net.connect_finish(fd)? } catch {
+            _ => {
+                p.broken = true
+                return
+            }
+        }
+        p.phase = .Handshake
+        let key = p.key.clone() ?? ""
+        p.tx.push_str("GET / HTTP/1.1\r\nHost: ${p.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        return
+    }
+    let ended = receive(mut p)
+    if p.phase is .Handshake && !p.broken { shake(mut p, mut events) }
+    if p.phase is .Serving { p.rx = std.bytes.Bytes.new() }
+    if p.phase is .Open && !p.broken { read_frames(mut p, mut events) }
+    if ended { p.broken = true }
+}
+
+/// Reads what has arrived. True once the other side has closed.
+priv fn receive(mut p: Peer) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(p.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    for _ in 0u64..16 {
+        let n = try { std.sys.Net.recv_upto(fd, mut p.rx, READ_BYTES)? } catch {
+            std.sys.IoError { path: _, kind } => {
+                if !(kind is .WouldBlock) { p.broken = true }
+                return false
+            }
+        }
+        if n == 0 { return true }
+    }
+    false
+}
+
+/// Finishes the opening handshake once its whole head is in.
+priv fn shake(mut p: Peer, mut events: Vec<HubEvent>) {
+    let end = std.bytes.find(p.rx.view_of(), 0, p.rx.len(), "\r\n\r\n")
+    if end >= p.rx.len() {
+        if end > MAX_HEAD { p.broken = true }
+        return
+    }
+    let head = std.text.from_utf8_lossy(p.rx.view_range(0, end))
+    drop_front(mut p.rx, end + 4)
+    let lines = head.split("\r\n")
+    p.give_up = 0
+    if p.web {
+        let words = lines[0].split(" ")
+        if words.len() != 3 || words[0] != "GET" {
+            p.tx.push_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            p.phase = .Closing
+            return
+        }
+        p.phase = .Serving
+        events.push(HubEvent.Request { peer: p.id, target: words[1].clone() })
+        return
+    }
+    let key = ""
+    let accept = ""
+    let upgrade = false
+    for line in lines {
+        let field = line.split_once(":") ?? continue
+        let name = field.before.lower()
+        let value: str = field.after.trim()
+        if name == "sec-websocket-key" { key = value.clone() }
+        if name == "sec-websocket-accept" { accept = value.clone() }
+        if name == "upgrade" { upgrade = value.lower() == "websocket" }
+    }
+    if p.key is .Some(sent) {
+        if !lines[0].starts_with("HTTP/1.1 101") || !upgrade || accept != http.websocket_accept_key(sent) {
+            p.broken = true
+            return
+        }
+    } else {
+        let answer = http.websocket_accept_key(key)
+        if !lines[0].starts_with("GET ") || !upgrade || answer.is_empty() {
+            p.tx.push_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            p.phase = .Closing
+            return
+        }
+        p.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $answer\r\n\r\n")
+    }
+    p.phase = .Open
+    events.push(HubEvent.Opened { peer: p.id })
+}
+
+priv fn drop_front(mut b: std.bytes.Bytes, count: u64) {
+    let rest = std.bytes.Bytes.with_capacity(b.len() - count)
+    rest.push_bytes(b.view_range(count, b.len()))
+    b = move rest
+}
+
+/// Takes the whole frames that are in. A peer that breaks the protocol is cut off.
+priv fn read_frames(mut p: Peer, mut events: Vec<HubEvent>) needs { std.sys.Random } {
+    let at: u64 = 0
+    while !p.broken && p.phase is .Open {
+        let (frame, used) = match http.ws_decode_frame(p.rx.view_range(at, p.rx.len()), MAX_MESSAGE) {
+            .Frame { frame, consumed } => (move frame, consumed),
+            .Incomplete => break,
+            .TooLarge { len: _, max: _ } | .Malformed => {
+                p.broken = true
+                break
+            }
+        }
+        at += used
+        // Only the side that made the connection masks what it sends.
+        if frame.masked != (p.key is .None) {
+            p.broken = true
+            break
+        }
+        take_frame(mut p, move frame, mut events)
+    }
+    if at > 0 { drop_front(mut p.rx, at) }
+}
+
+priv fn take_frame(mut p: Peer, move frame: http.WsFrame, mut events: Vec<HubEvent>) needs { std.sys.Random } {
+    if frame.opcode == PING_FRAME {
+        push_frame(mut p, PONG_FRAME, frame.payload)
+        return
+    }
+    if frame.opcode == PONG_FRAME { return }
+    if frame.opcode == CLOSE_FRAME {
+        push_frame(mut p, CLOSE_FRAME, frame.payload)
+        p.phase = .Closing
+        return
+    }
+    let first = frame.opcode == TEXT_FRAME || frame.opcode == BINARY_FRAME
+    if first == (p.parts is .Some(_)) || (!first && frame.opcode != 0) {
+        p.broken = true
+        return
+    }
+    let whole = std.mem.replace(mut p.parts, .None) ?? []
+    if whole.len() + frame.payload.len() > MAX_MESSAGE {
+        p.broken = true
+        return
+    }
+    whole.append_cloned(frame.payload)
+    if !frame.fin {
+        p.parts = .Some(move whole)
+        return
+    }
+    let text = std.bytes.to_str(whole) ?? {
+        p.broken = true
+        return
+    }
+    events.push(HubEvent.Text { peer: p.id, text })
+}
+
+priv fn push_frame(mut p: Peer, opcode: u8, payload: [u8]) needs { std.sys.Random } {
+    let mask: Option<[u8; 4]> = .None
+    if p.key is .Some(_) {
+        let four = try { std.sys.Random.bytes(4)? } catch {
+            _ => {
+                p.broken = true
+                return
+            }
+        }
+        mask = .Some([four[0], four[1], four[2], four[3]])
+    }
+    http.ws_encode_frame_into(mut p.tx, true, opcode, payload, mask)
+}
