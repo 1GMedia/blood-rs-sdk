@@ -48,8 +48,9 @@ this step; it opens a browser client itself.
 
 ### Quick Start
 
-1. Open project in your AI coding tool — the MCP server will be available automatically
-2. Control your bot with suggestions.
+1. Build the MCP server: `blood pkg fetch`, then `blood build --dev rsmcp.main -o mcp/rsmcp`. It takes about a minute, once. Without it the server compiles when it first starts, and your tool may give up waiting
+2. Open project in your AI coding tool — the MCP server will be available automatically
+3. Control your bot with suggestions.
 
 ### Tools
 
