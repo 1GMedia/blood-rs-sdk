@@ -1,0 +1,105 @@
+namespace webhost.demo
+
+const WIDTH: i32 = 256
+const HEIGHT: i32 = 128
+
+/// Draws a moving pattern, marks the pointer and the last key, and talks to a socket that echoes.
+pub struct Demo {
+    frame: u32 = 0
+    pixels: Vec<u32>
+    mouse_x: i32 = 0
+    mouse_y: i32 = 0
+    clicks: u32 = 0
+    keys: str = ""
+    socket: i32 = 0
+    echoed: u64 = 0
+    stored: bool = false
+}
+
+fn Demo.new() -> Demo needs { webhost.Browser } {
+    webhost.Browser.canvas_resize(WIDTH, HEIGHT)
+    let d = Demo { pixels: Vec.filled((WIDTH * HEIGHT).to_u64(), 0) }
+    if webhost.query("socket") is .Some(url) { d.socket = webhost.Browser.socket_open(url, "binary") }
+    webhost.Browser.db_put("webhost.demo", b"\x01\x02\x03")
+    let _ = webhost.Browser.db_get("webhost.demo")
+    d
+}
+
+@overflow(wrap)
+fn Demo.draw(mut d: Demo) needs { webhost.Browser } {
+    let i: u64 = 0
+    for y in 0..HEIGHT.to_u32() {
+        for x in 0..WIDTH.to_u32() {
+            d.pixels[i] = 0xff00_0000 | (((x ^ y) + d.frame) & 255) << 16 | (y * 2) << 8 | x
+            i += 1
+        }
+    }
+    let mark = (d.mouse_y * WIDTH + d.mouse_x).to_u64()
+    for at in mark..mark + 8 {
+        if at < d.pixels.len() { d.pixels[at] = 0xffff_ffff }
+    }
+    webhost.Browser.canvas_put(d.pixels, WIDTH, HEIGHT, 0, 0)
+    d.frame += 1
+}
+
+/// Half a second of a 440 Hz tone.
+fn beep() needs { webhost.Browser } {
+    let tone = Vec.with_capacity<f32>(11025)
+    for i in 0..11025 { tone.push((std.f64.sin(i.to_f64() * 440.0 * 6.283185307179586 / 22050.0) * 0.2).to_f32()) }
+    webhost.Browser.audio_play(0, tone, 1, 22050, 0.0)
+}
+
+fn Demo.on(mut d: Demo, kind: webhost.EventKind, id: i32, a: f64, b: f64, data: [u8]) -> i32 needs { webhost.Browser } {
+    match kind {
+        .PointerMove | .MouseDown => {
+            let (x, y) = webhost.Bounds.of(data).to_canvas(a, b, WIDTH, HEIGHT)
+            d.mouse_x = x
+            d.mouse_y = y
+            if kind == .PointerMove { return 0 }
+            d.clicks += 1
+            beep()
+        }
+        .KeyDown => {
+            d.keys.push(std.text.from_utf8_lossy(data))
+            return 1
+        }
+        .SocketOpen if id == d.socket => {
+            let sent = Vec.with_capacity<u8>(256)
+            for i in 0..256 { sent.push(i.to_u8()) }
+            let _ = webhost.Browser.socket_send(id, sent)
+        }
+        .SocketData if id == d.socket => {
+            for i in 0..data.len() { if data[i].to_u64() == i { d.echoed += 1 } }
+        }
+        .Stored => d.stored = a == 1.0 && std.bytes.eq(data, b"\x01\x02\x03")
+        _ => {}
+    }
+    0
+}
+
+@export("app_start")
+pub fn app_start(_args: [u8]) -> u64 needs { webhost.Browser } { std.hot.box_new(Demo.new()) }
+
+@export("app_tick")
+pub fn app_tick(app: u64, _now: f64, _date: f64) -> f64 needs { webhost.Browser } {
+    std.hot.with_box_mut<Demo, ()>(app) { mut d => d.draw() }
+    20.0
+}
+
+@export("app_event")
+pub fn app_event(app: u64, kind: i32, id: i32, a: f64, b: f64, data: [u8]) -> i32 needs { webhost.Browser } {
+    let .Some(k) = webhost.EventKind.of(kind) else { return 0 }
+    std.hot.with_box_mut<Demo, i32>(app) { mut d => d.on(k, id, a, b, data) }
+}
+
+/// Reports what has arrived so far.
+@export("app_call")
+pub fn app_call(app: u64, _name: [u8], _args: [u8]) needs { webhost.Browser } {
+    std.hot.with_box_mut<Demo, ()>(app) { mut d =>
+        webhost.Browser.reply("""
+            {"frame":${d.frame},"mouse":[${d.mouse_x},${d.mouse_y}],"clicks":${d.clicks},"keys":"${d.keys}","echoed":${d.echoed},"stored":${d.stored}}
+            """)
+    }
+}
+
+pub fn main() {}
