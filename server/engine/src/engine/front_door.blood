@@ -1,0 +1,365 @@
+// Clients that are not in the game yet: the first words, the login and what the login server says.
+
+namespace engine
+
+/// A connection that has no player yet.
+pub struct Guest {
+    pub socket: u64
+    pub address: str
+    /// The id its session will have.
+    pub session: str
+    priv reader: PacketReader
+    /// What it was sent to seal its login with.
+    priv seed: Option<(i32, i32)> = .None
+    /// The seeds of its ciphers, once it sent a login.
+    priv keys: [i32; 4] = [0; 4]
+    /// Whether the login server was asked about it.
+    priv asking: bool = false
+}
+
+/// What a login is checked against.
+pub struct LoginRules {
+    /// The key that opens logins. Without one nobody can log in.
+    pub key: Option<rsio.RsaKey> = .None
+    /// The checksum of the archives a client has to have.
+    pub archives: u32 = 0
+}
+
+/// How often something was tried. A count is forgotten when nothing came for `quiet_ms`.
+pub struct Attempts {
+    priv quiet_ms: i64
+    priv counts: Map<str, (i32, i64)> = Map.new()
+}
+
+pub fn Attempts.new(quiet_ms: i64) -> Attempts { Attempts { quiet_ms } }
+
+/// Counts another try, and returns how many there were.
+pub fn Attempts.add(mut a: Attempts, who: str, now: i64) -> i32 {
+    let quiet = a.quiet_ms
+    if a.counts.len() > 4096 { a.counts.retain { _, c => now - c.1 < quiet } }
+    let before = if a.counts.get_cloned(who) is .Some((n, at)) && now - at < quiet { n } else { 0 }
+    let n = std.num.min(before, std.i32.MAX - 1) + 1
+    a.counts.insert(who.clone(), (n, now))
+    n
+}
+
+/// Logins refused for an old client revision, by account, so that the SDK can tell a bot's scripts
+/// to update.
+pub struct OutdatedClients {
+    priv seen: std.OrderedMap<str, web.OutdatedClient> = std.OrderedMap.new()
+    /// Reading a name costs a decryption, so a fleet of old clients is not all read at once.
+    priv tick: i32 = -1
+    priv read: i32 = 0
+}
+
+priv const OUTDATED_MS: i64 = 1_800_000
+priv const MAX_OUTDATED: u64 = 10_000
+priv const MAX_READS: i32 = 8
+
+pub fn OutdatedClients.get(o: OutdatedClients, name: str, now: i64) -> Option<web.OutdatedClient> {
+    let c = o.seen.get_cloned(name)?
+    if now - c.at < OUTDATED_MS { .Some(c) } else { .None }
+}
+
+priv fn OutdatedClients.add(mut o: OutdatedClients, name: str, c: web.OutdatedClient) {
+    let _ = o.seen.remove(name)
+    o.seen.insert(name.clone(), c)
+    if o.seen.len() > MAX_OUTDATED && (try o.seen.key_at(0)) is .Ok(oldest) { let _ = o.seen.remove(oldest) }
+}
+
+// What a client that logs in may be answered.
+priv const BAD_PASSWORD: u8 = 3
+priv const BANNED: u8 = 4
+pub const ALREADY_ONLINE: u8 = 5
+priv const OUT_OF_DATE: u8 = 6
+pub const WORLD_FULL: u8 = 7
+priv const NO_LOGIN_SERVER: u8 = 8
+priv const LOGIN_LIMIT: u8 = 9
+priv const REJECTED: u8 = 11
+priv const MEMBERS_WORLD: u8 = 12
+priv const BAD_SAVE: u8 = 13
+pub const SHUTTING_DOWN: u8 = 14
+priv const TOO_MANY_TRIES: u8 = 16
+priv const MEMBERS_AREA: u8 = 17
+priv const CHANGING_WORLDS: u8 = 21
+
+/// Takes in everything that happened to the connections of clients since the last call.
+pub fn World.meet_clients(mut w: World, d: GameData) needs { web.Sockets, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    loop {
+        let .Some(event) = web.Sockets.game_event() else { return }
+        match event {
+            .Opened { id, address } => {
+                let .Ok(session) = (try std.Uuid.v4()) else {
+                    web.Sockets.terminate(id)
+                    continue
+                }
+                w.guests.insert(id, Guest { socket: id, address: address.clone(), session: session.text(), reader: PacketReader.new() })
+            }
+            .Data { id } => w.hear_guest(d, id)
+            .Closed { id } => w.forget_socket(id)
+            .Message { .. } => {}
+        }
+    }
+}
+
+/// Lets go of a connection that has ended.
+priv fn World.forget_socket(mut w: World, id: u64) {
+    if w.guests.remove(id) is .Some(_) { return }
+    for p in w.online() {
+        if w.players[p].is_at_socket(id) {
+            w.log_session(p, .Engine, "Socket closed")
+            w.players[p].client = .None
+            return
+        }
+    }
+    for i in 0..w.arrivals.len() { if w.arrivals[i].is_at_socket(id) { w.arrivals[i].client = .None } }
+}
+
+priv fn Player.is_at_socket(p: Player, id: u64) -> bool { if p.client is .Some(c) { c.socket == id } else { false } }
+
+/// Reads what a client says before it is in the game.
+priv fn World.hear_guest(mut w: World, d: GameData, id: u64) needs { web.Sockets, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    loop {
+        let .Some(guest) = w.guests.remove(id) else { return }
+        // What it sends after its login is for the game.
+        let news: Incoming = if guest.asking { .Waiting } else { guest.reader.next_login({ n => web.Sockets.read(id, n) }) }
+        let .Packet { opcode, body } = news else {
+            w.guests.insert(id, move guest)
+            return
+        }
+        let stays = match opcode {
+            14 => w.greet(d, mut guest)
+            16 | 18 => {
+                let login = rsio.Packet.of(body)
+                w.take_login(d, mut guest, mut login, opcode == 18)
+            }
+            15 => {
+                web.Sockets.send(id, [0u8; 8])
+                web.Sockets.to_ondemand(id)
+                false
+            }
+            _ => {
+                web.Sockets.terminate(id)
+                false
+            }
+        }
+        if !stays { return }
+        w.guests.insert(id, move guest)
+    }
+}
+
+/// Answers a client and hangs up.
+priv fn refuse(id: u64, answer: [u8]) -> bool needs { web.Sockets } {
+    web.Sockets.send(id, answer)
+    web.Sockets.close(id)
+    false
+}
+
+/// Whether so many tries are too many. Only a production server minds.
+priv fn is_too_many(d: GameData, tries: i32, limit: i32) -> bool { d.config.node.production && limit > 0 && tries >= limit }
+
+priv fn World.greet(mut w: World, d: GameData, mut guest: Guest) -> bool needs { web.Sockets, std.sys.Clock, std.sys.Random } {
+    web.Sockets.send(guest.socket, [0u8; 8])
+    if is_too_many(d, w.address_attempts.add(guest.address, wall_ms()), d.config.node.rate_limit_address_login) {
+        return refuse(guest.socket, [TOO_MANY_TRIES])
+    }
+    let .Ok(random) = (try std.sys.Random.bytes(8)) else { return refuse(guest.socket, [REJECTED]) }
+    let seed = rsio.Packet.of(random)
+    // The client puts its own number before this one, whose top byte is always 0.
+    let high = seed.g4s() & 0xffffff
+    let low = seed.g4s()
+    let out = rsio.Packet.new()
+    out.p1(0)
+    out.p4(high)
+    out.p4(low)
+    web.Sockets.send(guest.socket, out.written())
+    guest.seed = .Some((high, low))
+    true
+}
+
+/// Checks a login and asks the login server about it.
+@overflow(wrap)
+priv fn World.take_login(mut w: World, d: GameData, mut guest: Guest, mut body: rsio.Packet, again: bool) -> bool
+    needs { web.Sockets, std.sys.Clock, std.sys.Stdio } {
+    let id = guest.socket
+    let .Some(seed) = guest.seed.take() else { return refuse(id, [REJECTED]) }
+    let revision = body.g1()
+    if revision == 0xff { revision = body.g2() }
+    if revision != d.config.engine.revision {
+        w.note_outdated(d, revision, mut body)
+        return refuse(id, [OUT_OF_DATE])
+    }
+    let low_memory = body.g1() & 1 != 0
+    let archives = body.gdata(36)
+    if body.overrun || std.hash.crc32(archives) != d.login.archives { return refuse(id, [OUT_OF_DATE]) }
+    // A login that cannot be opened was made with another key, so by another client.
+    let .Some(key) = d.login.key else { return refuse(id, [OUT_OF_DATE]) }
+    let .Some(plain) = body.rsadec(key) else { return refuse(id, [OUT_OF_DATE]) }
+    if plain.g1() != 10 { return refuse(id, [OUT_OF_DATE]) }
+    for i in 0..4u64 { guest.keys[i] = plain.g4s() }
+    if guest.keys[2] != seed.0 || guest.keys[3] != seed.1 { return refuse(id, [OUT_OF_DATE]) }
+    let uid = plain.g4s()
+    let username = plain.gjstr()
+    let password = plain.gjstr()
+    if plain.overrun { return refuse(id, [BAD_PASSWORD]) }
+    let name = rsio.to_safe_name(username)
+    let _ = w.outdated.seen.remove(name)
+
+    let tries = w.device_attempts.add("$uid@${guest.address}", wall_ms())
+    if is_too_many(d, tries, d.config.node.rate_limit_device_login) { return refuse(id, [TOO_MANY_TRIES]) }
+    if username.is_empty() || username.len() > 12 || password.is_empty() || password.len() > 20 { return refuse(id, [BAD_PASSWORD]) }
+    if w.player_count() > d.config.node.max_connected { return refuse(id, [WORLD_FULL]) }
+    // Its last session is still being saved.
+    if w.logouts.contains(name) { return refuse(id, [ALREADY_ONLINE]) }
+
+    guest.asking = true
+    w.login_orders.push(.Login {
+        socket: guest.session.clone(), remote_address: guest.address.clone(), username: name.clone(), password, uid: uid.to_i64(),
+        low_memory, reconnecting: again, has_save: again && w.player_by_name(rsio.to_base37(name)) is .Some(_),
+    })
+    true
+}
+
+/// Notes whose old client was refused. The login of the revision before ours is laid out like ours.
+priv fn World.note_outdated(mut w: World, d: GameData, revision: i32, mut body: rsio.Packet) needs { std.sys.Clock, std.sys.Stdio } {
+    if w.outdated.tick != w.tick {
+        w.outdated.tick = w.tick
+        w.outdated.read = 0
+    }
+    w.outdated.read += 1
+    if w.outdated.read > MAX_READS { return }
+    let _ = body.gdata(37)
+    let .Some(key) = d.login.key else { return }
+    let .Some(plain) = body.rsadec(key) else { return }
+    if plain.g1() != 10 { return }
+    let _ = plain.gdata(20)
+    let username = plain.gjstr()
+    if plain.overrun || username.is_empty() || username.len() > 12 { return }
+    let name = rsio.to_safe_name(username)
+    let now = wall_ms()
+    if w.outdated.get(name, now).is_none() {
+        std.sys.Stdio.eprintln("Refused login for $name: client revision $revision, server ${d.config.engine.revision}")
+    }
+    w.outdated.add(name, web.OutdatedClient { revision, at: now })
+}
+
+// ---- the login server's answers ----
+
+/// Forgets which logins the login server was asked about.
+pub fn World.clear_logins(mut w: World) needs { web.Sockets } {
+    for id in w.guests.keys() {
+        if w.guests.get_view(id) is .Some(g) && g.asking {
+            let _ = w.guests.remove(id)
+            web.Sockets.close(id)
+        }
+    }
+}
+
+pub fn World.take_login_answer(mut w: World, d: GameData, move answer: accounts.LoginAnswer)
+    needs { ExchangeLedger, web.Sockets, std.sys.Clock, std.sys.Stdio } {
+    match move answer {
+        .Logout { username, success } => if success { let _ = w.logouts.remove(username) }
+        .Login { socket, username, low_memory, reconnecting, reply, staff_level, save, muted_until, members, message_count, remaining, .. } => {
+            let found: Option<u64> = .None
+            for id in w.guests.keys() { if w.guests.get_view(id) is .Some(g) && g.asking && g.session == socket { found = .Some(id) } }
+            let id = found ?? {
+                std.sys.Stdio.eprintln("[World] Dropping login reply $reply for vanished socket $socket")
+                return
+            }
+            let .Some(guest) = w.guests.remove(id) else { return }
+            let refusal: Option<u8> = match reply {
+                -1 => .Some(NO_LOGIN_SERVER)
+                1 => .Some(BAD_PASSWORD)
+                3 => .Some(ALREADY_ONLINE)
+                5 => .Some(BANNED)
+                6 => .Some(LOGIN_LIMIT)
+                7 => .Some(REJECTED)
+                8 => .Some(TOO_MANY_TRIES)
+                9 => .Some(MEMBERS_WORLD)
+                10 => .Some(CHANGING_WORLDS)
+                _ => .None
+            }
+            if refusal is .Some(code) {
+                let words: Vec<u8> = [code]
+                if code == CHANGING_WORLDS { words.push(std.num.clamp(remaining / 1000, 0, 255).to_u8()) }
+                let _ = refuse(id, words)
+                return
+            }
+            let bytes = save ?? []
+            if bytes.is_empty() && reply != NEW_PLAYER && w.player_by_name(rsio.to_base37(username)).is_none() {
+                // The server was told that the player is still here, and it left meanwhile.
+                w.login_orders.push(.ForceLogout { username })
+                let _ = refuse(id, [REJECTED])
+                return
+            }
+            let loaded = try w.load_save(d, username, bytes)
+            let p = match move loaded {
+                .Ok(player) => player
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("$username: ${e.why}")
+                    w.login_orders.push(.ForceLogout { username })
+                    let _ = refuse(id, [BAD_SAVE])
+                    return
+                }
+            }
+            p.last_connected = w.tick
+            p.last_response = w.tick
+            p.session = guest.session.clone()
+            p.address = guest.address.clone()
+            p.reconnecting = reconnecting
+            p.staff_level = std.num.clamp(staff_level, 0, 255).to_i32()
+            p.low_memory = low_memory
+            p.muted_until = if muted_until is .Some(t) { t.ns / 1_000_000 } else { 0 }
+            p.members = members
+            p.message_count = std.num.clamp(message_count, 0, std.i32.MAX.to_i64()).to_i32()
+            if w.logouts.contains(username) {
+                let _ = refuse(id, [ALREADY_ONLINE])
+                return
+            }
+            if !d.config.node.members && !w.ground.is_free(p.mob.at.x, p.mob.at.z) {
+                if p.members {
+                    let _ = refuse(id, [MEMBERS_AREA])
+                    w.login_orders.push(.ForceLogout { username })
+                    return
+                }
+                p.mob = Mob.new(LUMBRIDGE, .Player, .Smart)
+            }
+            p.client = .Some(guest.into_client())
+            w.arrivals.push(p)
+        }
+    }
+}
+
+/// The login server's reply for an account that has no save yet.
+priv const NEW_PLAYER: i64 = 4
+
+/// Where a free account goes that was last in a members' area.
+priv const LUMBRIDGE: Coord = Coord { level: 0, x: 3221, z: 3219 }
+
+/// The connection of a player whose login was right. Each way has its own cipher.
+@overflow(wrap)
+priv fn Guest.into_client(move g: Guest) -> Client {
+    let reader = PacketReader.new()
+    reader.set_cipher(rsio.Isaac.new(g.keys))
+    let back = g.keys
+    for i in 0..4u64 { back[i] += 50 }
+    Client { socket: g.socket, reader, writer: PacketWriter.new(rsio.Isaac.new(back)) }
+}
+
+/// A player from the newest save there is: one that is still owed to the ledger, the ledger's own,
+/// or what the login server sent.
+priv fn World.load_save(w: World, d: GameData, username: str, sent: [u8]) -> Player needs { ExchangeLedger } fails { WorldFault } {
+    let bytes = sent.to_vec()
+    if w.owed_saves.get_cloned(username) is .Some(owed) {
+        bytes = owed
+    } else {
+        match (try ExchangeLedger.saved(username)) {
+            .Ok(kept) => if kept is .Some(newer) { bytes = newer.clone() }
+            .Err(e) => fail WorldFault { why: "$e" }
+        }
+    }
+    match (try accounts.read_save(bytes, d.cache.invs, d.cache.varps)) {
+        .Ok(save) => Player.restore(d.cache, username, save)
+        .Err(e) => fail WorldFault { why: "$e" }
+    }
+}

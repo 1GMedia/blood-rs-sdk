@@ -21,8 +21,8 @@ pub fn GamePort.open(port: u16) -> GamePort needs { std.sys.Net } fails { std.sy
 pub fn GamePort.number(p: GamePort) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(p.listener)? }
 
 /// Hands out connections until `is_over`, then gives the port back.
-pub fn GamePort.serve(move p: GamePort, is_over: () -> bool, on_client: i32 -> ())
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+pub fn GamePort.serve(move p: GamePort, is_over: () -> bool, on_client: (i32, str) -> ())
+    needs { std.sys.Net, std.sys.Poll, SocketNames } fails { std.sys.IoError } {
     let GamePort { listener } = move p
     defer std.sys.Net.close_quiet(move listener)
     let poller = std.sys.Poll.open()?
@@ -33,10 +33,26 @@ pub fn GamePort.serve(move p: GamePort, is_over: () -> bool, on_client: i32 -> (
         let _ = std.sys.Poll.wait(mut poller, mut events, .Some(ACCEPT_WAIT_MS * 1_000_000))?
         loop {
             match move (try std.sys.Net.accept_nonblocking(listener)) {
-                .Ok(client) => on_client(std.os.into_raw(move client))
+                .Ok(client) => {
+                    let fd = std.os.into_raw(move client)
+                    on_client(fd, peer_address(fd))
+                }
                 // Nobody is waiting, or whoever was has gone again.
                 .Err(_) => break
             }
         }
     }
+}
+
+/// What the C library knows about a socket. The standard library has it only for the main thread.
+pub shareable extern service SocketNames {
+    fn getpeername(fd: i32, mut address: [u8], mut size: [u32]) -> i32 = "getpeername";
+}
+
+/// The IPv4 address at the other end of a connection.
+priv fn peer_address(fd: i32) -> str needs { SocketNames } {
+    let address = [0u8; 128]
+    let size = [address.len().to_u32()]
+    if SocketNames.getpeername(fd, mut address, mut size) != 0 { return "unknown" }
+    "${address[4]}.${address[5]}.${address[6]}.${address[7]}"
 }
