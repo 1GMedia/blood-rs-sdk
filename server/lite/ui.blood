@@ -54,14 +54,19 @@ pub fn Ui.slot(ui: Ui, id: i32, slot: i32) -> Slot {
     Slot {}
 }
 
+priv fn Ui.change(mut ui: Ui, id: i32, f: |mut Changed|) {
+    if !ui.changed.contains(id) { let _ = ui.changed.insert(id, Changed {}) }
+    let _ = ui.changed.modify(id, f)
+}
+
 pub fn Ui.set_text(mut ui: Ui, game: Game, id: i32, text: str) {
     if game.components.get(id) is .None { return }
-    let _ = ui.changed.update_or_insert(id, { => Changed {} }, { c => c.text = .Some(text.clone()) })
+    ui.change(id, { mut c => c.text = .Some(text.clone()) })
 }
 
 pub fn Ui.set_hidden(mut ui: Ui, game: Game, id: i32, hide: bool) {
     if game.components.get(id) is .None { return }
-    let _ = ui.changed.update_or_insert(id, { => Changed {} }, { c => c.hide = .Some(hide) })
+    ui.change(id, { mut c => c.hide = .Some(hide) })
 }
 
 /// Fills an inventory from its first slot and empties the rest.
@@ -69,21 +74,17 @@ pub fn Ui.set_slots(mut ui: Ui, game: Game, id: i32, slots: [Slot]) {
     let size = slot_count(game, id)
     if size == 0 { return }
     let all = [if i < slots.len() { slots[i] } else { Slot {} } for i in 0..size]
-    let _ = ui.changed.update_or_insert(id, { => Changed {} }, { c => c.slots = all.clone() })
+    ui.change(id, { mut c => c.slots = all.clone() })
 }
 
 /// Changes one slot. One the inventory does not have is ignored.
 pub fn Ui.set_slot(mut ui: Ui, game: Game, id: i32, slot: i32, value: Slot) {
     let size = slot_count(game, id)
     if slot < 0 || slot.to_u64() >= size { return }
-    let _ = ui.changed.update_or_insert(
-        id
-        { => Changed {} }
-        { c =>
-            if c.slots.is_empty() { c.slots = Vec.filled(size, Slot {}) }
-            c.slots[slot.to_u64()] = value
-        }
-    )
+    ui.change(id, { mut c =>
+        if c.slots.is_empty() { c.slots = Vec.filled(size, Slot {}) }
+        c.slots[slot.to_u64()] = value
+    })
 }
 
 /// The label of a component's button, which the record may leave to its type.
