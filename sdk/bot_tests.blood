@@ -112,3 +112,23 @@ test "a screenshot for another session is not ours" {
         assert b.screenshot(100)? is .None
     }
 }
+
+test "a limit on reconnecting ends the waits" {
+    let rules = [rule_login()].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let config = test_config()
+        config.reconnect_limit = .Some(20_000)
+        let b = connect(config)?
+        FakeCtl.refuse_next(1_000)
+        FakeCtl.say(["!close"])
+        let start = Link.now()
+        assert (try b.wait_until(600_000, { _ => false })) is .Err(.NotConnected { .. })
+        assert Link.now() - start == 20_000 && b.connection is .Disconnected
+    }
+}
+
+test "results are JSON" {
+    let how = Outcome { amount: 2, xp_gained: 5, ..did("ok") }
+    let back = std.json.decode<Outcome>(std.json.encode(how))?
+    assert back == how && std.json.encode(how).contains("\"xpGained\":5")
+}

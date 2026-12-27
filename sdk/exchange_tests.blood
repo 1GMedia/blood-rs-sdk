@@ -1,0 +1,132 @@
+namespace sdk
+
+/// An exchange state. `answers` is its action revision and receipt token.
+priv fn exchange(answers: i32, more: str, session: i32 = 1) -> str {
+    let controls = r#""controls":{"home":1,"collectAll":5,"buy0":10,"buy1":11,"sell1":12,"find":20,"quantity":21,"price":22,"confirm":23,"view0":30,"cancel":31,"collect":32,"collectNotes":33}"#
+    let ge = "{\"isOpen\":true,\"session\":$session,\"revision\":$answers,\"actionRevision\":$answers,$controls,$more}"
+    standing_at(3181, 3443, answers, ",\"nearbyLocs\":[{\"id\":1,\"name\":\"Grand Exchange table\",\"x\":3180,\"z\":3443,\"distance\":1,\"optionsWithIndex\":[{\"text\":\"Exchange\",\"opIndex\":2}]}],\"modalOpen\":true,\"interface\":{\"isOpen\":true,\"interfaceId\":40000},\"ge\":$ge")
+}
+
+priv fn ge_closed(tick: i32, near: str) -> str { standing_at(3181, 3443, tick, ",\"nearbyLocs\":[$near]") }
+priv const FAR_TREE: str = r#"{"id":9,"name":"Tree","x":3190,"z":3443,"distance":9}"#
+priv const GE_TABLE: str = r#"{"id":1,"name":"Grand Exchange table","x":3180,"z":3443,"distance":1,"optionsWithIndex":[{"text":"Exchange","opIndex":2}]}"#
+
+priv const GE_HOME: str = r#""screen":"home","offers":[]"#
+priv const LOGS_OFFER: str = r#"{"id":7,"slot":0,"item":1511,"name":"Logs","side":"buy","quantity":10,"price":20,"remaining":10,"filled":0,"state":"open"}"#
+
+priv fn ge_status(enabled: bool) -> Rule { Rule { on: "GET http://localhost:8888/api/market/status", say: ["200", "{\"enabled\":$enabled}"], times: 9 } }
+
+priv fn ge_draft(quantity: i32, price: i32, input: str = "") -> str {
+    let asks = if input.is_empty() { "null" } else { "\"$input\"" }
+    "\"screen\":\"draft\",\"offers\":[],\"input\":$asks,\"draft\":{\"item\":1511,\"side\":\"buy\",\"quantity\":$quantity,\"price\":$price,\"slot\":0}"
+}
+
+test "an offer goes through every window and is checked against the receipt" {
+    let catalog = r#""screen":"catalog","offers":[],"search":{"query":"","side":"buy","total":900}"#
+    let placed = "\"screen\":\"offer\",\"offers\":[$LOGS_OFFER],\"receipt\":{\"token\":8,\"kind\":\"place\",\"offerId\":7}"
+    let rules = [
+        rule_start(exchange(1, GE_HOME)),
+        rule_on("\"componentId\":1,", [exchange(2, GE_HOME)]),
+        rule_on("\"componentId\":10", [exchange(3, catalog)]),
+        rule_on("\"componentId\":20", [exchange(4, "$catalog,\"input\":\"item\"")]),
+        rule_on("\"value\":1511", [exchange(5, ge_draft(1, 20))]),
+        rule_on("\"componentId\":21", [exchange(6, ge_draft(1, 20, "quantity"))]),
+        rule_on("\"value\":10", [exchange(7, ge_draft(10, 20))]),
+        // The price is right already, so nothing asks for it.
+        rule_on("\"componentId\":23", [exchange(8, placed)]),
+        rule_on("\"componentId\":1,", [exchange(9, "\"screen\":\"home\",\"offers\":[$LOGS_OFFER]")]),
+        rule_on("\"componentId\":30", [exchange(10, "\"screen\":\"offer\",\"selectedOffer\":7,\"offers\":[$LOGS_OFFER]")]),
+        rule_on("\"componentId\":31", [exchange(11, "\"screen\":\"offer\",\"offers\":[${LOGS_OFFER.replace("open", "cancelled")}],\"receipt\":{\"token\":11,\"kind\":\"cancel\",\"offerId\":7}")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let request = GeRequest { item: 1511, side: .Buy, quantity: 10, price: 20 }
+        assert b.place_offer(GeRequest { item: 1511, side: .Buy, quantity: 2_000_000_000, price: 20 })?.reason == "invalid_argument"
+        let how = b.place_offer(request)?
+        assert (how.message, how.success) == ("Placed buy offer #7; 0/10 filled.", true)
+        let gone = b.cancel_offer(7)?
+        assert gone.success && gone.offer.map_or(false, { move o => o.state is .Cancelled })
+    }
+}
+
+test "a result that was not seen is unknown and never sent again" {
+    let old = r#""screen":"home","offers":[],"receipt":{"token":10,"kind":"collect","items":3,"coins":4}"#
+    let cases = [
+        // A state that only repeats the last receipt is no answer.
+        ([exchange(1, old).replace("\"revision\":1", "\"revision\":2")].to_vec(), "timeout", true),
+        ([exchange(2, GE_HOME, 2)].to_vec(), "session_changed", true),
+        ([ge_closed(3, FAR_TREE)].to_vec(), "session_changed", true),
+        ([exchange(2, "$GE_HOME,\"error\":\"Nothing to collect.\"")].to_vec(), "server_rejected", false),
+        ([exchange(2, r#""screen":"home","offers":[],"receipt":{"token":11,"kind":"collect","items":0,"coins":0}"#)].to_vec(), "", false),
+    ]
+    for (states, reason, unknown) in cases {
+        let rules = [rule_start(exchange(1, old)), rule_on("\"componentId\":5", states)].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            let how = b.collect_all()?
+            assert (how.reason, how.is_unknown, how.success) == (reason.clone(), unknown, reason.is_empty())
+            assert FakeCtl.sent().filter({ s => s.contains("clickComponent") }).len() == 1
+        }
+    }
+}
+
+test "a closed exchange opens again from here, but nothing travels for it" {
+    let collected = r#""screen":"home","offers":[],"receipt":{"token":1,"kind":"collect","items":0,"coins":9}"#
+    let near = [
+        ge_status(true), rule_start(ge_closed(1, GE_TABLE)), rule_on("interactLoc", [exchange(2, GE_HOME)]),
+        rule_on("\"componentId\":5", [exchange(3, collected)]),
+    ].to_vec()
+    provide { Link.Fake(near, "") } {
+        let b = connect(test_config())?
+        assert b.collect_all()?.coins == 9
+    }
+    let far = [ge_status(true), rule_start(ge_closed(1, FAR_TREE))].to_vec()
+    provide { Link.Fake(far, "") } {
+        let b = connect(test_config())?
+        assert b.collect_all()?.reason == "no_interface"
+        assert !std.text.join(FakeCtl.sent(), "").contains("walkTo")
+        assert b.open_ge()?.reason == "no_target"
+    }
+}
+
+test "without an exchange on the server nothing is sent" {
+    let rules = [ge_status(false), rule_start(ge_closed(1, GE_TABLE))].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let request = GeRequest { item: 1511, side: .Buy, quantity: 1, price: 1 }
+        for how in [b.open_ge()?, b.search_ge("logs")?, b.place_offer(request)?, b.cancel_offer(1)?, b.collect_all()?] {
+            assert (how.reason, how.message) == ("ge_unavailable", NO_EXCHANGE.clone())
+        }
+        assert b.send_ge_search("logs")?.reason == .Some("ge_unavailable")
+        assert b.send_ge_search("logs;")?.reason == .Some("invalid_argument")
+        assert !std.text.join(FakeCtl.sent(), "").contains("sdk_action")
+    }
+}
+
+test "market requests carry the options and no password" {
+    let quote = r#"{"id":1511,"item":1511,"name":"Logs","bid":19,"ask":null,"vwap":20.5,"changePercent":-2.5}"#
+    let rules = [
+        Rule { on: "/api/market/items?q=logs+%26+runes&days=7&limit=10&offset=20&sort=name-desc", say: ["200", "{\"items\":[$quote],\"total\":1,\"sort\":\"name-desc\",\"summary\":{\"totalItems\":9}}"] },
+        Rule { on: "/api/market/items/1511?days=30", say: ["200", quote] },
+        Rule { on: "/api/market/items/1511/history?interval=3600000&from=1", say: ["200", r#"{"item":1511,"history":[{"time":1,"vwap":20}]}"#] },
+        Rule { on: "items/99999?", say: ["404", r#"{"error":"Tradeable item not found"}"#] },
+        Rule { on: "items/1?", say: ["503", r#"{"error":"Off.","reason":"ge_unavailable"}"#] },
+        Rule { on: "items/2?", say: ["502", "Bad gateway"] },
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let config = test_config()
+        config.launch_url = "http://localhost:8888/bot?password=never-send"
+        let m = Bot.new(config).market()?
+        assert m.origin == "http://localhost:8888"
+        let found = m.items("logs & runes", .Some(.NameDesc), 7, 10, 20)?
+        assert found.items[0].vwap == .Some(20.5) && found.summary.total_items == 9
+        assert m.item(1511, 30)?.bid == .Some(19)
+        assert m.history(1511, .Some(1), .None, HOUR_MS)?.history.len() == 1
+        assert (try m.item(99999)) == .Err(.Failed { status: 404, why: "Market API 404: Tradeable item not found" })
+        assert (try m.item(1)) == .Err(.Unavailable { why: "Off." })
+        assert (try m.item(2)) == .Err(.Failed { status: 502, why: "Market API 502: expected JSON from the game HTTP origin." })
+        assert (try m.item(-1)) is .Err(_)
+        assert !std.text.join(FakeCtl.sent(), "").contains("never-send")
+    }
+    assert (try MarketClient.at("ws://localhost")) is .Err(_)
+}

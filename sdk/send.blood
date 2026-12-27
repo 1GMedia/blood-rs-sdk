@@ -316,3 +316,19 @@ priv fn scanned<T: std.Json>(r: ActionResult) -> Vec<T> {
     if !r.success { return [] }
     try { std.json.decode<Vec<T>>(std.json.encode(data))? } catch { std.json.Bad { .. } => [] }
 }
+
+/// Filters the catalogue of the open Grand Exchange. A success means that it was sent: `search_ge` waits
+/// for the answer.
+pub fn Bot.send_ge_search(mut b: Bot, query: str) -> ActionResult needs { Link } fails { Halt } {
+    if !is_ge_query(query) {
+        return refused("invalid_argument", "GE search accepts up to 48 letters, digits, spaces and apostrophes/parentheses/*/hyphens.")
+    }
+    match b.ge() {
+        .Some(ge) if ge.screen is .Catalog => return b.send_action(.SearchGe { query: query.clone() })?,
+        .Some(_) => (),
+        .None => {
+            match b.refuse_ge() { .Some(o) => return refused(o.reason, o.message), .None => () }
+        }
+    }
+    refused("no_interface", "Open the GE catalogue at the exchange first.")
+}
