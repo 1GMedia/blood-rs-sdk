@@ -1,0 +1,134 @@
+/// Chat that programs send with one HTTP request. A long message goes out in parts.
+namespace gateway
+
+/// One request that is on its way out.
+priv struct Say {
+    /// The link that waits for the answer.
+    link: u64
+    bot: str
+    /// The player a private message goes to. Empty for public chat.
+    to: str
+    parts: Vec<str>
+    /// How many parts are done.
+    done: u64 = 0
+    /// How long the game client gets for each part.
+    timeout_ms: i64
+    /// The JSON objects of the finished parts, joined with commas.
+    results: str = ""
+}
+
+priv struct Says {
+    made: u64 = 0
+    open: Map<u64, Say> = Map.new()
+    /// The parts waiting for each bot, first the one that is out. A bot has one out at a time: the
+    /// server takes one chat packet per tick, and old clients answer without saying which one.
+    queues: Map<str, Vec<u64>> = Map.new()
+    /// The parts that are out, by action id, with their timeout.
+    out: Map<str, (u64, u64)> = Map.new()
+}
+
+/// About one tick, so the parts of a message don't collide.
+priv const PART_GAP_MS: u64 = 600
+
+/// The part length for a server that hasn't told its limit.
+priv const DEFAULT_PART: u64 = 80
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ChatAction {
+    @std.Json(rename: "type")
+    kind: str
+    @std.Json(omit_empty: true)
+    target_name: Option<str>
+    message: str
+    reason: str = "HTTP chat"
+}
+
+@derive(std.Json)
+priv struct SayFailure {
+    success: bool = false
+    message: str
+    @std.Json(omit_empty: true)
+    reason: Option<str> = .None
+}
+
+/// Sends `text` as a bot and answers `link` when that is done.
+pub fn Gateway.say(mut g: Gateway, link: u64, b: u64, move to: str, text: str, timeout_ms: i64) {
+    let limit = g.bots[b].max_message_length ?? 0
+    let parts = sdk.chunk_message(text, if limit > 0 { limit.to_u64() } else { DEFAULT_PART })
+    g.says.made += 1
+    let id = g.says.made
+    g.says.open.insert(id, Say { link, bot: g.bots[b].name.clone(), to, parts, timeout_ms })
+    g.say_dispatch(id)
+}
+
+/// Queues the next part of a message.
+pub fn Gateway.say_dispatch(mut g: Gateway, id: u64) {
+    let .Some(s) = g.says.open.get_view(id) else { return }
+    let bot = s.bot.clone()
+    g.says.queues.push_entry(bot.clone(), id)
+    if g.says.queues.get_view(bot) is .Some(q) && q.len() == 1 { g.say_send(id) }
+}
+
+/// Sends the next part of a message to the game client.
+priv fn Gateway.say_send(mut g: Gateway, id: u64) {
+    let .Some(s) = g.says.open.get_view(id) else { return }
+    let (kind, target_name): (str, Option<str>) = if s.to.is_empty() { ("say", .None) } else { ("privateMessage", .Some(s.to.clone())) }
+    let action = std.json.encode(ChatAction { kind, target_name, message: s.parts[s.done].clone() })
+    let bot = s.bot.clone()
+    let timeout_ms = s.timeout_ms
+    g.says.made += 1
+    let action_id = "http-${g.says.made}-${g.nonce()}"
+    let timer = g.timers.add(g.clock + timeout_ms.to_u64(), .SayTimeout { action_id: action_id.clone() })
+    g.says.out.insert(action_id.clone(), (id, timer))
+    let .Some(b) = g.find_bot(bot) else { return }
+    g.bots[b].action_id = .Some(action_id.clone())
+    g.send_bot(b, sdk.SyncToBotMessage { kind: "action", action, action_id: .Some(action_id), action_timeout_ms: .Some(timeout_ms) })
+}
+
+/// Takes a game client's result if it answers a part. `result` is a JSON object.
+pub fn Gateway.say_answered(mut g: Gateway, action_id: str, result: str, success: bool) -> bool {
+    let .Some((id, timer)) = g.says.out.remove(action_id) else { return false }
+    g.timers.cancel(timer)
+    g.say_done(id, result, success)
+    true
+}
+
+pub fn Gateway.say_timed_out(mut g: Gateway, action_id: str) {
+    let .Some((id, _)) = g.says.out.remove(action_id) else { return }
+    let timeout_ms = if g.says.open.get_view(id) is .Some(s) { s.timeout_ms } else { 0 }
+    let failure = SayFailure { message: "Say timed out after ${timeout_ms}ms (game client did not answer)", reason: .Some("timeout") }
+    g.say_done(id, std.json.encode(failure), false)
+}
+
+/// Notes the result of a part, sends the bot's next one, and goes on with the message.
+priv fn Gateway.say_done(mut g: Gateway, id: u64, result: str, success: bool) {
+    let .Some(s) = g.says.open.remove(id) else { return }
+    let queue = g.says.queues.take_or(s.bot, [])
+    let _ = queue.remove(0) ?? id
+    let next = if queue.is_empty() { 0 } else { queue[0] }
+    if !queue.is_empty() { g.says.queues.insert(s.bot.clone(), queue) }
+
+    s.push_result(result)
+    if success && s.done < s.parts.len() {
+        let _ = g.timers.add(g.clock + PART_GAP_MS, .SayNext { say: id })
+        g.says.open.insert(id, s)
+    } else {
+        // Waiting out the timeout for each part that's left would help nobody.
+        while s.done < s.parts.len() { s.push_result(r#"{"success":false,"message":"Skipped: previous chunk failed"}"#) }
+        let to = if s.to.is_empty() { "" } else { "\"to\":${std.json.encode(s.to)}," }
+        g.answer_json(s.link, if success { 200 } else { 502 }, "say", s.bot, "{\"ok\":$success,$to\"results\":[${s.results}]}")
+    }
+    if next != 0 { g.say_send(next) }
+}
+
+/// Adds `result`, a JSON object, with the text of the part it belongs to.
+priv fn Say.push_result(mut s: Say, result: str) {
+    if s.done >= s.parts.len() { return }
+    let members = result.trim()[1..].trim_start()
+    if s.done > 0 { s.results.push(",") }
+    s.results.push("{\"chunk\":${std.json.encode(s.parts[s.done])}")
+    if !members.starts_with("}") { s.results.push(",") }
+    s.results.push(members)
+    s.done += 1
+}

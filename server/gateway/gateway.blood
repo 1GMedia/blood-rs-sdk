@@ -1,0 +1,993 @@
+namespace gateway
+
+pub struct Config {
+    pub port: u16 = 7780
+    pub hostname: str = "0.0.0.0"
+    /// A second listener that clients reach directly, with compressed messages. 0 is off.
+    pub public_port: u16 = 0
+    /// Bots and SDK programs need the bot's password, which the login server checks.
+    pub auth: bool = false
+    pub login_host: str = "localhost"
+    pub login_port: u16 = 43500
+    /// The game server's private management address, which knows refused clients.
+    pub engine_url: str = "http://127.0.0.1:8898"
+    /// Where memory samples go. Empty is nowhere.
+    pub diagnostics_dir: str = ""
+}
+
+/// A game client's bot. It stays after the client disconnects, with its last state.
+pub struct Bot {
+    pub name: str
+    pub link: Option<u64> = .None
+    pub client_id: str = ""
+    pub state: Option<BotState> = .None
+    /// When the state came in, in Unix milliseconds. 0 is never.
+    pub state_at: i64 = 0
+    /// SDK programs were sent `state`, or a frame it repeats.
+    priv fanned_out: bool = false
+    /// The action that a result without an id answers.
+    priv action_id: Option<str> = .None
+    priv screenshot_id: Option<str> = .None
+    pub max_message_length: Option<i32> = .None
+    /// The chat of every state so far, which outlives reconnects.
+    pub chat: sdk.ChatHistory
+}
+
+/// An SDK program that controls or watches a bot.
+pub struct SdkSession {
+    /// The gateway makes this up. `client_id` comes from the program and is only a label: trusting it
+    /// would let one program take over another's session.
+    pub id: str
+    pub client_id: str
+    pub bot: str
+    pub mode: sdk.ConnectionMode
+}
+
+pub fn mode_name(mode: sdk.ConnectionMode) -> str {
+    match mode {
+        .Control => "control"
+        .Observe => "observe"
+    }
+}
+
+/// A game client that waits for the one it replaces to leave.
+priv struct Takeover {
+    link: u64
+    client_id: str
+    max_message_length: Option<i32>
+    timer: u64
+}
+
+priv struct BotConnect {
+    link: u64
+    name: str
+    client_id: str
+    max_message_length: Option<i32>
+}
+
+priv struct SdkConnect {
+    link: u64
+    name: str
+    client_id: str
+    mode: sdk.ConnectionMode
+}
+
+/// What goes on once a password is checked.
+priv enum Check {
+    Bot(BotConnect)
+    Sdk(SdkConnect)
+    Web(WebRequest)
+}
+
+priv struct PendingCheck {
+    check: Check
+    timer: u64
+}
+
+/// The revisions of a refused game client and of the server.
+@derive(Copy)
+pub struct Outdated {
+    pub client: i64
+    pub server: i64
+}
+
+/// Unsent bytes across all connections. A few slow readers must not use up the machine's memory.
+@derive(Copy)
+priv struct Pressure {
+    buffered: u64 = 0
+    peak: u64 = 0
+    closed: u64 = 0
+    skipped_states: u64 = 0
+}
+
+/// A connection with more unsent bytes than this is dropped.
+priv const MAX_UNSENT: u64 = 2097152
+/// Above this total, the connections with the most unsent bytes are dropped.
+priv const MAX_TOTAL_UNSENT: u64 = 67108864
+/// A program this far behind misses states until it catches up. The next one replaces them anyway.
+priv const SKIP_STATES_ABOVE: u64 = 262144
+
+/// The login server can wait 10 seconds for its database, so this is longer.
+priv const AUTH_TIMEOUT_MS: u64 = 15000
+priv const LOOKUP_TIMEOUT_MS: u64 = 1000
+/// How long a replaced client has to save and disconnect.
+priv const TAKEOVER_TIMEOUT_MS: u64 = 5000
+/// How long the game server gets to log the replaced client out.
+priv const TAKEOVER_SETTLE_MS: u64 = 700
+priv const RECONNECT_MS: u64 = 5000
+priv const SNAPSHOT_MS: u64 = 10000
+priv const SAMPLE_MS: u64 = 30000
+priv const SWEEP_MS: u64 = 4000
+
+/// Bots publish about once per tick, so this long without a state means trouble.
+priv const STALE_AFTER_MS: i64 = 8000
+
+/// Request connections close after this much silence.
+priv const REQUEST_IDLE_MS: u64 = 10000
+/// WebSockets are pinged after this much silence, and dropped after twice as much.
+priv const PING_AFTER_MS: u64 = 60000
+/// How long a client has to take the last bytes.
+priv const CLOSING_MS: u64 = 5000
+
+/// All of the gateway's state. It does no I/O: the event loop fills `Link.rx`, calls in, and then
+/// writes what `take_changed`, `take_log`, `take_logins` and `take_lookups` hand out.
+pub struct Gateway {
+    pub config: Config
+    /// Unix milliseconds.
+    pub now: i64
+    /// Milliseconds on the monotonic clock.
+    pub clock: u64
+    pub date: [u8; 37]
+    priv rng: std.rand.Rng
+    /// By slot, the low half of a link's id. The id of a free slot is 0.
+    pub links: Vec<Link> = []
+    priv free: Vec<u64> = []
+    priv made: u64 = 0
+    /// Links with something to write or to end.
+    priv changed: Vec<u64> = []
+    /// Links that ended and whose owner hasn't been told off yet.
+    priv ended: Vec<u64> = []
+    /// Links whose answer is written and that may have another request waiting.
+    priv resumed: Vec<u64> = []
+    pub bots: Vec<Bot> = []
+    priv bot_at: Map<str, u64> = Map.new()
+    /// By link.
+    pub sdks: Map<u64, SdkSession> = Map.new()
+    priv sessions_made: u64 = 0
+    /// The links of each bot's SDK programs, in the order they connected.
+    priv watchers: Map<str, Vec<u64>> = Map.new()
+    /// By bot index.
+    priv takeovers: Map<u64, Takeover> = Map.new()
+    pub timers: Timers
+    priv login_ready: bool = false
+    priv logins: Vec<str> = []
+    /// By reply id.
+    priv checks: Map<str, PendingCheck> = Map.new()
+    /// By link.
+    priv lookups: Map<u64, (SdkConnect, u64)> = Map.new()
+    priv lookups_out: Vec<(u64, str)> = []
+    /// The login server connection should be made now.
+    priv reconnect: bool = false
+    priv sample_due: bool = false
+    priv says: Says = Says {}
+    pub traffic: TrafficMeter
+    pub fields: FieldSampler
+    priv pressure: Pressure = Pressure {}
+    priv log: Vec<LogLine> = []
+}
+
+pub struct LogLine {
+    pub text: str
+    pub is_error: bool
+}
+
+/// A gateway that starts at `now`. `seed` should be random.
+pub fn Gateway.new(move config: Config, now: i64, clock: u64, seed: u64) -> Gateway {
+    let auth = config.auth
+    let g = Gateway {
+        config
+        now
+        clock
+        date: date_line(now)
+        rng: std.rand.seeded(seed)
+        timers: Timers.new()
+        traffic: TrafficMeter.new(now)
+        fields: FieldSampler.new()
+        reconnect: auth
+    }
+    let _ = g.timers.add(clock + SNAPSHOT_MS, .TrafficSnapshot)
+    let _ = g.timers.add(clock + SAMPLE_MS, .MemorySample)
+    let _ = g.timers.add(clock + SWEEP_MS, .Sweep)
+    g
+}
+
+priv fn date_line(now: i64) -> [u8; 37] { http.date_header(std.time.Timestamp { ns: now * 1000000 }) }
+
+/// Moves the clocks. Call it before anything else that happens.
+pub fn Gateway.set_time(mut g: Gateway, now: i64, clock: u64) {
+    if now / 1000 != g.now / 1000 { g.date = date_line(now) }
+    g.now = now
+    g.clock = clock
+}
+
+pub fn Gateway.say_log(mut g: Gateway, text: str) { g.log.push(LogLine { text: "[Gateway] $text", is_error: false }) }
+
+pub fn Gateway.say_error(mut g: Gateway, text: str) { g.log.push(LogLine { text: "[Gateway] $text", is_error: true }) }
+
+/// Six random letters and digits.
+pub fn Gateway.nonce(mut g: Gateway) -> str {
+    let out = ""
+    for _ in 0..6 { out.push_scalar("abcdefghijklmnopqrstuvwxyz0123456789".byte(g.rng.below(36)).to_u32()) }
+    out
+}
+
+pub fn Gateway.take_log(mut g: Gateway) -> Vec<LogLine> { std.mem.take(mut g.log) }
+
+/// Links to write from, close or free.
+pub fn Gateway.take_changed(mut g: Gateway) -> Vec<u64> { std.mem.take(mut g.changed) }
+
+/// Messages for the login server.
+pub fn Gateway.take_logins(mut g: Gateway) -> Vec<str> { std.mem.take(mut g.logins) }
+
+/// Links and bot names to ask the game server about. `looked_up` takes the answers.
+pub fn Gateway.take_lookups(mut g: Gateway) -> Vec<(u64, str)> { std.mem.take(mut g.lookups_out) }
+
+/// Whether the answer to a lookup is still wanted.
+pub fn Gateway.wants_lookup(g: Gateway, link: u64) -> bool { g.lookups.contains(link) }
+
+/// Whether to connect to the login server now.
+pub fn Gateway.take_reconnect(mut g: Gateway) -> bool { std.mem.replace(mut g.reconnect, false) }
+
+/// Whether a memory sample is due.
+pub fn Gateway.take_sample(mut g: Gateway) -> bool { std.mem.replace(mut g.sample_due, false) }
+
+// Links
+
+priv const SLOT_MASK: u64 = 0xffffffff
+
+/// The slot of a link that still exists.
+pub fn Gateway.slot(g: Gateway, id: u64) -> Option<u64> {
+    let slot = id & SLOT_MASK
+    if id != 0 && slot < g.links.len() && g.links[slot].id == id { .Some(slot) } else { .None }
+}
+
+/// Adds a client that connected from `address`.
+pub fn Gateway.connected(mut g: Gateway, address: str, public: bool) -> u64 {
+    let slot = g.free.pop() ?? g.links.len()
+    g.made += 1
+    let id = ((g.made & SLOT_MASK) << 32) | slot
+    let l = Link {
+        id
+        public
+        address: address.clone()
+        heard_at: g.clock
+        rx: std.bytes.Bytes.new()
+        tx: std.bytes.Bytes.new()
+    }
+    if slot == g.links.len() { g.links.push(l) } else { g.links[slot] = l }
+    id
+}
+
+/// Frees a link whose socket is closed.
+pub fn Gateway.release(mut g: Gateway, id: u64) {
+    let .Some(s) = g.slot(id) else { return }
+    g.pressure.buffered -= g.links[s].unsent()
+    let owned = g.links[s].owner != .Nobody || g.links[s].connecting
+    if owned { g.leave(id) }
+    g.links[s] = Link { id: 0, public: false, address: "", heard_at: 0, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    g.free.push(s)
+}
+
+/// The client is gone. Its link stays until `release`.
+pub fn Gateway.hung_up(mut g: Gateway, id: u64) {
+    g.drop_link(id)
+    g.settle()
+}
+
+/// Whether a link is an open WebSocket.
+pub fn Gateway.is_open(g: Gateway, id: u64) -> bool { g.slot(id) is .Some(s) && g.links[s].is_open() }
+
+/// Ends a link without writing the rest.
+priv fn Gateway.drop_link(mut g: Gateway, id: u64) {
+    let .Some(s) = g.slot(id) else { return }
+    if g.links[s].phase == .Dropped { return }
+    if g.links[s].is_open() { g.ended.push(id) }
+    g.links[s].phase = .Dropped
+    g.changed.push(id)
+}
+
+/// Closes a WebSocket after what is already queued.
+priv fn Gateway.close(mut g: Gateway, id: u64, code: u16, why: str) {
+    let .Some(s) = g.slot(id) else { return }
+    if !g.links[s].is_open() { return }
+    let payload: Vec<u8> = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    payload.push_bytes(why)
+    g.push_frame(s, http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, .None))
+    g.links[s].phase = .Closing
+    g.links[s].heard_at = g.clock
+    g.ended.push(id)
+}
+
+pub fn Gateway.push_frame(mut g: Gateway, s: u64, frame: std.bytes.Bytes) {
+    g.links[s].tx.push_bytes(frame.view_of())
+    g.pressure.buffered += frame.len()
+    g.pressure.peak = std.num.max(g.pressure.peak, g.pressure.buffered)
+    g.changed.push(g.links[s].id)
+}
+
+/// The socket took `n` more bytes and may not take more now.
+pub fn Gateway.wrote(mut g: Gateway, id: u64, n: u64) {
+    let .Some(s) = g.slot(id) else { return }
+    if n > 0 {
+        g.links[s].wrote(n)
+        g.links[s].heard_at = g.clock
+        g.pressure.buffered -= n
+    }
+    if g.links[s].unsent() > MAX_UNSENT {
+        g.pressure.closed += 1
+        g.hung_up(id)
+    }
+}
+
+/// Drops the slowest readers while there is too much unsent in total. Call it once sockets took what
+/// they could.
+pub fn Gateway.relieve(mut g: Gateway) {
+    if g.pressure.buffered <= MAX_TOTAL_UNSENT { return }
+    let slow: Vec<(u64, u64)> = []
+    for l in g.links { if l.id != 0 && l.phase != .Dropped && l.unsent() > 0 { slow.push((l.unsent(), l.id)) } }
+    slow.sort_by { a, b => b.0.cmp(a.0) }
+    let left = g.pressure.buffered
+    for (bytes, id) in slow {
+        if left <= MAX_TOTAL_UNSENT / 4 * 3 { break }
+        left -= bytes
+        g.pressure.closed += 1
+        g.drop_link(id)
+    }
+    g.settle()
+}
+
+/// Whether a message may still be queued on a WebSocket. One that is too far behind is dropped.
+priv fn Gateway.can_send(mut g: Gateway, id: u64) -> bool {
+    let .Some(s) = g.slot(id) else { return false }
+    if !g.links[s].is_open() { return false }
+    if g.links[s].unsent() <= MAX_UNSENT { return true }
+    g.pressure.closed += 1
+    g.drop_link(id)
+    false
+}
+
+/// Sends text to a client that hasn't said who it is, so it isn't counted.
+pub fn Gateway.send_plain(mut g: Gateway, id: u64, text: str) {
+    if !g.can_send(id) { return }
+    let .Some(s) = g.slot(id) else { return }
+    g.push_frame(s, text_frame(text, g.links[s].packs))
+}
+
+priv fn Gateway.send_error(mut g: Gateway, id: u64, kind: str, error: str) {
+    g.send_plain(id, std.json.encode(sdk.SyncToSdkMessage { kind: kind.clone(), error: .Some(error.clone()) }))
+}
+
+pub fn Gateway.send_bot(mut g: Gateway, bot: u64, message: sdk.SyncToBotMessage) {
+    let .Some(id) = g.bots[bot].link else { return }
+    if !g.can_send(id) { return }
+    let .Some(s) = g.slot(id) else { return }
+    let text = std.json.encode(message)
+    g.traffic.record(.BotOut, g.bots[bot].name, "", g.links[s].label, text.len())
+    g.push_frame(s, text_frame(text, g.links[s].packs))
+}
+
+priv fn Gateway.send_sdk(mut g: Gateway, id: u64, message: sdk.SyncToSdkMessage) {
+    g.send_text(id, std.json.encode(message), mut .None, mut .None)
+}
+
+/// Sends the same text to every SDK program of a bot. It is framed once.
+priv fn Gateway.fan_out(mut g: Gateway, bot: str, text: str, is_state: bool) {
+    let plain: Option<std.bytes.Bytes> = .None
+    let packed: Option<std.bytes.Bytes> = .None
+    for id in g.watchers.get_cloned(bot) ?? [] {
+        if is_state && g.slot(id) is .Some(s) && g.links[s].unsent() >= SKIP_STATES_ABOVE {
+            g.pressure.skipped_states += 1
+            continue
+        }
+        g.send_text(id, text, mut plain, mut packed)
+    }
+}
+
+/// Sends `text` to an SDK program, with the frames made for others if there are any.
+priv fn Gateway.send_text(mut g: Gateway, id: u64, text: str, mut plain: Option<std.bytes.Bytes>, mut packed: Option<std.bytes.Bytes>) {
+    if !g.can_send(id) { return }
+    let .Some(s) = g.slot(id) else { return }
+    let .Some(session) = g.sdks.get_view(id) else { return }
+    g.traffic.record(.SdkOut, session.bot, mode_name(session.mode), g.links[s].label, text.len())
+    if g.links[s].packs {
+        if packed.is_none() { packed = .Some(text_frame(text, true)) }
+        if packed is .Some(frame) { g.push_frame(s, frame) }
+    } else {
+        if plain.is_none() { plain = .Some(text_frame(text, false)) }
+        if plain is .Some(frame) { g.push_frame(s, frame) }
+    }
+}
+
+// Incoming bytes
+
+/// Handles what was added to a link's `rx`.
+pub fn Gateway.received(mut g: Gateway, id: u64) {
+    let .Some(s) = g.slot(id) else { return }
+    g.links[s].heard_at = g.clock
+    g.links[s].pinged = false
+    g.read(id)
+    g.settle()
+}
+
+pub fn Gateway.read(mut g: Gateway, id: u64) {
+    let .Some(s) = g.slot(id) else { return }
+    let at: u64 = 0
+    loop {
+        let more = match g.links[s].phase {
+            .Request => g.read_request(s, mut at)
+            .Open => g.read_message(s, mut at)
+            .Closing | .Dropped => {
+                at = g.links[s].rx.len()
+                false
+            }
+            .Answering => false
+        }
+        if !more { break }
+    }
+    if at > 0 { g.links[s].rx.consume(at) }
+}
+
+/// Whether there may be another message.
+priv fn Gateway.read_message(mut g: Gateway, s: u64, mut at: u64) -> bool {
+    let id = g.links[s].id
+    let limit = if g.links[s].owner == .Nobody { MAX_FIRST_MESSAGE } else { MAX_MESSAGE }
+    match g.links[s].next_message(mut at, limit) {
+        .More => return false
+        .Text(text) => g.message(id, text)
+        .Ping(payload) => g.push_frame(s, http.ws_encode_frame(true, http.WS_OPCODE_PONG, payload, .None))
+        .Pong => ()
+        .Close(code) => g.close(id, code ?? http.WS_CLOSE_NORMAL, "")
+        .Broken { code, why } => g.close(id, code, why)
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(rename: "type")
+    kind: str
+}
+
+/// Handles one message of a WebSocket.
+pub fn Gateway.message(mut g: Gateway, id: u64, text: str) {
+    let .Some(s) = g.slot(id) else { return }
+    let owner = g.links[s].owner
+    match owner {
+        .Bot(b) => g.traffic.record(.BotIn, g.bots[b].name, "", g.links[s].label, text.len())
+        .Sdk => if g.sdks.get_view(id) is .Some(session) {
+            g.traffic.record(.SdkIn, session.bot, mode_name(session.mode), g.links[s].label, text.len())
+        }
+        .Nobody => g.traffic.record(.PendingIn, "", "", g.links[s].label, text.len())
+    }
+    if owner == .Nobody {
+        let e = std.json.decode<Envelope>(text) catch { std.json.Bad { .. } => return g.reject(id, text) }
+        if e.kind.starts_with("sdk_") {
+            g.sdk_message(id, text)
+        } else if e.kind == "connected" {
+            g.bot_message(id, text)
+        }
+    } else if owner == .Sdk {
+        g.sdk_message(id, text)
+    } else {
+        g.bot_message(id, text)
+    }
+}
+
+/// Says what is wrong with a message and closes the link. Every real client sends well-formed ones,
+/// so this is a broken client or a probe.
+priv fn Gateway.reject(mut g: Gateway, id: u64, text: str) {
+    let why = try { message_fault(std.json.decode<std.json.Value>(text)?) } catch { std.json.Bad { .. } => "malformed JSON" }
+    g.say_error("Rejecting frame: $why")
+    g.send_plain(id, std.json.encode(sdk.SyncToBotMessage { kind: "error", error: .Some("Invalid message: $why") }))
+    g.close(id, http.WS_CLOSE_NORMAL, "")
+}
+
+/// What is wrong with a message that is JSON.
+priv fn message_fault(v: std.json.Value) -> str {
+    if !(v is .Object { .. }) { return "expected a JSON object" }
+    if (v.get("type") ?? .Null) is .Str { .. } { "a field has the wrong type" } else { "missing or non-string \"type\"" }
+}
+
+// Passwords
+
+/// Has the login server check a bot's password, then goes on with `check`.
+pub fn Gateway.authenticate(mut g: Gateway, name: str, password: str, move check: Check) {
+    if !g.config.auth { return g.checked(check, .None) }
+    if !g.login_ready { return g.checked(check, .Some("Login server not available")) }
+    let reply_to = "auth-${g.now}-${g.nonce()}"
+    let timer = g.timers.add(g.clock + AUTH_TIMEOUT_MS, .AuthTimeout { reply_to: reply_to.clone() })
+    g.logins.push(std.json.encode(AuthRequest {
+        kind: "sdk_auth"
+        reply_to: reply_to.clone()
+        username: name.clone()
+        password: password.clone()
+        sent_at: g.now
+    }))
+    g.checks.insert(reply_to, PendingCheck { check, timer })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuthRequest {
+    @std.Json(rename: "type")
+    kind: str
+    reply_to: str
+    username: str
+    password: str
+    /// Lets the login server skip requests that timed out here already.
+    sent_at: i64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuthReply {
+    reply_to: Option<str> = .None
+    success: Option<bool> = .None
+    error: Option<str> = .None
+}
+
+/// The login server connection opened.
+pub fn Gateway.login_opened(mut g: Gateway) {
+    g.login_ready = true
+    g.say_log("Connected to login server")
+}
+
+/// The login server connection closed or couldn't be made.
+pub fn Gateway.login_closed(mut g: Gateway) {
+    g.login_ready = false
+    g.logins = []
+    g.say_log("Disconnected from login server, reconnecting in 5s...")
+    let _ = g.timers.add(g.clock + RECONNECT_MS, .Reconnect)
+}
+
+/// Handles a message from the login server.
+pub fn Gateway.login_message(mut g: Gateway, text: str) {
+    let reply = std.json.decode<AuthReply>(text) catch { std.json.Bad { .. } => return g.say_error("Error parsing login server message") }
+    let .Some(reply_to) = reply.reply_to else { return }
+    let .Some(pending) = g.checks.remove(reply_to) else { return }
+    g.timers.cancel(pending.timer)
+    g.checked(pending.check, if reply.success == .Some(true) { .None } else { .Some(reply.error ?? "undefined") })
+    g.settle()
+}
+
+/// Goes on after a password check. `error` is why it failed.
+priv fn Gateway.checked(mut g: Gateway, move check: Check, move error: Option<str>) {
+    match move check {
+        .Bot(c) => g.bot_checked(c, error)
+        .Sdk(c) => g.sdk_checked(c, error)
+        .Web(r) => g.web_checked(r, error)
+    }
+}
+
+// Bots
+
+/// The bot a client label like `alice-1712` belongs to.
+priv fn name_in_label(label: str) -> Option<str> {
+    if label.starts_with("bot-") { return .None }
+    let name = label.split("-")[0].clone()
+    if name.is_empty() || std.bytes.of_str(name).all({ b => std.text.is_ascii_digit(b) }) { .None } else { .Some(name) }
+}
+
+/// The index of a bot, which is added if it is new.
+priv fn Gateway.bot(mut g: Gateway, name: str) -> u64 {
+    if g.bot_at.get_cloned(name) is .Some(b) { return b }
+    g.bots.push(Bot { name: name.clone(), chat: sdk.ChatHistory.new() })
+    g.bot_at.insert(name.clone(), g.bots.len() - 1)
+    g.bots.len() - 1
+}
+
+pub fn Gateway.find_bot(g: Gateway, name: str) -> Option<u64> { g.bot_at.get_cloned(name) }
+
+pub fn Gateway.status_of(g: Gateway, bot: Option<u64>) -> sdk.SessionStatus {
+    let .Some(b) = bot else { return .Dead }
+    if g.bots[b].link.is_none() { return .Dead }
+    if g.now - g.bots[b].state_at > STALE_AFTER_MS { .Stale } else { .Active }
+}
+
+priv fn Gateway.bot_message(mut g: Gateway, id: u64, text: str) {
+    let m = std.json.decode<sdk.BotClientMessage>(text) catch { std.json.Bad { .. } => return g.reject(id, text) }
+    let .Some(s) = g.slot(id) else { return }
+    if m.kind == "connected" {
+        let label = m.client_id ?? ""
+        let given = m.username ?? ""
+        let name = if !given.is_empty() { given } else { name_in_label(label) ?? "default" }
+        let client_id = if label.is_empty() { "bot-${g.now}" } else { label }
+        let connect = BotConnect { link: id, name: name.clone(), client_id, max_message_length: m.max_message_length }
+        return g.authenticate(name, m.password ?? "", .Bot(connect))
+    }
+    let .Bot(b) = g.links[s].owner else { return }
+    if g.bots[b].link != .Some(id) { return }
+    match m.kind {
+        "actionResult" => if is_object(m.result) { g.action_result(b, m.action_id, m.result) }
+        "state" => if is_object(m.state) { g.bot_state(b, m.state) }
+        "screenshot_response" => {
+            let .Some(data_url) = m.data_url else { return }
+            if data_url.is_empty() { return }
+            g.say_log("[${g.bots[b].name}] Screenshot received (${std.text.fmt_f64_fixed(data_url.len().to_f64() / 1024.0, 1)}KB)")
+            let waiting = std.mem.take(mut g.bots[b].screenshot_id)
+            let screenshot_id = if m.screenshot_id.is_some() { m.screenshot_id } else { waiting }
+            let out = sdk.SyncToSdkMessage { kind: "sdk_screenshot_response", screenshot_id, data_url: .Some(data_url) }
+            g.fan_out(g.bots[b].name.clone(), std.json.encode(out), false)
+        }
+        _ => ()
+    }
+}
+
+priv fn is_object(json: str) -> bool { json.trim_start().starts_with("{") }
+
+/// The part of an action result the gateway logs and decides by.
+@derive(std.Json)
+priv struct ResultHead {
+    success: bool = false
+    message: str = ""
+}
+
+priv fn Gateway.action_result(mut g: Gateway, b: u64, move given: Option<str>, result: str) {
+    let head = std.json.decode<ResultHead>(result) ?? ResultHead {}
+    let current = std.mem.take(mut g.bots[b].action_id)
+    let action_id = if given.is_some() { given } else { current }
+    g.say_log("[${g.bots[b].name}] Action result: ${if head.success { "success" } else { "failed" }} - ${head.message}")
+    if action_id is .Some(a) && g.say_answered(a, result, head.success) { return }
+    let out = sdk.SyncToSdkMessage { kind: "sdk_action_result", action_id, result: result.clone() }
+    g.fan_out(g.bots[b].name.clone(), std.json.encode(out), false)
+}
+
+priv fn Gateway.bot_state(mut g: Gateway, b: u64, move json: str) {
+    let name = g.bots[b].name.clone()
+    g.fields.observe(name, json, g.rng.below(FIELD_SAMPLE_EVERY + 1))
+    let (state, chat) = BotState.read(json)
+    let _ = g.bots[b].chat.record(chat)
+    g.bots[b].state_at = g.now
+    let watching: u64 = if g.watchers.get_view(name) is .Some(w) { w.len() } else { 0 }
+    let same_tick = false
+    let repeat = false
+    if g.bots[b].fanned_out && g.bots[b].state is .Some(last) {
+        same_tick = last.tick == state.tick
+        repeat = repeats_last(last, state)
+    }
+    if watching > 0 {
+        if same_tick {
+            g.traffic.record(if repeat { .DedupSkipped } else { .SametickOut }, name, "", Label {}, state.json.len() * watching)
+        }
+        if !repeat { g.fan_out(name, state_message(state.json, g.now), true) }
+    }
+    g.bots[b].fanned_out = watching > 0
+    g.bots[b].state = .Some(state)
+}
+
+/// The `sdk_state` message with a state's own JSON.
+priv fn state_message(state: str, received_at: i64) -> str {
+    let out = str.with_capacity(state.len() + 80)
+    out.push("{\"type\":\"sdk_state\",\"state\":")
+    out.push(state)
+    out.push(",\"stateReceivedAt\":$received_at}")
+    out
+}
+
+priv fn Gateway.bot_checked(mut g: Gateway, move c: BotConnect, move error: Option<str>) {
+    if !g.is_open(c.link) { return }
+    if error is .Some(why) {
+        g.say_log("Bot auth failed: ${c.client_id} -> ${c.name} ($why)")
+        g.send_error(c.link, "error", "Authentication failed: $why")
+        return g.close(c.link, http.WS_CLOSE_NORMAL, "")
+    }
+    let b = g.bot(c.name)
+    let next = Takeover { link: c.link, client_id: c.client_id.clone(), max_message_length: c.max_message_length, timer: 0 }
+    let old = g.bots[b].link
+    if old.is_none() && g.takeovers.contains(b) {
+        // The game server is still logging the last client out. This one takes the waiting one's turn.
+        return g.takeovers.insert(b, next)
+    }
+    if old is .None || old == .Some(c.link) { return g.attach_bot(b, c.link, c.client_id, c.max_message_length) }
+
+    // The old client saves and leaves first. The new one connects once it's gone.
+    g.say_log("Requesting graceful disconnect for existing session: ${g.bots[b].client_id}")
+    g.say_log("New session ${c.client_id} will wait for old session to close")
+    g.send_bot(b, sdk.SyncToBotMessage { kind: "save_and_disconnect", reason: .Some("New session connecting") })
+    let timer = g.timers.add(g.clock + TAKEOVER_TIMEOUT_MS, .TakeoverTimeout { bot: b })
+    next.timer = timer
+    if g.takeovers.replace(b, next) is .Some(older) { g.timers.cancel(older.timer) }
+}
+
+priv fn Gateway.attach_bot(mut g: Gateway, b: u64, id: u64, move client_id: str, max_message_length: Option<i32>) {
+    let .Some(s) = g.slot(id) else { return }
+    // A client that switches to another bot leaves the one it had.
+    if g.links[s].owner is .Bot(before) && before != b { g.leave(id) }
+    g.links[s].owner = .Bot(b)
+    g.bots[b].link = .Some(id)
+    g.bots[b].action_id = .None
+    g.bots[b].screenshot_id = .None
+    g.bots[b].fanned_out = false
+    if max_message_length.is_some() { g.bots[b].max_message_length = max_message_length }
+    g.say_log("Bot connected: $client_id (${g.bots[b].name})")
+    g.bots[b].client_id = client_id
+    g.send_bot(b, sdk.SyncToBotMessage { kind: "status", status: .Some("Connected to gateway") })
+    let news = sdk.SyncToSdkMessage { kind: "sdk_connected", success: .Some(true), max_message_length: g.bots[b].max_message_length }
+    g.fan_out(g.bots[b].name.clone(), std.json.encode(news), false)
+}
+
+// SDK programs
+
+priv fn Gateway.sdk_message(mut g: Gateway, id: u64, text: str) {
+    let m = std.json.decode<sdk.SdkMessage>(text) catch { std.json.Bad { .. } => return g.reject(id, text) }
+    match m.kind {
+        "sdk_connect" => g.sdk_connect(id, m)
+        "sdk_action" => g.sdk_action(id, m)
+        "sdk_screenshot_request" => g.sdk_screenshot(id, m)
+        _ => ()
+    }
+}
+
+/// How much of a program's own label is kept, so it can't flood the log.
+priv const MAX_CLIENT_LABEL: u64 = 64
+
+priv fn Gateway.sdk_connect(mut g: Gateway, id: u64, move m: sdk.SdkMessage) {
+    let .Some(s) = g.slot(id) else { return }
+    let label = m.client_id ?? ""
+    let client_id = if label.is_empty() { "sdk" } else { first_chars(label, MAX_CLIENT_LABEL) }
+    if g.links[s].owner != .Nobody || g.links[s].connecting {
+        g.say_log("Rejected duplicate sdk_connect on existing socket ($client_id -> ${m.username})")
+        return g.send_error(id, "sdk_error", "Already connected on this socket")
+    }
+    g.links[s].connecting = true
+    let connect = SdkConnect { link: id, name: m.username.clone(), client_id, mode: m.mode ?? .Control }
+    g.authenticate(m.username, m.password ?? "", .Sdk(connect))
+}
+
+priv fn first_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == limit { break }
+        out.push_scalar(c)
+        n += 1
+    }
+    out
+}
+
+priv fn Gateway.sdk_checked(mut g: Gateway, move c: SdkConnect, move error: Option<str>) {
+    let .Some(s) = g.slot(c.link) else { return }
+    // It can leave while its password is checked. Registering it then would leave a session behind.
+    if !g.links[s].is_open() { return }
+    if error is .Some(why) {
+        g.links[s].connecting = false
+        g.say_log("SDK auth failed: ${c.client_id} -> ${c.name} ($why)")
+        g.send_error(c.link, "sdk_error", "Authentication failed: $why")
+        return g.close(c.link, http.WS_CLOSE_NORMAL, "")
+    }
+    // A bot without a client may have one that is too old to log in. The game server knows.
+    if g.status_of(g.find_bot(c.name)) == .Dead {
+        let timer = g.timers.add(g.clock + LOOKUP_TIMEOUT_MS, .LookupTimeout { link: c.link })
+        g.lookups_out.push((c.link, c.name.clone()))
+        g.lookups.insert(c.link, (c, timer))
+        return
+    }
+    g.attach_sdk(c)
+}
+
+/// The game server answered about a link's bot, or can't.
+pub fn Gateway.looked_up(mut g: Gateway, link: u64, outdated: Option<Outdated>) {
+    let .Some((c, timer)) = g.lookups.remove(link) else { return }
+    g.timers.cancel(timer)
+    if g.is_open(link) {
+        if outdated is .Some(o) {
+            g.say_log("SDK connect refused: ${c.name}'s client is revision ${o.client} (server ${o.server})")
+            g.send_error(link, "sdk_error", outdated_message(c.name, o))
+            g.close(link, http.WS_CLOSE_NORMAL, "")
+        } else {
+            g.attach_sdk(c)
+        }
+    }
+    g.settle()
+}
+
+priv fn outdated_message(name: str, o: Outdated) -> str {
+    let update = "Update your rs-sdk checkout (git pull, then cd server/webclient && bun install) and restart the client: cd server/webclient && bun src/lite/runner.ts $name. Browser bots (the /bot page) update by reloading."
+    "Bot \"$name\" can't log in: its headless client is revision ${o.client}, but the server now runs revision ${o.server}. $update"
+}
+
+priv fn Gateway.attach_sdk(mut g: Gateway, move c: SdkConnect) {
+    let id = c.link
+    let .Some(s) = g.slot(id) else { return }
+    g.links[s].connecting = false
+    g.links[s].owner = .Sdk
+    g.sessions_made += 1
+    let session = SdkSession { id: "sdks-${g.sessions_made}-${g.nonce()}", client_id: c.client_id.clone(), bot: c.name.clone(), mode: c.mode }
+    if c.mode == .Control {
+        for other in g.watchers.get_cloned(c.name) ?? [] {
+            let .Some(old) = g.sdks.get_cloned(other) else { continue }
+            if old.mode != .Control { continue }
+            g.say_log("Pre-empting old controller ${old.client_id} for ${c.name} (replaced by ${c.client_id})")
+            g.send_sdk(other, sdk.SyncToSdkMessage { kind: "sdk_error", error: .Some("Disconnected: another controller connected") })
+            g.forget_sdk(other)
+            g.close(other, http.WS_CLOSE_NORMAL, "")
+        }
+    }
+    g.sdks.insert(id, session)
+    g.watchers.push_entry(c.name.clone(), id)
+    let checked = if g.config.auth { " (authenticated)" } else { "" }
+    g.say_log("SDK connected: ${c.client_id} -> ${c.name} (mode: ${mode_name(c.mode)})$checked")
+    let bot = g.find_bot(c.name)
+    g.send_sdk(id, sdk.SyncToSdkMessage {
+        kind: "sdk_connected"
+        success: .Some(true)
+        mode: .Some(c.mode)
+        other_controllers: .Some(0)
+        max_message_length: if bot is .Some(b) { g.bots[b].max_message_length } else { .None }
+    })
+    let .Some(b) = bot else { return }
+    if g.bots[b].state is .Some(state) {
+        let text = state_message(state.json, g.bots[b].state_at)
+        g.send_text(id, text, mut .None, mut .None)
+    }
+}
+
+/// Removes the session of an SDK program.
+priv fn Gateway.forget_sdk(mut g: Gateway, id: u64) {
+    if g.slot(id) is .Some(s) { g.links[s].owner = .Nobody }
+    let .Some(session) = g.sdks.remove(id) else { return }
+    let left = g.watchers.take_or(session.bot, [])
+    left.retain { w => w != id }
+    if !left.is_empty() { g.watchers.insert(session.bot, left) }
+}
+
+/// The part of an action that says what it does.
+priv fn action_type(action: str) -> str {
+    if !is_object(action) { return "undefined" }
+    let e = std.json.decode<Envelope>(action) catch { std.json.Bad { .. } => return "undefined" }
+    e.kind
+}
+
+/// The bot an SDK program may act on: always the one it logged in for, whatever name a message
+/// gives. `.None` if it can't act now, after saying so.
+priv fn Gateway.target_bot(mut g: Gateway, id: u64, m: sdk.SdkMessage, attempt: str) -> Option<u64> {
+    let .Some(session) = g.sdks.get_cloned(id) else { return .None }
+    if !m.username.is_empty() && m.username != session.bot {
+        g.say_log("IDOR blocked: SDK ${session.client_id} authenticated for \"${session.bot}\" tried to $attempt \"${m.username}\"")
+    }
+    if g.find_bot(session.bot) is .Some(b) && g.bots[b].link.is_some() { return .Some(b) }
+    g.send_sdk(id, sdk.SyncToSdkMessage {
+        kind: "sdk_error"
+        action_id: m.action_id.clone()
+        screenshot_id: m.screenshot_id.clone()
+        error: .Some("Bot not connected")
+    })
+    .None
+}
+
+priv fn Gateway.sdk_action(mut g: Gateway, id: u64, move m: sdk.SdkMessage) {
+    let .Some(session) = g.sdks.get_cloned(id) else { return }
+    let kind = action_type(m.action)
+    // Watchers may talk, so chat tools work without taking the bot from its controller.
+    if session.mode == .Observe && kind != "say" && kind != "privateMessage" {
+        g.send_sdk(id, sdk.SyncToSdkMessage {
+            kind: "sdk_error"
+            action_id: m.action_id
+            error: .Some("Observe mode can only send 'say' or 'privateMessage' actions (got '$kind')")
+        })
+        return g.say_log("[${session.bot}] Rejected action from observe-mode SDK: $kind")
+    }
+    let .Some(b) = g.target_bot(id, m, "target") else { return }
+    g.bots[b].action_id = m.action_id.clone()
+    g.say_log("[${session.bot}] SDK action: $kind (${m.action_id ?? "undefined"})")
+    g.send_bot(b, sdk.SyncToBotMessage { kind: "action", action: m.action, action_id: m.action_id, action_timeout_ms: m.action_timeout_ms })
+}
+
+priv fn Gateway.sdk_screenshot(mut g: Gateway, id: u64, move m: sdk.SdkMessage) {
+    let .Some(b) = g.target_bot(id, m, "screenshot") else { return }
+    g.bots[b].screenshot_id = m.screenshot_id.clone()
+    g.say_log("[${g.bots[b].name}] SDK screenshot request (${m.screenshot_id ?? "undefined"})")
+    g.send_bot(b, sdk.SyncToBotMessage { kind: "screenshot_request", screenshot_id: m.screenshot_id })
+}
+
+// Endings and timers
+
+/// Finishes what an event started: tells others about links that ended, and reads on where a request
+/// was answered.
+priv fn Gateway.settle(mut g: Gateway) {
+    while !g.ended.is_empty() || !g.resumed.is_empty() {
+        for id in std.mem.take(mut g.ended) { g.leave(id) }
+        for id in std.mem.take(mut g.resumed) { g.read(id) }
+    }
+}
+
+/// Takes a link that ended away from its bot or session.
+priv fn Gateway.leave(mut g: Gateway, id: u64) {
+    let .Some(s) = g.slot(id) else { return }
+    g.links[s].connecting = false
+    match g.links[s].owner {
+        .Nobody => ()
+        .Sdk => {
+            if g.sdks.get_view(id) is .Some(session) { g.say_log("SDK disconnected: ${session.id} (${session.client_id})") }
+            g.forget_sdk(id)
+        }
+        .Bot(b) => {
+            g.links[s].owner = .Nobody
+            let name = g.bots[b].name.clone()
+            if g.bots[b].link != .Some(id) { return g.say_log("Ignoring close from superseded bot socket ($name)") }
+            g.say_log("Bot disconnected: ${g.bots[b].client_id} ($name)")
+            g.bots[b].link = .None
+            if g.takeovers.get_view(b) is .Some(next) {
+                let timer = next.timer
+                g.say_log("Processing pending takeover for $name: ${next.client_id}")
+                g.timers.cancel(timer)
+                let _ = g.timers.add(g.clock + TAKEOVER_SETTLE_MS, .TakeoverReady { bot: b })
+                return
+            }
+            let news = sdk.SyncToSdkMessage { kind: "sdk_error", error: .Some("Bot disconnected") }
+            g.fan_out(name, std.json.encode(news), false)
+        }
+    }
+}
+
+/// Runs the jobs that are due.
+pub fn Gateway.run_timers(mut g: Gateway) {
+    while g.timers.pop(g.clock) is .Some(job) {
+        g.run_job(job)
+        g.settle()
+    }
+}
+
+priv fn Gateway.run_job(mut g: Gateway, move job: Job) {
+    match move job {
+        .AuthTimeout { reply_to } => {
+            let .Some(pending) = g.checks.remove(reply_to) else { return }
+            g.checked(pending.check, .Some("Authentication timeout"))
+        }
+        .LookupTimeout { link } => g.looked_up(link, .None)
+        .TakeoverTimeout { bot } => {
+            g.say_log("Takeover timeout for ${g.bots[bot].name}, force closing old session")
+            if g.bots[bot].link is .Some(old) { g.close(old, http.WS_CLOSE_NORMAL, "") }
+        }
+        .TakeoverReady { bot } => {
+            let .Some(next) = g.takeovers.remove(bot) else { return }
+            if !g.is_open(next.link) { return g.say_log("Pending connection for ${g.bots[bot].name} already closed, skipping") }
+            g.attach_bot(bot, next.link, next.client_id, next.max_message_length)
+        }
+        .SayTimeout { action_id } => g.say_timed_out(action_id)
+        .SayNext { say } => g.say_dispatch(say)
+        .Reconnect => g.reconnect = true
+        .TrafficSnapshot => {
+            g.traffic.snapshot(g.now)
+            let _ = g.timers.add(g.clock + SNAPSHOT_MS, .TrafficSnapshot)
+        }
+        .MemorySample => {
+            g.sample_due = true
+            let _ = g.timers.add(g.clock + SAMPLE_MS, .MemorySample)
+        }
+        .Sweep => {
+            g.sweep()
+            let _ = g.timers.add(g.clock + SWEEP_MS, .Sweep)
+        }
+    }
+}
+
+/// Pings WebSockets that went quiet and drops connections that stayed quiet.
+priv fn Gateway.sweep(mut g: Gateway) {
+    for s in 0..g.links.len() {
+        let id = g.links[s].id
+        if id == 0 { continue }
+        let quiet = g.clock - g.links[s].heard_at
+        match g.links[s].phase {
+            .Request => if quiet >= REQUEST_IDLE_MS { g.drop_link(id) }
+            .Closing => if quiet >= CLOSING_MS { g.drop_link(id) }
+            .Open => if quiet >= PING_AFTER_MS * 2 {
+                g.drop_link(id)
+            } else if quiet >= PING_AFTER_MS && !g.links[s].pinged {
+                g.links[s].pinged = true
+                g.push_frame(s, http.ws_encode_frame(true, http.WS_OPCODE_PING, b"", .None))
+            }
+            .Answering | .Dropped => ()
+        }
+    }
+}
