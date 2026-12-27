@@ -1,0 +1,161 @@
+/// Makes a new bot from `bots/_template`: `blood run bots.create.main -- mybot`.
+namespace bots.create
+
+priv const USAGE: str = """
+    Usage: blood run bots.create.main -- [name] [options]
+
+    Without a name, the bot gets a random one.
+
+    Options:
+      --local           Use the server on this machine
+      --server=<host>   Use another server
+      --no-chat         Hide what other players say (also --hide-chat)
+      --help            Show this help
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run(std.os.args()) }
+}
+
+/// What the command line asks for.
+priv struct Order {
+    name: str = ""
+    server: str = ""
+    hide_chat: bool = false
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let o = Order {}
+    for arg in args {
+        match arg {
+            "--help" | "-h" => { say(USAGE.trim_end()); return 0 }
+            "--local" => { o.server = "localhost" }
+            "--no-chat" | "--hide-chat" => { o.hide_chat = true }
+            // Chat is shown anyway.
+            "--show-chat" => (),
+            _ => {
+                if arg.starts_with("--server=") { o.server = arg[9..arg.len()].clone() }
+                else if o.name.is_empty() { o.name = arg.clone() }
+            }
+        }
+    }
+    match try create(o) {
+        .Ok(_) => 0,
+        .Err(Refusal { why }) => {
+            std.sys.Stdio.eprintln("Error: $why")
+            1
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) {
+        .Ok(_) => (),
+        .Err(err) => std.sys.Stdio.eprintln("output: $err"),
+    }
+}
+
+priv struct Refusal { why: str }
+
+priv fn create(o: Order) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Refusal } {
+    let name = if o.name.is_empty() { random_text(9)? } else { o.name.clone() }
+    if name.len() > 12 { fail Refusal { why: "Username must be 12 characters or less" } }
+    if !is_plain(name) { fail Refusal { why: "Username must be alphanumeric" } }
+
+    let root = sdk.repository() ?? "."
+    let template = "$root/bots/_template"
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(template)
+    let folder = "$root/bots/$name"
+    let sources = files ?? fail Refusal { why: "Template directory not found at $template" }
+    for other in list_names("$root/bots") {
+        // The game takes both for the same player.
+        if other.lower() == name.lower() { fail Refusal { why: "Bot directory already exists at $root/bots/$other" } }
+    }
+
+    let password = random_text(12)?
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        say("Created bot directory: $folder")
+        for file in sources {
+            let text = std.sys.Fs.read_text("$template/${file.name}")?
+            let made = fill(text, name, password)
+            if file.name == "bot.env" { made = set_up(made, o) }
+            std.sys.Fs.write_atomic("$folder/${file.name}", std.bytes.of_str(made).view_of())?
+            say("Created ${file.name}")
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Refusal { why: "Could not write the files of $folder" },
+        std.Malformed { .. } => fail Refusal { why: "A file in $template is not text" },
+    }
+
+    if !o.server.is_empty() { say("Server set to: ${o.server}") }
+    if o.server == "localhost" { say("Local stack: engine at localhost:8888, gateway at ws://localhost:7780") }
+    say(if o.hide_chat { "Public chat: disabled" } else { "Public chat: enabled (default)" })
+    say("""
+
+        ✓ Bot "$name" created successfully!
+
+        Credentials saved in bots/$name/bot.env
+
+        To get started:
+          Use MCP execute_code on "$name" — it opens the browser client automatically.
+          For a standalone script, first open the browser bot client using the credentials in bot.env and leave it running.
+          Scripts do not start a game client. Once the browser is attached, run:
+          blood run bots.${space_of(name)}.main
+        """.trim_end())
+}
+
+priv fn list_names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    (entries ?? []).map({ e => e.name.clone() })
+}
+
+/// Puts the bot's name and password into a file of the template.
+priv fn fill(text: str, name: str, password: str) -> str {
+    text.replace("{{USERNAME}}", name).replace("{{PASSWORD}}", password)
+        .replace("bots.template", "bots.${space_of(name)}").replace("\"template\"", "\"$name\"")
+}
+
+/// Parts that a namespace of this package can't end in: words of Blood, and what is there already.
+priv const TAKEN: [str; 5] = ["create", "move", "mut", "or", "template"]
+
+/// The bot's part of its programs' namespace. No name has an underscore, so two never clash.
+pub fn space_of(name: str) -> str {
+    let low = name.lower()
+    if TAKEN.any({ w => w == low }) || (low.byte(0) >= '0' && low.byte(0) <= '9') { "bot_$low" } else { low }
+}
+
+/// Puts the server and the chat setting into a bot.env.
+priv fn set_up(env: str, o: Order) -> str {
+    let out = if o.server.is_empty() { env.clone() } else { env.replace("SERVER=${sdk.PUBLIC_SERVER}\n", "SERVER=${o.server}\n") }
+    // The engine's port is no gateway, so a local bot.env names both.
+    if o.server == "localhost" { out = out.replace("SERVER=localhost\n", "SERVER=localhost:8888\nGATEWAY_URL=ws://localhost:7780\n") }
+    if o.hide_chat { out = out.replace("SHOW_CHAT=true", "SHOW_CHAT=false") }
+    out
+}
+
+priv const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Whether a text has only plain letters and digits.
+priv fn is_plain(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+/// Letters and digits that nobody can guess.
+priv fn random_text(length: u64) -> str needs { std.sys.Random } fails { Refusal } {
+    let out = ""
+    while out.len() < length {
+        let drawn: Option<Vec<u8>> = try std.sys.Random.bytes(2 * length)
+        let bytes = drawn ?? fail Refusal { why: "The system has no random numbers" }
+        for b in bytes {
+            // 62 letters fit four times into a byte. The bytes above would favor the first letters.
+            let at = b.to_u64()
+            if at < 248 && out.len() < length { out.push(LETTERS[at % 62..at % 62 + 1]) }
+        }
+    }
+    out
+}
