@@ -33,6 +33,7 @@ same commit that finishes the replacement.
 | `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
 | `webhost` | `server/webhost` | the browser half of the web client: page, canvas, input, sockets, storage, audio |
 | `client` | `server/webclient` | the rest of `server/webclient` |
+| `previews` | `server/previews` | engine `test/market-preview.ts`, `market-location-preview.ts`, `market-protocol.ts`, and the part of `market-integration.ts` where bots trade: server and client in one program |
 | `wiki` | `wiki` | `wiki` |
 | `bots` | `bots` | `bots` |
 
@@ -118,6 +119,19 @@ reference output. Print reference values from the original code and put them in 
   - Colour tags of text in other scripts than ASCII are found by bytes, and half a surrogate pair becomes
     U+FFFD.
   - A ledger that cannot be written names the kind of failure, not the system's message.
+- `engine`'s grand exchange:
+  - A ledger that cannot be read or written tells the player "Exchange unavailable.", and the fault goes to
+    stderr. The original showed SQLite's text, or stopped the cycle. If it cannot be read, the screen closes.
+  - Visits and receipts take their numbers from the world's one counter, so numbers are left out between
+    them. In the text for programs, an offer's `name` comes before its `side`.
+  - An offer that is gone once everything was collected leads straight to the first screen. The original
+    first sent the 43 messages that begin an offer's screen, which the next ones undid.
+  - An offer being filled in goes back to the first screen when a reload ends the trade in its item.
+  - The market's web pages list no items until the world has read the packed data, and follow a reload.
+  - `market-recovery.ts` made a save fail by replacing a function. Its test here lets the database refuse it.
+- `previews.main` replaces `market-preview.ts` and `market-location-preview.ts`, and draws both sets of
+  pictures into one folder. It takes no names of other locs to draw. Its tests compare every picture with the
+  original's, and hold what was `market-protocol.ts`.
 - The engine's tests run the content's own scripts against a world without sockets, in
   `server/engine/src/engine/content`. Where an original replaced a script or an engine function with a
   stand-in, the real one runs. These parts of the originals mean nothing in Blood: buffers that share

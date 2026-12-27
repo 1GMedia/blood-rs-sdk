@@ -9,13 +9,13 @@ at `/market`.
 
 | Part | Files |
 |---|---|
-| Matching, transactions, snapshots, history | `server/engine/src/engine/market/MarketStore.ts` |
-| Tradeable catalogue, notes and shared fuzzy matching | `server/engine/src/engine/market/{MarketCatalog,ItemSearch}.ts` |
-| Native search keyboard and result selection | `server/webclient/src/client/MarketSearchInput.ts`, `Client.ts`, lite component dispatch; `MarketSearch` packet/model/decoder/handler |
-| Native UI and inventory adapter | `server/engine/src/engine/market/GrandExchange.ts` |
+| Matching, transactions, snapshots, history | `server/accounts/market_store.blood` |
+| Tradeable catalogue, notes and shared fuzzy matching | `server/engine/src/engine/market/item_catalog.blood`, `server/accounts/item_search.blood` |
+| Native search keyboard and result selection | `server/webclient/src/client/market.blood`, lite component dispatch; `MarketSearch` packet/model/decoder/handler |
+| Native UI and inventory adapter | `server/engine/src/engine/market/{exchange,exchange_view,exchange_ledger}.blood` |
 | Interface, reused bank table/teller and placements | `server/content/scripts/interface_bank/`, interface/loc/npc manifests, `maps/m49_53.jm2` |
 | Engine hooks | `GE_OPEN(coord)` script opcode, native button/count handlers, World tick for offer updates, Player save/load |
-| Read-only web/API | `server/engine/src/web/pages/market.ts`, `public/market.html`, web route and navigation |
+| Read-only web/API | `server/web/{market,market_page,ledger}.blood`, web route and navigation |
 | SDK | `sdk/market.ts`, `sdk/ge-actions.ts`, `sdk/ge-types.d.ts` and methods in `sdk/index.ts` / `sdk/actions.ts` |
 
 Reuses `IF_OPENMAIN_SIDE`, `UPDATE_INV_FULL`, `INV_BUTTON1`, `IF_SETTEXT`,
@@ -116,8 +116,7 @@ Visual checks use disposable fixtures and write generated images to the ignored
 `screenshots/grand-exchange/` directory at the repository root:
 
 ```sh
-(cd server/engine && bun test/market-preview.ts)
-(cd server/engine && bun test/market-location-preview.ts)
+(cd server/engine && blood run previews.main)
 ```
 
 Before a release, exercise normal browser clients through login, trading,
