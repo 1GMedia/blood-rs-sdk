@@ -1,0 +1,122 @@
+/// Memory samples in a file, which are still there after the machine ran out of memory.
+namespace gateway
+
+/// The file moves aside above this size.
+priv const MAX_LOG_BYTES: u64 = 5242880
+
+pub struct MemoryLog {
+    /// Empty for no samples.
+    dir: str
+    /// When a write last failed, on the gateway's monotonic clock.
+    complained_at: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ProcessSample {
+    at: i64
+    role: str = "gateway"
+    rss: u64
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct Transports {
+    connections: u64
+    buffered_bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct NetworkSample {
+    total_buffered_bytes: u64
+    peak_buffered_bytes: u64
+    closed_for_pressure: u64
+    dropped: u64 = 0
+    skipped_states: u64
+    kinds: Map<str, Transports>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Counts {
+    bots: u64
+    connected_bots: u64
+    sdks: u64
+    pending_auth: u64
+    pending_takeovers: u64
+    chat_histories: u64
+    network: NetworkSample
+}
+
+@derive(std.Json)
+priv struct MemorySample {
+    process: ProcessSample
+    system: Option<Map<str, u64>>
+    context: Counts
+}
+
+/// The machine's memory from `/proc/meminfo`, in bytes.
+priv fn system_memory(meminfo: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for name in ["MemTotal", "MemAvailable", "SwapTotal", "SwapFree"] {
+        let bytes: u64 = 0
+        for line in meminfo.split("\n") {
+            let rest = line.strip_prefix("$name:") ?? continue
+            let number = rest.trim().split(" ")[0].clone()
+            bytes = (std.num.parse_u64(number) ?? 0) * 1024
+        }
+        out.insert(name.clone(), bytes)
+    }
+    out
+}
+
+pub fn Gateway.counts(g: Gateway) -> Counts {
+    let connected: u64 = 0
+    let chats: u64 = 0
+    for b in g.bots {
+        if b.link.is_some() { connected += 1 }
+        if !b.chat.all().is_empty() { chats += 1 }
+    }
+    let sockets: u64 = 0
+    for l in g.links { if l.id != 0 && l.is_open() { sockets += 1 } }
+    let kinds: Map<str, Transports> = Map.new()
+    kinds.insert("gateway", Transports { connections: sockets, buffered_bytes: g.pressure.buffered })
+    Counts {
+        bots: g.bots.len()
+        connected_bots: connected
+        sdks: g.sdks.len()
+        pending_auth: g.checks.len()
+        pending_takeovers: g.takeovers.len()
+        chat_histories: chats
+        network: NetworkSample {
+            total_buffered_bytes: g.pressure.buffered
+            peak_buffered_bytes: g.pressure.peak
+            closed_for_pressure: g.pressure.closed
+            skipped_states: g.pressure.skipped_states
+            kinds
+        }
+    }
+}
+
+/// Adds a line to the log.
+pub fn MemoryLog.sample(mut m: MemoryLog, mut g: Gateway) needs { std.sys.Fs } {
+    if m.dir.is_empty() { return }
+    let meminfo = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    let system: Option<Map<str, u64>> = if meminfo.is_empty() { .None } else { .Some(system_memory(meminfo)) }
+    let sample = MemorySample { process: ProcessSample { at: g.now, rss: std.perf.rss_bytes() ?? 0 }, system, context: g.counts() }
+    let line = "${std.json.encode(sample)}\n"
+    let path = "${m.dir}/gateway.jsonl"
+    try {
+        std.sys.Fs.make_dir_all(m.dir)?
+        if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len >= MAX_LOG_BYTES { std.sys.Fs.rename(path, "$path.1")? }
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, line)?
+    } catch { e => {
+        let recently = m.complained_at is .Some(at) && g.clock - at < 60000
+        if recently { return }
+        m.complained_at = .Some(g.clock)
+        g.log.push(LogLine { text: "[memory] could not persist sample: $e", is_error: true })
+    } }
+}

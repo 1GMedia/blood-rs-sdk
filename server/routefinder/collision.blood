@@ -1,0 +1,134 @@
+namespace routefinder
+
+/// The collision flags of the whole world, in zones of 8 by 8 tiles that exist only once allocated.
+///
+/// Coordinates wrap at 16384 tiles and four levels, so no position is out of range.
+pub struct Collision {
+    /// For each map square and level, the place of its chunk plus one, or 0.
+    priv index: Vec<u32>
+    priv chunks: Vec<Chunk> = []
+}
+
+/// The 64 zones of one map square on one level.
+priv struct Chunk {
+    /// A bit for each allocated zone.
+    zones: u64
+    /// The 64 tiles of each zone in turn. `flag.NULL` in zones that are not allocated.
+    tiles: Vec<u32>
+}
+
+pub fn Collision.new() -> Collision { Collision { index: Vec.filled(4 * 256 * 256, 0) } }
+
+priv fn chunk_slot(x: i32, z: i32, level: i32) -> u64 {
+    ((level & 3) << 16 | ((z >> 6) & 0xff) << 8 | ((x >> 6) & 0xff)).to_u64()
+}
+
+priv fn zone_slot(x: i32, z: i32) -> u64 { (((z >> 3) & 7) << 3 | ((x >> 3) & 7)).to_u64() }
+
+priv fn tile_slot(x: i32, z: i32) -> u64 { zone_slot(x, z) << 6 | ((z & 7) << 3 | (x & 7)).to_u64() }
+
+/// Makes the zone at `x`, `z` exist, open everywhere, and returns its chunk.
+priv fn reach_chunk(mut c: Collision, x: i32, z: i32, level: i32) -> u64 {
+    let slot = chunk_slot(x, z, level)
+    if c.index[slot] == 0 {
+        c.chunks.push(Chunk { zones: 0, tiles: Vec.filled(4096, routefinder.flag.NULL) })
+        c.index[slot] = c.chunks.len().to_u32()
+    }
+    let at = c.index[slot].to_u64() - 1
+    let zone = zone_slot(x, z)
+    if c.chunks[at].zones >> zone & 1 == 0 {
+        c.chunks[at].zones = c.chunks[at].zones | 1 << zone
+        for i in zone << 6..(zone + 1) << 6 { c.chunks[at].tiles[i] = 0 }
+    }
+    at
+}
+
+pub fn Collision.allocate(mut c: Collision, x: i32, z: i32, level: i32) { let _ = reach_chunk(mut c, x, z, level) }
+
+/// Forgets the zone at `x`, `z`.
+pub fn Collision.deallocate(mut c: Collision, x: i32, z: i32, level: i32) {
+    if !c.is_allocated(x, z, level) { return }
+    let at = c.index[chunk_slot(x, z, level)].to_u64() - 1
+    let zone = zone_slot(x, z)
+    c.chunks[at].zones = c.chunks[at].zones & ~(1 << zone)
+    for i in zone << 6..(zone + 1) << 6 { c.chunks[at].tiles[i] = routefinder.flag.NULL }
+}
+
+pub fn Collision.is_allocated(c: Collision, x: i32, z: i32, level: i32) -> bool {
+    let at = c.index[chunk_slot(x, z, level)].to_u64()
+    at != 0 && c.chunks[at - 1].zones >> zone_slot(x, z) & 1 != 0
+}
+
+/// How many zones are allocated.
+pub fn Collision.zone_count(c: Collision) -> u64 {
+    let n: u64 = 0
+    for chunk in c.chunks { n += chunk.zones.popcount() }
+    n
+}
+
+pub fn Collision.get(c: Collision, x: i32, z: i32, level: i32) -> u32 {
+    let at = c.index[chunk_slot(x, z, level)].to_u64()
+    if at == 0 { routefinder.flag.NULL } else { c.chunks[at - 1].tiles[tile_slot(x, z)] }
+}
+
+/// Whether the tile has any flag of `mask`. Never so in a zone that is not allocated.
+pub fn Collision.is_flagged(c: Collision, x: i32, z: i32, level: i32, mask: u32) -> bool {
+    c.get(x, z, level) & mask != 0 && c.is_allocated(x, z, level)
+}
+
+pub fn Collision.set(mut c: Collision, x: i32, z: i32, level: i32, flags: u32) {
+    let at = reach_chunk(mut c, x, z, level)
+    c.chunks[at].tiles[tile_slot(x, z)] = flags
+}
+
+/// Whether a change puts flags on tiles or takes them off.
+@derive(Copy, Eq, Show)
+pub enum Edit { Add, Remove }
+
+/// Changes only the flags of `mask` on a tile.
+pub fn Collision.change(mut c: Collision, x: i32, z: i32, level: i32, mask: u32, edit: Edit) {
+    let at = reach_chunk(mut c, x, z, level)
+    let i = tile_slot(x, z)
+    let old = c.chunks[at].tiles[i]
+    c.chunks[at].tiles[i] = if edit == .Add { old | mask } else { old & ~mask }
+}
+
+/// The same for `width` by `length` tiles, such as those an npc stands on (`flag.NPC`).
+@overflow(wrap)
+pub fn Collision.change_area(mut c: Collision, x: i32, z: i32, level: i32, width: i32, length: i32, mask: u32, edit: Edit) {
+    for dz in 0..length { for dx in 0..width { c.change(x + dx, z + dz, level, mask, edit) } }
+}
+
+/// Places or removes a loc that fills its tiles. `sight` says it also stops missiles.
+pub fn Collision.change_loc(mut c: Collision, x: i32, z: i32, level: i32, width: i32, length: i32, sight: bool, edit: Edit) {
+    let mask = if sight { routefinder.flag.LOC | routefinder.flag.LOC_SIGHT } else { routefinder.flag.LOC }
+    c.change_area(x, z, level, width, length, mask, edit)
+}
+
+/// The wall flags clockwise from the west, and those of the corners clockwise from the north west.
+priv const SIDES: [u32; 4] = [0x80, 0x2, 0x8, 0x20]
+priv const CORNERS: [u32; 4] = [0x1, 0x4, 0x10, 0x40]
+/// Where the neighbour across each of those lies.
+priv const SIDE_STEPS: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)]
+priv const CORNER_STEPS: [(i32, i32); 4] = [(-1, 1), (1, 1), (1, -1), (-1, -1)]
+
+/// Places or removes a wall, which also marks the facing sides of the tiles around it.
+@overflow(wrap)
+pub fn Collision.change_wall(mut c: Collision, x: i32, z: i32, level: i32, angle: i32, shape: i32, sight: bool, edit: Edit) {
+    if angle < 0 || angle > 3 { return }
+    let side = angle.to_u64()
+    let across = (side + 2) % 4
+    let next = (side + 1) % 4
+    let mask: u32 = if sight { 0x201 } else { 1 }
+    if shape == routefinder.loc_shape.WALL_STRAIGHT {
+        c.change(x, z, level, SIDES[side] * mask, edit)
+        c.change(x + SIDE_STEPS[side].0, z + SIDE_STEPS[side].1, level, SIDES[across] * mask, edit)
+    } else if shape == routefinder.loc_shape.WALL_DIAGONAL_CORNER || shape == routefinder.loc_shape.WALL_SQUARE_CORNER {
+        c.change(x, z, level, CORNERS[side] * mask, edit)
+        c.change(x + CORNER_STEPS[side].0, z + CORNER_STEPS[side].1, level, CORNERS[across] * mask, edit)
+    } else if shape == routefinder.loc_shape.WALL_L {
+        c.change(x, z, level, (SIDES[side] | SIDES[next]) * mask, edit)
+        c.change(x + SIDE_STEPS[side].0, z + SIDE_STEPS[side].1, level, SIDES[across] * mask, edit)
+        c.change(x + SIDE_STEPS[next].0, z + SIDE_STEPS[next].1, level, SIDES[(next + 2) % 4] * mask, edit)
+    }
+}

@@ -1,0 +1,187 @@
+namespace engine
+
+// The bytes and fields here were printed by the TypeScript codecs that this package replaces.
+
+priv fn size_code(size: PacketSize) -> i32 {
+    match size {
+        .Fixed(n) => n.to_i32()
+        .Byte => -1
+        .Short => -2
+    }
+}
+
+test "every server message has its opcode, size and bytes" {
+    let samples: Vec<(ServerMessage, i32, i32, str)> = [
+        (.IfOpenChat { com: 513 }, 81, 2, "0201")
+        (.IfOpenMainSide { main: 5292, side: 5063 }, 55, 4, "14ac13c7")
+        (.IfClose, 23, 0, "")
+        (.IfSetTab { com: 3213, tab: 4 }, 63, 3, "0c8d04")
+        (.IfSetTabActive { tab: 3 }, 189, 1, "03")
+        (.IfOpenMain { com: 5292 }, 119, 2, "14ac")
+        (.IfOpenSide { com: 5063 }, 252, 2, "13c7")
+        (.IfOpenOverlay { com: -1 }, 127, 2, "ffff")
+        (.IfSetColour { com: 300, colour: 31744 }, 160, 4, "012c7c00")
+        (.IfSetHide { com: 301, hidden: true }, 138, 3, "012d01")
+        (.IfSetObject { com: 302, obj: 4151, scale: 200 }, 18, 6, "012e103700c8")
+        (.IfSetModel { com: 303, model: 2000 }, 222, 4, "012f07d0")
+        (.IfSetAnim { com: 304, seq: -1 }, 211, 4, "0130ffff")
+        (.IfSetPlayerHead { com: 305 }, 30, 2, "0131")
+        (.IfSetText { com: 306, text: "Hi £5" }, 59, -2, "0132486920a3350a")
+        (.IfSetNpcHead { com: 307, npc: 41 }, 244, 4, "01330029")
+        (.IfSetPosition { com: 308, x: -5, y: 40 }, 79, 6, "0134fffb0028")
+        (.IfSetScrollPos { com: 309, y: 120 }, 184, 4, "01350078")
+        (.TutFlash { tab: 2 }, 181, 1, "02")
+        (.TutOpen { com: 310 }, 12, 2, "0136")
+        (.InvStopTransmit { com: 3214 }, 28, 2, "0c8e")
+        (.InvFull { com: 3214, room: 8, items: [.Some(Item { id: 995, count: 254 }), .None, .Some(Item { id: 4151, count: 255 }), .Some(Item { id: 1, count: 2147483647 }), .None, .None, .None, .None, .Some(Item { id: 9, count: 1 })] }, 107, -2, "0c8e000403e4fe0000001038ff000000ff0002ff7fffffff")
+        (.InvPartial { com: 3214, slots: [(0, .Some(Item { id: 995, count: 254 })), (1, .None), (2, .Some(Item { id: 4151, count: 255 })), (130, .None)] }, 76, -2, "0c8e0003e4fe01000000021038ff000000ff8082000000")
+        (.CamLookAt { to: CameraMove { x: 51, z: 52, height: 1000, rate: 5, rate2: 100 } }, 82, 6, "333403e80564")
+        (.CamMoveTo { to: CameraMove { x: 51, z: 52, height: 1000, rate: 5, rate2: 100 } }, 73, 6, "333403e80564")
+        (.CamShake { axis: 1, random: 2, amplitude: 3, rate: 4 }, 208, 4, "01020304")
+        (.CamReset, 133, 0, "")
+        (.NpcInfo { data: [1, 2, 3] }, 65, -2, "010203")
+        (.PlayerInfo { data: [4, 5] }, 188, -2, "0405")
+        (.FriendListLoaded { status: 2 }, 235, 1, "02")
+        (.MessageGame { text: "Welcome." }, 196, -1, "57656c636f6d652e0a")
+        (.IgnoreList { names: [1, 6582952005840035280] }, 47, -2, "00000000000000015b5b57f8a98a5dd0")
+        (.ChatFilterSettings { public_chat: 1, private_chat: 2, trade_duel: 0 }, 13, 3, "010200")
+        (.MessagePrivate { from: 77, id: 123456, staff_level: 9, text: [97, 187, 64, 38, 25, 16] }, 243, -1, "000000000000004d0001e2400361bb40261910")
+        (.MessagePublic { from: 78, text: [97, 187, 64, 38, 25, 16] }, 255, -1, "000000000000004e61bb40261910")
+        (.UpdateFriend { name: 79, node: 10 }, 168, 9, "000000000000004f0a")
+        (.UnsetMapFlag, 164, 0, "")
+        (.RunWeight { kg: -12 }, 46, 2, "fff4")
+        (.Hint { at: .None }, 115, 6, "ff0000000000")
+        (.Hint { at: .Npc { slot: 77 } }, 115, 6, "01004d000000")
+        (.Hint { at: .Tile { position: 3, x: 3200, z: 3201, height: 50 } }, 115, 6, "030c800c8132")
+        (.Hint { at: .Player { slot: 88 } }, 115, 6, "0a0058000000")
+        (.RebootTimer { ticks: 500 }, 204, 2, "01f4")
+        (.UpdateStat { stat: 3, exp: 11549, level: 11 }, 154, 6, "03000004820b")
+        (.RunEnergy { energy: 9950 }, 195, 1, "63")
+        (.ResetAnims, 201, 0, "")
+        (.UpdatePid { pid: 2047, members: true }, 120, 3, "07ff01")
+        (.LastLogin { ip: -1062731775, days_since_login: 3, days_since_recovery: 201, unread: 7, warn_members: true }, 253, 10, "c0a800010003c9000701")
+        (.Logout, 121, 0, "")
+        (.CountDialog, 35, 0, "")
+        (.SetMultiway { multi: true }, 247, 1, "01")
+        (.SetPlayerOp { op: 2, text: "Attack", primary: 1 }, 21, -1, "020141747461636b0a")
+        (.MinimapToggle { kind: 2 }, 136, 1, "02")
+        (.RebuildNormal { zone_x: 402, zone_z: 403 }, 219, 4, "01920193")
+        (.VarpSmall { varp: 281, value: -128 }, 75, 3, "011980")
+        (.VarpLarge { varp: 282, value: -70000 }, 97, 6, "011afffeee90")
+        (.ResetVarCache, 172, 0, "")
+        (.SynthSound { synth: 2100, loops: 3, delay: 20 }, 177, 5, "0834030014")
+        (.MidiSong { id: 76 }, 187, 2, "004c")
+        (.MidiJingle { id: 90, delay: 1400 }, 29, 4, "005a0578")
+        (.ZonePartialFollows { zone: ZoneRef { zone_x: 402, zone_z: 403, origin_x: 3222, origin_z: 3218 } }, 155, 2, "3038")
+        (.ZoneFullFollows { zone: ZoneRef { zone_x: 402, zone_z: 403, origin_x: 3222, origin_z: 3218 } }, 144, 2, "3038")
+        (.ZonePartialEnclosed { zone: ZoneRef { zone_x: 402, zone_z: 403, origin_x: 3222, origin_z: 3218 }, data: [71, 1, 2, 3] }, 112, -2, "303847010203")
+        (.Zone { change: .LocAddChange { coord: 53, loc: 1530, shape: 10, angle: 3 } }, 90, 4, "352b05fa")
+        (.Zone { change: .LocDel { coord: 53, shape: 22, angle: 1 } }, 194, 2, "3559")
+        (.Zone { change: .LocAnim { coord: 53, shape: 10, angle: 2, seq: 500 } }, 106, 4, "352a01f4")
+        (.Zone { change: .LocMerge { x: 3221, z: 3218, shape: 10, angle: 1, loc: 2213, start_cycle: 10, end_cycle: 90, player_slot: 55, east: 3223, south: 3217, west: 3220, north: 3219 } }, 83, 14, "522908a5000a005a003702ffff01")
+        (.Zone { change: .ObjAdd { coord: 53, obj: 995, count: 70000 } }, 60, 5, "3503e3ffff")
+        (.Zone { change: .ObjDel { coord: 53, obj: 995 } }, 71, 3, "3503e3")
+        (.Zone { change: .ObjCount { coord: 53, obj: 995, old_count: 5, new_count: 70000 } }, 117, 7, "3503e30005ffff")
+        (.Zone { change: .ObjReveal { coord: 53, obj: 995, count: 6, receiver: 2046 } }, 176, 7, "3503e3000607fe")
+        (.Zone { change: .MapAnim { coord: 53, spotanim: 86, height: 100, delay: 30 } }, 233, 6, "35005664001e")
+        (.Zone { change: .MapProjAnim { x: 3221, z: 3218, to_x: 3215, to_z: 3222, target: -56, spotanim: 91, from_height: 43, to_height: 31, start_delay: 51, end_delay: 68, peak: 16, arc: 64 } }, 87, 15, "52fa04ffc8005b2b1f003300441040")
+    ]
+    for (message, opcode, size, hex) in samples {
+        let p = rsio.Packet.new()
+        message.encode(mut p)
+        assert std.enc.hex_str(p.written()) == hex
+        let (id, kind) = message.packet()
+        assert id == opcode
+        assert size_code(kind) == size
+        if kind is .Fixed(n) { assert p.pos == n }
+    }
+}
+
+test "every client packet decodes" {
+    let samples: Vec<(u8, str, ClientMessage)> = [
+        (161, "010200", .ChatSetMode { public_chat: 1, private_chat: 2, trade_duel: 0 })
+        (34, "3a3a74656c65a30a", .Cheat { input: "::tele£" })
+        (93, "", .CloseModal)
+        (149, "01", .AppletFocus { focus: 1 })
+        (193, "01800400", .CameraPosition { pitch: 384, yaw: 1024 })
+        (224, "fa010203", .MouseClick { info: 4194370051 })
+        (229, "090807", .MouseMove { data: [9, 8, 7] })
+        (235, "0000000102030405", .FriendAdd { name: 4328719365 })
+        (203, "0000000102030405", .FriendDel { name: 4328719365 })
+        (192, "0000000102030405", .IgnoreAdd { name: 4328719365 })
+        (251, "0000000102030405", .IgnoreDel { name: 4328719365 })
+        (27, "0100ff121a21242a0102030405", .SaveDesign { gender: 1, idkit: [0, -1, 18, 26, 33, 36, 42], colour: [1, 2, 3, 4, 5] })
+        (145, "", .IdleTimer)
+        (86, "0998", .IfButton { com: 2456 })
+        (44, "03e700050c8e", .InvButton { op: 1, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (76, "03e700050c8e", .OpHeld { op: 1, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (10, "0c960c9708a5", .OpLoc { op: 1, x: 3222, z: 3223, loc: 2213 })
+        (97, "0c960c9708a5", .OpObj { op: 1, x: 3222, z: 3223, obj: 2213 })
+        (252, "1e01", .OpNpc { op: 1, slot: 7681 })
+        (220, "07ff", .OpPlayer { op: 1, slot: 2047 })
+        (111, "03e700050c8e", .InvButton { op: 2, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (177, "03e700050c8e", .OpHeld { op: 2, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (45, "0c960c9708a5", .OpLoc { op: 2, x: 3222, z: 3223, loc: 2213 })
+        (4, "0c960c9708a5", .OpObj { op: 2, x: 3222, z: 3223, obj: 2213 })
+        (21, "1e01", .OpNpc { op: 2, slot: 7681 })
+        (51, "07ff", .OpPlayer { op: 2, slot: 2047 })
+        (124, "03e700050c8e", .InvButton { op: 3, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (40, "03e700050c8e", .OpHeld { op: 3, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (196, "0c960c9708a5", .OpLoc { op: 3, x: 3222, z: 3223, loc: 2213 })
+        (110, "0c960c9708a5", .OpObj { op: 3, x: 3222, z: 3223, obj: 2213 })
+        (178, "1e01", .OpNpc { op: 3, slot: 7681 })
+        (13, "07ff", .OpPlayer { op: 3, slot: 2047 })
+        (248, "03e700050c8e", .InvButton { op: 4, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (191, "03e700050c8e", .OpHeld { op: 4, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (53, "0c960c9708a5", .OpLoc { op: 4, x: 3222, z: 3223, loc: 2213 })
+        (147, "0c960c9708a5", .OpObj { op: 4, x: 3222, z: 3223, obj: 2213 })
+        (30, "1e01", .OpNpc { op: 4, slot: 7681 })
+        (189, "07ff", .OpPlayer { op: 4, slot: 2047 })
+        (227, "03e700050c8e", .InvButton { op: 5, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (79, "03e700050c8e", .OpHeld { op: 5, item: HeldItem { obj: 999, slot: 5, com: 3214 } })
+        (126, "0c960c9708a5", .OpLoc { op: 5, x: 3222, z: 3223, loc: 2213 })
+        (22, "0c960c9708a5", .OpObj { op: 5, x: 3222, z: 3223, obj: 2213 })
+        (247, "1e01", .OpNpc { op: 5, slot: 7681 })
+        (69, "07ff", .OpPlayer { op: 5, slot: 2047 })
+        (253, "03e700050c8e01", .InvButtonD { com: 999, slot: 5, target_slot: 3214, mode: 1 })
+        (243, "72756e650a0401", .MarketSearch { query: "rune", item: 1025 })
+        (107, "0000000102030405112233", .MessagePrivate { name: 4328719365, input: [17, 34, 51] })
+        (156, "0302112233", .MessagePublic { input: [17, 34, 51], colour: 3, effect: 2 })
+        (112, "03e700050c8e1037", .OpHeldT { item: HeldItem { obj: 999, slot: 5, com: 3214 }, spell_com: 4151 })
+        (200, "03e700050c8e1037001b0ed3", .OpHeldU { item: HeldItem { obj: 999, slot: 5, com: 3214 }, used: HeldItem { obj: 4151, slot: 27, com: 3795 } })
+        (218, "0c960c9708a51037", .OpLocT { x: 3222, z: 3223, loc: 2213, spell_com: 4151 })
+        (184, "0c960c9708a51037001b0ed3", .OpLocU { x: 3222, z: 3223, loc: 2213, used: HeldItem { obj: 4151, slot: 27, com: 3795 } })
+        (241, "0c960c9708a51037", .OpObjT { x: 3222, z: 3223, obj: 2213, spell_com: 4151 })
+        (55, "0c960c9708a51037001b0ed3", .OpObjU { x: 3222, z: 3223, obj: 2213, used: HeldItem { obj: 4151, slot: 27, com: 3795 } })
+        (108, "03e70005", .OpNpcT { slot: 999, spell_com: 5 })
+        (160, "03e700050c8e1037", .OpNpcU { slot: 999, used: HeldItem { obj: 5, slot: 3214, com: 4151 } })
+        (138, "03e70005", .OpPlayerT { slot: 999, spell_com: 5 })
+        (16, "03e700050c8e1037", .OpPlayerU { slot: 999, used: HeldItem { obj: 5, slot: 3214, com: 4151 } })
+        (94, "00000001020304050601", .ReportAbuse { offender: 4328719365, reason: 6, moderator_mute: true })
+        (180, "ffffff00", .ResumeCountDialog { input: 0 })
+        (180, "000f4240", .ResumeCountDialog { input: 1000000 })
+        (166, "0101", .ResumePauseButton)
+        (146, "06", .TutClickSide { tab: 6 })
+        (234, "010c960c9701ff02fe", .MoveClick { path: [routefinder.Tile { x: 3222, z: 3223 }, routefinder.Tile { x: 3223, z: 3222 }, routefinder.Tile { x: 3224, z: 3221 }], ctrl_held: 1, op_click: false })
+        (67, "010c960c9701ff02fe05", .MoveClick { path: [routefinder.Tile { x: 3222, z: 3223 }, routefinder.Tile { x: 3223, z: 3222 }, routefinder.Tile { x: 3224, z: 3221 }], ctrl_held: 1, op_click: true })
+        (236, "010c960c9701ff02fe0909090909090909090909090909", .MoveClick { path: [routefinder.Tile { x: 3222, z: 3223 }, routefinder.Tile { x: 3223, z: 3222 }, routefinder.Tile { x: 3224, z: 3221 }], ctrl_held: 1, op_click: false })
+        (234, "000c960c97010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101", .MoveClick { path: [routefinder.Tile { x: 3222, z: 3223 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }, routefinder.Tile { x: 3223, z: 3224 }], ctrl_held: 0, op_click: false })
+    ]
+    for (opcode, hex, message) in samples {
+        let body = std.enc.hex_decode_vec(hex) ?? []
+        assert client_packet_size(opcode).is_some()
+        assert ClientMessage.decode(opcode, body) == .Some(message.clone())
+    }
+}
+
+test "client packet sizes" {
+    let sizes: Vec<(i32, i32)> = [(4, 6), (10, 6), (13, 2), (16, 8), (21, 2), (22, 6), (27, 13), (30, 2), (34, -1), (40, 6), (44, 6), (45, 6), (46, 1), (49, 1), (51, 2), (53, 6), (55, 12), (67, -1), (69, 2), (73, 2), (76, 6), (79, 6), (81, 2), (85, 0), (86, 2), (88, 3), (93, 0), (94, 10), (97, 6), (107, -1), (108, 4), (110, 6), (111, 6), (112, 8), (122, 4), (124, 6), (125, 1), (126, 6), (130, -1), (133, 4), (137, 1), (138, 4), (145, 0), (146, 1), (147, 6), (149, 1), (154, -1), (156, -1), (160, 8), (161, 3), (166, 2), (168, 1), (177, 6), (178, 2), (180, 4), (181, 0), (184, 12), (189, 2), (191, 6), (192, 8), (193, 4), (195, 4), (196, 6), (200, 12), (203, 8), (214, 0), (218, 8), (220, 2), (224, 4), (227, 6), (229, -1), (232, 0), (234, -1), (235, 8), (236, -1), (241, 8), (243, -1), (247, 2), (248, 6), (251, 8), (252, 2), (253, 7), (255, 1)]
+    let known = 0u64
+    for opcode in 0i32..256 {
+        if client_packet_size(opcode.to_u8()) is .Some(size) {
+            known += 1
+            assert sizes.contains((opcode, size_code(size)))
+        }
+    }
+    assert known == sizes.len()
+}

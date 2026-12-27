@@ -1,0 +1,198 @@
+namespace gateway
+
+/// What a connection is doing.
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Reading an HTTP request.
+    Request
+    /// An HTTP request waits for its answer.
+    Answering
+    /// An open WebSocket.
+    Open
+    /// Nothing more is read. The connection ends once the rest is written.
+    Closing
+    /// The connection is to be dropped with whatever wasn't written.
+    Dropped
+}
+
+/// Who is at the other end of a WebSocket.
+@derive(Copy, Eq)
+pub enum Owner {
+    Nobody
+    /// The game client of the bot with this index.
+    Bot(u64)
+    Sdk
+}
+
+priv struct Partial {
+    binary: bool
+    packed: bool
+    bytes: Vec<u8>
+}
+
+/// One client connection: its unread and unsent bytes and its protocol state. It does no I/O.
+pub struct Link {
+    /// Never reused, so a late answer can't reach the wrong client.
+    pub id: u64
+    /// It came in on the public listener.
+    pub public: bool
+    /// The other end's address.
+    pub address: str
+    pub label: Label = Label {}
+    pub phase: Phase = .Request
+    pub owner: Owner = .Nobody
+    /// An `sdk_connect` is waiting for its checks.
+    pub connecting: bool = false
+    pub keep_alive: bool = false
+    /// When bytes last came in, on the monotonic clock in milliseconds.
+    pub heard_at: u64
+    /// A ping went out since then.
+    pub pinged: bool = false
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    /// How much of `tx` is written.
+    pub sent: u64 = 0
+    /// The client takes compressed frames.
+    pub packs: bool = false
+    /// The request wants no body in its answer.
+    priv head_only: bool = false
+    /// How much of an incomplete request head was scanned.
+    priv scanned: u64 = 0
+    priv chunked: Option<ChunkedBody> = .None
+    /// The client was told to go on with its request body.
+    priv asked: bool = false
+    /// The frame at the front of `rx` is compressed and holds text.
+    priv packed_text: Option<bool> = .None
+    priv partial: Option<Partial> = .None
+}
+
+/// The largest message a bot or SDK program can send. Screenshots are the big ones.
+pub const MAX_MESSAGE: u64 = 16777216
+
+/// The largest message from a socket that hasn't said who it is.
+pub const MAX_FIRST_MESSAGE: u64 = 1048576
+
+/// Messages shorter than this aren't worth compressing.
+priv const MIN_PACKED: u64 = 128
+
+pub fn Link.unsent(l: Link) -> u64 { l.tx.len() - l.sent }
+
+pub fn Link.is_open(l: Link) -> bool { l.phase == .Open }
+
+/// Records that `n` more bytes were written.
+pub fn Link.wrote(mut l: Link, n: u64) {
+    l.sent += n
+    if l.sent >= l.tx.len() {
+        l.tx.clear()
+        l.sent = 0
+    } else if l.sent > 65536 && l.sent > l.tx.len() / 2 {
+        l.tx.consume(l.sent)
+        l.sent = 0
+    }
+}
+
+/// A text message as the bytes of a WebSocket frame, plain or compressed.
+pub fn text_frame(text: str, packed: bool) -> std.bytes.Bytes {
+    if !packed || text.len() < MIN_PACKED { return http.ws_encode_frame(true, http.WS_OPCODE_TEXT, text, .None) }
+    let body = std.compress.deflate.deflate_level(text, 1)
+    // The stream ends with a final block, so an empty byte follows it (RFC 7692, 7.2.3.4).
+    body.push(0)
+    let out = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, body, .None)
+    out.set(0, out.byte(0) | 0x40)
+    out
+}
+
+/// The reply to a client's `Sec-WebSocket-Extensions`, or empty when it can't take compressed
+/// messages. Neither side keeps a window between messages, so an idle connection costs nothing.
+pub fn accept_deflate(offers: str) -> str {
+    for offer in offers.split(",") {
+        let parts = offer.split(";")
+        if !parts[0].trim().eq_ignore_ascii_case("permessage-deflate") { continue }
+        let usable = true
+        for i in 1..parts.len() {
+            let name = parts[i].trim()
+            // Our compressor always uses the full window.
+            if name.starts_with("server_max_window_bits") && !name.ends_with("15") && !name.ends_with("\"15\"") { usable = false }
+        }
+        if usable { return "permessage-deflate; client_no_context_takeover; server_no_context_takeover" }
+    }
+    ""
+}
+
+/// The next thing a WebSocket client sent.
+pub enum Incoming {
+    /// Nothing complete yet.
+    More
+    Text(str)
+    Ping(Vec<u8>)
+    Pong
+    /// The client closes, with its status code if it gave one.
+    Close(Option<u16>)
+    /// The client broke the protocol. The code goes in the close frame.
+    Broken { code: u16, why: str }
+}
+
+priv fn broken(code: u16, why: str) -> Incoming { .Broken { code, why: why.clone() } }
+
+/// Takes one message from the bytes at `at`, which moves past what it took.
+pub fn Link.next_message(mut l: Link, mut at: u64, limit: u64) -> Incoming {
+    loop {
+        // The frame decoder knows no extensions: show it a compressed frame as a binary one.
+        if l.packs && l.packed_text.is_none() && at < l.rx.len() {
+            let first = l.rx.byte(at)
+            let opcode = first & 0x0f
+            if first & 0x40 != 0 && (opcode == http.WS_OPCODE_TEXT || opcode == http.WS_OPCODE_BINARY) {
+                l.packed_text = .Some(opcode == http.WS_OPCODE_TEXT)
+                l.rx.set(at, (first & 0xb0) | http.WS_OPCODE_BINARY)
+            }
+        }
+        let frame = match http.ws_decode_frame(l.rx.view_of()[at..], limit) {
+            .Incomplete => return .More
+            .TooLarge { .. } => return broken(http.WS_CLOSE_MESSAGE_TOO_BIG, "message too large")
+            .Malformed => return broken(http.WS_CLOSE_PROTOCOL_ERROR, "malformed frame")
+            .Frame { frame, consumed } => { at += consumed; frame }
+        }
+        if !frame.masked { return broken(http.WS_CLOSE_PROTOCOL_ERROR, "unmasked frame") }
+        let packed = std.mem.take(mut l.packed_text)
+        match frame.opcode {
+            http.WS_OPCODE_PING => return .Ping(frame.payload)
+            http.WS_OPCODE_PONG => return .Pong
+            http.WS_OPCODE_CLOSE => {
+                let p = frame.payload
+                return .Close(if p.len() < 2 { .None } else { .Some(p[0].to_u16() * 256 + p[1].to_u16()) })
+            }
+            http.WS_OPCODE_CONTINUATION => {
+                let .Some(partial) = std.mem.take(mut l.partial) else { return broken(http.WS_CLOSE_PROTOCOL_ERROR, "unexpected continuation") }
+                if partial.bytes.len() + frame.payload.len() > limit { return broken(http.WS_CLOSE_MESSAGE_TOO_BIG, "message too large") }
+                partial.bytes.push_bytes(frame.payload)
+                if frame.fin { return finish_message(partial, limit) }
+                l.partial = .Some(partial)
+            }
+            _ => {
+                if l.partial.is_some() { return broken(http.WS_CLOSE_PROTOCOL_ERROR, "a new message inside another") }
+                let binary = if packed is .Some(text) { !text } else { frame.opcode == http.WS_OPCODE_BINARY }
+                let partial = Partial { binary, packed: packed.is_some(), bytes: frame.payload }
+                if frame.fin { return finish_message(partial, limit) }
+                l.partial = .Some(partial)
+            }
+        }
+    }
+}
+
+priv fn finish_message(move m: Partial, limit: u64) -> Incoming {
+    let bytes = m.bytes
+    if m.packed {
+        // The sender leaves out the end of its last flush. Put it back, with a final empty block.
+        bytes.push_bytes(b"\x00\x00\xff\xff\x01\x00\x00\xff\xff")
+        let plain: Vec<u8> = []
+        let options = std.compress.deflate.Options { max_out: limit, max_blocks: std.u32.MAX.to_u64() }
+        let _ = std.compress.deflate.inflate_into(bytes, options, mut plain) catch { e => {
+            if e is .OutputTooLarge { return broken(http.WS_CLOSE_MESSAGE_TOO_BIG, "message too large") }
+            return broken(http.WS_CLOSE_INVALID_PAYLOAD, "bad compressed data: $e")
+        } }
+        bytes = plain
+    }
+    if m.binary { return .Text(std.text.from_utf8_lossy(bytes)) }
+    let text = std.bytes.to_str(bytes) ?? return broken(http.WS_CLOSE_INVALID_PAYLOAD, "text is not UTF-8")
+    .Text(text)
+}

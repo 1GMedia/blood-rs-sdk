@@ -1,0 +1,387 @@
+/// The gateway's HTTP side: status pages, chat and state for programs that make one request instead
+/// of keeping a socket open, and the switch to WebSocket.
+namespace gateway
+
+/// The largest request body.
+priv const MAX_BODY: u64 = 1048576
+
+/// A chunked body that is still coming in.
+priv struct ChunkedBody {
+    decoder: http.ChunkedDecoder
+    bytes: std.bytes.Bytes
+    /// How much of the request was read.
+    taken: u64
+}
+
+/// The parts of a request that the gateway looks at.
+priv struct Request {
+    method: http.Method
+    path: str
+    query: str
+    authorization: str
+    body: std.bytes.Bytes
+}
+
+/// A request that waits for its password check.
+priv struct WebRequest {
+    link: u64
+    bot: str
+    /// The first part of the path.
+    route: str
+    want: Want
+}
+
+priv enum Want {
+    Chat { limit: i64, system: bool }
+    State
+    Say { to: str, text: str, timeout_ms: i64 }
+}
+
+priv const CORS: str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n"
+
+priv fn header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let span = http.header(rx, head, name) catch { std.NotFound => return "" }
+    let from = span.off.to_u64()
+    http.text(rx, from, from + span.len.to_u64()) ?? ""
+}
+
+/// Reads one request from `rx[at..]`. Whether there may be another one.
+pub fn Gateway.read_request(mut g: Gateway, s: u64, mut at: u64) -> bool {
+    let id = g.links[s].id
+    let limits = http.ConnLimits { max_body: MAX_BODY }
+    let rx = g.links[s].rx.view_of()[at..]
+    let scanned = g.links[s].scanned
+    let (head, end) = match http.next_head(rx, mut scanned, limits) {
+        .More => {
+            g.links[s].scanned = scanned
+            return false
+        }
+        .Refused { status, .. } => return g.refuse(id, status)
+        .Whole { head, end } => (head, end)
+    }
+    let total = end + head.content_length
+    let request = Request {
+        method: head.method
+        path: http.path(rx, head)
+        query: http.query_text(rx, head)
+        authorization: header_text(rx, head, "Authorization")
+        body: std.bytes.Bytes.new()
+    }
+    let upgrade = http.is_upgrade_request(rx, head) && header_text(rx, head, "Upgrade").eq_ignore_ascii_case("websocket")
+    let key = header_text(rx, head, "Sec-WebSocket-Key")
+    let offers = header_text(rx, head, "Sec-WebSocket-Extensions")
+    let real_ip = header_text(rx, head, "X-Real-IP")
+    if head.chunked {
+        let body = std.mem.take(mut g.links[s].chunked) ?? ChunkedBody { decoder: http.ChunkedDecoder.new(), bytes: std.bytes.Bytes.new(), taken: end }
+        let fed = try { body.decoder.feed_bounded(g.links[s].rx.view_of()[at + body.taken..], mut body.bytes, MAX_BODY)? } catch {
+            http.BadReply { .. } => return g.refuse(id, 400),
+            http.BodyTooLarge { .. } => return g.refuse(id, 413),
+        }
+        body.taken += fed
+        if !body.decoder.is_done() {
+            g.links[s].scanned = scanned
+            g.links[s].chunked = .Some(body)
+            return g.ask_for_body(s, head)
+        }
+        total = body.taken
+        request.body = body.bytes
+    } else {
+        if head.content_length > MAX_BODY { return g.refuse(id, 413) }
+        if g.links[s].rx.len() - at < total {
+            g.links[s].scanned = scanned
+            return g.ask_for_body(s, head)
+        }
+        request.body.push_bytes(g.links[s].rx.view_of()[at + end..at + total])
+    }
+    at += total
+    g.links[s].scanned = 0
+    g.links[s].asked = false
+    g.links[s].keep_alive = head.keep_alive
+    g.links[s].head_only = head.method == .Head
+    g.links[s].phase = .Answering
+    g.links[s].label = connection_label(g.links[s], if g.links[s].public { real_ip } else { query_value(request.query, "ip") })
+    if upgrade { g.open_socket(s, key, offers) } else { g.route(id, request) }
+    true
+}
+
+/// Tells a client that waits for it to go on with its request body.
+priv fn Gateway.ask_for_body(mut g: Gateway, s: u64, head: http.RequestHead) -> bool {
+    if head.expect_continue && !g.links[s].asked {
+        g.links[s].asked = true
+        let out = std.bytes.Bytes.new()
+        out.push_str(http.status_line(100))
+        out.push_str("\r\n")
+        g.push_frame(s, out)
+    }
+    false
+}
+
+/// Answers a request that can't be read and closes the connection.
+priv fn Gateway.refuse(mut g: Gateway, id: u64, status: u16) -> bool {
+    if g.slot(id) is .Some(s) { g.links[s].keep_alive = false }
+    g.answer(id, status, "text/plain", "", http.reason(status))
+    false
+}
+
+/// `ip` is what a proxy in front of the gateway reported, if it is an address at all.
+priv fn connection_label(l: Link, ip: str) -> Label {
+    let real = ip.trim()
+    let known = try { let _ = std.sys.IpAddr.parse_bytes(real)?; true } catch { std.Malformed => false }
+    Label { ip: if known { real } else { l.address.clone() }, via: if l.public { "direct" } else { "relay" } }
+}
+
+priv fn query_value(query: str, key: str) -> str { std.url.query_param(query, key) ?? "" }
+
+priv fn Gateway.open_socket(mut g: Gateway, s: u64, key: str, offers: str) {
+    let extension = if g.links[s].public { accept_deflate(offers) } else { "" }
+    let headers = if extension.is_empty() { "" } else { "Sec-WebSocket-Extensions: $extension\r\n" }
+    let out = std.bytes.Bytes.new()
+    if !http.write_websocket_upgrade(mut out, key, headers, g.date) {
+        return g.answer(g.links[s].id, 400, "text/plain", "", "WebSocket upgrade failed")
+    }
+    g.links[s].packs = !extension.is_empty()
+    g.links[s].phase = .Open
+    g.push_frame(s, out)
+}
+
+/// Writes the answer to a request. `headers` are whole lines.
+priv fn Gateway.answer(mut g: Gateway, id: u64, status: u16, content_type: str, headers: str, body: str) {
+    let .Some(s) = g.slot(id) else { return }
+    if g.links[s].phase != .Answering && g.links[s].phase != .Request { return }
+    let keep = g.links[s].keep_alive
+    let out = std.bytes.Bytes.new()
+    out.push_str(http.status_line(status))
+    out.push_bytes(g.date)
+    if !content_type.is_empty() { out.push_str("Content-Type: $content_type\r\n") }
+    out.push_str(headers)
+    if !keep { out.push_str("Connection: close\r\n") }
+    out.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    if !g.links[s].head_only { out.push_str(body) }
+    g.push_frame(s, out)
+    g.links[s].heard_at = g.clock
+    g.links[s].phase = if keep { .Request } else { .Closing }
+    if keep { g.resumed.push(id) }
+}
+
+/// Answers with a program-readable result, indented for people.
+pub fn Gateway.answer_json(mut g: Gateway, id: u64, status: u16, route: str, bot: str, json: str) {
+    let pretty = std.json.format_pretty(json) ?? json.clone()
+    g.traffic.record(.HttpOut, bot, route, Label {}, pretty.len())
+    g.answer(id, status, "application/json", CORS, pretty)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Failure {
+    error: str
+    @std.Json(omit_empty: true)
+    bot_status: Option<sdk.SessionStatus> = .None
+}
+
+priv fn Gateway.answer_error(mut g: Gateway, id: u64, status: u16, route: str, bot: str, error: str) {
+    g.answer_json(id, status, route, bot, std.json.encode(Failure { error: error.clone() }))
+}
+
+/// Whether text is one JSON value.
+priv fn is_json(text: str) -> bool {
+    let at = std.json.Cursor.new(text)
+    at.skip_value() catch { std.json.Bad { .. } => return false }
+    at.at_end()
+}
+
+/// A text member of a JSON object, or empty.
+priv fn text_member(json: str, name: str) -> str {
+    let found: Option<str> = std.json.Cursor.new(json).opt_str(name) catch { std.json.Bad { .. } => .None }
+    found ?? ""
+}
+
+/// The time one part of a chat message gets.
+priv fn part_timeout(json: str) -> i64 {
+    let found: Option<f64> = std.json.Cursor.new(json).opt_f64("timeoutMs") catch { std.json.Bad { .. } => .None }
+    let asked = found ?? 0.0
+    if asked > 0.0 { std.num.min(std.num.max(asked, 2000.0), 30000.0).to_i64() } else { 10000 }
+}
+
+/// Finds what a request is for.
+priv fn Gateway.route(mut g: Gateway, id: u64, r: Request) {
+    if r.method == .Options { return g.answer(id, 200, "", CORS, "") }
+    let get = r.method == .Get
+    let post = r.method == .Post
+    let public = g.slot(id) is .Some(s) && g.links[s].public
+    if r.path == "/" || r.path == "/status" { return g.answer_status(id) }
+    // It lists client addresses, so it stays off the public listener.
+    if r.path.starts_with("/traffic") && public { return g.answer(id, 404, "text/plain", "", "Not found") }
+    if r.path == "/traffic" && get { return g.answer_traffic(id, r.query) }
+    if r.path == "/traffic/fields" && get { return g.answer_fields(id, r.query) }
+
+    let rest = r.path[1..]
+    let cut = rest.find("/") ?? return g.answer_banner(id)
+    let route = rest[..cut].clone()
+    let bot = ""
+    std.url.decode_component(rest[cut + 1..], mut bot) catch { std.Malformed => return g.answer(id, 400, "text/plain", CORS, "Bad request") }
+    if bot.is_empty() { return g.answer_banner(id) }
+    if route == "status" { return g.answer_bot_status(id, bot) }
+    if route == "chat" && get {
+        let limit = std.num.parse_i64(query_value(r.query, "limit")) ?? 20
+        let system = query_value(r.query, "system")
+        g.web_authenticate(r, "", WebRequest { link: id, bot, route, want: .Chat { limit, system: system == "1" || system == "true" } })
+    } else if route == "state" && get {
+        g.web_authenticate(r, "", WebRequest { link: id, bot, route, want: .State })
+    } else if (route == "say" || route == "dm") && post {
+        let dm = route == "dm"
+        let body = std.text.from_utf8_lossy(r.body.view_of())
+        if !is_json(body) {
+            return g.answer_error(id, 400, route, bot, if dm { r#"Body must be JSON: {"to": "...", "text": "..."}"# } else { r#"Body must be JSON: {"text": "..."}"# })
+        }
+        let text = text_member(body, "text").trim()
+        let to = if dm { text_member(body, "to").trim() } else { "" }
+        if text.is_empty() { return g.answer_error(id, 400, route, bot, "Missing \"text\"") }
+        if dm && (to.is_empty() || first_chars(to, 13) != first_chars(to, 12)) {
+            return g.answer_error(id, 400, route, bot, "Missing or invalid \"to\" (target player name, max 12 chars)")
+        }
+        let password = text_member(body, "password")
+        g.web_authenticate(r, password, WebRequest { link: id, bot, route, want: .Say { to, text, timeout_ms: part_timeout(body) } })
+    } else {
+        g.answer_banner(id)
+    }
+}
+
+/// Checks the bot's password from the body, the `Authorization` header or the query.
+priv fn Gateway.web_authenticate(mut g: Gateway, r: Request, body_password: str, move request: WebRequest) {
+    let password = body_password.clone()
+    if password.is_empty() { password = r.authorization.strip_prefix("Bearer ") ?? query_value(r.query, "password") }
+    let bot = request.bot.clone()
+    g.authenticate(bot, password, .Web(request))
+}
+
+pub fn Gateway.web_checked(mut g: Gateway, move r: WebRequest, move error: Option<str>) {
+    if error is .Some(why) { return g.answer_error(r.link, 401, r.route, r.bot, "Authentication failed: $why") }
+    let found = g.find_bot(r.bot)
+    let status = std.json.encode(g.status_of(found))
+    match r.want {
+        .Chat { limit, system } => {
+            let messages: Vec<sdk.GameMessage> = []
+            if found is .Some(b) {
+                for m in g.bots[b].chat.all() { if sdk.is_player_chat(m.kind) || (system && m.kind == 0) { messages.push(m.clone()) } }
+            }
+            if limit > 0 && messages.len() > limit.to_u64() { messages.drop_front(messages.len() - limit.to_u64()) }
+            g.answer_json(r.link, 200, r.route, r.bot, "{\"messages\":${std.json.encode(messages)},\"botStatus\":$status}")
+        }
+        .State => {
+            if found is .Some(b) && g.bots[b].state is .Some(state) {
+                let age = g.now - g.bots[b].state_at
+                let json = "{\"state\":${state.json},\"stateAge\":$age,\"botStatus\":$status}"
+                return g.answer_json(r.link, 200, r.route, r.bot, json)
+            }
+            let reason = std.json.encode("No game state for '${r.bot}' - nothing is logged into the game as that bot")
+            g.answer_json(r.link, 404, r.route, r.bot, "{\"error\":$reason,\"botStatus\":$status,\"state\":null}")
+        }
+        .Say { to, text, timeout_ms } => {
+            if found is .Some(b) && g.bots[b].link.is_some() { return g.say(r.link, b, to, text, timeout_ms) }
+            g.answer_error(r.link, 409, r.route, r.bot, "Bot not connected - no game client is logged in as '${r.bot}', so there is nothing to relay chat through")
+        }
+    }
+}
+
+priv fn Gateway.answer_traffic(mut g: Gateway, id: u64, query: str) {
+    let asked = std.num.parse_u64(query_value(query, "window")) ?? 0
+    let window = if asked == 0 { 60 } else { std.num.min(std.num.max(asked, 10), 600) }
+    let bots: Vec<str> = []
+    for b in g.bots { if b.link.is_some() { bots.push(b.name.clone()) } }
+    let sdks: Vec<LiveSdk> = []
+    for s in g.sdks.values_view() { sdks.push(LiveSdk { bot: s.bot.clone(), mode: mode_name(s.mode) }) }
+    let report = g.traffic.report(g.now, window, bots, sdks)
+    if query_value(query, "format") == "text" { return g.answer(id, 200, "text/plain", "", report.text()) }
+    g.answer(id, 200, "application/json", "", std.json.encode_pretty(report))
+}
+
+priv fn Gateway.answer_fields(mut g: Gateway, id: u64, query: str) {
+    let report = g.fields.report()
+    if query_value(query, "format") == "text" { return g.answer(id, 200, "text/plain", "", report.text()) }
+    g.answer(id, 200, "application/json", "", std.json.encode_pretty(report))
+}
+
+/// One bot: `/status/{bot}`.
+priv fn Gateway.answer_bot_status(mut g: Gateway, id: u64, name: str) {
+    let found = g.find_bot(name)
+    let out = sdk.BotStatus { status: g.status_of(found) }
+    for link in g.watchers.get_cloned(name) ?? [] {
+        let .Some(s) = g.sdks.get_view(link) else { continue }
+        if s.mode == .Control { out.controllers.push(s.id.clone()) } else { out.observers.push(s.id.clone()) }
+    }
+    if found is .Some(b) {
+        out.max_message_length = g.bots[b].max_message_length
+        if g.bots[b].state_at > 0 { out.state_age = .Some(g.now - g.bots[b].state_at) }
+        if g.bots[b].link.is_some() && g.bots[b].state is .Some(state) {
+            out.in_game = state.in_game
+            out.player = state.player.clone()
+        }
+    }
+    g.answer(id, 200, "application/json", CORS, std.json.encode_pretty(out))
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BotRowStatus {
+    status: sdk.SessionStatus
+    in_game: bool
+    client_id: str
+    tick: i64
+    player: Option<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SdkRowStatus {
+    client_id: str
+    target_username: str
+    mode: sdk.ConnectionMode
+}
+
+@derive(std.Json)
+priv struct GatewayStatus {
+    status: str = "running"
+    bots: Map<str, BotRowStatus> = Map.new()
+    sdks: Map<str, SdkRowStatus> = Map.new()
+}
+
+/// Every bot that has connected, and the SDK programs that are connected.
+priv fn Gateway.answer_status(mut g: Gateway, id: u64) {
+    let out = GatewayStatus {}
+    for i in 0..g.bots.len() {
+        let b = g.bots[i]
+        let row = BotRowStatus { status: g.status_of(.Some(i)), in_game: false, client_id: b.client_id.clone(), tick: 0, player: .None }
+        if b.state is .Some(state) {
+            row.tick = state.tick
+            if b.link.is_some() {
+                row.in_game = state.in_game
+                if state.player is .Some(p) && !p.name.is_empty() { row.player = .Some(p.name.clone()) }
+            }
+        }
+        out.bots.insert(b.name.clone(), row)
+    }
+    for s in g.sdks.values_view() {
+        out.sdks.insert(s.id.clone(), SdkRowStatus { client_id: s.client_id.clone(), target_username: s.bot.clone(), mode: s.mode })
+    }
+    g.answer(id, 200, "application/json", CORS, std.json.encode_pretty(out))
+}
+
+priv fn Gateway.answer_banner(mut g: Gateway, id: u64) {
+    let text = """
+        Gateway Service (port ${g.config.port})
+
+        Endpoints:
+        - GET /status              All connections status
+        - GET /status/:username    Per-bot status (controllers, observers)
+        - GET /chat/:username      Recent chat (?limit=20&system=1)
+        - POST /say/:username      Send chat ({"text": "..."}); relayed through the bot's game client
+        - POST /dm/:username       Send a private message ({"to": "...", "text": "..."})
+
+        WebSocket:
+        - ws://localhost:${g.config.port}    Bot/SDK connections
+
+        Bots: ${g.bots.len()} | SDKs: ${g.sdks.len()}
+
+        """
+    g.answer(id, 200, "text/plain", CORS, text)
+}

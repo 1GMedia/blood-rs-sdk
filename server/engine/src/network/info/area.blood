@@ -1,0 +1,85 @@
+namespace engine
+
+/// Ids in the order they were added, with a quick test for each.
+pub struct IdSet {
+    pub has: Vec<bool>
+    pub ids: Vec<u64>
+}
+
+pub fn IdSet.new(ids: u64) -> IdSet { IdSet { has: Vec.filled(ids, false), ids: [] } }
+
+pub fn IdSet.contains(s: IdSet, id: u64) -> bool { id < s.has.len() && s.has[id] }
+
+pub fn IdSet.add(mut s: IdSet, id: u64) {
+    if s.has[id] { return }
+    s.has[id] = true
+    s.ids.push(id)
+}
+
+pub fn IdSet.remove(mut s: IdSet, id: u64) {
+    if !s.contains(id) { return }
+    s.has[id] = false
+    s.ids.retain { other => other != id }
+}
+
+pub fn IdSet.clear(mut s: IdSet) {
+    for i in 0..s.ids.len() { s.has[s.ids[i]] = false }
+    s.ids.clear()
+}
+
+/// How far a client sees, in tiles. The packets hold offsets of 5 bits.
+priv const VIEW: i32 = 15
+
+/// How many players and npcs one client is shown at most.
+priv const MAX_PLAYERS_SEEN: u64 = 250
+priv const MAX_NPCS_SEEN: u64 = 255
+
+/// After this many calm ticks a client in a crowd sees one tile further again.
+priv const WIDEN_TICKS: i32 = 10
+
+/// Which entities a client knows about.
+pub struct SeenArea {
+    pub players: IdSet
+    pub npcs: IdSet
+    /// When each player last dressed, as far as this client was told.
+    pub looks: Vec<i64>
+    pub view: i32 = VIEW
+    pub calm_ticks: i32 = 0
+}
+
+pub fn SeenArea.new() -> SeenArea { SeenArea { players: IdSet.new(PLAYER_SLOTS), npcs: IdSet.new(NPC_SLOTS), looks: Vec.filled(PLAYER_SLOTS, 0) } }
+
+pub fn SeenArea.clear(mut a: SeenArea) {
+    a.players.clear()
+    a.npcs.clear()
+    for tick in mut a.looks { tick = 0 }
+}
+
+/// Shows less of a crowd, and more again once it thins out.
+pub fn SeenArea.resize(mut a: SeenArea) {
+    if a.players.ids.len() >= MAX_PLAYERS_SEEN {
+        if a.view > 1 { a.view -= 1 }
+        a.calm_ticks = 0
+        return
+    }
+    a.calm_ticks += 1
+    if a.calm_ticks >= WIDEN_TICKS {
+        if a.view < VIEW { a.view += 1 } else { a.calm_ticks = 0 }
+    }
+}
+
+/// The entities of one zone, in the order they came.
+pub struct ZoneIds {
+    pub players: Vec<u64>
+    pub npcs: Vec<u64>
+}
+
+priv fn zone_key(at: Coord) -> i32 { ((at.x >> 3) & 0x7ff) | (((at.z >> 3) & 0x7ff) << 11) | ((at.level & 3) << 22) }
+
+/// The first and last zone within `VIEW` tiles of `pos`, on one axis.
+priv fn zones_around(pos: i32) -> (i32, i32) {
+    let low = if pos > VIEW { pos - VIEW } else { 0 }
+    (low >> 3, (pos + VIEW) >> 3)
+}
+
+priv fn within(a: Coord, b: Coord, distance: i32) -> bool { square_distance(a.x, a.z, b.x, b.z) <= distance }
