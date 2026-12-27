@@ -20,16 +20,13 @@ and reject trading and public market reads.
 
 `GET /api/market/status` returns `{ "enabled": false, "message": "Grand Exchange is not available on this server." }`
 (or `{ "enabled": true }`). It does not open the market database. Use
-`market.status()?` on a `sdk.MarketClient` to check without a bot
-connection. MCP `get_market` supports `operation: "status"` too.
+`market.status()?` to check without a bot connection. MCP `get_market` supports `operation: "status"` too.
 
-On a disabled server, `bot.open_ge()` and other GE actions return a `GeOutcome` with
-`success: false`, `reason: "ge_unavailable"` and the message `Grand Exchange is not available on this server.`
-before walking or dispatching. Public reads fail with `sdk.MarketError.Unavailable`;
-HTTP market routes return 503 with `reason: "ge_unavailable"`.
+On a disabled server, `bot.open_ge()` and other GE actions return
+`GeOutcome { success: false, reason: "ge_unavailable", message: "Grand Exchange is not available on this server." }`
+before walking or dispatching. Public reads fail with `MarketError.Unavailable`; HTTP market routes return 503 with `reason: "ge_unavailable"`.
 Network failures remain errors, not claims that GE is disabled.
-`bot.ge()` still returns `.None` when no exchange is open; use the availability
-method to distinguish a closed interface from a disabled exchange.
+`bot.ge()` is `.None` when no exchange is open; use `status` to distinguish a closed interface from a disabled exchange.
 
 Existing offers, escrow and history are retained while GE is off and become
 accessible again when re-enabled. Existing `GE_DATABASE` player checkpoints stay
@@ -41,31 +38,22 @@ GE does not create a market database while disabled.
 
 ```blood
 let market = sdk.MarketClient.at("http://localhost:8888")?
-let search = market.items("logs")?
+let search = market.items("logs", .None, 7, 25)?
 let quote = market.item(1511)?
-let now = sdk.Link.unix_ms()
-let history = market.history(1511, .Some(now - 7 * sdk.DAY_MS), .Some(now), sdk.HOUR_MS)?
+let week = 7i64 * sdk.DAY_MS
+let history = market.history(1511, .Some(sdk.Link.unix_ms() - week), .None, sdk.HOUR_MS)?
+let dearest = market.items("logs", .Some(.BuyValue))?
 ```
 
-A bot has a client for its own server:
-
-```blood
-let market = bot.market()?
-let scimitars = market.items("rscim", .Some(.Relevance))? // Rune scimitar
-let wanted = market.items("logs", .Some(.BuyValue), 7)?
-let month = market.item(1511, 30)?
-```
-
-These calls need no connected bot and send no game actions. `bot.market()` uses the origin of
-`Config.launch_url` when that is set, otherwise the bot's usual game URL
-(remote gateway origin, or localhost:8888 for local development). For a different
-local game port use `MarketClient.at` or set `launch_url`.
+`bot.market()?` gives the client for the server of a `Bot`. Its calls need no connected bot and send no
+game actions. It takes the origin of `launch_url` when the bot's config has one, otherwise the usual game
+URL (the remote gateway's origin, or localhost:8888 for local development).
 Credentials and URL query strings are stripped before market requests.
 
 ## Agent trading API
 
 Public market reads are separate from your private exchange session. Only
-`open_ge()` travels: it walks to Varrock west bank, then uses the normal **Exchange**
+`bot.open_ge()` travels: it walks to Varrock west bank, then uses the normal **Exchange**
 interaction on whichever of the table or teller is reachable, trying the other if the
 first does not open. It never demands one exact tile, so a crowded stand tile does not
 stop it, and it skips the walk entirely when a table or teller is already in reach.
@@ -73,24 +61,24 @@ stop it, and it skips the walk entirely when a table or teller is already in rea
 The other actions still need an open exchange, but they will **reopen** one from a table
 or teller already in reach — enough to survive a stray dialog closing the interface
 mid-sequence. They never travel to do it: away from Varrock west bank they fail with
-`reason: "no_interface"` as before. Reopening starts a new session, so inspect
-the offers of `bot.ge()` rather than assuming a pre-close draft survived.
+`reason: "no_interface"`. Reopening starts a new session, so inspect
+`bot.ge()` rather than assuming a pre-close draft survived.
 
 The game server rechecks proximity, ground floor, session and player readiness for every
-action; the `bot.send_...` calls cannot bypass these checks. Banks are not used automatically.
+action; `send_` calls cannot bypass these checks. Banks are not used automatically.
 
 ```blood
 let opened = bot.open_ge()?
 if !opened.success { fail .Stopped { why: opened.message } }
 
-// `slot` is optional and counts from 0. Without it, the first empty slot is taken.
+// `slot` is optional and counts from 0. Without it the offer goes to the first empty slot.
 let placed = bot.place_offer(sdk.GeRequest { item: 1511, side: .Buy, quantity: 10, price: 20 })?
-match placed.offer {
-    // The offer was accepted. It may still be unfilled.
-    .Some(offer) => sdk.Link.log("Offer ${offer.id} is in slot ${offer.slot}"),
-    // If `is_unknown` is set, look at `bot.ge()` before trying again.
-    // Never blindly repeat a confirmation that may have been applied.
-    .None => sdk.Link.log("${placed.reason} ${placed.is_unknown} ${placed.message}"),
+if placed.success {
+    sdk.output(placed.offer)  // Accepted, but maybe not filled yet
+} else {
+    // If `is_unknown` is set, look at `bot.ge()` before trying again. Never blindly repeat
+    // a confirmation that may have been applied.
+    sdk.output(placed)
 }
 ```
 
@@ -98,16 +86,18 @@ match placed.offer {
 |---|---|
 | `bot.ge()` | Private offers, IDs/slots, fills, collectible balances, current screen/draft, search results, error and latest receipt; `.None` outside an open exchange or on an older client |
 | `bot.search_ge(query, side = .Buy)` | Opens a free slot's catalogue and waits for the acknowledged query; sell results are restricted to carried items |
-| `bot.place_offer(request)` | Verifies the exact draft, confirms once, and returns the server-accepted offer |
+| `bot.place_offer(GeRequest { item, side, quantity, price, slot })` | Verifies the exact draft, confirms once, and returns the server-accepted offer |
 | `bot.cancel_offer(offer_id)` | Cancels only the remainder; uses the persistent offer ID, not the slot |
 | `bot.collect_offer(offer_id, notes = true)` | Collects one offer and reports actual item/coin additions |
 | `bot.collect_all()` | Collects all available claims as notes and coins |
 | `bot.send_ge_search(query)` | Low-level native search packet; dispatch only |
 
+The backpack can show an offer's effect a tick after the receipt.
+
 `GeOutcome.success` for placement means the offer was accepted, not that a
 counterparty filled it. Completion and cancellation do not free a slot until all
 claims are collected. A successful collection may report zero, and inventory
-limits leave claims in the exchange. `offers` of `bot.ge()` exposes what remains.
+limits leave claims in the exchange. `bot.ge()` shows what remains.
 The actions do not retry confirmation, cancellation or collection automatically.
 A timeout/disconnect after dispatch can set `is_unknown`; reconnect,
 reopen the exchange and inspect the offer list before deciding what to do next.
@@ -134,7 +124,7 @@ pre-empts a controller. Example arguments:
 ```
 
 The MCP resource list includes this guide. Trading still uses `execute_code`
-with the `bot.*` methods above. `bot.trade` is player-to-player trade, not GE.
+with the `bot.*` methods above. `bot.trade()` is player-to-player trade, not GE.
 
 ## HTTP API
 

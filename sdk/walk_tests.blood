@@ -13,6 +13,7 @@ test "a walk ends at the place, or right away if the character is there" {
     provide { Link.Fake(walker(standing_at(3200, 3201, 5, TREE)), "") } {
         let b = connect(test_config())?
         assert b.walk_to(3201, 3201)? == did("Already at destination")
+        assert b.walk_to(3201, 3202, 1)? == did("Already at destination")
         assert b.walk_to(3210, 3205, 0)? == did("Arrived")
         assert (b.x(), b.z()) == (3210, 3205)
     }
@@ -70,3 +71,42 @@ test "messages from players don't count as the server's" {
     assert server_said(s, 0, CANNOT_REACH) == .Some("I can't reach that!")
     assert server_said(s, 3, CANNOT_REACH) is .None
 }
+
+/// Open ground with a closed ring of blocked tiles, two away from 3210, 3201, and a door at 3205, 3205.
+priv fn ringed_ground() -> str {
+    let ring: Vec<str> = []
+    for x in 3208i32..3213 {
+        for z in 3199i32..3204 {
+            if x == 3208 || x == 3212 || z == 3199 || z == 3203 { ring.push("[0,$x,$z,2097152]") }
+        }
+    }
+    open_ground().replace("{\"zones\"", "{\"doors\":[[0,3205,3205,0,1,1]],\"tiles\":[${std.text.join(ring, ",")}],\"zones\"")
+}
+
+test "a place that can't be reached ends the walk after one look around" {
+    for (tolerance, success) in [(1i32, false), (3, true)] {
+        provide { Link.Fake(walker(standing_at(3200, 3201, 5, TREE)), "") } {
+            FakeCtl.use_map(ringed_ground())
+            let b = connect(test_config())?
+            let how = b.walk_to(3210, 3201, tolerance)?
+            assert how.success == success
+            if !success { assert how.message == "No path to (3210, 3201) from (3207, 3201): no waypoints" }
+            assert count_sent("walkTo") <= 3
+        }
+    }
+}
+
+test "a door is avoided for a while, by this bot only" {
+    provide { Link.Fake(walker(standing_at(3200, 3201, 5, TREE)), "") } {
+        FakeCtl.use_map(ringed_ground())
+        let b = connect(test_config())?
+        let other = Bot.new(test_config())
+        assert b.route(3205, 3201).arrives
+        assert !b.avoid_door(0, 3206, 3205)
+        assert b.avoid_door(0, 3205, 3205, 500) && b.is_avoiding(0, 3205, 3205)
+        assert !other.is_avoiding(0, 3205, 3205)
+        Link.sleep(500)
+        assert !b.is_avoiding(0, 3205, 3205)
+    }
+}
+

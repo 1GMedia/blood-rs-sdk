@@ -26,6 +26,8 @@ pub struct FakeState {
     refuse: u64
     page: str
     tick: i32 = 100
+    map: str = ""
+    opened: Vec<str> = []
 }
 
 pub service FakeCtl {
@@ -34,6 +36,10 @@ pub service FakeCtl {
     fn refuse_next(times: u64);
     /// Queues lines as if the gateway sent them now.
     fn say(lines: Vec<str>);
+    /// The world map to read in place of `open_ground`.
+    fn use_map(text: str);
+    /// The addresses that the bot connected to.
+    fn opened() -> Vec<str>;
 }
 
 /// A gateway that follows a script. Its clock moves only while the bot waits.
@@ -41,9 +47,9 @@ pub layer Link.Fake(rules: Vec<Rule>, page: str): Link, FakeCtl {
     let slot: std.sync.Mutex<FakeState> = fake_state(rules, page)
     defer fake_drop(move slot)
 
-    fn open(_url: str, _timeout_ms: u64) fails { LinkError } {
+    fn open(url: str, _timeout_ms: u64) fails { LinkError } {
         let ok = slot.with { mut s =>
-            if s.refuse > 0 { s.refuse -= 1; false } else { s.open = true; s.queue.clear(); true }
+            if s.refuse > 0 { s.refuse -= 1; false } else { s.open = true; s.queue.clear(); s.opened.push(url.clone()); true }
         }
         if !ok { fail LinkError { why: "refused" } }
     }
@@ -65,8 +71,10 @@ pub layer Link.Fake(rules: Vec<Rule>, page: str): Link, FakeCtl {
     fn env(_name: str) -> Option<str> { .None }
     fn log(line: str) { slot.with { mut s => s.logged.push(line.clone()) } }
     fn browse(_url: str) -> bool { false }
-    fn map_file() -> str fails { LinkError } { open_ground() }
+    fn map_file() -> str fails { LinkError } { slot.with { mut s => if s.map.is_empty() { open_ground() } else { s.map.clone() } } }
 
+    fn use_map(text: str) { slot.with { mut s => s.map = text.clone() } }
+    fn opened() -> Vec<str> { slot.with { mut s => s.opened.clone() } }
     fn sent() -> Vec<str> { slot.with { mut s => s.sent.clone() } }
     fn logged() -> Vec<str> { slot.with { mut s => s.logged.clone() } }
     fn refuse_next(times: u64) { slot.with { mut s => s.refuse = times } }
@@ -183,3 +191,17 @@ pub fn rule_on(text: str, states: Vec<str>) -> Rule {
     for s in states { say.push(says_state(s)) }
     Rule { on: text.clone(), say }
 }
+
+/// The numbers after `field` in the messages that hold it, in order.
+pub fn numbers_sent(field: str) -> Vec<i32> needs { FakeCtl } {
+    let found: Vec<i32> = []
+    for m in FakeCtl.sent() {
+        let rest = m.split("\"$field\":")
+        if rest.len() < 2 { continue }
+        let digits = rest[1].split(",")[0].split("}")[0]
+        found.push((digits.parse_u64() ?? 0).to_i32())
+    }
+    found
+}
+
+pub fn count_sent(text: str) -> u64 needs { FakeCtl } { FakeCtl.sent().filter({ m => m.contains(text) }).len() }

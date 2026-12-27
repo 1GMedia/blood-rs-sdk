@@ -1,6 +1,6 @@
-# SDK
+# BotSDK
 
-The package `sdk` controls bots and reads game state. [API.md](API.md) lists all of it.
+SDK for controlling bots and reading game state.
 
 ## CLI
 
@@ -71,10 +71,12 @@ what's going on, don't just assume the game is broken because you got confused, 
 
 After filing the bug, keep working on your goal!
 
-## Programmatic Usage
+## Writing a bot
 
-A bot program is a Blood program with the package `sdk`. `sdk.Run` finds the login in
-`bots/<name>/bot.env`, connects, reports the end and disconnects:
+A bot is a Blood program that depends on the package `sdk`. `sdk.Run` finds the login, connects,
+reports how the run ended and gives the exit code.
+
+`blood run bots.create.main -- mybot` makes a new bot with a login and a first program in `bots/mybot/`:
 
 ```blood
 namespace bots.mybot
@@ -88,53 +90,61 @@ pub fn main() -> u8 {
 }
 
 priv fn play(mut bot: sdk.Bot) needs { sdk.Online } fails { sdk.Halt } {
-    let player = bot.state.player ?? return
-    sdk.Link.log("Player: ${player.name} at (${player.world_x}, ${player.world_z})")
-
-    // High-level actions wait for their effects.
-    let r = bot.chop_tree("^tree$$")? // Waits for logs in the inventory
-    if !r.success { fail .Stopped { why: r.message } }
-    let _ = bot.burn_logs("^logs$$")? // Waits for Firemaking experience
-    let _ = bot.walk_to(3200, 3200)? // Finds the way and waits for the arrival
-
-    // Single actions return once the game client did them.
-    let _ = bot.send_walk(3200, 3200)?
+    sdk.output(bot.chop_tree("^tree$$")?)  // Waits for logs in the inventory
+    sdk.output(bot.burn_logs("logs")?)   // Waits for Firemaking experience
+    sdk.output(bot.walk_to(3200, 3200)?)  // Finds the way, opens doors and waits until it is there
 }
 ```
 
-Create one with `blood run bots.create.main -- mybot`, open a game client for it, leave that
-running, and start the program with `blood run bots.mybot.main`.
+Open a game client for the bot, leave that running, and start the program:
 
-A failed run ends with exit code 1. A program that does without `sdk.Run` calls
-`sdk.connect(sdk.Config { username: "mybot", password: "secret", gateway_url: "wss://rs-sdk.maxbittker.com/gateway" })?`
-itself.
+```bash
+blood run bots.mybot.main
+```
 
-### Opening a Browser Client
+`Run` reads the login from `bots/mybot/bot.env`, or from `BOT_USERNAME` and `PASSWORD`. To connect
+without it, fill in a `Config`:
 
-To actually see your bot in-game, open a browser to the bot client URL:
+```blood
+let bot = sdk.connect(sdk.Config { username: "mybot", password: "secret", gateway_url: "wss://rs-sdk.maxbittker.com/gateway" })?
+```
+
+[API.md](API.md) lists every function and type.
+
+### Opening a game client
+
+A bot needs a game client that plays the character. `sdk.Run` never starts one. `sdk.connect` opens one
+in your browser if none is running, unless the `Config` says `launch_browser: .Never`. You can also open
+the page yourself:
 
 ```
 https://rs-sdk.maxbittker.com/bot?bot=mybot123&password=test
 ```
 
-A program that connects with `Config.launch_browser` set to `.Auto`, its default, opens that page by
-itself when the bot has no client. `sdk.Run` never does.
+The lite client needs no browser and little memory. It reads `bots/<name>/bot.env`:
+
+```bash
+blood run lite.runner.main -- mybot
+```
 
 ## Connection Configuration
 
-| Field of `sdk.Config` | Default       | Description                                          |
-| --------------------- | ------------- | ---------------------------------------------------- |
-| `username`            | required      | Bot to control (max 12 chars)                        |
-| `password`            | `""`          | Gateway authentication                               |
-| `gateway_url`         | `""`          | Full WebSocket URL (e.g. `wss://server.com/gateway`) |
-| `host`                | `"localhost"` | Gateway hostname (ignored if `gateway_url` is set)   |
-| `port`                | `7780`        | Gateway port (ignored if `gateway_url` is set)       |
-| `action_timeout`      | `60_000`      | Action timeout in ms                                 |
-| `auto_reconnect`      | `true`        | Reconnect when the connection is lost                |
+The most used fields of `sdk.Config`:
+
+| Field             | Default       | Description                                          |
+| ----------------- | ------------- | ---------------------------------------------------- |
+| `username`        | required      | Bot to control (max 12 chars)                        |
+| `password`        | `""`          | Gateway authentication                               |
+| `gateway_url`     | -             | Full WebSocket URL (e.g. `wss://server.com/gateway`) |
+| `host`            | `"localhost"` | Gateway hostname (ignored if `gateway_url` is set)   |
+| `port`            | `7780`        | Gateway port (ignored if `gateway_url` is set)       |
+| `action_timeout`  | `60_000`      | How long the client may take to answer, in ms        |
+| `auto_reconnect`  | `true`        | Connects again when the connection is lost           |
+| `reconnect_limit` | none          | Gives up after this many ms without a connection     |
 
 ### Direct gateway
 
-For `rs-sdk.maxbittker.com`, `connect` and the lite runner first try the
+For `rs-sdk.maxbittker.com`, `connect()` and the lite runner first try the
 gateway's own port, `wss://rs-sdk.maxbittker.com:7443`. State frames arrive
 compressed (about 6x smaller), and nothing is relayed through the game server.
 If that port doesn't answer within 3 seconds they use
@@ -156,56 +166,56 @@ bot programs, `sdk.cli`, `sdk.chat` and the MCP server all honor it. With `LOGIN
 `127.0.0.1`. Bots in a browser tab always use the game server's `/gateway`, and
 bots on a private gateway don't appear in the server's public `/status`.
 
-## Two layers
+## Two kinds of actions
 
-Everything that waits fails with `sdk.Halt` when nothing can go on, so it is called with `?`.
-
-### Single actions
-
-They match the messages of the game client and return once the game **acknowledges** them.
+`bot.send_...` methods do one thing in the game client. Success means that the client did it, not that
+the server accepted it.
 
 ```blood
-bot.send_walk(x, z)?
-bot.send_interact_loc(x, z, loc_id, option)?
-bot.send_interact_npc(npc_index, option)?
-bot.send_shop_buy(slot, amount)?
+let _ = bot.send_walk(x, z)?
+let _ = bot.send_interact_loc(x, z, loc_id, option)?
+let _ = bot.send_shop_buy(slot, amount)?
 ```
 
-### Whole tasks
-
-They return an `Outcome` once the **effect** is complete.
+The others see a task through and return an `Outcome` once its **effect** shows. `success`, `reason` and
+`message` say how it went. That a tree fell to someone else is an outcome. Only a lost connection, the
+end of the time, or `Halt.Stopped` ends the program through `?`.
 
 ```blood
-bot.chop_tree("^tree$$")? // Waits for logs OR tree disappears
-bot.burn_logs("logs")? // Waits for Firemaking experience
-bot.buy_from_shop("tinderbox")? // Waits for item in inventory
-bot.walk_to(x, z)? // Finds the way, waits for arrival
+let cut = bot.chop_tree("oak")?
+if !cut.success { sdk.Link.log(cut.message) }
+let _ = bot.buy_from_shop("hammer", 1)?
 ```
 
-## State
+A target is a name pattern (a regular expression without regard to case) or something found before.
 
-`bot.state` is the newest state. It changes only during calls that wait.
+## State Access
+
+`bot.state` is the newest state of the world. It changes only during calls that wait.
 
 ```blood
-let tick = bot.state.tick
+let level = bot.state.skill("Woodcutting")
 let logs = bot.item("logs")
-let chicken = bot.npc("chicken")
-let tree = bot.loc("^tree$$")
+let hen = bot.npc("chicken")
+let furnace = bot.loc("furnace", "smelt")  // The one that offers to smelt
 
-// Wait for conditions. False if the time passed first.
-let many = bot.wait_until(30_000, { s => s.inventory.len() > 5 })?
+// Waits up to 30 seconds. False if it didn't happen.
+let full = bot.wait_until(30_000, { s => s.inventory.len() == 28 })?
 ```
+
+A lost connection comes back by itself, and calls that wait go on after it. `bot.connection` tells how it
+stands, and `bot.wait_for_connection()` waits for it.
 
 ## Architecture
 
 ```
 ┌─────────────────┐       ┌─────────────────┐
-│  Your program   │       │  Remote Server  │
-│                 │       │  ┌───────────┐  │
-│                 │       │  │  Gateway  │  │
-│                 │       │  │   :7780   │  │
-│                 │       │  └─────┬─────┘  │
-│  ┌───────────┐  │ ws:// │        │        │
+│  Your Script    │       │  Remote Server  │
+│  ┌───────────┐  │       │  ┌───────────┐  │
+│  │ your code │  │       │  │  Gateway  │  │
+│  └─────┬─────┘  │       │  │   :7780   │  │
+│        │        │       │  └─────┬─────┘  │
+│  ┌─────┴─────┐  │ ws:// │        │        │
 │  │  sdk.Bot  │──┼───────┼────────┤        │
 │  └───────────┘  │       │  ┌─────┴─────┐  │
 └─────────────────┘       │  │ Web Client│  │
@@ -213,25 +223,41 @@ let many = bot.wait_until(30_000, { s => s.inventory.len() > 5 })?
                           └─────────────────┘
 ```
 
-## Example program
+## Tests
 
-See `bots/_template/script.blood` for a complete starter example, or create a new
-bot with `blood run bots.create.main -- <username>` and run its program:
+`blood test sdk` runs the unit tests against a scripted gateway. They need no server.
+
+`sdk.live` plays real scenes, such as cooking, banking or a trade between two bots, on a game server on
+your machine. Each scene writes a save for a new character, starts a lite client for it, and passes only
+if the effect shows in the game. Use a server that is only for tests.
 
 ```bash
-blood run bots.<username>.main
+blood build lite.runner.main -o lite-runner
+RS_LIVE_SERVER=localhost:8888 RS_LITE_RUNNER=./lite-runner blood run sdk.live.main -- mining trade
 ```
+
+Without scene names it plays all of them, which takes about 15 minutes. `--list` shows the names and
+`--help` the other settings. A new scene is a line in `sdk/live/scenes.blood`: where the character starts,
+what it carries, and what it does.
+
+Keep a scene small, so that a failure is found within a minute:
+
+- Test one mechanic, from a character that starts at the right place with only the items it needs.
+- End as soon as the effect shows, or can no longer show.
+- Judge by what changed in the game: experience, items, position. That an interface opened, or that the
+  bot tried, is no success.
+- Do everything through `sdk.Bot`. A scene never reaches into the engine, the saves or the client while it
+  runs.
+- Log the state at the start, the important steps and the state at the end.
 
 ## Grand Exchange
 
-GE can be disabled by the server (`GE_ENABLED=false`). GE actions then return
-`reason: "ge_unavailable"` with a clear message, and public market reads fail with
-`sdk.MarketError.Unavailable`. `status()` of a `sdk.MarketClient` tells beforehand.
+GE can be disabled by the server (`GE_ENABLED=false`). Check `bot.market()?.status()?`. GE actions
+return `reason: "ge_unavailable"` with a clear message when it is disabled, and public market reads fail
+with `MarketError.Unavailable`.
 
-Use `bot.market()?` and its `items`, `item` and `history` for public
-prices and volume. See [MARKET.md](MARKET.md) for the HTTP API, the standalone
-`sdk.MarketClient`, and in-game trading instructions. All trading and collection
-happen at Varrock west bank. Use `bot.open_ge()`, `bot.place_offer()`,
-`bot.cancel_offer()`, `bot.collect_offer()` and `bot.collect_all()` for verified
-trading, and `bot.ge()` for your offers and collectible balances.
-MCP agents can read prices with `get_market` without connecting a character.
+`bot.market()` gives public prices and volume. See [MARKET.md](MARKET.md) for the HTTP API and in-game
+trading instructions. All trading and collection happen at Varrock west bank. Use `bot.open_ge()`,
+`bot.place_offer()`, `bot.cancel_offer()`, `bot.collect_offer()` and `bot.collect_all()` for verified
+trading, and `bot.ge()` for your offers and collectible balances. MCP agents can read prices with
+`get_market` without connecting a character.

@@ -132,3 +132,37 @@ test "results are JSON" {
     let back = std.json.decode<Outcome>(std.json.encode(how))?
     assert back == how && std.json.encode(how).contains("\"xpGained\":5")
 }
+
+test "a refusal by the gateway is the action's result" {
+    let refusal = r#"{"type":"sdk_error","actionId":"$ID","error":"Bot not connected to gateway"}"#
+    provide { Link.Fake([rule_login(), Rule { on: "closeModal", say: [refusal] }], "") } {
+        let b = connect(test_config())?
+        let r = b.send_action(.CloseModal {})?
+        assert (r.success, r.reason, r.message) == (false, .Some("error"), "Bot not connected to gateway")
+    }
+}
+
+test "a gateway that hangs up before it answers fails the connection at once" {
+    provide { Link.Fake([Rule { on: "sdk_connect", say: ["!close"] }], "") } {
+        let b = Bot.new(test_config())
+        let start = Link.now()
+        assert (try b.connect()) is .Err(.NotConnected { .. })
+        assert Link.now() - start < 1_000
+    }
+}
+
+test "the public gateway is reached directly if its port answers" {
+    let public = "wss://rs-sdk.maxbittker.com/gateway"
+    let direct = "wss://rs-sdk.maxbittker.com:7443"
+    for (status, answers) in [("200", true), ("502", false), ("", false)] {
+        let rules = [rule_login()].to_vec()
+        if !status.is_empty() { rules.push(Rule { on: "GET https://rs-sdk.maxbittker.com:7443/", say: [status.clone(), "Gateway Service"] }) }
+        provide { Link.Fake(rules, "") } {
+            let config = test_config()
+            config.gateway_url = public.clone()
+            let _ = connect(config)?
+            assert FakeCtl.opened() == [if answers { direct.clone() } else { public.clone() }]
+        }
+    }
+}
+
