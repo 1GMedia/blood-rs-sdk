@@ -35,6 +35,13 @@ export async function start(url, args = '', canvas = document.getElementById('ca
     const keep = b => (pending = b, b.length);
     const byId = (p, n) => document.getElementById(str(p, n));
 
+    /** The code of the last trap and where it was. The place is missing for traps that do not record one. */
+    function trapText() {
+        const at = new DataView(e.memory.buffer, e.__blood_last_trap_ptr(), 16), code = at.getUint32(0, true);
+        const p = at.getUint32(8, true), n = at.getUint32(12, true);
+        return n && n < 1000 && p + n <= e.memory.buffer.byteLength ? `${code} in ${str(p, n)}` : `${code}`;
+    }
+
     function enter(run) {
         if (dead) return 0;
         busy = true;
@@ -42,8 +49,7 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             return run();
         } catch (err) {
             dead = true;
-            const at = new DataView(e.memory.buffer, e.__blood_last_trap_ptr(), 16);
-            console.error(`trap ${at.getUint32(0, true)} in ${str(at.getUint32(8, true), at.getUint32(12, true))}`, err);
+            console.error(`trap ${trapText()}`, err);
             throw err;
         } finally {
             busy = false;

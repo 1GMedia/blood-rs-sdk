@@ -1,5 +1,8 @@
 namespace client
 
+/// Added to a player's id where npcs have theirs.
+priv const PLAYER: i32 = 32768
+
 /// What moving one body through one turn needs to know.
 @derive(Copy)
 priv struct MoveTurn {
@@ -17,29 +20,30 @@ priv struct MoveTurn {
 /// Moves everyone in sight on by one turn.
 pub fn Client.move_people(mut c: Client) {
     if c.me() is .Some(at) {
-        let turn = c.move_turn(c.cast.players.slab.items[at].body.face_entity, 12)
+        let turn = c.move_turn(c.cast.players.slab.items[at].body.face_entity, PLAYER + SELF, 12)
         c.cast.players.slab.items[at].body.advance(c.cast.lib.kinds, c.cast.lib.frames, turn)
     }
     for i in 0..c.player_ids.len() {
         if c.cast.players.find(c.player_ids[i]) is .Some(at) {
-            let turn = c.move_turn(c.cast.players.slab.items[at].body.face_entity, 1)
+            let turn = c.move_turn(c.cast.players.slab.items[at].body.face_entity, PLAYER + c.player_ids[i], 1)
             c.cast.players.slab.items[at].body.advance(c.cast.lib.kinds, c.cast.lib.frames, turn)
         }
     }
     for i in 0..c.npc_ids.len() {
         if c.cast.npcs.find(c.npc_ids[i]) is .Some(at) {
-            let turn = c.move_turn(c.cast.npcs.slab.items[at].body.face_entity, 1)
+            let turn = c.move_turn(c.cast.npcs.slab.items[at].body.face_entity, c.npc_ids[i], 1)
             c.cast.npcs.slab.items[at].body.advance(c.cast.lib.kinds, c.cast.lib.frames, turn)
         }
     }
 }
 
-priv fn Client.move_turn(c: Client, faces: i32, margin: i32) -> MoveTurn {
+/// How the body with number `own` turns towards `faces`. Nobody turns towards themselves.
+priv fn Client.move_turn(c: Client, faces: i32, own: i32, margin: i32) -> MoveTurn {
     let faced: Option<(i32, i32)> = .None
-    if faces >= 32768 {
-        let i = if faces - 32768 == c.self_slot { SELF } else { faces - 32768 }
-        if c.cast.players.find(i) is .Some(at) { faced = .Some((c.cast.players.slab.items[at].body.x, c.cast.players.slab.items[at].body.z)) }
-    } else if faces != -1 && c.cast.npcs.find(faces) is .Some(at) {
+    if faces >= PLAYER {
+        let i = if faces - PLAYER == c.self_slot { SELF } else { faces - PLAYER }
+        if PLAYER + i != own && c.cast.players.find(i) is .Some(at) { faced = .Some((c.cast.players.slab.items[at].body.x, c.cast.players.slab.items[at].body.z)) }
+    } else if faces != -1 && faces != own && c.cast.npcs.find(faces) is .Some(at) {
         faced = .Some((c.cast.npcs.slab.items[at].body.x, c.cast.npcs.slab.items[at].body.z))
     }
     MoveTurn { cycle: c.cast.cycle, speed: c.tick_speed, base_x: c.base_x, base_z: c.base_z, margin, faced }

@@ -141,12 +141,14 @@ priv fn OnDemand.exists(d: OnDemand, id: FileId) -> bool {
     id.archive >= 0 && id.archive < 4 && id.file.to_u64() < d.versions[id.archive.to_u64()].len() && d.versions[id.archive.to_u64()][id.file.to_u64()] != 0
 }
 
-/// Asks for a file that is needed now.
+/// Asks for a file that is needed now, before those that are fetched ahead.
 pub fn OnDemand.request(mut d: OnDemand, archive: i32, file: i32) {
     let id = FileId { archive, file }
     if !d.exists(id) || d.asked.contains(id) { return }
     d.asked.push(id)
-    d.lookups.push(Lookup { id, priority: 0 })
+    let at = 0u64
+    while at < d.lookups.len() && (d.lookups[at].priority == 0 || d.lookups[at].call != -1) { at += 1 }
+    d.lookups.insert(at, Lookup { id, priority: 0 }) catch { _ => {} }
 }
 
 /// How many files asked for have not come yet.
