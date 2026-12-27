@@ -1,0 +1,110 @@
+namespace client
+
+// What the pages around the game, and people at the browser's console, ask of the client. Arguments
+// and answers are JSON.
+
+/// What a page can read, with the value until the module runs.
+pub const PAGE_FIELDS: [(str, str); 2] = [("lastProgressPercent", "0"), ("ingame", "false")]
+
+/// What a page can call, with the answer until the module runs.
+pub const PAGE_METHODS: [(str, str); 10] = [
+    ("findNpcByName", "-1")
+    ("getNearbyNpcs", "[]")
+    ("talkToNpc", "{\"success\":false,\"reason\":\"not_in_game\"}")
+    ("isDialogOpen", "false")
+    ("isWaitingForDialog", "false")
+    ("getDialogOptions", "[]")
+    ("clickDialogOption", "false")
+    ("getChatInterface", "-1")
+    ("acceptCharacterDesign", "false")
+    ("randomizeCharacterDesign", "false")
+]
+
+/// What a page can call at any time and wait for: it reaches the module once that runs, and is done
+/// when the client is not `busy`.
+pub const PAGE_WAITS: [str; 2] = ["autoLogin", "setTargetedFramerate"]
+
+@derive(std.Json)
+priv struct PageSent {
+    success: bool
+    @std.Json(omit_empty: true)
+    routed: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    reason: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct PageNpc { index: i32, name: str, options: Vec<str> }
+
+/// Answers a page. There is no answer to a name that is not in the lists above.
+pub fn Client.page_call(mut c: Client, name: str, args: [u8]) -> Option<str> {
+    let all = std.json.Cursor.new(args)
+    let screens = c.screens()
+    let answer = match name {
+        "lastProgressPercent" => "${c.load.percent}"
+        "ingame" => "${c.ingame}"
+        "busy" => "${c.login.due || c.login.is_busy()}"
+        "autoLogin" => {
+            c.auto_login((try page_text(all, 0)).ok() ?? "", (try page_text(all, 1)).ok() ?? "")
+            "null"
+        }
+        "setTargetedFramerate" => {
+            c.shell.target_fps = std.num.clamp(page_number(all, 0) ?? 0, 0, 50)
+            "null"
+        }
+        "findNpcByName" => "${c.npc_named((try page_text(all, 0)).ok() ?? "")}"
+        "getNearbyNpcs" => std.json.encode(c.page_npcs())
+        "talkToNpc" => std.json.encode(match c.talk_to(page_number(all, 0) ?? -1) {
+            .Sent => PageSent { success: true, routed: .Some(true) }
+            .Unrouted => PageSent { success: true, routed: .Some(false) }
+            .Refused { reason } => PageSent { success: false, reason: .Some(reason) }
+        })
+        "isDialogOpen" => "${screens.chat != -1}"
+        "isWaitingForDialog" => "${screens.waiting}"
+        "getDialogOptions" => std.json.encode(bridge.dialog_options(c, ()))
+        "clickDialogOption" => "${c.click_dialog((), page_number(all, 0) ?? 0)}"
+        "getChatInterface" => "${screens.chat}"
+        "acceptCharacterDesign" => "${c.keep_design()}"
+        "randomizeCharacterDesign" => {
+            c.shuffle_design((try page_flag(all, 0)).ok())
+            "true"
+        }
+        _ => return .None
+    }
+    .Some(answer)
+}
+
+priv fn page_text(all: std.json.Cursor, i: u64) -> str fails { std.json.Bad } { all.index(i)?.as_str()? }
+
+priv fn page_flag(all: std.json.Cursor, i: u64) -> bool fails { std.json.Bad } { all.index(i)?.as_bool()? }
+
+priv fn page_float(all: std.json.Cursor, i: u64) -> f64 fails { std.json.Bad } { all.index(i)?.as_f64()? }
+
+priv fn page_number(all: std.json.Cursor, i: u64) -> Option<i32> {
+    let .Some(n) = (try page_float(all, i)).ok() else { return .None }
+    .Some(std.num.clamp(n, -2147483648.0, 2147483647.0).to_i32())
+}
+
+/// The index of the first npc nearby with `name` in its name, or -1.
+priv fn Client.npc_named(c: Client, name: str) -> i32 {
+    let wanted = name.lower()
+    for n in c.npcs(()) { if n.look is .Some(look) && look.name.lower().contains(wanted) { return n.index } }
+    -1
+}
+
+priv fn Client.page_npcs(c: Client) -> Vec<PageNpc> {
+    let out: Vec<PageNpc> = []
+    for n in c.npcs(()) { if n.look is .Some(look) { out.push(PageNpc { index: n.index, name: look.name.clone(), options: [o.text.clone() for o in look.options] }) } }
+    out
+}
+
+/// Walks to an npc and uses its first option, whatever that is.
+priv fn Client.talk_to(mut c: Client, index: i32) -> bridge.Sent {
+    if !c.plays() { return refused("not_in_game") }
+    if index < 0 { return refused("invalid_target") }
+    let .Some(at) = c.cast.npcs.find(index) else { return refused("target_not_found") }
+    let n: view Npc = c.cast.npcs.slab.items[at]
+    let ok = c.go_beside(n.body.route_x[0], n.body.route_z[0], c.cast.lib.kinds.npcs.at(n.kind).size)
+    c.send_all(OUT_OPNPC1, [index])
+    bridge.routed(ok)
+}

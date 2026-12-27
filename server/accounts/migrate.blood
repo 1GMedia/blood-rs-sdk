@@ -101,7 +101,7 @@ pub fn apply_migrations(
             [sql_text(id), sql_text(sha256_hex(m.sql)), sql_text(m.name), .Int(now_ms())])?
         let ran = try db_script(mut db, m.sql)
         if ran is .Err(e) {
-            db_rollback(mut db)
+            if db.is_in_transaction() { db_script(mut db, "ROLLBACK")? }
             let why = "$e"
             let _ = db_run(mut db, "UPDATE _prisma_migrations SET logs = ? WHERE id = ?", [sql_text("Migration ${m.name} failed: $why"), sql_text(id)])?
             fail MigrateError.Failed { name: m.name.clone(), why }

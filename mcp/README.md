@@ -8,18 +8,35 @@ Claude Code auto-discovers the MCP server via `.mcp.json`. Just:
 
 1. **Install [Blood](https://github.com/anomalyco/blood)** 0.0.23, so that `blood` is on your `PATH`.
 
-2. **Create a bot (if you haven't), from the project root:**
+2. **Prepare the server, from the project root:**
+
+   ```bash
+   blood pkg fetch
+   blood build --dev rsmcp.main -o mcp/rsmcp
+   ```
+
+   This takes about a minute. Without the build, the server compiles when your coding tool first
+   starts it, and the tool may stop waiting before that is done. After an update of the SDK the
+   next start takes longer again (about 10 seconds), or run the build again first.
+
+3. **Create a bot (if you haven't):**
 
    ```bash
    blood run bots.create.main -- mybot
    ```
 
-3. **Open the project in Claude Code** — it will prompt you to approve the MCP server.
+4. **Open the project in Claude Code** — it will prompt you to approve the MCP server.
 
-4. **Control your bot:**
+5. **Control your bot:**
    ```
    Execute code on "mybot" to chop some trees
    ```
+
+### Starting it from another folder
+
+The tool configurations start the server with `blood run rsmcp.main`, which works only inside the
+repository. For a tool that starts its servers somewhere else, give the full path of the built
+`mcp/rsmcp` as the command. It finds the repository from its own place. Build it again after an update.
 
 ## Tools
 
@@ -97,7 +114,10 @@ hands over a result with `sdk.output(value)`.
 #### How long a call takes to compile
 
 The server compiles the SDK when it starts, and calls wait for that. The compiler keeps
-what it built, so later calls and later sessions compile only the code of the call.
+what it built, so later calls and later sessions compile only the code of the call. That took
+2 to 7 seconds on a busy machine; code with an error came back in about 1 second. Programs
+are built one after the other, in `~/.cache/rs-mcp` (or under `XDG_CACHE_HOME`), and run at
+the same time.
 The time that took is in the server's log: `[MCP] mybot: compiled in 1520 ms`.
 `BLOOD` names the compiler if it is neither in `~/.blood/bin` nor on the `PATH`.
 

@@ -89,7 +89,7 @@ pub fn execute(desk: Desk, shop: Workshop, id: u64, order: Order) -> RunAnswer
         if desk.stop_reason(id) is .Some(reason) { return stop_answer(reason, sdk.Link.now() - started) }
         sdk.Link.sleep(LOOK_MS)
     }
-    let env = sdk.BotEnv.find(order.bot) ?? {
+    let env = sdk.BotEnv.find(order.bot, shop.root) ?? {
         return refuse(.NotConnected, "Bot \"${order.bot}\" not found. Create it first with: blood run bots.create.main -- ${order.bot}", sdk.Link.now() - started)
     }
     if env.get("PASSWORD").is_empty() { return refuse(.NotConnected, "No password provided for bot \"${order.bot}\"", sdk.Link.now() - started) }
@@ -106,10 +106,12 @@ pub fn execute(desk: Desk, shop: Workshop, id: u64, order: Order) -> RunAnswer
     std.sys.Stdio.eprintln("[MCP] ${order.bot}: compiled in ${built - started} ms")
 
     let folder = "$place/run"
-    let ready = try { prepare_run(folder, order.args)? } catch {
+    try { prepare_run(folder, order.args)? } catch {
         std.sys.IoError { kind, path } => { return refuse(.Exception, "Could not prepare the run: $path: $kind", built - started) }
     }
     let command = std.sys.command("$place/program")
+    // The SDK looks for the world map from there.
+    command.cwd = shop.root.clone()
     command.env = .Some(run_environment(shop.environment, order, env, folder))
     let logs = Console {}
     let end = run_command(desk, id, command, order.limit_ms + KILL_AFTER_MS, mut logs)
@@ -135,13 +137,41 @@ priv enum CompileEnd {
     Refused(Trouble)
 }
 
-/// Builds `program` in the bot's folder.
+/// Builds `program` in the bot's folder, once no other build is going on.
 priv fn compile(desk: Desk, shop: Workshop, id: u64, bot: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Fs, std.sys.Process } {
+    while !desk.begin_build() {
+        if desk.stop_reason(id) is .Some(reason) { return .Some(.Stopped(reason)) }
+        sdk.Link.sleep(LOOK_MS)
+    }
+    let end = compile_now(desk, shop, id, bot, source)
+    desk.end_build()
+    end
+}
+
+priv fn compile_now(desk: Desk, shop: Workshop, id: u64, bot: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Fs, std.sys.Process } {
     let place = shop.place(bot)
-    let main = shop.lay_out(bot, source) catch { Trouble { kind, message } => return .Some(.Refused(Trouble { kind, message })) }
+    let made: Option<()> = try std.sys.Fs.make_dir_all(place)
+    if made is .None { return .Some(.Refused(Trouble { kind: .Exception, message: "Could not make the folder $place" })) }
+    let main = shop.lay_out(source) catch { Trouble { kind, message } => return .Some(.Refused(Trouble { kind, message })) }
+    let first = build_program(desk, shop, id, main, place, source)
+    if !(first is .Some(.Refused(t)) && t.message.contains("blood pkg fetch")) { return first }
+    // The compiler has never fetched these packages on this machine.
+    let fetch = std.sys.command(shop.compiler)
+    fetch.args = ["pkg", "fetch"]
+    fetch.cwd = shop.workspace.clone()
+    let console = Console { first_most: 60, last_most: 0 }
+    match run_command(desk, id, fetch, BUILD_LIMIT_MS, mut console) {
+        .Stopped(reason) => .Some(.Stopped(reason.clone())),
+        .Exited(.Code(0)) => build_program(desk, shop, id, main, place, source),
+        _ => .Some(.Refused(Trouble { kind: .Exception, message: "Could not fetch the packages of the SDK:\n${std.text.join(console.lines(), "\n")}" })),
+    }
+}
+
+/// Runs the compiler once.
+priv fn build_program(desk: Desk, shop: Workshop, id: u64, main: str, place: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Process } {
     let build = std.sys.command(shop.compiler)
-    build.args = ["build", "--dev", main, "-o", "$place/program"]
-    build.cwd = place
+    build.args = ["build", "--dev", main.clone(), "-o", "$place/program"]
+    build.cwd = shop.workspace.clone()
     let console = Console { first_most: 60, last_most: 0 }
     let end = run_command(desk, id, build, BUILD_LIMIT_MS, mut console)
     if end is .Stopped(reason) { return .Some(.Stopped(reason.clone())) }

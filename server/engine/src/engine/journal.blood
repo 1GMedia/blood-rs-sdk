@@ -10,6 +10,8 @@ pub enum LogKind {
     Moderator
     /// Shown to players.
     Adventure
+    /// A number that only scripts use.
+    Other(i32)
 }
 
 pub fn LogKind.code(k: LogKind) -> i32 {
@@ -18,6 +20,7 @@ pub fn LogKind.code(k: LogKind) -> i32 {
         .Wealth => 1
         .Moderator => 2
         .Adventure => 3
+        .Other(n) => n
     }
 }
 
@@ -30,10 +33,6 @@ pub const STAKE: i32 = 2
 pub const DEATH: i32 = 3
 pub const DROP: i32 = 4
 pub const PICKUP: i32 = 5
-pub const SHOP_BUY: i32 = 6
-pub const SHOP_SELL: i32 = 7
-pub const LOW_ALCHEMY: i32 = 8
-pub const HIGH_ALCHEMY: i32 = 9
 pub const PARTY_ROOM: i32 = 10
 
 namespace engine
@@ -45,8 +44,6 @@ pub struct Journal {
     /// Losses of many items at once, which make one event.
     pub losses: Vec<accounts.WealthEvent> = []
     pub movement: Vec<accounts.MovementSample> = []
-    /// How many lines there have been.
-    pub session_count: u64 = 0
 }
 
 /// Writes a line in the log of a player's session.
@@ -58,7 +55,7 @@ pub fn World.log_session(mut w: World, p: u64, kind: LogKind, move text: str) {
 /// The same for a session that is not in the world yet.
 pub fn World.log_visit(mut w: World, move session: str, at: Coord, kind: LogKind, move text: str) {
     w.journal.sessions.push(accounts.SessionEvent { session, at: w.now, coord: at.pack(), text, kind: kind.code() })
-    w.journal.session_count += 1
+    w.figures.metrics.session_events += 1
 }
 
 /// Logs that a player gained or lost something. `at`, `session` and `coord` of `event` are filled in.
@@ -93,23 +90,26 @@ priv const REPORT_MACROING: i32 = 6
 
 pub fn World.report_player(mut w: World, p: u64, offender: str, reason: i32) {
     if reason == REPORT_MACROING || reason == REPORT_BUG_ABUSE {
-        if w.player_by_name(rsio.to_base37(offender)) is .Some(o) { w.players[o].input.active = true }
+        if w.find_player(rsio.to_base37(offender)) is .Some(o) { w.players[o].input.active = true }
+        w.unseat()
     }
     w.logger_orders.push(.Report { session: w.players[p].session.clone(), coord: w.players[p].mob.at.pack(), offender: offender.clone(), reason })
 }
 
 /// Bans an account until a time in milliseconds since 1970, and sends its player away.
 pub fn World.ban_player(mut w: World, staff: str, username: str, until: i64) needs { std.sys.Stdio } {
-    if w.player_by_name(rsio.to_base37(username)) is .Some(p) {
+    if w.find_player(rsio.to_base37(username)) is .Some(p) {
         std.sys.Stdio.eprintln("[LOGOUT DEBUG] notifyPlayerBan: $username banned by $staff until $until")
         w.players[p].logging_out = true
         w.players[p].hang_up()
     }
+    w.unseat()
     w.login_orders.push(.Ban { staff: staff.clone(), username: username.clone(), until: from_ms(until) })
 }
 
 pub fn World.mute_player(mut w: World, staff: str, username: str, until: i64) {
-    if w.player_by_name(rsio.to_base37(username)) is .Some(p) { w.players[p].muted_until = until }
+    if w.find_player(rsio.to_base37(username)) is .Some(p) { w.players[p].muted_until = until }
+    w.unseat()
     w.login_orders.push(.Mute { staff: staff.clone(), username: username.clone(), until: from_ms(until) })
 }
 

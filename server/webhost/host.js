@@ -111,7 +111,7 @@ export async function start(url, args = '', canvas = document.getElementById('ca
     }
 
     const key = kind => ev => {
-        const bits = ev.ctrlKey | ev.shiftKey << 1 | (!ev.code && !ev.isTrusted) << 2;
+        const bits = ev.ctrlKey | (!ev.code && !ev.isTrusted) << 2;
         if (send(kind, bits, 0, 0, utf8.encode(ev.key))) ev.preventDefault();
     };
 
@@ -148,6 +148,14 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             ctx.font = str(fp, fn);
             ctx.fillStyle = str(cp, cn);
             ctx.textAlign = 'left';
+            ctx.textBaseline = 'alphabetic';
+            ctx.fillText(str(p, n), x, y);
+        },
+        host_canvas_label(fp, fn, cp, cn, p, n, x, y) {
+            ctx.font = str(fp, fn);
+            ctx.fillStyle = str(cp, cn);
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
             ctx.fillText(str(p, n), x, y);
         },
         host_canvas_measure: (fp, fn, p, n) => { ctx.font = str(fp, fn); return ctx.measureText(str(p, n)).width; },
@@ -327,3 +335,20 @@ export async function start(url, args = '', canvas = document.getElementById('ca
         return answer;
     };
 }
+
+/** The class with which a page runs the module at `url`: `new` passes `settings` and what it is given to
+ *  `app_start`. Members named in `fields` and `methods` reach `app_call`, and until the module runs they
+ *  give the value listed there. Those in `waits` resolve once the program is not `busy`. */
+export const pageClass = (url, settings, fields, methods, waits = []) => class {
+    constructor(...given) {
+        let call = name => fields[name] ?? methods[name];
+        const ready = start(url, JSON.stringify({ ...settings, given })).then(running => (call = running));
+        for (const name in fields) Object.defineProperty(this, name, { get: () => call(name) });
+        for (const name in methods) this[name] = (...params) => call(name, ...params);
+        for (const name of waits) this[name] = async (...params) => {
+            await ready;
+            call(name, ...params);
+            while (call('busy')) await new Promise(done => setTimeout(done, 100));
+        };
+    }
+};

@@ -1,0 +1,191 @@
+// Bot programs that trade with each other: `sdk`'s commands go to the players' own clients, and from
+// there to the world and its ledger as the packets a game sends.
+
+namespace previews
+
+/// Two players at one desk, each with the messages that wait for their program.
+priv struct Room {
+    desk: Desk
+    waiting: Map<u64, Vec<str>> = Map.new()
+    /// How many actions the programs sent.
+    actions: u64 = 0
+    tick: i32 = 1
+    now: u64 = 1_000
+}
+
+/// The room as both the programs and the test see it.
+priv struct Hall { room: std.sync.Shared<std.sync.Mutex<Room>> }
+
+priv fn Hall.close(move h: Hall) {
+    let Hall { room } = move h
+    room.release_with { move held => let _ = std.sync.Mutex.into_inner(move held) }
+}
+priv fn Hall.turn(h: Hall, p: u64) { h.room.with { held => held.with { mut r => r.desk.turn(p) } } }
+priv fn Hall.sent(h: Hall) -> u64 { h.room.with { held => held.with { mut r => r.actions } } }
+priv fn Hall.holds(h: Hall, p: u64, obj: i32) -> i32 { h.room.with { held => held.with { mut r => r.desk.holds(p, obj) } } }
+
+/// What a program is told about its player.
+priv fn Room.state(mut r: Room) -> str {
+    r.tick += 1
+    let c: view client.Client = r.desk.c
+    let state = sdk.WorldState {
+        tick: r.tick,
+        in_game: true,
+        player: .Some(sdk.PlayerState { world_x: 3181, world_z: 3443 }),
+        nearby_locs: [sdk.NearbyLoc { id: 1, name: "Bank booth" }],
+        modal_open: c.main_modal != -1,
+        ge: bridge.exchange(c, ()),
+    }
+    std.json.encode(sdk.SyncToSdkMessage { kind: "sdk_state", state: std.json.encode(state) })
+}
+
+priv fn Room.tell(mut r: Room, move line: str) {
+    let all = r.waiting.remove(r.desk.p) ?? []
+    all.push(move line)
+    r.waiting.insert(r.desk.p, move all)
+}
+
+/// Has the client of the program's player do what it asks, and tells it what came of that.
+priv fn Room.take(mut r: Room, text: str) needs { engine.ScriptServices, webhost.Browser } {
+    let .Ok(m) = (try std.json.decode<sdk.SdkMessage>(text)) else { assert false; return }
+    if m.kind == "sdk_connect" {
+        r.tell(std.json.encode(sdk.SyncToSdkMessage { kind: "sdk_connected", success: .Some(true) }))
+        let state = r.state()
+        r.tell(state)
+        return
+    }
+    let .Ok(action) = (try std.json.decode<sdk.Action>(m.action)) else { assert false; return }
+    r.actions += 1
+    let how = match r.desk.c.do_action((), action) {
+        .Done { result } => result
+        // The server has asked for the number already, or it will not.
+        .NeedsCount { value, message } => r.desk.c.give_count((), value, message, 0) ?? bridge.result(false, "Nothing asks for a number")
+    }
+    r.desk.talk()
+    r.tell(std.json.encode(sdk.SyncToSdkMessage { kind: "sdk_action_result", action_id: m.action_id, result: std.json.encode(how) }))
+    let state = r.state()
+    r.tell(state)
+}
+
+priv fn Room.next(mut r: Room, deadline: u64) -> sdk.LinkEvent {
+    let all = r.waiting.remove(r.desk.p) ?? []
+    let line: Option<str> = try all.remove(0)
+    r.waiting.insert(r.desk.p, move all)
+    match line {
+        .Some(text) => .Text(text)
+        .None => {
+            r.now = std.num.max(r.now, deadline)
+            .Quiet
+        }
+    }
+}
+
+/// Stands in for the gateway. Its clock moves only while a program waits for nothing.
+priv layer ToRoom(hall: Hall): sdk.Link needs { engine.ScriptServices, webhost.Browser } {
+    fn open(_url: str, _timeout_ms: u64) fails { sdk.LinkError } {}
+    fn is_open() -> bool { true }
+    fn send(text: str) fails { sdk.LinkError } { hall.room.with { held => held.with { mut r => r.take(text) } } }
+    fn receive(deadline: u64) -> sdk.LinkEvent { hall.room.with { held => held.with { mut r => r.next(deadline) } } }
+    fn close() {}
+    fn get(_url: str, _timeout_ms: u64) -> sdk.Fetched fails { sdk.LinkError } { sdk.Fetched { status: 200, body: "{\"enabled\":true}" } }
+    fn now() -> u64 { hall.room.with { held => held.with { mut r => r.now } } }
+    fn unix_ms() -> i64 { hall.room.with { held => held.with { mut r => 1_700_000_000_000 + r.now.to_i64() } } }
+    fn sleep(ms: u64) { hall.room.with { held => held.with { mut r => r.now += ms } } }
+    fn env(_name: str) -> Option<str> { .None }
+    fn log(_line: str) {}
+    fn browse(_url: str) -> bool { false }
+    fn map_file() -> str fails { sdk.LinkError } { fail sdk.LinkError { why: "nobody walks here" } }
+}
+
+/// Makes it another player's turn.
+priv fn Desk.turn(mut s: Desk, p: u64) {
+    if p == s.p { return }
+    let .Some(c) = s.others.remove(p) else { return }
+    let before = std.mem.replace(mut s.c, move c)
+    s.others.insert(s.p, move before)
+    s.p = p
+}
+
+/// How many of an item a player has in the backpack.
+priv fn Desk.holds(mut s: Desk, p: u64, obj: i32) -> i32 {
+    let .Some(at) = s.w.find_inv(s.d, p, s.d.cache.inv) else { return 0 }
+    s.w.inv_at(p, at).count(obj)
+}
+
+/// Opens the exchange for a new player with 1000 coins and 20 noted logs.
+priv fn Desk.trader(mut s: Desk, name: str) -> u64 needs { engine.ScriptServices, webhost.Browser } fails { BadFiles, engine.ScriptFault } {
+    let p = s.join(name)?
+    s.give(s.obj("coins"), 1000)?
+    s.give(s.d.items.note_for(s.obj("logs")), 20)?
+    s.w.open_exchange(s.d, p, 3180, 3443)
+    s.talk()
+    p
+}
+
+priv fn login(name: str) -> sdk.Config { sdk.Config { username: name.clone(), password: "pw", launch_browser: .Never } }
+
+test "programs search, offer, cancel and collect through the client, and are told what came of it" {
+    provide { Alone, webhost.Browser } {
+        let desk = Desk.new(engine_dir())?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = engine.ExchangeBook.open("/previews/market.sqlite")?
+            defer book.release()
+            provide { engine.ExchangeLedger.Open(book) } {
+                // The files of the clients are on the disk, not beside the ledger.
+                let (buyer, seller) = provide { std.sys.SystemFs } { (desk.trader("sdkbuyer")?, desk.trader("sdkseller")?) }
+                let logs = desk.obj("logs")
+                let note = desk.d.items.note_for(logs)
+                let coins = desk.obj("coins")
+                let room = Hall { room: std.sync.Shared.new(std.sync.Mutex.new(Room { desk: move desk })) }
+                defer room.close()
+                provide { ToRoom(room) } {
+                    room.turn(buyer)
+                    let a = sdk.connect(login("sdkbuyer"))?
+                    room.turn(seller)
+                    let b = sdk.connect(login("sdkseller"))?
+
+                    room.turn(buyer)
+                    let found = a.search_ge("logss")?
+                    assert found.success
+                    assert a.ge() is .Some(s) && s.search is .Some(q) && q.results.any({ r => r.item == logs })
+
+                    room.turn(seller)
+                    let sold = b.place_offer(sdk.GeRequest { item: logs, side: .Sell, quantity: 5, price: 10, slot: .Some(4) })?
+                    assert sold.success && sold.offer is .Some(o) && o.slot == 4
+                    assert room.holds(seller, note) == 15
+
+                    room.turn(buyer)
+                    let bought = a.place_offer(sdk.GeRequest { item: logs, side: .Buy, quantity: 5, price: 20 })?
+                    assert bought.success && bought.offer is .Some(o) && o.filled == 5 && o.coins == 50
+                    let got = a.collect_offer(bought.offer.map_or(0, { move o => o.id }))?
+                    assert (got.success, got.items, got.coins) == (true, 5, 50)
+
+                    room.turn(seller)
+                    let paid = b.collect_all()?
+                    assert (paid.success, paid.coins) == (true, 48)
+
+                    room.turn(buyer)
+                    let open = a.place_offer(sdk.GeRequest { item: logs, side: .Buy, quantity: 3, price: 1 })?
+                    assert open.success
+                    let gone = a.cancel_offer(open.offer.map_or(0, { move o => o.id }))?
+                    assert gone.success && gone.offer is .Some(o) && o.state is .Cancelled && o.coins == 3
+                    assert a.collect_all()?.coins == 3
+
+                    let refused = a.place_offer(sdk.GeRequest { item: logs, side: .Buy, quantity: 100, price: 100 })?
+                    assert (refused.success, refused.reason) == (false, "server_rejected")
+                    assert a.ge() is .Some(s) && s.offers.is_empty()
+                    let before = room.sent()
+                    assert !a.place_offer(sdk.GeRequest { item: logs, side: .Buy, quantity: 0, price: 1 })?.success
+                    assert room.sent() == before
+
+                    for slot in 0..accounts.OFFER_SLOTS.to_i32() {
+                        let how = a.place_offer(sdk.GeRequest { item: logs, side: .Buy, quantity: 1, price: 1, slot: .Some(slot) })?
+                        assert how.success
+                    }
+                    assert a.place_offer(sdk.GeRequest { item: logs, side: .Buy, quantity: 1, price: 1 })?.reason == "no_slot"
+                    assert room.holds(buyer, coins) == 1000 - 50 - accounts.OFFER_SLOTS.to_i32()
+                }
+            }
+        }
+    }
+}

@@ -116,6 +116,9 @@ priv fn Loading.fail(mut l: Loading, move error: str, again: LoadStep) {
     l.step = .Wait
 }
 
+/// Ends the loading because an archive lacks a file.
+priv fn Client.fail_archive(mut c: Client, name: str) { c.fail_loading("loaderror - ${c.load.text} ${c.load.percent}%: $name is missing or damaged") }
+
 priv fn Client.fail_loading(mut c: Client, move text: str) {
     c.trouble = .Loading
     c.trouble_text = move text
@@ -201,20 +204,35 @@ pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
         }
         .Config => {
             c.show_progress("Unpacking config", 86)
-            c.cast.lib.kinds = Kinds.read(c.load.files[CONFIG], c.setup.members, mut c.cast.random)
+            c.cast.lib.kinds = Kinds.read(c.load.files[CONFIG], c.setup.members, mut c.cast.random) catch {
+                MissingFile { name } => {
+                    c.fail_archive(name)
+                    return 1.0
+                }
+            }
             c.load.step = .Sounds
         }
         .Sounds => {
             if !c.setup.low_mem {
                 c.show_progress("Unpacking sounds", 90)
-                let p = config_file(c.load.files[SOUNDS], "sounds.dat")
+                let p = config_file(c.load.files[SOUNDS], "sounds.dat") catch {
+                    MissingFile { name } => {
+                        c.fail_archive(name)
+                        return 1.0
+                    }
+                }
                 c.sound.unpack(mut p)
             }
             c.load.step = .Interfaces
         }
         .Interfaces => {
             c.show_progress("Unpacking interfaces", 95)
-            c.ui = Components.read(c.load.files[INTERFACES], c.load.files[MEDIA])
+            c.ui = Components.read(c.load.files[INTERFACES], c.load.files[MEDIA]) catch {
+                MissingFile { .. } => {
+                    c.fail_archive("interface")
+                    return 1.0
+                }
+            }
             c.load.step = .Engine
         }
         .Engine => {
@@ -309,8 +327,7 @@ priv fn Client.keep_file(mut c: Client) needs { webhost.Browser } {
         let font = Font.read(jag, name, quill) catch { BadSprite.Missing => break, BadSprite.Truncated => break }
         fonts.push(move font)
     }
-    let picture = config_file(jag, "title.dat")
-    let bytes = picture.gdata(picture.len())
+    let bytes = whole_file(jag, "title.dat") ?? []
     if fonts.len() < 4 || bytes.is_empty() {
         c.fail_loading("loaderror - ${c.load.text} ${c.load.percent}%: the title screen is damaged")
         return
@@ -322,7 +339,12 @@ priv fn Client.keep_file(mut c: Client) needs { webhost.Browser } {
 priv fn Client.connect_demand(mut c: Client) needs { webhost.Browser } {
     c.show_progress("Connecting to update server", 60)
     let stores = c.demand.stores
-    c.demand = OnDemand.new(c.load.files[VERSIONS])
+    c.demand = OnDemand.new(c.load.files[VERSIONS]) catch {
+        MissingFile { name } => {
+            c.fail_archive(name)
+            return
+        }
+    }
     c.demand.stores = stores
     c.cast.lib.files = ModelFiles.new(c.demand.count(0).to_u64())
     if c.setup.low_mem {
@@ -516,8 +538,14 @@ priv fn Client.prepare_engine(mut c: Client) {
         distances.push(((angle * 3 + 600) * c.r.sin[angle.to_u64()]) >> 16)
     }
     c.world.view.survey(c.r, distances, 500, 800, 512, 334)
-    let words = rscache.WordEnc.load(c.load.files[WORDS]) ?? return
+    let words = rscache.WordEnc.load(c.load.files[WORDS]) catch {
+        _ => {
+            c.fail_archive("wordenc")
+            return
+        }
+    }
     words.censor = c.setup.filter
+    words.client = true
     c.words = .Some(move words)
 }
 

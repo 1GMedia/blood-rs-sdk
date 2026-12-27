@@ -108,30 +108,40 @@ pub linear struct LogStore {
     pub current: bsqlite.Database,
     pub dir: str,
     priv day: str,
+    /// The path of `main`.
+    priv database: str,
+    /// For `main` alone.
+    priv log: QueryLog,
 }
 
 /// Opens the account database at `database` and today's file in `dir`.
-pub fn LogStore.open(database: str, dir: str) -> LogStore
+pub fn LogStore.open(database: str, dir: str, log: QueryLog = QueryLog {}) -> LogStore
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     let main = open_account_db(database)?
     errdefer bsqlite.Database.close(move main)
     let day = log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
-    let current = open_new_day(mut main, dir, day)?
-    LogStore { main, current, dir: dir.clone(), day }
+    let current = open_new_day(mut main, dir, day, log)?
+    LogStore { main, current, dir: dir.clone(), day, database: database.clone(), log }
 }
 
 /// Moves on to a new file when the UTC day has changed since the last call.
 pub fn LogStore.roll(mut s: LogStore) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     let day = log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
     if day == s.day { return }
-    let next = open_new_day(mut s.main, s.dir, day)?
+    let next = open_new_day(mut s.main, s.dir, day, s.log)?
     let old = std.mem.replace(mut s.current, move next)
     s.day = day
     bsqlite.Database.close(move old)
 }
 
+/// Leaves both databases fit for the next message after one that failed.
+pub fn LogStore.recover(mut s: LogStore) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    account_db_at(log_file(s.dir, s.day)).recover(mut s.current)
+    account_db_at(s.database).recover(mut s.main)
+}
+
 pub fn LogStore.close(move s: LogStore) needs { std.sys.Fs } {
-    let LogStore { main, current, dir: _, day: _ } = move s
+    let LogStore { main, current, dir: _, day: _, database: _, log: _ } = move s
     bsqlite.Database.close(move current)
     bsqlite.Database.close(move main)
 }
@@ -142,10 +152,10 @@ priv fn is_log_table(name: str) -> bool {
 }
 
 /// The highest id each log table of `db` has given out.
-priv fn log_sequences(mut db: bsqlite.Database, mut floors: std.OrderedMap<str, i64>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let tables = db_query(mut db, "SELECT name FROM sqlite_master WHERE name = 'sqlite_sequence'", [])?
+priv fn log_sequences(mut db: bsqlite.Database, log: QueryLog, mut floors: std.OrderedMap<str, i64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let tables = log.query(mut db, "SELECT name FROM sqlite_master WHERE name = 'sqlite_sequence'", [])?
     if tables.len() == 0 { return }
-    let rows = db_query(mut db, "SELECT name, seq FROM sqlite_sequence", [])?
+    let rows = log.query(mut db, "SELECT name, seq FROM sqlite_sequence", [])?
     for i in 0..rows.len() {
         let name = cell_text(rows, i, 0)
         if !is_log_table(name) { continue }
@@ -153,34 +163,30 @@ priv fn log_sequences(mut db: bsqlite.Database, mut floors: std.OrderedMap<str, 
     }
 }
 
-priv fn open_new_day(mut main: bsqlite.Database, dir: str, day: str) -> bsqlite.Database
+priv fn open_new_day(mut main: bsqlite.Database, dir: str, day: str, log: QueryLog) -> bsqlite.Database
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     let path = log_file(dir, day)
     let exists = std.sys.Fs.exists(path) ?? fail bsqlite.Error.Io
     std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
     let floors: std.OrderedMap<str, i64> = std.OrderedMap.new()
     if !exists {
-        log_sequences(mut main, mut floors)?
+        log_sequences(mut main, log, mut floors)?
         let earlier: Vec<str> = [d.clone() for d in log_days(dir) if d < day]
         if earlier.len() > 0 {
             let last = open_db(log_file(dir, earlier[earlier.len() - 1]), 10_000)?
             defer bsqlite.Database.close(move last)
-            log_sequences(mut last, mut floors)?
+            log_sequences(mut last, QueryLog {}, mut floors)?
         }
     }
     let db = open_account_db(path)?
     errdefer bsqlite.Database.close(move db)
-    let ran = try { create_day(mut db, floors)? }
-    if ran is .Err(e) {
-        db_rollback(mut db)
-        fail e
-    }
+    create_day(mut db, floors)?
     for name in floors.keys() {
         let floor = floors.get(name) ?? 0
         if floor <= 0 { continue }
         let seq = floor + ID_GAP
-        if db_run(mut main, "UPDATE sqlite_sequence SET seq = ? WHERE name = ? AND seq < ?", [.Int(seq), sql_text(name), .Int(seq)])? == 0 {
-            let _ = db_run(mut main, "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", [sql_text(name), .Int(seq), sql_text(name)])?
+        if log.run(mut main, "UPDATE sqlite_sequence SET seq = ? WHERE name = ? AND seq < ?", [.Int(seq), sql_text(name), .Int(seq)])? == 0 {
+            let _ = log.run(mut main, "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", [sql_text(name), .Int(seq), sql_text(name)])?
         }
     }
     if !exists { rslog.log(.Info, "Log store: created $path") }

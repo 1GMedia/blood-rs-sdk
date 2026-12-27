@@ -33,11 +33,6 @@ pub fn Packet.load(path: str) -> Packet needs { std.sys.Fs } fails { std.sys.IoE
     Packet.from_vec(std.sys.Fs.read(path)?)
 }
 
-/// Writes the bytes before `pos` to `path`, creating its directory.
-pub fn Packet.save(p: Packet, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    rsio.write_file(path, p.written())?
-}
-
 /// Writes `bytes` to `path`, creating its directory.
 pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(path) ?? ""
@@ -101,11 +96,6 @@ pub fn Packet.g2(mut p: Packet) -> i32 {
 pub fn Packet.g2s(mut p: Packet) -> i32 {
     let .Some(at) = take(mut p, 2) else { return 0 }
     std.bytes.load_i16_be(p.data, at).to_i32()
-}
-
-pub fn Packet.ig2(mut p: Packet) -> i32 {
-    let .Some(at) = take(mut p, 2) else { return 0 }
-    std.bytes.load_u16_le(p.data, at).to_i32()
 }
 
 pub fn Packet.g3(mut p: Packet) -> i32 {
@@ -236,17 +226,9 @@ pub fn Packet.pdata(mut p: Packet, src: [u8]) {
 }
 
 /// Fills in a size reserved before the last `size` bytes.
-pub fn Packet.psize4(mut p: Packet, size: u64) { p.data.put_u32_be(p.pos - size - 4, size.to_u32()) }
-
 pub fn Packet.psize2(mut p: Packet, size: u64) { p.data.put_u16_be(p.pos - size - 2, size.to_u16()) }
 
 pub fn Packet.psize1(mut p: Packet, size: u64) { p.data.set(p.pos - size - 1, size.to_u8()) }
-
-/// Signed smart, the inverse of `gsmart_signed`. `v` must be in -16384..=16383.
-pub fn Packet.psmart_signed(mut p: Packet, v: i32) {
-    assert v >= -16384 && v < 16384
-    if v < 64 && v >= -64 { p.p1(v + 64) } else { p.p2(v + 0xc000) }
-}
 
 /// Unsigned smart, the inverse of `gsmart_unsigned`. `v` must be in 0..=32767.
 pub fn Packet.psmart_unsigned(mut p: Packet, v: i32) {

@@ -107,12 +107,25 @@ pub fn Bot.send_click_component_option(mut b: Bot, component_id: i32, option: i3
     b.send_action(.ClickComponentWithOption { component_id, option_index: option, slot: .Some(slot) })?
 }
 
-/// Presses the button of the open interface whose text contains `text`.
-pub fn Bot.click_interface(mut b: Bot, text: str) -> ActionResult needs { Link } fails { Halt } {
+/// Presses the first button of the open interface whose text matches.
+pub fn Bot.click_interface_option(mut b: Bot, text: str) -> ActionResult needs { Link } fails { Halt } {
     let interface = b.state.interface.clone()
     if !interface.is_open { return refused("no_interface", "No interface open") }
-    for o in interface.options { if contains_text(o.text, text) { return b.send_click_component(o.component_id)? } }
+    let wanted = Pattern.new(text)
+    for o in interface.options { if wanted.matches(o.text) { return b.send_click_component(o.component_id)? } }
     refused("no_match", "No interface option matched \"$text\". Available: ${quoted(interface.options.map({ o => o.text.clone() }))}")
+}
+
+/// Presses the button at a place in `bot.state.interface.options`, counted from 0. That is not its
+/// `InterfaceOption.index`. `click_interface_option` finds the button by its text.
+pub fn Bot.send_click_interface_option(mut b: Bot, position: i32) -> ActionResult needs { Link } fails { Halt } {
+    let interface = b.state.interface.clone()
+    if !interface.is_open { return refused("no_interface", "No interface open") }
+    let count = interface.options.len().to_i64()
+    if position < 0 || position.to_i64() >= count {
+        return refused("no_match", "Invalid array position $position; interface has $count options (0..${count - 1})")
+    }
+    b.send_click_component(interface.options[position.to_u64()].component_id)?
 }
 
 pub fn Bot.send_accept_design(mut b: Bot) -> ActionResult needs { Link } fails { Halt } { b.send_action(.AcceptCharacterDesign {})? }
@@ -228,19 +241,33 @@ pub fn Bot.send_private_message(mut b: Bot, to: str, message: str) -> ActionResu
     b.send_action(.PrivateMessage { target_name: to.clone(), message: message.clone() })?
 }
 
+/// How `say` and `dm` cut a long text into lines.
+@derive(Copy)
+pub struct SayOptions {
+    /// The longest line. With 0, or more than the server takes, it is `max_message_length`.
+    pub max_length: u64 = 0
+    /// Game ticks between two lines.
+    pub delay_ticks: i32 = 1
+}
+
 /// Says a text of any length in public chat, as several lines if needed. One result per line.
-pub fn Bot.say(mut b: Bot, text: str) -> Vec<ActionResult> needs { Link } fails { Halt } { b.send_lines("", text)? }
+pub fn Bot.say(mut b: Bot, text: str, options: SayOptions = SayOptions {}) -> Vec<ActionResult> needs { Link } fails { Halt } {
+    b.send_lines("", text, options)?
+}
 
 /// Like `say`, but privately to one player.
-pub fn Bot.dm(mut b: Bot, to: str, text: str) -> Vec<ActionResult> needs { Link } fails { Halt } { b.send_lines(to, text)? }
+pub fn Bot.dm(mut b: Bot, to: str, text: str, options: SayOptions = SayOptions {}) -> Vec<ActionResult> needs { Link } fails { Halt } {
+    b.send_lines(to, text, options)?
+}
 
-priv fn Bot.send_lines(mut b: Bot, to: str, text: str) -> Vec<ActionResult> needs { Link } fails { Halt } {
-    let lines = chunk_message(text, b.max_message_length)
+priv fn Bot.send_lines(mut b: Bot, to: str, text: str, options: SayOptions) -> Vec<ActionResult> needs { Link } fails { Halt } {
+    let longest = if options.max_length == 0 { b.max_message_length } else { std.num.min(options.max_length, b.max_message_length) }
+    let lines = chunk_message(text, longest)
     let results: Vec<ActionResult> = []
     for i in 0..lines.len() {
-        if i > 0 {
+        if i > 0 && options.delay_ticks > 0 {
             // An observer must not make the client wait, because someone else is using it.
-            if b.config.mode is .Observe { b.pause(600)? } else { let _ = b.send_wait()? }
+            if b.config.mode is .Observe { b.pause(options.delay_ticks.to_u64() * 600)? } else { let _ = b.send_wait(options.delay_ticks)? }
         }
         results.push(if to.is_empty() { b.send_say(lines[i])? } else { b.send_private_message(to, lines[i])? })
     }

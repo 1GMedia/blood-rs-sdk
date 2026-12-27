@@ -33,6 +33,7 @@ This fork replaces every TypeScript/JavaScript program in RS-SDK with [Blood](ht
 | `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
 | `webhost` | `server/webhost` | the browser half of the web client: page, canvas, input, sockets, storage, audio |
 | `client` | `server/webclient` | the rest of `server/webclient` |
+| `previews` | `server/previews` | engine `test/market-preview.ts`, `market-location-preview.ts`, `market-protocol.ts`, and the part of `market-integration.ts` where bots trade: server and client in one program |
 | `wiki` | `wiki` | `wiki` |
 | `bots` | `bots` | `bots` |
 
@@ -97,6 +98,8 @@ its `data/pack` is the reference output. Print reference values from the origina
   pressure; the original also listed limits, skipped states and frames.
 - `/prometheus` has the numbers of the world and the process, and the login times that the original counted but
   never showed. The `nodejs_` numbers are gone, and `/tickstats` has no `heapMB`.
+  Outgoing bandwidth counts every byte. The original forgot what it wrote before a tick's last phase, such as
+  the packets of a login.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
 - `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat`
@@ -118,6 +121,19 @@ its `data/pack` is the reference output. Print reference values from the origina
   - Colour tags of text in other scripts than ASCII are found by bytes, and half a surrogate pair becomes
     U+FFFD.
   - A ledger that cannot be written names the kind of failure, not the system's message.
+- `engine`'s grand exchange:
+  - A ledger that cannot be read or written tells the player "Exchange unavailable.", and the fault goes to
+    stderr. The original showed SQLite's text, or stopped the cycle. If it cannot be read, the screen closes.
+  - Visits and receipts take their numbers from the world's one counter, so numbers are left out between
+    them. In the text for programs, an offer's `name` comes before its `side`.
+  - An offer that is gone once everything was collected leads straight to the first screen. The original
+    first sent the 43 messages that begin an offer's screen, which the next ones undid.
+  - An offer being filled in goes back to the first screen when a reload ends the trade in its item.
+  - The market's web pages list no items until the world has read the packed data, and follow a reload.
+  - `market-recovery.ts` made a save fail by replacing a function. Its test here lets the database refuse it.
+- `previews.main` replaces `market-preview.ts` and `market-location-preview.ts`, and draws both sets of
+  pictures into one folder. It takes no names of other locs to draw. Its tests compare every picture with the
+  original's, and hold what was `market-protocol.ts`.
 - The engine's tests run the content's own scripts against a world without sockets, in
   `server/engine/src/engine/content`. Where an original replaced a script or an engine function with a
   stand-in, the real one runs. These parts of the originals mean nothing in Blood: buffers that share
@@ -145,7 +161,7 @@ its `data/pack` is the reference output. Print reference values from the origina
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The
   `rsaudio` program uses the client's, so its WAV files hold what players hear.
-- Music plays two seconds ahead of the clock. The original rendered a whole song within seconds and kept
+- Music plays eight seconds ahead of the clock. The original rendered a whole song within seconds and kept
   it. The samples are the same, apart from how much of a song's last notes ring into the next one.
 - The synthesiser stops at 512 notes sounding at once. The original grew without limit.
 - MIDI tracks merge in time order. The original could lose a track whose first message came late; no
@@ -156,17 +172,24 @@ its `data/pack` is the reference output. Print reference values from the origina
   guessed its speed from the last ten turns.
 - `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
   its pictures were never quite the same twice. It always unpacks models on first use.
+- `web.painter` answers a request for an item that does not exist with 404. The original read such an item
+  for ever, so one bad address stopped its worker, and no sprite was drawn again until the next start.
+- `web.painter` leaves out a body part that does not exist, and draws a colour past the end of its palette as
+  the first one. The original answered 404 and drew black. No page of the site asks for either.
 - `web.painter` draws on the thread that answers the request. The original kept a worker for it. The first
   picture still waits for the models to load.
+- `mapview` unpacks the map in parts, one each turn, so no turn holds the page up. The original did it in one.
 - The page at `/mapview` starts `/client/mapview.wasm` through `/client/host.js`. A build puts both in
   `out/standard` of the web client, where `mapview.js` was.
 - `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
-- `client` is one WebAssembly module, `client.wasm`, started by a small `client.js` with the same `Client`
-  class for the pages. `client.build.main` replaces `bundle.ts` with the same `BUILD_MODE` and key settings.
-  It makes no source maps and no copies in `out/` itself, and it needs no minifier.
+- `client` is one WebAssembly module, `client.wasm`. The build writes a `client.js` of three lines, which makes
+  the `Client` class of the pages from `pageClass` in `host.js`. That class has what the pages, the console
+  helpers and the SDK's browser tests use (`client.PAGE_METHODS`), and not the original's other members.
+- `client.build.main` replaces `bundle.ts` with the same `BUILD_MODE` and key settings. It makes no source
+  maps and no copies in `out/` itself, and it needs no minifier.
 - `client` reads a damaged cache file or packet as far as it goes. The original threw, and an error in a
   packet logged the player out. A packet about players or npcs that does not add up still logs out.
 - `client` draws an item note's picture without a note inside it. No shipped item asks for that, and the
@@ -185,6 +208,9 @@ its `data/pack` is the reference output. Print reference values from the origina
 - `accounts` login server: an empty password gets "invalid credentials", not silence. A name that would
   leave the save folder is refused. Saves are written to a second file and then renamed. All boards of a
   logout change in one transaction. The original's counters per address are gone, as nothing read them.
+- `KYSELY_VERBOSE` prints each query of `db.sqlite` that worked, with its values, in the login, friend, logger
+  and hiscore servers. Password hashes are left out, which the original printed. Private chat and
+  addresses are printed, as before.
 - `accounts` logger skips a damaged part of a stored trace, and compacts only days whose file exists.
 - The hiscore pages live in `web`, and `app.services.main hiscores` serves them on their own port:
   - The markup has no indentation; everything a browser shows is the same.
@@ -254,6 +280,9 @@ its `data/pack` is the reference output. Print reference values from the origina
 - `web` draws `/market` on the server. An item or list is chosen by query (`?item=1511&range=30`), not by
   `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, shows times in UTC,
   and has no figures that follow the pointer over a chart. `/api/market/*` returns the same data.
+- `web` draws the item icons of `/hiscores/bank`, as it does on the outfit page. The original had each browser
+  fetch all of the game's models, 10 MB, and draw them there.
+- `/viewer/index.html` is sent as a page. The original sent it without a type, and the browser showed nothing.
 - `web` refuses a request head above 8 KiB or 32 header lines with 431, and a path with a badly formed
   escape or `%2F` with 400. The original took larger heads and answered such paths with 404.
 - `web` answers a missing pack file with an empty 500, not Bun's error page.
@@ -283,7 +312,6 @@ its `data/pack` is the reference output. Print reference values from the origina
     in its table of checksums, and `main_file_cache.*` and `ondemand.zip` in their compressed bytes.
   - An image with more than 255 colours is refused. The original merged colours until they fitted.
   - Errors in a config name the right line. The original's number was one too high.
-  - A `.env` file is read but not turned into `world.json`, and environment variables do not count.
   - `worldmap.jag` is also made again when a loc, npc or floor changes.
   - A map line that is not of the expected form is an error. The original skipped or misread some.
 - `packer` commands that unpack:
@@ -315,7 +343,14 @@ its `data/pack` is the reference output. Print reference values from the origina
     `Outcome` with the original's reasons. `Halt` ends a program when the connection is gone, the time is
     over, or the script says so (`Halt.Stopped`).
   - Name patterns are strings: regular expressions without regard to case. A target is always given, and
-    `""` means any where the original took none.
+    `""` means what the original takes without one: any tree, logs, door or amulet.
+  - The lookups take `reachable` as an argument, and `new_chat` takes the same `ChatFilter` as the other chat
+    calls. `screenshot` returns why there is no picture.
+  - There are no listeners for states or for the connection. A stored function can't use anything around it
+    in Blood, and a bot changes only during its own calls. To act on something in the middle of a task, send
+    the step with a `send_` call and wait with `wait_until`. To watch while a program works, a second one with
+    `mode: .Observe` gets every state (`next_state`) and sees its connection (`connection`).
+  - A refused first connection isn't tried again in the background. `connect` can be called again.
   - `interact_loc`, `interact_npc` and `smith_at_anvil` take no option numbers or component ids. The
     `send_` calls do.
   - Waits return `false` or `.None` when their time is up, where the original threw an error. Without a

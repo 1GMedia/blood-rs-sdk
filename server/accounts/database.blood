@@ -9,36 +9,89 @@ pub fn database_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoEr
     if path == ":memory:" { path } else { std.sys.Fs.resolve(path)? }
 }
 
-/// Opens `path`, creating it when missing; `:memory:` is a database of its own that no file holds.
-/// A statement that meets another process's lock waits up to `busy_ms`.
-pub fn open_db(path: str, busy_ms: i64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
-    let key = try { std.crypto.SipKey.random()? } catch { _ => fail bsqlite.Error.Io }
-    let db = if path == ":memory:" {
-        bsqlite.Database.open_memory_rw_with_key(key)?
-    } else {
-        let real = database_path(path) catch { _ => fail bsqlite.Error.Io }
-        bsqlite.Database.open_rw_trusted_with_key(real, key)?
-    }
-    db.set_busy_timeout(std.time.millis(busy_ms))
-    db
+/// A database and how it is opened.
+pub struct DbAt {
+    /// `:memory:` is a database of its own that no file holds.
+    pub path: str
+    /// How long opening it, and every later statement, waits for other users of the file.
+    pub busy_ms: i64 = 10_000
+    /// What is run first.
+    pub setup: str = ""
+}
+
+/// The account database, or a file of the logger, the way every program that shares it opens it.
+pub fn account_db_at(path: str) -> DbAt { DbAt { path: path.clone(), setup: "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;" } }
+
+pub fn open_account_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    DbAt.open(account_db_at(path))?
+}
+
+/// Opens `path` with nothing set up, creating it when missing.
+pub fn open_db(path: str, busy_ms: i64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    DbAt.open(DbAt { path: path.clone(), busy_ms })?
 }
 
 /// Opens a database that exists, only to read it.
-pub fn open_db_to_read(path: str, busy_ms: i64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let real = database_path(path) catch { _ => fail bsqlite.Error.Io }
-    let db = bsqlite.Database.open(real)?
-    db.set_busy_timeout(std.time.millis(busy_ms))
+pub fn open_db_to_read(path: str, busy_ms: i64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    DbAt { path: path.clone(), busy_ms }.open_patiently(.None)?
+}
+
+/// Opens the database, creating it when missing.
+pub fn DbAt.open(at: DbAt) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail bsqlite.Error.Io }
+    at.open_patiently(.Some(key))?
+}
+
+/// `bsqlite` does not wait while it opens a file. Programs that start together after a crash all
+/// find the log of the last run, and some are told that the file is busy. Without a key, which the
+/// tables of a query are hashed with, the database is opened only to read it.
+priv fn DbAt.open_patiently(at: DbAt, key: Option<std.crypto.SipKey>) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        let opened = try at.open_once(key)
+        match move opened {
+            .Ok(db) => return db
+            .Err(e) => if !(e is .Busy) || timer.elapsed_ms().to_i64() >= at.busy_ms { fail e }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv fn DbAt.open_once(at: DbAt, key: Option<std.crypto.SipKey>) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let real = database_path(at.path) catch { _ => fail bsqlite.Error.Io }
+    let db = match key {
+        .None => bsqlite.Database.open(real)?
+        .Some(k) if at.path == ":memory:" => bsqlite.Database.open_memory_rw_with_key(k)?
+        .Some(k) => bsqlite.Database.open_rw_trusted_with_key(real, k)?
+    }
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.millis(at.busy_ms))
+    if !at.setup.is_empty() { let _ = db.exec(at.setup)? }
     db
 }
 
-/// Opens the account database the way every program that shares it does: WAL, `synchronous=NORMAL`
-/// and a ten-second busy timeout.
-pub fn open_account_db(path: str) -> bsqlite.Database
-    needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
-    let db = open_db(path, 10_000)?
-    errdefer bsqlite.Database.close(move db)
-    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
-    db
+/// Undoes an open transaction after a failure inside it, and leaves `db` fit for the next one.
+/// After some faults, such as a full disk, `bsqlite` can do nothing with a connection but close it.
+/// It is then replaced by a new one; if that fails too, the next failure tries again.
+pub fn DbAt.recover(at: DbAt, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if db.is_in_transaction() && !db.is_poisoned() {
+        if (try db.exec("ROLLBACK")) is .Err(e) { std.sys.Stdio.eprintln("${at.path}: ROLLBACK failed: $e") }
+    }
+    if db.is_in_transaction() || db.is_poisoned() { at.reopen(mut db) }
+}
+
+priv fn DbAt.reopen(at: DbAt, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    // The old connection may hold a lock that the setup needs, so it goes first.
+    let bare = DbAt { path: at.path.clone(), busy_ms: at.busy_ms }
+    let fresh = bare.open() catch { e => {
+        std.sys.Stdio.eprintln("${at.path}: cannot be opened again: $e")
+        return
+    } }
+    bsqlite.Database.close(std.mem.replace(mut db, move fresh))
+    std.sys.Stdio.eprintln("${at.path}: opened again after a failure")
+    if at.setup.is_empty() { return }
+    if (try db.exec(at.setup)) is .Err(e) { std.sys.Stdio.eprintln("${at.path}: setting it up failed: $e") }
 }
 
 /// Runs one statement and returns its rows.
@@ -55,15 +108,49 @@ pub fn db_run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) ->
     db.exec_params(sql, params)?
 }
 
+/// `KYSELY_VERBOSE`: whether what is asked of the account database is printed, for whoever runs the
+/// server. The files of the logger are never part of it.
+@derive(Copy)
+pub struct QueryLog { pub on: bool = false }
+
+/// [[db_query]], and prints the statement when that is wanted.
+pub fn QueryLog.query(l: QueryLog, mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let rows = db_query(mut db, sql, params)?
+    if l.on { std.sys.Stdio.eprintln(query_text(sql, params)) }
+    rows
+}
+
+/// [[db_run]], and prints the statement when that is wanted.
+pub fn QueryLog.run(l: QueryLog, mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let changed = db_run(mut db, sql, params)?
+    if l.on { std.sys.Stdio.eprintln(query_text(sql, params)) }
+    changed
+}
+
+/// A statement and, on a second line, its values. Password hashes are left out.
+priv fn query_text(sql: str, params: [bsqlite.OwnedVal]) -> str {
+    let values: Vec<str> = []
+    for p in params {
+        values.push(match p {
+            .Null => "null"
+            .Int(n) => "$n"
+            .Real(n) => "$n"
+            .Text(_) => {
+                let text = p.as_str() ?? ""
+                if is_bcrypt_hash(text) { "(a password hash)" } else { json_quote(text) }
+            }
+            .Blob(data) => "(${data.len()} bytes)"
+        })
+    }
+    "$sql\n[${std.text.join(values, ", ")}]"
+}
+
 /// A script of several statements, such as a schema.
 pub fn db_script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     let _ = db.exec(sql)?
-}
-
-/// Undoes an open transaction after a failure inside it.
-pub fn db_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
-    if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
 }
 
 /// The integer in a cell; NULL, text and missing cells read as 0.

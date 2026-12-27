@@ -46,3 +46,40 @@ test "the market pages see trades that the game makes later" {
         }
     }
 }
+
+test "the market's data for programs shows a trade, and nobody's name" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None } {
+        let items: Vec<accounts.MarketItem> = [
+            accounts.MarketItem { id: 1511, name: "Logs", base_price: 4 }
+            accounts.MarketItem { id: 1333, name: "Rune scimitar", base_price: 25_600 }
+            accounts.MarketItem { id: 1289, name: "Rune sword", base_price: 20_800 }
+        ]
+        let ledger = LedgerReader.open("/data/market.sqlite", items)?
+        defer ledger.release()
+        let game = accounts.MarketStore.open("/data/market.sqlite")?
+        defer accounts.MarketStore.close(move game)
+        let seller = Trader { name: "geseller" }
+        let buyer = Trader { name: "gebuyer" }
+        let _ = game.place(mut seller, (), 1511, .Sell, 10, 10, 995, .None)?
+        let _ = game.place(mut buyer, (), 1511, .Buy, 10, 20, 995, .None)?
+        // Only what happened before a request counts for it.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        provide { Market.Ledger(ledger), Site.Live(Config {}) } {
+            let quote = std.json.Value.parse(body_of(market_get("", "/api/market/items/1511")))?
+            assert quote.get("volume")?.as_i64() == .Some(10)
+            assert quote.get("lastPrice")?.as_i64() == .Some(10)
+            assert quote.get("tax")?.as_i64() == .Some(5)
+            let past = std.json.Value.parse(body_of(market_get("", "/api/market/items/1511/history")))?
+            assert past.get("history")?.len() == 1
+            assert market_get("interval=1", "/api/market/items/1511/history").status == 400
+            assert market_get("limit=10000").status == 400
+
+            assert ids("q=logs") == [1511]
+            assert !body_of(market_get("q=logs")).contains("geseller")
+            assert ids("q=rscim") == [1333]
+            assert std.json.Value.parse(body_of(market_get("q=rscim")))?.get("sort")?.as_str() == .Some("relevance")
+            assert ids("q=rune&sort=name-desc") == [1289, 1333]
+            assert body_of(market_get("", "/market")).contains("Grand Exchange")
+        }
+    }
+}

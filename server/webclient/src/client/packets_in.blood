@@ -9,7 +9,7 @@ priv const NAME_SERVER: str = "https://cloudflare-dns.com/dns-query"
 pub fn Client.read_packet(mut c: Client) -> bool needs { webhost.Browser } {
     if c.stream.available() == 0 { return false }
     if c.ptype == -1 {
-        c.ptype = (c.stream.byte() - c.in_key.next()) & 0xff
+        c.ptype = (c.stream.byte() - (c.in_key.next() & 0xff)) & 0xff
         c.psize = IN_SIZES[c.ptype.to_u64()]
     }
     if c.psize == -1 {
@@ -490,7 +490,8 @@ priv struct NameReply { Status: i32 = -1, Answer: Vec<NameAnswer> = [] }
 pub fn Client.take_host_name(mut c: Client, call: i32, body: [u8]) -> bool {
     if c.host_call == -1 || call != c.host_call { return false }
     c.host_call = -1
-    let reply: NameReply = std.json.decode_bytes(body) catch { _ => return true }
+    // Without a name the welcome screen keeps showing the number.
+    let reply: NameReply = std.json.decode_bytes(body) catch { std.json.Bad { .. } => return true }
     if reply.Status != 0 { return true }
     for a in reply.Answer {
         if a.type != 12 { continue }

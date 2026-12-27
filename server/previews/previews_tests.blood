@@ -1,0 +1,129 @@
+// The checksums are those of the pictures that the original client drew from the same data, with the
+// same dice.
+
+namespace previews
+
+priv bundle Alone = { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture }
+
+priv const MARKET: [(str, u32); 12] = [
+    ("empty", 0x6848f71fu32),
+    ("offers", 0x94eed62f),
+    ("detail", 0xceee827d),
+    ("detail-cancelled", 0x82f97dab),
+    ("detail-completed", 0xe2015383),
+    ("detail-buy", 0x45752724),
+    ("search", 0x1e43bc17),
+    ("search-alias", 0x44eb88db),
+    ("search-selected", 0xa7fdbbdc),
+    ("search-empty", 0x0dfbdb14),
+    ("sell-inventory", 0x8f8e4b12),
+    ("sell-offer", 0x055955d7),
+]
+priv const BANK_VIEWS: [(str, u32); 4] = [
+    ("grand_exchange_booth", 0xb6aed07bu32),
+    ("bankbooth", 0x247d2470),
+    ("teller", 0xcd211439),
+    ("west-bank", 0x4809bb37),
+]
+
+/// Where the engine is from here: tests run in its directory or in the repository's.
+priv fn engine_dir() -> str needs { std.sys.Fs } {
+    let near: Option<bool> = try std.sys.Fs.exists("data/symbols")
+    if near == .Some(true) { "." } else { "server/engine" }
+}
+
+/// A checksum of what the picture looks like.
+priv fn Picture.digest(p: Picture) -> u32 { std.hash.crc32(p.bytes(false)) }
+
+/// The names of the pictures that do not look as they should, and of those that are missing.
+priv fn wrong(drawn: [Picture], wanted: [(str, u32)]) -> str {
+    let bad: Vec<str> = []
+    for (name, digest) in wanted {
+        let at = drawn.find_index({ p => p.name == name })
+        if at.is_none() || drawn[at ?? 0].digest() != digest { bad.push(name.clone()) }
+    }
+    std.text.join(bad, " ")
+}
+
+test "the exchange looks as it did, and does what the mouse and the keyboard say" {
+    provide { Alone, webhost.Browser } {
+        let drawn = market_pictures(engine_dir())?
+        assert wrong(drawn, MARKET) == ""
+        assert drawn.len() == MARKET.len
+    }
+}
+
+test "the bank has the exchange's table and its teller, and looks as it did" {
+    provide { Alone } {
+        let drawn = bank_pictures(engine_dir())?
+        assert wrong(drawn, BANK_VIEWS) == ""
+        assert drawn.len() == BANK_VIEWS.len
+    }
+}
+
+test "an update for a component the client does not have is skipped, and the next one is read" {
+    provide { webhost.Browser } {
+        // Each names component 65535 and then says what follows here.
+        let cases: [(i32, Vec<u8>); 6] = [
+            (client.IN_IF_SETTEXT, line("{\"isOpen\":true}")),
+            (client.IN_IF_SETHIDE, [1]),
+            (client.IN_IF_SETCOLOUR, [0, 0]),
+            (client.IN_IF_SETOBJECT, [0, 1, 0, 100]),
+            (client.IN_IF_SETPOSITION, [0, 0, 0, 0]),
+            (client.IN_UPDATE_INV_FULL, [0]),
+        ]
+        for (op, body) in cases {
+            let c = client.Client.new(client.Setup {}, 1)
+            c.ingame = true
+            c.in_key = rsio.Isaac.new([0, 0, 0, 0])
+            c.ui.all.rows = [client.Component { id: 0 }]
+            let key = rsio.Isaac.new([0, 0, 0, 0])
+            c.stream.receive(packet(mut key, op, 65535, body))
+            c.stream.receive(packet(mut key, client.IN_IF_SETTEXT, 0, line("Still connected")))
+            assert c.read_packet()
+            assert c.ingame
+            assert c.read_packet()
+            assert c.ingame && c.ui.all.at(0).text == "Still connected"
+            assert !c.read_packet()
+        }
+    }
+}
+
+test "a packet is read whatever number hides its opcode" {
+    provide { webhost.Browser } {
+        // The first number of this key is 71 above the smallest there is, so a byte less all of it
+        // is more than an i32 holds.
+        let key = [1_639_125i32, 0, 0, 0]
+        let first = rsio.Isaac.new(key)
+        assert first.next() == std.i32.MIN + 71
+        let c = client.Client.new(client.Setup {}, 1)
+        c.ingame = true
+        c.in_key = rsio.Isaac.new(key)
+        c.ui.all.rows = [client.Component { id: 0 }]
+        let hidden = rsio.Isaac.new(key)
+        c.stream.receive(packet(mut hidden, client.IN_IF_SETTEXT, 0, line("Still connected")))
+        assert c.read_packet()
+        assert c.ingame && c.ui.all.at(0).text == "Still connected"
+    }
+}
+
+priv fn line(text: str) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.pjstr(text)
+    p.written().to_vec()
+}
+
+/// A packet about component `com` as the server sends it.
+priv fn packet(mut key: rsio.Isaac, op: i32, com: i32, body: [u8]) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    let size = body.len().to_i32() + 2
+    p.p1((op + (key.next() & 255)) & 255)
+    match client.IN_SIZES[op.to_u64()] {
+        -2 => p.p2(size)
+        -1 => p.p1(size)
+        n => { assert n == size }
+    }
+    p.p2(com)
+    p.pdata(body)
+    p.written().to_vec()
+}

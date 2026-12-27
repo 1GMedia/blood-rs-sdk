@@ -96,23 +96,51 @@ pub fn World.meet_clients(mut w: World, d: GameData) needs { web.Sockets, std.sy
                 w.guests.insert(id, Guest { socket: id, address: address.clone(), session: session.text(), reader: PacketReader.new() })
             }
             .Data { id } => w.hear_guest(d, id)
-            .Closed { id } => w.forget_socket(id)
+            .Closed { id, end } => w.forget_socket(id, end)
             .Message { .. } => {}
         }
     }
 }
 
+/// The end of a connection that the world hung up on is still to go in a log.
+pub struct Parting {
+    pub session: str
+    pub at: Coord
+    /// Whether its player has another connection by now. Then only trouble is worth a line.
+    pub replaced: bool = false
+}
+
 /// Lets go of a connection that has ended.
-priv fn World.forget_socket(mut w: World, id: u64) {
+priv fn World.forget_socket(mut w: World, id: u64, end: web.SocketEnd) {
     if w.guests.remove(id) is .Some(_) { return }
+    if w.partings.remove(id) is .Some(parting) {
+        let here = w.online().find({ p => w.players[p].session == parting.session })
+        let at = if here is .Some(p) { w.players[p].mob.at } else { parting.at }
+        w.log_end(parting.session, at, end, parting.replaced)
+        return
+    }
     for p in w.online() {
         if w.players[p].is_at_socket(id) {
-            w.log_session(p, .Engine, "Socket closed")
+            w.log_end(w.players[p].session, w.players[p].mob.at, end, false)
             w.players[p].client = .None
             return
         }
     }
-    for i in 0..w.arrivals.len() { if w.arrivals[i].is_at_socket(id) { w.arrivals[i].client = .None } }
+    for i in 0..w.arrivals.len() {
+        if w.arrivals[i].is_at_socket(id) {
+            w.log_end(w.arrivals[i].session, w.arrivals[i].mob.at, end, false)
+            w.arrivals[i].client = .None
+        }
+    }
+}
+
+priv fn World.log_end(mut w: World, session: str, at: Coord, end: web.SocketEnd, replaced: bool) {
+    match end {
+        .Idle => w.log_visit(session.clone(), at, .Engine, "TCP socket timeout")
+        .Broken { why } => w.log_visit(session.clone(), at, .Engine, "TCP socket error $why")
+        _ => {}
+    }
+    if !replaced { w.log_visit(session.clone(), at, .Engine, if end is .Web { "WS socket closed" } else { "TCP socket closed" }) }
 }
 
 priv fn Player.is_at_socket(p: Player, id: u64) -> bool { if p.client is .Some(c) { c.socket == id } else { false } }
@@ -215,7 +243,7 @@ priv fn World.take_login(mut w: World, d: GameData, mut guest: Guest, mut body: 
     guest.asking = true
     w.login_orders.push(.Login {
         socket: guest.session.clone(), remote_address: guest.address.clone(), username: name.clone(), password, uid: uid.to_i64(),
-        low_memory, reconnecting: again, has_save: again && w.player_by_name(rsio.to_base37(name)) is .Some(_),
+        low_memory, reconnecting: again, has_save: again && w.has_player(rsio.to_base37(name)),
     })
     true
 }
@@ -256,7 +284,7 @@ pub fn World.clear_logins(mut w: World) needs { web.Sockets } {
 }
 
 pub fn World.take_login_answer(mut w: World, d: GameData, move answer: accounts.LoginAnswer)
-    needs { ExchangeLedger, web.Sockets, std.sys.Clock, std.sys.Stdio } {
+    needs { ExchangeLedger, web.Sockets, std.sys.Stdio } {
     match move answer {
         .Logout { username, success } => if success { let _ = w.logouts.remove(username) }
         .Login { socket, username, low_memory, reconnecting, reply, staff_level, save, muted_until, members, message_count, remaining, .. } => {
@@ -313,11 +341,13 @@ pub fn World.take_login_answer(mut w: World, d: GameData, move answer: accounts.
             p.members = members
             p.message_count = std.num.clamp(message_count, 0, std.i32.MAX.to_i64()).to_i32()
             if w.logouts.contains(username) {
+                w.partings.insert(id, Parting { session: p.session.clone(), at: p.mob.at })
                 let _ = refuse(id, [ALREADY_ONLINE])
                 return
             }
             if !d.config.node.members && !w.ground.is_free(p.mob.at.x, p.mob.at.z) {
                 if p.members {
+                    w.partings.insert(id, Parting { session: p.session.clone(), at: p.mob.at })
                     let _ = refuse(id, [MEMBERS_AREA])
                     w.login_orders.push(.ForceLogout { username })
                     return

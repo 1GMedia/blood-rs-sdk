@@ -81,6 +81,17 @@ test "a record with an unknown opcode or a missing end is refused" {
     assert b is .Err(.Truncated { kind }) && kind == "inv"
 }
 
+test "a loc is active when it has a centrepiece model or an option" {
+    let records = packet { mut p =>
+        p.p2(8)
+        for n in [1i32, 0, 0, 5, 0, 0, 1, 1, 0, 7, 10, 0, 1, 1, 0, 7, 0, 0, 5, 1, 0, 7, 0, 0, 30, 79, 10, 0, 5, 0, 19, 0, 0] { p.p1(n) }
+    }
+    let locs: Configs<LocType> = rscache.parse_configs(move records)?
+    // Lists no models by shape, lists no models at all, a centrepiece, a wall, one model for every
+    // shape, nothing, an option, and one that says itself that it is not.
+    assert [l.active for l in locs.all] == [0, 1, 1, 0, 1, 0, 1, 0]
+}
+
 test "an indexed table column finds its rows by any tuple member" {
     let tables = packet { mut p =>
         p.p2(1)
@@ -286,6 +297,25 @@ test "the filter masks words, domains and addresses and leaves ordinary text alo
             ("£k\tajymz Pan?Ties b?n ", "**\tajymz ******** b?n")
             ("xz Varrock(a)parisoffice Friend5<0<'", "xz Varrock(a)*********** Friend5<0<'")
         ] { assert w.filter(text) == want }
+        // The client exempts more words, and is stricter about look-alikes and addresses.
+        for (text, server, client) in [
+            ("Woops, read the FAQ noobs", "****s, read the *** ****s", "Woops, read the FAQ noobs")
+            ("i)amn it", "i)amn it", "********")
+            ("i3ugger off", "i3ugger off", "******* off")
+            ("buqqer off", "buqqer off", "****** off")
+            ("the quick guide (i) here", "the quick guide (i) here", "the quick guide (i) here")
+            ("Join 192.168.1.20 now", "Join 192.168.1.20 now", "Join ************ now")
+            ("10 20 30 400", "10 20 30 400", "10 20 30 400")
+            ("i have 3 4 5 6 of them", "i have 3 4 5 6 of them", "i have ******* of them")
+            ("sshee3ts and scrolls", "s******s and scrolls", "sshee3ts and scrolls")
+            ("www.save dot mmvv slash gold", "***.save dot mmvv slash gold", "***.************************")
+            ("journeycookz!117115", "journeycookz!117115", "journeycook*****115")
+        ] {
+            assert w.filter(text) == server
+            w.client = true
+            assert w.filter(text) == client
+            w.client = false
+        }
         w.censor = false
         assert w.filter("  fuck   tHE Duck ") == "fuck the Duck"
     }

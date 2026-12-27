@@ -111,6 +111,16 @@ test "traces: requests snap to a window" {
     assert trace_target("/other") is .None
 }
 
+/// Waits until a movement is stored in the file at `path`.
+priv fn wait_for_row(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = open_account_db(path)?
+    defer bsqlite.Database.close(move db)
+    for _ in 0..4000 {
+        if cell_int(db_query(mut db, "SELECT count(*) FROM player_telemetry", [])?, 0, 0) > 0 { return }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
 test "logger: the running server stores messages and answers for traces" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("logger")?
@@ -121,22 +131,26 @@ test "logger: the running server stores messages and answers for traces" {
         probe.close()
         let answer = std.bytes.Bytes.new()
         scope {
-            let server = fork { try { run_logger(LoggerConfig { port, database: path.clone() })? } catch { _ => {} } }
+            let server = fork { try { run_logger(LoggerConfig { port, database: path.clone() })? } catch {
+                std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("logger: $path: $kind")
+                e => std.sys.Stdio.eprintln("logger: $e")
+            } }
             defer server.cancel()
             let world = Hub.new()?
             defer Hub.close(mut world)
             let to: u64 = 0
+            wait_for_server(port + 1)?
+            to = world.dial(std.sys.SocketAddr.localhost(port))?
             for _ in 0u64..100 {
                 if world.is_open(to) { break }
-                to = world.dial(std.sys.SocketAddr.localhost(port))?
-                let _ = world.wait(100)?
                 let _ = world.wait(100)?
             }
             assert world.is_open(to)
             let now = std.sys.Clock.wall().ns / 1_000_000
             world.send(to, "{\"type\":\"player_telemetry\",\"events\":[{\"timestamp\":$now,\"username\":\"bob\",\"x\":3200,\"z\":3201,\"level\":0,\"total_xp\":9}]}")
             let _ = world.wait(0)?
-            std.time.sleep(std.time.millis(300))
+            // The logger answers from what is stored when it is asked.
+            wait_for_row(log_file(log_directory(path, ""), log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })))?
             let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port + 1), .None)?
             defer std.sys.Net.close_quiet(move fd)
             std.sys.Net.send(fd, "GET /traces?hours=1 HTTP/1.1\r\nHost: x\r\n\r\n")?
@@ -146,5 +160,16 @@ test "logger: the running server stores messages and answers for traces" {
         let head = std.bytes.find(bytes, 0, bytes.len(), "\r\n\r\n") + 4
         let body = gunzip(bytes[head..])?
         assert std.bytes.to_str(body)? == r#"{"hours":1,"lines":[[3200,3201]]}"#
+    }
+}
+
+test "movement is packed every ten minutes, and once at the time that is set" {
+    let plans: Vec<(i64, [i64; 4])> = [(900_000, [600, 900, 1200, 1800]), (0, [0, 600, 1200, 1800]), (600_000, [600, 1200, 1800, 2400])]
+    for (delay, seconds) in plans {
+        let at: i64 = -1
+        for expected in seconds {
+            at = next_compaction(at, delay)
+            assert at == expected * 1000
+        }
     }
 }

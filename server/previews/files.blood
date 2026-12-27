@@ -1,0 +1,72 @@
+namespace previews
+
+/// Why there is nothing to draw: `why` names the file that is missing or damaged.
+pub struct BadFiles { pub why: str }
+
+/// The files the client downloads, from the packed data.
+pub struct Files {
+    dir: str
+    archive: zip.Archive
+}
+
+/// Reads the packed data in `dir`, the `data/pack` of the engine.
+pub fn Files.open(dir: str) -> Files needs { std.sys.Fs } fails { BadFiles } {
+    let path = "$dir/ondemand.zip"
+    let bytes = std.sys.Fs.read(path) catch { _ => fail BadFiles { why: "$path cannot be read; run `packer build` first" } }
+    Files { dir: dir.clone(), archive: zip.Archive.from_bytes(bytes) catch { _ => fail BadFiles { why: "$path is damaged" } } }
+}
+
+pub fn Files.jag(f: Files, name: str) -> rsio.Jagfile needs { std.sys.Fs } fails { BadFiles } {
+    let path = "${f.dir}/client/$name"
+    let bytes = std.sys.Fs.read(path) catch { _ => fail BadFiles { why: "$path cannot be read" } }
+    rsio.Jagfile.parse(bytes) catch { _ => fail BadFiles { why: "$path is damaged" } }
+}
+
+/// The file `id` of `archive`: 1 has models, 2 animations and 4 maps. Its version follows the
+/// compressed bytes.
+pub fn Files.entry(f: Files, archive: i32, id: i32) -> Option<Vec<u8>> {
+    let .Ok(packed) = (try f.archive.bytes("$archive.$id", zip.Options.default())) else { return .None }
+    if packed.len() < 2 { .None } else { rsio.gunzip(packed[..packed.len() - 2]) }
+}
+
+/// Everything the client knows about things, with the models still to come.
+pub fn Files.library(f: Files, mut random: client.JavaRandom) -> client.Library needs { std.sys.Fs } fails { BadFiles } {
+    let versions = f.jag("versionlist")?.read("model_version") catch { _ => fail BadFiles { why: "the version list has no models" } }
+    let config = f.jag("config")?
+    let kinds = client.Kinds.read(config, true, mut random) catch { client.MissingFile { name } => fail BadFiles { why: "the config archive has no $name" } }
+    let lib = client.Library { kinds, files: client.ModelFiles.new(versions.data.len() / 2) }
+    let all = f.jag("versionlist")?.read("anim_version") catch { _ => fail BadFiles { why: "the version list has no animations" } }
+    for id in 0..(all.data.len() / 2).to_i32() { if f.entry(2, id) is .Some(frames) { lib.frames.add(frames) } }
+    lib
+}
+
+/// Unpacks the models that drawing asked for. Returns false when it had all it needs.
+pub fn Files.supply(f: Files, mut lib: client.Library) -> bool {
+    let supplied = false
+    for id in std.mem.take(mut lib.files.wanted) {
+        if id.to_u64() >= lib.files.files.len() || lib.files.files[id.to_u64()].is_some() { continue }
+        lib.files.put(id.to_u64(), f.entry(1, id) ?? [])
+        supplied = true
+    }
+    supplied
+}
+
+/// A picture and what to call it.
+pub struct Picture { pub name: str, pub image: client.Canvas }
+
+/// The picture's red, green and blue bytes, each followed by a full 255 with `alpha`.
+pub fn Picture.bytes(p: Picture, alpha: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(p.image.px.len() * 4)
+    for rgb in p.image.px {
+        out.push((rgb >> 16 & 255).to_u8())
+        out.push((rgb >> 8 & 255).to_u8())
+        out.push((rgb & 255).to_u8())
+        if alpha { out.push(255) }
+    }
+    out
+}
+
+/// Writes the picture to `dir` as a PNG.
+pub fn Picture.write(p: Picture, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    rscache.write_png("$dir/${p.name}.png", image.Image { w: p.image.width.to_u32(), h: p.image.height.to_u32(), pixels: p.bytes(true) })?
+}

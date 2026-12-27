@@ -31,10 +31,10 @@ pub layer Keeping(book: std.sync.Shared<std.sync.Mutex<Book>>): ExchangeLedger {
     fn saved(owner: str) -> Option<Vec<u8>> fails { accounts.MarketError } { std.sync.Shared.with_mutex(book, { mut b => b.saves.get_cloned(owner) }) }
 }
 
-/// Connections that did nothing but end, in this order.
-pub layer Wire(ended: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): web.Sockets {
+/// Connections that did nothing but end. The last comes first.
+pub layer Wire(ended: std.sync.Shared<std.sync.Mutex<Vec<(u64, web.SocketEnd)>>>): web.Sockets {
     fn game_event() -> Option<web.SocketEvent> {
-        std.sync.Shared.with_mutex(ended, { mut ids => if ids.is_empty() { .None } else { .Some(web.SocketEvent.Closed { id: ids.pop() ?? 0 }) } })
+        std.sync.Shared.with_mutex(ended, { mut ends => if (try ends.pop()) is .Ok((id, end)) { .Some(web.SocketEvent.Closed { id, end }) } else { .None } })
     }
     fn feed_event() -> Option<web.SocketEvent> { .None }
     fn wait(_ms: u64) {}
@@ -280,7 +280,7 @@ test "sessions: whoever logs in while the player leaves has to try again" {
 }
 
 test "sessions: a connection that ends takes its client along, unless the player has another by then" {
-    let wire: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+    let wire: std.sync.Shared<std.sync.Mutex<Vec<(u64, web.SocketEnd)>>> = std.sync.Shared.new_mutex([])
     defer std.sync.Shared.release_mutex(move wire)
     provide { Quiet, Wire(wire) } {
         let g = Play.bare()?
@@ -290,15 +290,88 @@ test "sessions: a connection that ends takes its client along, unless the player
         assert g.w.players[1].session == "session 1001"
         assert g.autosaves() == 1
         // The end of the old one is heard of only now.
-        std.sync.Shared.with_mutex(wire, { mut ids => ids.push(1) })
+        std.sync.Shared.with_mutex(wire, { mut ends => ends.push((1, .Web)) })
         g.w.meet_clients(g.d)
         assert g.socket_of(1) == 1001
-        assert !g.w.journal.sessions.any({ e => e.text == "Socket closed" })
-        std.sync.Shared.with_mutex(wire, { mut ids => ids.push(1001) })
+        assert !g.w.journal.sessions.any({ e => e.text.contains("socket") })
+        std.sync.Shared.with_mutex(wire, { mut ends => ends.push((1001, .Web)) })
         g.w.meet_clients(g.d)
         assert !g.w.players[1].is_connected()
         assert g.w.players[1].slot == 1
-        assert g.w.journal.sessions.count({ e => e.text == "Socket closed" && e.session == "session 1001" }) == 1
+        assert g.w.journal.sessions.count({ e => e.text == "WS socket closed" && e.session == "session 1001" }) == 1
+    }
+}
+
+test "sessions: the log says how each connection ended, also after its player left" {
+    let wire: std.sync.Shared<std.sync.Mutex<Vec<(u64, web.SocketEnd)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move wire)
+    provide { Quiet, Wire(wire) } {
+        let g = Play.bare()?
+        // Four clients whose places nobody takes, and one that another replaces.
+        g.returning(5)
+        g.w.arrivals.retain({ p => p.username == "budget4" })
+        g.w.process_logins(g.d)
+        g.w.remove_player(g.d, 2)?
+        g.w.players[3].hang_up()
+        g.w.flush_clients()
+        g.w.players[3].mob.at.x += 1
+        assert !g.w.journal.sessions.any({ e => e.text.contains("socket") })
+        std.sync.Shared.with_mutex(wire, { mut ends =>
+            ends.push((5, .Broken { why: "read ECONNRESET" }))
+            ends.push((4, .Idle))
+            ends.push((3, .Web))
+            ends.push((2, .Tcp))
+            ends.push((1, .Broken { why: "read ECONNRESET" }))
+        })
+        g.w.meet_clients(g.d)
+        let lines = [(e.session, e.text) for e in g.w.journal.sessions if e.text.contains("socket")]
+        assert lines == [
+            ("session 1", "TCP socket error read ECONNRESET"), ("session 1", "TCP socket closed"), ("session 2", "TCP socket closed")
+            ("session 3", "WS socket closed"), ("session 4", "TCP socket timeout"), ("session 4", "TCP socket closed")
+            ("session 1005", "TCP socket error read ECONNRESET")
+        ]
+        assert g.w.journal.sessions.any({ e => e.session == "session 3" && e.coord == g.w.players[3].mob.at.pack() && e.text.contains("socket") })
+        assert g.w.partings.is_empty()
+    }
+}
+
+test "sessions: whoever waits to be let in can be muted, kicked and moved already" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.arrive("early", 7, false)
+        g.arrive("bird", 8, false)
+        let boss = g.join("boss", 3200, 3200)
+        g.w.players[boss].staff_level = 3
+        g.d.config.node.production = true
+        g.w.mute_player("boss", "bird", 5000)
+        assert g.w.arrivals[1].muted_until == 5000 && g.w.arrivals[0].muted_until == 0
+        g.w.take_friend_news(g.d, .Mute { username: "early", until: .Some(from_ms(6000)) })
+        assert g.w.arrivals[0].muted_until == 6000
+        assert g.w.run_command(g.d, boss, "teleother bird")
+        assert g.w.arrivals[1].mob.at == g.w.players[boss].mob.at
+        assert g.w.run_command(g.d, boss, "kick early")
+        assert [p.logging_out for p in g.w.arrivals] == [true, false]
+        assert g.w.has_player(rsio.to_base37("bird")) && !g.w.has_player(rsio.to_base37("birds"))
+        assert g.w.players[0].username == "" && g.w.seated == .None
+    }
+}
+
+test "sessions: a private message keeps its number when the world's own is large" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("reader", 3200, 3200)
+        g.connect(p)
+        g.d.config.node.id = 200
+        g.w.dice.pool = [0u8; 64].to_vec()
+        g.w.send_private_message(g.d, p, 5, "hi")
+        g.w.send_private_message(g.d, p, 5, "ho")
+        for order in g.w.friend_orders.clone() {
+            if order is .PrivateMessage { pm_id, chat, .. } { g.w.take_friend_news(g.d, .PrivateMessage { from: 5, target: g.w.players[p].name37, staff_level: 0, pm_id, chat: chat.clone() }) }
+        }
+        let out = if g.w.players[p].client is .Some(c) { c.out.clone() } else { [] }
+        // The numbers -939524095 and -939524094, after a name of eight bytes.
+        assert std.bytes.find(out, 0, out.len(), [0, 0, 0, 5, 200, 0, 0, 1]) < out.len()
+        assert std.bytes.find(out, 0, out.len(), [0, 0, 0, 5, 200, 0, 0, 2]) < out.len()
     }
 }
 
@@ -321,7 +394,7 @@ test "sessions: a world that fails takes everyone out, also when saving them fai
 test "sessions: what a busy ledger does not take is owed, and comes before older saves" {
     let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(Book {})
     defer std.sync.Shared.release_mutex(move book)
-    let wire: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+    let wire: std.sync.Shared<std.sync.Mutex<Vec<(u64, web.SocketEnd)>>> = std.sync.Shared.new_mutex([])
     defer std.sync.Shared.release_mutex(move wire)
     provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, Keeping(book), Wire(wire) } {
         let g = Play.bare()?

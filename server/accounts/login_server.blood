@@ -24,6 +24,7 @@ pub struct LoginServerConfig {
     /// `LOGIN_TAKEOVER_MIN_MS`. Scripts that crash and log in again every 300 ms would otherwise
     /// have the world save, reload and drop the player each time.
     pub takeover_ms: i64 = 10_000
+    pub log: QueryLog = QueryLog {}
 }
 
 /// The cost of new bcrypt hashes.
@@ -150,7 +151,7 @@ pub fn LoginServer.receive(mut s: LoginServer, peer: u64, text: str)
 
 /// Goes on with whatever waited for a job.
 pub fn LoginServer.job_done(mut s: LoginServer, result: PasswordResult)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     match result {
         .Checked { id, right } => {
             let held = s.held.remove(id) ?? return
@@ -164,12 +165,14 @@ pub fn LoginServer.job_done(mut s: LoginServer, result: PasswordResult)
     }
 }
 
-priv fn LoginServer.change(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
-    let _ = try { db_run(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
+priv fn LoginServer.change(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+    let log = s.config.log
+    let _ = try { log.run(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
 }
 
-priv fn LoginServer.rows(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
-    try { db_query(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
+priv fn LoginServer.rows(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+    let log = s.config.log
+    try { log.query(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
 }
 
 /// An account, with where it is logged in on one profile.
@@ -188,7 +191,7 @@ priv struct Account {
     priv logout_time: Option<std.time.Timestamp>
 }
 
-priv fn LoginServer.account(mut s: LoginServer, name: str, profile: str) -> Option<Account> needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+priv fn LoginServer.account(mut s: LoginServer, name: str, profile: str) -> Option<Account> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     let rows = s.rows("SELECT a.id, a.password, a.staffmodlevel, a.members, a.muted_until, a.banned_until, l.account_id, l.logged_in, l.logged_out, l.logout_time FROM account AS a LEFT JOIN account_login AS l ON l.account_id = a.id AND l.profile = ? WHERE a.username = ?",
         [sql_text(profile), sql_text(name)])?
     if rows.len() == 0 { return .None }
@@ -224,7 +227,7 @@ priv fn is_banned(a: Account) -> bool needs { std.sys.Clock } {
 priv fn is_sdk(msg: std.json.Value) -> bool { json_text(msg, "type") == "sdk_auth" }
 
 priv fn LoginServer.login(mut s: LoginServer, peer: u64, msg: std.json.Value)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     let safe = rsio.to_safe_name(json_text(msg, "username"))
     if s.busy.contains(safe) {
         s.refuse(peer, msg, LOGIN_RUNNING)
@@ -240,7 +243,7 @@ priv fn LoginServer.login(mut s: LoginServer, peer: u64, msg: std.json.Value)
 
 /// Checks the password of `name`, or registers the name when it is new.
 priv fn LoginServer.check_password(mut s: LoginServer, peer: u64, msg: std.json.Value, name: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     let password = json_text(msg, "password")
     errdefer s.finish(msg)
     let account = s.account(name, json_text(msg, "profile"))?
@@ -291,7 +294,7 @@ priv fn LoginServer.turn_away(mut s: LoginServer, held: Held, response: i64, err
 
 /// Makes an account of a new name, now that its password is hashed.
 priv fn LoginServer.register(mut s: LoginServer, held: Held, hash: Option<str>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     let failure = "Failed to create account. Username may already be taken."
     let stored = hash.clone() ?? {
         std.sys.Stdio.eprintln("[LoginServer] cannot hash a password: no randomness")
@@ -299,7 +302,8 @@ priv fn LoginServer.register(mut s: LoginServer, held: Held, hash: Option<str>)
         return
     }
     let from = if is_sdk(held.msg) { sql_text("sdk") } else { json_cell(held.msg, "remoteAddress") }
-    let made = try { db_run(mut s.db, "INSERT INTO account (username, password, registration_ip, registration_date) VALUES (?, ?, ?, ?)",
+    let log = s.config.log
+    let made = try { log.run(mut s.db, "INSERT INTO account (username, password, registration_ip, registration_date) VALUES (?, ?, ?, ?)",
         [sql_text(held.name), sql_text(stored), from, now_cell()])? }
     if made is .Err(e) {
         errdefer s.finish(held.msg)
@@ -319,7 +323,7 @@ priv fn LoginServer.register(mut s: LoginServer, held: Held, hash: Option<str>)
 
 /// Goes on once it is known whether the password was right.
 priv fn LoginServer.checked(mut s: LoginServer, held: Held, right: bool)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     let msg = held.msg
     defer s.finish(msg)
     let account = s.account(held.name, json_text(msg, "profile"))?
@@ -423,7 +427,7 @@ priv fn LoginServer.enter(mut s: LoginServer, peer: u64, msg: std.json.Value, na
     }
 }
 
-priv fn LoginServer.add_session(mut s: LoginServer, msg: std.json.Value, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+priv fn LoginServer.add_session(mut s: LoginServer, msg: std.json.Value, id: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     s.change("INSERT INTO session (uuid, account_id, profile, world, timestamp, uid, ip) VALUES (?, ?, ?, ?, ?, ?, ?)", [
         json_cell(msg, "socket"), .Int(id), json_cell(msg, "profile"), json_cell(msg, "nodeId"),
         json_date(msg, "nodeTime"), json_cell(msg, "uid"), json_cell(msg, "remoteAddress"),
@@ -462,7 +466,7 @@ priv fn LoginServer.keep_save(mut s: LoginServer, msg: std.json.Value) -> Option
 
 priv fn score_account(a: Account) -> ScoreAccount { ScoreAccount { id: a.id, staff_level: a.staff_level, banned_until: a.banned_until } }
 
-priv fn LoginServer.logout(mut s: LoginServer, peer: u64, msg: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+priv fn LoginServer.logout(mut s: LoginServer, peer: u64, msg: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
     let kept = s.keep_save(msg)?
     let name = json_text(msg, "username")
     let profile = json_text(msg, "profile")
@@ -477,28 +481,31 @@ priv fn LoginServer.logout(mut s: LoginServer, peer: u64, msg: std.json.Value) n
     let bytes = std.enc.base64_decode_vec(json_text(msg, "save"), .Standard) ?? []
     let player = kept ?? (read_save(bytes, s.game.invs, s.game.varps) ?? return)
     if account is .Some(a) {
-        try { update_hiscores(mut s.db, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
+        try { update_hiscores(mut s.db, account_db_at(s.config.database), s.config.log, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
     }
 }
 
-priv fn LoginServer.autosave(mut s: LoginServer, msg: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+priv fn LoginServer.autosave(mut s: LoginServer, msg: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
     let player = s.keep_save(msg)? ?? return
     let profile = json_text(msg, "profile")
     let a = s.account(json_text(msg, "username"), profile)? ?? return
-    try { update_extras(mut s.db, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
+    try { update_extras(mut s.db, account_db_at(s.config.database), s.config.log, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
 }
 
 /// Answers whether a name and password go together, for bots that are run from elsewhere.
 priv fn LoginServer.sdk_auth(mut s: LoginServer, peer: u64, msg: std.json.Value)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     if json_int(msg, "sentAt") is .Some(at) && wall_ms().saturating_sub(at) > SDK_PATIENCE_MS { return }
     s.check_password(peer, msg, rsio.to_safe_name(json_text(msg, "username")))?
 }
 
-priv fn report(fault: LoginFault) needs { std.sys.Stdio } {
+priv fn LoginServer.report(mut s: LoginServer, fault: LoginFault) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     match fault {
         .Malformed { why } => std.sys.Stdio.eprintln("[LoginServer] message ignored: $why")
-        .Store(e) => std.sys.Stdio.eprintln("[LoginServer] $e")
+        .Store(e) => {
+            std.sys.Stdio.eprintln("[LoginServer] $e")
+            account_db_at(s.config.database).recover(mut s.db)
+        }
         .Files(e) => std.sys.Stdio.eprintln("[LoginServer] $e")
         .BadSave { name, why } => std.sys.Stdio.eprintln("[LoginServer] save of $name cannot be read: $why")
     }
@@ -541,11 +548,11 @@ pub fn run_login_server(config: LoginServerConfig)
             // Results come through a channel, which cannot end the wait, so it is short meanwhile.
             for event in hub.wait(if server.held.is_empty() { 1000 } else { 5 })? {
                 if event is .Text { peer, text } {
-                    try { server.receive(peer, text)? } catch { e => report(e) }
+                    try { server.receive(peer, text)? } catch { e => server.report(e) }
                 }
             }
             while results.try_recv() is .Ok(result) {
-                try { server.job_done(result)? } catch { e => report(e) }
+                try { server.job_done(result)? } catch { e => server.report(e) }
             }
             for job in std.mem.replace(mut server.jobs, []) { let _ = jobs.send(job.clone()) }
             for (peer, text) in std.mem.replace(mut server.outbox, []) { hub.send(peer, text) }

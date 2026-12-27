@@ -33,14 +33,31 @@ priv enum Job {
 /// What every task shares.
 priv struct Office { desk: Desk, shop: Workshop }
 
+/// The repository around this folder, or else around this program's own file: a coding tool may start a
+/// built server from any folder.
+priv fn find_root() -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if sdk.repository() is .Some(here) {
+        let whole: Option<str> = try std.sys.Fs.resolve(here)
+        return whole
+    }
+    let file: Option<str> = try std.os.self_path()
+    let place = file ?? return .None
+    for _ in 0..32 {
+        place = std.path.parent(place) ?? return .None
+        if (try std.sys.Fs.exists("$place/sdk/package.blood")) == .Ok(true) { return .Some(place) }
+    }
+    .None
+}
+
 priv fn serve() -> u8
     needs { Hosts, sdk.Link, std.sys.Env, std.tasks.Tasks, std.sys.Signals, std.os.Libc } {
-    let found: Option<str> = match sdk.repository() { .Some(r) => try std.sys.Fs.resolve(r), .None => .None }
-    let root = found ?? {
-        std.sys.Stdio.eprintln("[MCP Server] Fatal error: this folder is not in the repository")
+    let root = find_root() ?? {
+        std.sys.Stdio.eprintln("[MCP Server] Fatal error: neither this folder nor this program is in the repository")
         return 1
     }
-    let shop = Workshop.open(root) catch { Trouble { message, .. } => {
+    let claim = Claim.take(root)
+    defer Claim.release(move claim)
+    let shop = Workshop.open(root, claim.folder) catch { Trouble { message, .. } => {
         std.sys.Stdio.eprintln("[MCP Server] Fatal error: $message")
         return 1
     } }
@@ -80,6 +97,7 @@ priv fn serve() -> u8
     desk.release()
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move jobs)
+    // The process has ended by now. This only settles what the compiler asks of owned values.
     let _ = try watcher.close()
     0
 }
@@ -102,6 +120,7 @@ priv fn read_client(inbox: std.sync.Channel<Inbound>) needs { std.sys.Stdio } {
 }
 
 /// Which run a call started, to stop it when the client cancels the call.
+@derive(Copy)
 priv struct OpenCall { call: mcp.CallId, run: u64 }
 
 /// How often an idle server looks for a signal.
@@ -109,8 +128,11 @@ priv const SIGNAL_LOOK_NS: u64 = 100_000_000
 
 /// Feeds the session until the client leaves or a signal comes.
 priv fn answer_client(office: Office, inbox: std.sync.Channel<Inbound>, jobs: std.sync.Channel<Job>, signals: std.sys.SignalWatcher, mut session: mcp.Session)
-    needs { sdk.Link, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
-    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { _ => return }
+    needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { mcp.Error { message, .. } => {
+        std.sys.Stdio.eprintln("[MCP Server] Fatal error: $message")
+        return
+    } }
     let line = std.bytes.Bytes.new()
     let open: Vec<OpenCall> = []
     loop {

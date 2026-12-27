@@ -115,77 +115,161 @@ pub fn Atlas.row_of(a: Atlas, z: i32) -> Option<i32> {
 
 /// Reads `worldmap.jag`.
 pub fn Atlas.parse(bytes: [u8]) -> Atlas fails { BadMap } {
+    let r = AtlasReader.open(bytes)?
+    while r.step()? {}
+    r.finish()
+}
+
+/// Reads `worldmap.jag` in parts, so that a page can do other things between them.
+pub struct AtlasReader {
+    priv jag: rsio.Jagfile
+    priv a: Atlas
+    /// 0 for the names and colours, then one for each of `TILE_FILES`, the pictures, and the mixing.
+    priv next: u64 = 0
+    /// What is left of the file of tiles being read.
+    priv tiles: Option<rsio.Packet> = .None
+    /// The colours of each kind of floor, for the ground, where they are mixed, and for overlays.
+    priv soft: Vec<i32>
+    priv flat: Vec<i32>
+    /// The kind of ground of every tile.
+    priv under: Vec<u8>
+    /// The sums that `soften` carries from one column of tiles to the next.
+    priv sums: Vec<i32>
+    priv column: u64 = 5
+}
+
+/// Columns of tiles whose colours are mixed in one part.
+priv const SOFT_COLUMNS: u64 = 64
+/// Squares of tiles read in one part.
+priv const SQUARES: i32 = 48
+
+pub fn AtlasReader.open(bytes: [u8]) -> AtlasReader fails { BadMap } {
     let jag = rsio.Jagfile.parse(bytes) catch { _ => fail BadMap.Archive }
     let a = Atlas.empty(WIDTH, HEIGHT)
     a.origin_x = 28 * 64
     a.origin_z = 41 * 64
+    let under = Vec.filled<u8>(a.ground.len(), 0)
+    AtlasReader { jag: move jag, a: move a, soft: Vec.filled(256, 0), flat: Vec.filled(256, 0), under: move under, sums: Vec.filled(HEIGHT.to_u64(), 0) }
+}
 
-    let labels = file(jag, "labels.dat")?
+/// The map, once `step` has returned false.
+pub fn AtlasReader.finish(move r: AtlasReader) -> Atlas { move r.a }
+
+/// Reads the next part. Returns whether there are more.
+pub fn AtlasReader.step(mut r: AtlasReader) -> bool fails { BadMap } {
+    if r.next == 0 {
+        r.read_names()?
+        r.next = 1
+    } else if r.next <= TILE_FILES.len() {
+        r.read_tiles()?
+    } else if r.next == TILE_FILES.len() + 1 {
+        r.read_pictures()
+        r.next += 1
+    } else {
+        let end = std.num.min(r.column + SOFT_COLUMNS, r.a.width.to_u64() - 5)
+        r.a.soften(r.under, r.soft, mut r.sums, r.column, end)
+        r.column = end
+        return end < r.a.width.to_u64() - 5
+    }
+    true
+}
+
+/// The files with a record for each tile, in the order they are read. Only the first three must exist.
+priv const TILE_FILES: [str; 7] = ["underlay.dat", "overlay.dat", "loc.dat", "obj.dat", "npc.dat", "multi.dat", "free.dat"]
+
+/// Opens the next file of tiles, or reads some more of it.
+priv fn AtlasReader.read_tiles(mut r: AtlasReader) fails { BadMap } {
+    let name = TILE_FILES[r.next - 1]
+    let .Some(taken) = std.mem.replace(mut r.tiles, .None) else {
+        let read: Option<rsio.Packet> = (try file(r.jag, name)).ok()
+        if read is .None {
+            if r.next <= 3 { fail BadMap.Missing }
+            r.next = TILE_FILES.len() + 1
+        }
+        r.tiles = move read
+        return
+    }
+    let p = move taken
+    match r.next {
+        1 => r.read_ground(mut p)
+        2 => r.read_floors(mut p)
+        3 => r.read_places(mut p)
+        4 => r.read_marks(mut p, MARK_ITEM)
+        5 => r.read_marks(mut p, MARK_NPC)
+        6 => r.read_marks(mut p, MARK_MULTI)
+        _ => r.read_marks(mut p, MARK_FREE)
+    }
+    if p.available() > 0 && !p.overrun { r.tiles = .Some(move p) } else { r.next += 1 }
+}
+
+priv fn AtlasReader.read_names(mut r: AtlasReader) fails { BadMap } {
+    let labels = file(r.jag, "labels.dat")?
     for _ in 0..labels.g2() {
         let label = Label { text: labels.gjstr(), x: labels.g2(), z: labels.g2(), size: labels.g1() }
         if labels.overrun { break }
-        a.labels.push(move label)
+        r.a.labels.push(move label)
     }
-
-    let colours = file(jag, "floorcol.dat")?
-    let soft: Vec<i32> = Vec.filled(256, 0)
-    let flat: Vec<i32> = Vec.filled(256, 0)
+    let colours = file(r.jag, "floorcol.dat")?
     for i in 1..std.num.min(colours.g2().to_u64() + 1, 256) {
-        soft[i] = colours.g4s()
-        flat[i] = colours.g4s()
+        r.soft[i] = colours.g4s()
+        r.flat[i] = colours.g4s()
     }
+}
 
-    let under = Vec.filled<u8>(a.ground.len(), 0)
-    each_tile(file(jag, "underlay.dat")?) { mut p, tile =>
+priv fn AtlasReader.read_ground(mut r: AtlasReader, mut p: rsio.Packet) {
+    each_tile(mut p) { mut p, tile =>
         let kind = p.g1().to_u8()
-        if tile is .Some(t) { under[t.at] = kind }
+        if tile is .Some(t) { r.under[t.at] = kind }
     }
-    each_tile(file(jag, "overlay.dat")?) { mut p, tile =>
+}
+
+priv fn AtlasReader.read_floors(mut r: AtlasReader, mut p: rsio.Packet) {
+    each_tile(mut p) { mut p, tile =>
         let kind = p.g1()
         let shape = if kind != 0 { p.g1().to_u8() } else { 0 }
         if tile is .Some(t) && kind != 0 {
-            a.floor[t.at] = flat[kind.to_u64()]
-            a.shape[t.at] = shape
+            r.a.floor[t.at] = r.flat[kind.to_u64()]
+            r.a.shape[t.at] = shape
         }
     }
-    each_tile(file(jag, "loc.dat")?) { mut p, tile =>
+}
+
+priv fn AtlasReader.read_places(mut r: AtlasReader, mut p: rsio.Packet) {
+    each_tile(mut p) { mut p, tile =>
         let code = p.g1()
         while code != 0 {
-            if tile is .Some(t) { a.add_place(t, code) }
+            if tile is .Some(t) { r.a.add_place(t, code) }
             code = p.g1()
         }
     }
+}
 
-    let marks: [(str, u8); 4] = [("obj.dat", MARK_ITEM), ("npc.dat", MARK_NPC), ("multi.dat", MARK_MULTI), ("free.dat", MARK_FREE)]
-    for (name, bit) in marks {
-        let read: Option<rsio.Packet> = (try file(jag, name)).ok()
-        let .Some(tiles) = move read else { break }
-        each_tile(move tiles) { mut p, tile =>
-            let set = p.g1() == 1
-            if set && tile is .Some(t) { a.marks[t.at] |= bit }
-        }
+priv fn AtlasReader.read_marks(mut r: AtlasReader, mut p: rsio.Packet, bit: u8) {
+    each_tile(mut p) { mut p, tile =>
+        let set = p.g1() == 1
+        if set && tile is .Some(t) { r.a.marks[t.at] |= bit }
     }
+}
 
+priv fn AtlasReader.read_pictures(mut r: AtlasReader) {
     for i in 0..100 {
-        let read: Option<client.Pix8> = (try client.Pix8.read(jag, "mapscene", i)).ok()
+        let read: Option<client.Pix8> = (try client.Pix8.read(r.jag, "mapscene", i)).ok()
         let .Some(p) = move read else { break }
-        a.scenes.push(move p)
+        r.a.scenes.push(move p)
     }
     for i in 0..100 {
-        let read: Option<client.Pix32> = (try client.Pix32.read(jag, "mapfunction", i)).ok()
+        let read: Option<client.Pix32> = (try client.Pix32.read(r.jag, "mapfunction", i)).ok()
         let .Some(p) = move read else { break }
-        a.icons.push(move p)
+        r.a.icons.push(move p)
     }
-    a.item_dot = (try client.Pix32.read(jag, "mapdots", 0)).ok()
-    a.npc_dot = (try client.Pix32.read(jag, "mapdots", 1)).ok()
-    a.text = (try client.Font.read(jag, "b12_full", false)).ok()
+    r.a.item_dot = (try client.Pix32.read(r.jag, "mapdots", 0)).ok()
+    r.a.npc_dot = (try client.Pix32.read(r.jag, "mapdots", 1)).ok()
+    r.a.text = (try client.Font.read(r.jag, "b12_full", false)).ok()
     for name in FONTS {
-        let read: Option<rsio.Packet> = (try file(jag, "$name.dat")).ok()
+        let read: Option<rsio.Packet> = (try file(r.jag, "$name.dat")).ok()
         let .Some(p) = move read else { break }
-        a.fonts.push(LabelFont.of(p.data.view_of()))
+        r.a.fonts.push(LabelFont.of(p.data.view_of()))
     }
-    a.soften(under, soft)
-    a
 }
 
 priv fn file(jag: rsio.Jagfile, name: str) -> rsio.Packet fails { BadMap } {
@@ -196,10 +280,11 @@ priv fn file(jag: rsio.Jagfile, name: str) -> rsio.Packet fails { BadMap } {
 @derive(Copy)
 priv struct Tile { at: u64, x: i32, y: i32 }
 
-/// Calls `read` for every tile of every square in `p`: columns from the west, each from the south.
+/// Calls `read` for every tile of the next few squares in `p`: columns from the west, each from the south.
 /// The tile is `.None` in a square the map leaves out, whose data `read` must still consume.
-priv fn each_tile(move p: rsio.Packet, read: (mut rsio.Packet, Option<Tile>) -> ()) {
-    while p.available() > 0 && !p.overrun {
+priv fn each_tile(mut p: rsio.Packet, read: (mut rsio.Packet, Option<Tile>) -> ()) {
+    for _ in 0..SQUARES {
+        if p.available() == 0 || p.overrun { return }
         let left = p.g1() * 64 - 28 * 64
         let row = drawn_square(p.g1()) ?? 0
         let bottom = row * 64 - 41 * 64
@@ -229,10 +314,9 @@ priv fn Atlas.add_place(mut a: Atlas, t: Tile, code: i32) {
 
 /// Averages the ground's colours, packed as three 10-bit channels, over 11 by 11 tiles.
 @overflow(wrap)
-priv fn Atlas.soften(mut a: Atlas, under: [u8], colours: [i32]) {
+priv fn Atlas.soften(mut a: Atlas, under: [u8], colours: [i32], mut columns: [i32], start: u64, end: u64) {
     let h = a.height.to_u64()
-    let columns: Vec<i32> = Vec.filled(h, 0)
-    for x in 5..a.width.to_u64() - 5 {
+    for x in start..end {
         let east = (x + 5) * h
         let west = (x - 5) * h
         for z in 0..h { columns[z] += colours[under[east + z].to_u64()] - colours[under[west + z].to_u64()] }

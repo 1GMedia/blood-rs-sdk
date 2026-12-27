@@ -1,13 +1,8 @@
 namespace client.web
 
-/// What the page passes to `app_start`.
+/// What the build wrote into `client.js`.
 @derive(std.Json)
 priv struct Args {
-    node: i32 = 10
-    low_mem: bool = false
-    members: bool = true
-    max_message: i32 = 0
-    filter: bool = true
     bot: bool = false
     origin: str = ""
     /// The server's public key, in decimal.
@@ -17,19 +12,20 @@ priv struct Args {
 
 @export("app_start")
 pub fn app_start(args: [u8]) -> u64 needs { webhost.Browser } {
-    let a: Args = std.json.decode<Args>(std.text.from_utf8_lossy(args)) catch { _ => { webhost.warn("bad start-up settings"); Args {} } }
+    let a: Args = std.json.decode<Args>(std.text.from_utf8_lossy(args)) catch { std.json.Bad { .. } => { webhost.warn("bad start-up settings"); Args {} } }
     let key: Option<rsio.RsaKey> = try { .Some(rsio.RsaKey.public(a.rsa_n, a.rsa_e)?) } catch { _ => { webhost.warn("no usable login key"); .None } }
     let setup = client.Setup {
-        node: a.node
-        members: a.members
-        low_mem: a.low_mem
-        filter: a.filter
+        node: ((try given(args, 0)).ok() ?? 10.0).to_i32()
+        low_mem: ((try given(args, 1)).ok() ?? 0.0) != 0.0
+        members: ((try given(args, 2)).ok() ?? 0.0) != 0.0
+        filter: ((try given(args, 4)).ok() ?? 1.0) != 0.0
         bot: a.bot
         origin: a.origin
         key: move key
         query: webhost.info("search")
     }
-    if a.max_message > 0 { setup.max_message = a.max_message.to_u64() }
+    let longest = (try given(args, 3)).ok() ?? 0.0
+    if longest >= 1.0 { setup.max_message = longest.to_u64() }
     webhost.log("RS2 user client - release #${client.REVISION}")
     let c = client.Client.new(move setup, (webhost.Browser.random() * 281474976710656.0).to_i64())
     c.begin()
@@ -47,20 +43,21 @@ pub fn app_event(app: u64, kind: i32, id: i32, a: f64, b: f64, data: [u8]) -> i3
     std.hot.with_box_mut<client.Client, i32>(app) { mut c => if c.on(k, id, a, b, data) { 1 } else { 0 } }
 }
 
-priv fn text_at(list: std.json.Cursor, i: u64) -> str { try { list.index(i)?.as_str()? } catch { _ => "" } }
+/// Argument `i` of the page's `new Client(...)`, where true counts as 1. A page may leave out any of
+/// them, and callers then use the usual value.
+priv fn given(args: [u8], i: u64) -> f64 fails { std.json.Bad } {
+    let value = std.json.Cursor.new(args).field("given")?.index(i)?
+    if (try value.as_bool()).ok() is .Some(on) { return if on { 1.0 } else { 0.0 } }
+    value.as_f64()?
+}
 
-priv fn number_at(list: std.json.Cursor, i: u64) -> i32 { try { list.index(i)?.as_f64()?.to_i32() } catch { _ => 0 } }
-
-/// Answers `client.js`.
+/// Answers the page's `Client`.
 @export("app_call")
 pub fn app_call(app: u64, name: [u8], args: [u8]) needs { webhost.Browser } {
-    let list = std.json.Cursor.new(args)
     std.hot.with_box_mut<client.Client, ()>(app) { mut c =>
-        match std.text.from_utf8_lossy(name) {
-            "state" => webhost.Browser.reply("{\"percent\":${c.load.percent},\"ingame\":${c.ingame},\"busy\":${c.login.due || c.login.is_busy()}}")
-            "set_fps" => c.shell.target_fps = number_at(list, 0)
-            "login" => c.auto_login(text_at(list, 0), text_at(list, 1))
-            _ => webhost.warn("unknown call")
+        match c.page_call(std.text.from_utf8_lossy(name), args) {
+            .Some(answer) => webhost.Browser.reply(answer)
+            .None => webhost.warn("unknown call")
         }
     }
 }

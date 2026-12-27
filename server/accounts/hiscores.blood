@@ -73,13 +73,13 @@ priv fn board_clause(f: BoardFilter, table: str) -> (str, Vec<bsqlite.OwnedVal>)
 
 /// Everyone on a board, best first. Board 0 is the total level, and [[QUEST_POINTS_TYPE]] the quest
 /// points; any other is a skill's number plus one.
-pub fn ranked_board(mut db: bsqlite.Database, f: BoardFilter, category: i64) -> Vec<RankedRow>
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn ranked_board(mut db: bsqlite.Database, log: QueryLog, f: BoardFilter, category: i64) -> Vec<RankedRow>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let table = if category == 0 { "hiscore_large" } else { "hiscore" }
     // Looking for hidden names in the query would cost far more than all the rest of it.
     let (clause, values) = board_clause(BoardFilter { profile: f.profile.clone(), ironman: f.ironman }, table)
     values.push(.Int(category))
-    let rows = db_query(mut db, "SELECT account.username, $table.level, $table.playtime, $table.relogs, $table.account_id FROM $table JOIN account ON account.id = $table.account_id$clause AND $table.type = ?", values)?
+    let rows = log.query(mut db, "SELECT account.username, $table.level, $table.playtime, $table.relogs, $table.account_id FROM $table JOIN account ON account.id = $table.account_id$clause AND $table.type = ?", values)?
     // Sorting here takes a fraction of the time `ORDER BY` does.
     let order: Vec<Placing> = [
         Placing {
@@ -117,9 +117,9 @@ priv fn Placing.against(a: Placing, b: Placing) -> std.Ordering {
 priv fn with_relogs(playtime: i64, relogs: i64) -> i64 { playtime.saturating_add(relogs.saturating_mul(RELOG_PENALTY_TICKS)) }
 
 /// The account of exactly this name, unless it is staff or hidden.
-pub fn board_player(mut db: bsqlite.Database, username: str, hidden: [str]) -> Option<(i64, str)>
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows = db_query(mut db, "SELECT id, username FROM account WHERE username = ? AND staffmodlevel <= 1", [sql_text(username)])?
+pub fn board_player(mut db: bsqlite.Database, log: QueryLog, username: str, hidden: [str]) -> Option<(i64, str)>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let rows = log.query(mut db, "SELECT id, username FROM account WHERE username = ? AND staffmodlevel <= 1", [sql_text(username)])?
     if rows.len() == 0 { return .None }
     let name = cell_text(rows, 0, 1)
     for h in hidden { if h == name.lower() { return .None } }
@@ -128,52 +128,52 @@ pub fn board_player(mut db: bsqlite.Database, username: str, hidden: [str]) -> O
 
 /// A player's rows on the boards `kinds`, numbered as in [[ranked_board]]. Each is looked up by
 /// itself, because the key of the table starts with the board.
-pub fn scores_of(mut db: bsqlite.Database, id: i64, profile: str, kinds: [i64]) -> Vec<ScoreRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn scores_of(mut db: bsqlite.Database, log: QueryLog, id: i64, profile: str, kinds: [i64]) -> Vec<ScoreRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let out: Vec<ScoreRow> = []
     for kind in kinds {
         let table = if kind == 0 { "hiscore_large" } else { "hiscore" }
-        let rows = db_query(mut db, "SELECT level, playtime, relogs FROM $table WHERE profile = ? AND type = ? AND account_id = ?", [sql_text(profile), .Int(kind), .Int(id)])?
+        let rows = log.query(mut db, "SELECT level, playtime, relogs FROM $table WHERE profile = ? AND type = ? AND account_id = ?", [sql_text(profile), .Int(kind), .Int(id)])?
         if rows.len() > 0 { out.push(ScoreRow { kind, level: cell_int(rows, 0, 0), playtime: with_relogs(cell_int(rows, 0, 1), cell_int(rows, 0, 2)) }) }
     }
     out
 }
 
-pub fn outfit_board(mut db: bsqlite.Database, f: BoardFilter, limit: i64) -> Vec<WealthRow>
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn outfit_board(mut db: bsqlite.Database, log: QueryLog, f: BoardFilter, limit: i64) -> Vec<WealthRow>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let (clause, values) = board_clause(f, "hiscore_outfit")
     values.push(.Int(limit))
-    let rows = db_query(mut db, "SELECT account.username, hiscore_outfit.value, hiscore_outfit.items, hiscore_outfit.appearance FROM hiscore_outfit JOIN account ON account.id = hiscore_outfit.account_id$clause ORDER BY hiscore_outfit.value DESC LIMIT ?", values)?
+    let rows = log.query(mut db, "SELECT account.username, hiscore_outfit.value, hiscore_outfit.items, hiscore_outfit.appearance FROM hiscore_outfit JOIN account ON account.id = hiscore_outfit.account_id$clause ORDER BY hiscore_outfit.value DESC LIMIT ?", values)?
     [WealthRow { username: cell_text(rows, r, 0), value: cell_int(rows, r, 1), items: cell_text(rows, r, 2), appearance: cell_text_opt(rows, r, 3) } for r in 0..rows.len()]
 }
 
 /// The richest banks. A negative `limit` is for all of them.
-pub fn bank_board(mut db: bsqlite.Database, f: BoardFilter, limit: i64) -> Vec<WealthRow>
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn bank_board(mut db: bsqlite.Database, log: QueryLog, f: BoardFilter, limit: i64) -> Vec<WealthRow>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let (clause, values) = board_clause(f, "hiscore_bank")
     values.push(.Int(limit))
-    let rows = db_query(mut db, "SELECT account.username, hiscore_bank.value, hiscore_bank.items FROM hiscore_bank JOIN account ON account.id = hiscore_bank.account_id$clause ORDER BY hiscore_bank.value DESC, account.username ASC LIMIT ?", values)?
+    let rows = log.query(mut db, "SELECT account.username, hiscore_bank.value, hiscore_bank.items FROM hiscore_bank JOIN account ON account.id = hiscore_bank.account_id$clause ORDER BY hiscore_bank.value DESC, account.username ASC LIMIT ?", values)?
     [WealthRow { username: cell_text(rows, r, 0), value: cell_int(rows, r, 1), items: cell_text(rows, r, 2) } for r in 0..rows.len()]
 }
 
 /// Who mined the most runite in the Lava Maze since `since`, or ever. Of two who mined as much, the
 /// one who got there first is ahead.
-pub fn runite_board(mut db: bsqlite.Database, f: BoardFilter, since: Option<std.time.Timestamp>, limit: i64) -> Vec<RuniteRow>
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn runite_board(mut db: bsqlite.Database, log: QueryLog, f: BoardFilter, since: Option<std.time.Timestamp>, limit: i64) -> Vec<RuniteRow>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let (clause, values) = board_clause(f, "runite_mine")
     if since is .Some(at) {
         clause.push(" AND runite_mine.timestamp > ?")
         values.push(sql_text(db_date(at)))
     }
     values.push(.Int(limit))
-    let rows = db_query(mut db, "SELECT runite_mine.username, count(*) AS ore, max(runite_mine.timestamp) AS last_mined FROM runite_mine JOIN account ON account.username = runite_mine.username$clause GROUP BY runite_mine.username ORDER BY ore DESC, last_mined ASC LIMIT ?", values)?
+    let rows = log.query(mut db, "SELECT runite_mine.username, count(*) AS ore, max(runite_mine.timestamp) AS last_mined FROM runite_mine JOIN account ON account.username = runite_mine.username$clause GROUP BY runite_mine.username ORDER BY ore DESC, last_mined ASC LIMIT ?", values)?
     [RuniteRow { username: cell_text(rows, r, 0), ore: cell_int(rows, r, 1) } for r in 0..rows.len()]
 }
 
 /// The account called `typed` or, failing that, `safe`. Both must match exactly, so that the index on
 /// names is used; a few old accounts have capitals.
-pub fn ironman_record(mut db: bsqlite.Database, typed: str, safe: str, profile: str) -> Option<IronmanRecord>
-    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows = db_query(mut db, "SELECT account.username, account.staffmodlevel, i.ironman, i.disqualified_reason, i.pvp_xp, i.shop_advantage_gp FROM account LEFT JOIN account_ironman i ON i.account_id = account.id AND i.profile = ? WHERE account.username IN (?, ?) ORDER BY account.username = ? DESC", [sql_text(profile), sql_text(typed), sql_text(safe), sql_text(typed)])?
+pub fn ironman_record(mut db: bsqlite.Database, log: QueryLog, typed: str, safe: str, profile: str) -> Option<IronmanRecord>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let rows = log.query(mut db, "SELECT account.username, account.staffmodlevel, i.ironman, i.disqualified_reason, i.pvp_xp, i.shop_advantage_gp FROM account LEFT JOIN account_ironman i ON i.account_id = account.id AND i.profile = ? WHERE account.username IN (?, ?) ORDER BY account.username = ? DESC", [sql_text(profile), sql_text(typed), sql_text(safe), sql_text(typed)])?
     if rows.len() == 0 { return .None }
     let status: Option<IronmanStatus> = if cell_int_opt(rows, 0, 2) is .Some(on) {
         .Some(IronmanStatus {

@@ -10,7 +10,7 @@
 - Methods such as `bot.chop_tree` and `bot.walk_to` see a task through and watch for its effect. They return an `Outcome`: look at `success`, `reason` and `message`. That something didn't work is an outcome, not a failure.
 - The `bot.send_...` methods do one thing in the game client. Success means that the client did it. It does **not** prove that the game server accepted it.
 - Everything that waits needs `sdk.Link` and fails with `sdk.Halt`, so call it with `?`. This reference leaves both out. `Halt` means that nothing can go on: the connection is gone or the time is over.
-- A target is a name pattern such as `"^oak"`, or something found before, such as `bot.npc("goblin")`. A pattern is a regular expression without regard to case.
+- A target is a name pattern such as `"^oak"`, or something found before, such as `bot.npc("goblin")`. A pattern is a regular expression without regard to case. In a Blood string, `$$` stands for one dollar sign.
 - `bot.state.inventory.len()` counts used slots, and `count` of an item is the amount in its one slot. `bot.count(name)` adds up all slots.
 
 ```blood
@@ -25,7 +25,7 @@ pub fn main() -> u8 {
 }
 
 priv fn play(mut bot: sdk.Bot) needs { sdk.Online } fails { sdk.Halt } {
-    let r = bot.chop_tree("^tree$")?
+    let r = bot.chop_tree("^tree$$")?
     if !r.success { fail .Stopped { why: r.message } }
     sdk.output(r)
 }
@@ -173,13 +173,13 @@ struct WalkEnd {
 | `sdk.count_held(s: WorldState, id: i32) -> i32` | How many items of `id` a state's inventory holds. |
 | `bot.use_item_on_loc(item: ItemTarget, target: LocTarget, timeout_ms: u64 = 10_000) -> Outcome` | Uses an item on scenery, such as fish on a range. Walks there first. |
 | `bot.use_item_on_npc(item: ItemTarget, target: NpcTarget, timeout_ms: u64 = 10_000) -> Outcome` | Uses an item on an npc, such as a bucket on a cow. Walks there first. |
-| `bot.chop_tree(target: LocTarget) -> Outcome` | Chops a tree and waits for the logs. |
-| `bot.burn_logs(target: ItemTarget) -> Outcome` | Lights logs from the inventory and waits for the experience. |
+| `bot.chop_tree(target: LocTarget) -> Outcome` | Chops a tree and waits for the logs. `""` is any plain tree. |
+| `bot.burn_logs(target: ItemTarget) -> Outcome` | Lights logs from the inventory and waits for the experience. `""` is any logs. |
 | `bot.drop_item(target: ItemTarget, slots: i32 = -1) -> Outcome` | Drops items one slot at a time, and waits until each is gone. `slots` counts slots, so a stack is one. With `-1` it drops all of them. |
 | `bot.pickup_item(target: GroundTarget) -> Outcome` | Picks something up from the ground. |
 | `sdk.said_full(s: WorldState, mark: i64) -> bool` | Whether the server said since `mark` that the inventory is full. |
 | `bot.talk_to(target: NpcTarget) -> Outcome` | Talks to an npc and waits until it answers. Then `state.dialog` holds what it says. |
-| `bot.open_door(target: LocTarget) -> Outcome` | Opens a door or gate, walking to it if needed. `"door\|gate"` takes the nearest one by name. |
+| `bot.open_door(target: LocTarget) -> Outcome` | Opens a door or gate, walking to it if needed. `""` is any door or gate. |
 | `sdk.option_texts(options: Vec<MenuOption>) -> str` | The options' texts for a message. |
 
 ## Mining, scenery and NPCs
@@ -254,7 +254,7 @@ The spells of the game, as `Bot.cast_spell` and the `send_spell_on_*` calls take
 | `bot.smith_at_anvil(product: str = "dagger", bars: str = "", timeout_ms: u64 = 10_000) -> Outcome` | Smiths one item at an anvil nearby, such as `"dagger"` or `"mithril longsword"`. Without a metal it uses the first bars it finds, unless `bars` is a `Pattern` for them. |
 | `bot.craft_jewelry(product: str = "", gem: str = "", bar: str = "gold bar", timeout_ms: u64 = 10_000) -> Outcome` | Makes a `"ring"`, `"necklace"` or `"amulet"` at a furnace nearby, from a bar and a mould. `gem` is `"sapphire"` and so on, or `"gold"` for none. What is left empty comes from the mould and the gem in the inventory. |
 | `bot.enchant_item(target: ItemTarget, level: i32, timeout_ms: u64 = 5_000) -> Outcome` | Enchants a piece of jewellery. `level` goes with the gem: 1 sapphire, 2 emerald, 3 ruby, 4 diamond, 5 dragonstone. |
-| `bot.string_amulet(target: ItemTarget, timeout_ms: u64 = 5_000) -> Outcome` | Strings an amulet with a ball of wool. |
+| `bot.string_amulet(target: ItemTarget, timeout_ms: u64 = 5_000) -> Outcome` | Strings an amulet with a ball of wool. `""` is any amulet. |
 
 ## Banking
 
@@ -643,10 +643,10 @@ struct MarketClient {
 | `bot.is_full() -> bool` | Whether all 28 slots are taken. |
 | `bot.worn(name: str) -> Option<InventoryItem>` |  |
 | `bot.banked(name: str) -> Option<BankItem>` | An item in the bank, which has to be open. |
-| `bot.npc(name: str) -> Option<NearbyNpc>` |  |
-| `bot.player(name: str) -> Option<NearbyPlayer>` | A player by shown name or login name. |
-| `bot.loc(name: str, option: str = "") -> Option<NearbyLoc>` | A piece of scenery. With `option`, only one that offers a matching option: some objects stand on top of a twin that does nothing. |
-| `bot.ground_item(name: str) -> Option<GroundItem>` |  |
+| `bot.npc(name: str, reachable: bool = false) -> Option<NearbyNpc>` | With `reachable`, only one that there is a way to. |
+| `bot.player(name: str, reachable: bool = false) -> Option<NearbyPlayer>` | A player by shown name or login name. With `reachable`, only one that there is a way to. |
+| `bot.loc(name: str, option: str = "", reachable: bool = false) -> Option<NearbyLoc>` | A piece of scenery. With `option`, only one that offers a matching option: some objects stand on top of a twin that does nothing. With `reachable`, only one that there is a way to. |
+| `bot.ground_item(name: str, reachable: bool = false) -> Option<GroundItem>` | With `reachable`, only one that there is a way to. |
 | `sdk.find_option(options: [MenuOption], pattern: Pattern) -> Option<MenuOption>` | The first option whose text matches. |
 | `bot.is_praying(prayer: Prayer) -> bool` |  |
 | `chat_filter.accepts(m: GameMessage, text: Pattern) -> bool` | Whether a message passes the filter. `text` is `Pattern.new(f.text)`, so that a loop makes it once. |
@@ -733,11 +733,11 @@ trait Named {
 | `bot.wait_for_ready(timeout_ms: u64 = 15_000) -> bool` | Waits until the character is in the game with something around it. |
 | `bot.wait_for_connection(timeout_ms: u64 = 60_000) -> bool` | Waits for a lost connection to come back. False if it didn't in time. |
 | `bot.send_action(action: Action) -> ActionResult` | Sends one action and waits for the game client to carry it out. A dropped action comes back as a failed result, so a script can try again. It fails only without a connection. |
-| `bot.screenshot(timeout_ms: u64 = 10_000) -> Option<str>` | A picture of the game as a `data:image/png;base64,` address. `.None` if the client can't make one or took too long. |
+| `bot.screenshot(timeout_ms: u64 = 10_000) -> Result<str, str>` | A picture of the game as a `data:image/png;base64,` address, or why there is none. Only the browser client can make one. |
 | `bot.status() -> BotStatus` | Asks the gateway whether the bot is online and who controls it. Reads as offline if the gateway doesn't answer. |
 | `bot.launch_browser()` | Opens the game page in the person's web browser. |
 | `bot.wait_for_client(timeout_ms: u64) -> bool` | Waits until a game client is online with the character in the game. |
-| `bot.new_chat(include_self: bool = false) -> Vec<GameMessage>` | Player chat since the last call, oldest first. The first call returns all of it. |
+| `bot.new_chat(filter: ChatFilter = ChatFilter {}) -> Vec<GameMessage>` | Chat since the last call that passes the filter, oldest first. The first call looks at all of it. What the filter leaves out counts as read too. |
 
 ### ConnectionState
 
@@ -828,7 +828,8 @@ struct ShutDoor {
 | `bot.click_dialog(text: str) -> ActionResult` | Picks the dialog option whose text matches. The client refuses with `stale_dialog` if the dialog moved on meanwhile. |
 | `bot.send_click_component(component_id: i32) -> ActionResult` | Presses a plain button. |
 | `bot.send_click_component_option(component_id: i32, option: i32 = 1, slot: i32 = 0) -> ActionResult` | Picks an option on an item slot of an interface, as in smithing. |
-| `bot.click_interface(text: str) -> ActionResult` | Presses the button of the open interface whose text contains `text`. |
+| `bot.click_interface_option(text: str) -> ActionResult` | Presses the first button of the open interface whose text matches. |
+| `bot.send_click_interface_option(position: i32) -> ActionResult` | Presses the button at a place in `bot.state.interface.options`, counted from 0. That is not its `InterfaceOption.index`. `click_interface_option` finds the button by its text. |
 | `bot.send_accept_design() -> ActionResult` |  |
 | `bot.send_randomize_design() -> ActionResult` |  |
 | `bot.send_shop_buy(slot: i32, amount: i32 = 1) -> ActionResult` |  |
@@ -850,8 +851,8 @@ struct ShutDoor {
 | `bot.send_wait(ticks: i32 = 1) -> ActionResult` | Has the client itself wait. `wait_ticks` only watches. |
 | `bot.send_say(message: str) -> ActionResult` | Says one line in public chat. The server cuts it at `max_message_length` and filters words. `data` holds what became of it. |
 | `bot.send_private_message(to: str, message: str) -> ActionResult` | Sends one line to a player anywhere in the game. The server takes one chat line per tick. |
-| `bot.say(text: str) -> Vec<ActionResult>` | Says a text of any length in public chat, as several lines if needed. One result per line. |
-| `bot.dm(to: str, text: str) -> Vec<ActionResult>` | Like `say`, but privately to one player. |
+| `bot.say(text: str, options: SayOptions = SayOptions {}) -> Vec<ActionResult>` | Says a text of any length in public chat, as several lines if needed. One result per line. |
+| `bot.dm(to: str, text: str, options: SayOptions = SayOptions {}) -> Vec<ActionResult>` | Like `say`, but privately to one player. |
 | `bot.trade_state() -> TradeState` | The trade, or a closed one if there is none. |
 | `bot.send_trade_request(player_index: i32) -> ActionResult` | Asks a player to trade. Asking someone who already asked you accepts, and opens the trade. |
 | `bot.send_offer(slot: i32, amount: i32 = 1) -> ActionResult` | Adds items of an inventory slot to the offer. An `amount` of -1 adds all. |
@@ -865,6 +866,19 @@ struct ShutDoor {
 
 `sdk.TRADE_SIDE_ITEMS`, `sdk.TRADE_OFFER`, `sdk.TRADE_ACCEPT`, `sdk.TRADE_CONFIRM`
 
+### SayOptions
+
+How `say` and `dm` cut a long text into lines.
+
+```blood
+struct SayOptions {
+    /// The longest line. With 0, or more than the server takes, it is `max_message_length`.
+    max_length: u64 = 0
+    /// Game ticks between two lines.
+    delay_ticks: i32 = 1
+}
+```
+
 ## Outcomes, and tools for your own actions
 
 | Call | What it does |
@@ -873,6 +887,7 @@ struct ShutDoor {
 | `sdk.did(message: str) -> Outcome` |  |
 | `sdk.did_not(reason: str, message: str) -> Outcome` |  |
 | `sdk.sent_outcome(r: ActionResult) -> Outcome` | The outcome of sending one action, without waiting for its effect. |
+| `choice.or_usual(usual: str) -> Choice<T>` | The choice, or what an action usually is about if it was given the empty name. |
 | `choice.label() -> str` | How a message names the target. |
 | `bot.pick_loc(c: Choice<NearbyLoc>, option: str = "") -> Option<NearbyLoc>` | The scenery meant. One that was found on another floor is looked up again, because a click on it would land on whatever is at that place on this floor. |
 | `bot.same_loc(l: NearbyLoc) -> Option<NearbyLoc>` | The same scenery in the newest state, by its id and place. |
