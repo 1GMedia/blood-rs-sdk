@@ -21,7 +21,7 @@ priv const LOGIN_N: str = "71629005252297980327618167912305272963293132912323242
 priv struct Module { pub entry: str, pub file: str }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, dotenv.Files, std.sys.SystemStdio, std.sys.SystemProcess } {
         try { run(std.os.args())? } catch {
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("FAILED: $path: ${kind.message()}")
@@ -45,8 +45,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
 }
 
 priv fn build_all(dev: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let file = if std.sys.Fs.exists(".env")? { std.text.from_utf8_lossy(std.sys.Fs.read(".env")?) } else { "" }
-    let mode = setting(file, "BUILD_MODE") ?? "both"
+    let mode = std.sys.Env.var_non_empty("BUILD_MODE") ?? "both"
     let targets: Vec<(str, bool)> = []
     if mode == "both" || mode == "standard" { targets.push(("out/standard", false)) }
     if mode == "both" || mode == "bot" { targets.push(("out/bot", true)) }
@@ -59,12 +58,12 @@ priv fn build_all(dev: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
         std.sys.Fs.make_dir_all(dir)?
         for name in ["client.wasm", "mapview.wasm"] { let _ = std.sys.Fs.copy_file("out/$name", "$dir/$name")? }
         let _ = std.sys.Fs.copy_file("../webhost/host.js", "$dir/host.js")?
-        let host = setting(file, "SECURE_ORIGIN") ?? "false"
+        let host = std.sys.Env.var_non_empty("SECURE_ORIGIN") ?? "false"
         let page = PageSettings {
             bot
             origin: if host == "false" { "" } else { host }
-            rsa_e: setting(file, "LOGIN_RSAE") ?? LOGIN_E
-            rsa_n: setting(file, "LOGIN_RSAN") ?? LOGIN_N
+            rsa_e: std.sys.Env.var_non_empty("LOGIN_RSAE") ?? LOGIN_E
+            rsa_n: std.sys.Env.var_non_empty("LOGIN_RSAN") ?? LOGIN_N
         }
         std.sys.Fs.write("$dir/client.js", std.bytes.of_str(page.source()))?
         std.sys.Fs.write("$dir/mapview.js", std.bytes.of_str(page_module("MapView", "mapview.wasm", "{}, {}, {}")))?
@@ -108,17 +107,4 @@ priv fn answers(all: [(str, str)]) -> str {
 /// The page's `?v=` goes on to the file, so that browsers fetch both anew.
 priv fn page_module(name: str, file: str, rest: str) -> str {
     "import { pageClass } from './host.js';\nconst url = new URL(import.meta.url);\nexport const $name = pageClass(new URL('./$file' + url.search, url), $rest);\n"
-}
-
-/// Setting `name` from the environment, or from `file`, which has the lines of a `.env`.
-pub fn setting(file: str, name: str) -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty(name) is .Some(value) { return .Some(value) }
-    for line in file.split("\n") {
-        let .Some(pair) = (try line.split_once("=")).ok() else { continue }
-        if pair.before.trim() != name { continue }
-        let value = pair.after.trim().clone()
-        for quote in ["\"", "'"] { if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) { value = value[1..value.len() - 1].clone() } }
-        return if value.is_empty() { .None } else { .Some(value) }
-    }
-    .None
 }
