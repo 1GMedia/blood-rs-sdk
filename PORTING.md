@@ -178,9 +178,11 @@ reference output. Print reference values from the original code and put them in 
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
-- `client` is one WebAssembly module, `client.wasm`, started by a small `client.js` with the same `Client`
-  class for the pages. `client.build.main` replaces `bundle.ts` with the same `BUILD_MODE` and key settings.
-  It makes no source maps and no copies in `out/` itself, and it needs no minifier.
+- `client` is one WebAssembly module, `client.wasm`. The build writes a `client.js` of three lines, which makes
+  the `Client` class of the pages from `pageClass` in `host.js`. That class has what the pages, the console
+  helpers and the SDK's browser tests use (`client.PAGE_METHODS`), and not the original's other members.
+- `client.build.main` replaces `bundle.ts` with the same `BUILD_MODE` and key settings. It makes no source
+  maps and no copies in `out/` itself, and it needs no minifier.
 - `client` reads a damaged cache file or packet as far as it goes. The original threw, and an error in a
   packet logged the player out. A packet about players or npcs that does not add up still logs out.
 - `client` draws an item note's picture without a note inside it. No shipped item asks for that, and the
