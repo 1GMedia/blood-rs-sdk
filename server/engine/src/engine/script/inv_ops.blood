@@ -1,0 +1,390 @@
+// Commands about inventories.
+
+namespace engine
+
+/// How long what has no room in an inventory lies on the ground.
+priv const OVERFLOW_TICKS: i32 = 200
+
+/// Runs the inventory command `op`. False when it is none.
+pub fn World.run_inv_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    if w.run_inv_drop_op(d, op, mut s)? { return true }
+    if w.run_inv_move_op(d, op, mut s)? { return true }
+    let cache = d.cache
+    match op {
+        engine.op.INV_ALLSTOCK => s.push_bool(check_inv(cache, s.pop_int())?.allstock)
+        engine.op.INV_SIZE => s.push_int(check_inv(cache, s.pop_int())?.size)
+        engine.op.INV_DEBUGNAME => s.push_text(check_inv(cache, s.pop_int())?.debugname.clone())
+        engine.op.INV_STOCKBASE => {
+            let (inv, obj) = s.pop2()
+            let kind = check_inv(cache, inv)?
+            let id = check_obj(cache, obj)?.id
+            s.push_int(if kind.stock.find_index({ k => k.obj == id }) is .Some(i) { kind.stock[i].count } else { -1 })
+        }
+
+        engine.op.INV_ADD => {
+            let (inv, id, count) = s.pop3()
+            let to = check_inv(cache, inv)?
+            let obj = check_obj(cache, id)?
+            let _ = check_stack(count)?
+            check_access(s, to)?
+            check_dummy(obj, to)?
+            let p = w.active_player(s)?
+            w.spill(cache, p, obj.id, count - w.inv_add(d, p, to.id, obj.id, count)?)
+        }
+        engine.op.INV_SETSLOT => {
+            let (inv, slot, id, count) = s.pop4()
+            let to = check_inv(cache, inv)?
+            let obj = check_obj(cache, id)?
+            let _ = check_stack(count)?
+            check_access(s, to)?
+            check_dummy(obj, to)?
+            w.inv_set(d, w.active_player(s)?, to.id, obj.id, count, slot)?
+        }
+        engine.op.INV_CHANGESLOT => {
+            let (inv, find, replace, count) = s.pop4()
+            let kind = check_inv(cache, inv)?
+            check_access(s, kind)?
+            let old = check_obj(cache, find)?.id
+            let new = check_obj(cache, replace)?.id
+            let p = w.active_player(s)?
+            let .Some(at) = w.find_inv(d, p, inv) else { fail ScriptFault { why: "inv is null" } }
+            let slot = w.inv_at(p, at).items.find_index({ held => if held is .Some(item) { item.id == old } else { false } })
+            if slot is .Some(i) { w.inv_set(d, p, kind.id, new, count, i.to_i32())? }
+        }
+        engine.op.INV_CLEAR => {
+            let kind = check_inv(cache, s.pop_int())?
+            check_access(s, kind)?
+            w.inv_clear(d, w.active_player(s)?, kind.id)?
+        }
+        engine.op.INV_DEL => {
+            let (inv, id, count) = s.pop3()
+            let kind = check_inv(cache, inv)?
+            let obj = check_obj(cache, id)?.id
+            let _ = check_stack(count)?
+            check_access(s, kind)?
+            let _ = w.inv_del(d, w.active_player(s)?, kind.id, obj, count, -1)?
+        }
+        engine.op.INV_DELSLOT => {
+            let (inv, slot) = s.pop2()
+            let kind = check_inv(cache, inv)?
+            check_access(s, kind)?
+            let p = w.active_player(s)?
+            if w.inv_get_slot(d, p, kind.id, slot)? is .Some(_) { w.inv_del_slot(d, p, kind.id, slot)? }
+        }
+
+        engine.op.INV_FREESPACE => {
+            let kind = check_inv(cache, s.pop_int())?.id
+            s.push_int(w.inv_free_space(d, w.active_player(s)?, kind)?)
+        }
+        engine.op.INV_GETNUM | engine.op.INV_GETOBJ => {
+            let (inv, slot) = s.pop2()
+            let held = w.inv_get_slot(d, w.active_player(s)?, check_inv(cache, inv)?.id, slot)?
+            s.push_int(match held {
+                .Some(item) => if op == engine.op.INV_GETNUM { item.count } else { item.id }
+                .None => if op == engine.op.INV_GETNUM { 0 } else { -1 }
+            })
+        }
+        engine.op.INV_ITEMSPACE | engine.op.INV_ITEMSPACE2 => {
+            let (inv, id, count, size) = s.pop4()
+            if count == 0 {
+                s.push_int(0)
+                return true
+            }
+            let kind = check_inv(cache, inv)?
+            let obj = check_obj(cache, id)?.id
+            let _ = check_stack(count)?
+            if op == engine.op.INV_ITEMSPACE && (size < 0 || size > kind.size) { fail ScriptFault { why: "$$count is out of range: $count" } }
+            let left = w.inv_item_space(d, w.active_player(s)?, kind.id, obj, count, size)?
+            s.push_int(if op == engine.op.INV_ITEMSPACE2 { left } else if left == 0 { 1 } else { 0 })
+        }
+        engine.op.INV_TOTAL => {
+            let (inv, obj) = s.pop2()
+            let kind = check_inv(cache, inv)?.id
+            s.push_int(if obj == -1 { 0 } else { w.inv_total(d, w.active_player(s)?, kind, obj)? })
+        }
+        engine.op.INV_TOTALCAT => {
+            let (inv, category) = s.pop2()
+            let kind = check_inv(cache, inv)?.id
+            let _ = check_category(cache, category)?
+            s.push_int(w.inv_total_cat(d, w.active_player(s)?, kind, category)?)
+        }
+        engine.op.INV_TOTALPARAM | engine.op.INV_TOTALPARAM_STACK => {
+            let (inv, param) = s.pop2()
+            s.push_int(w.inv_total_param(d, w.active_player(s)?, inv, param, op == engine.op.INV_TOTALPARAM_STACK)?)
+        }
+
+        engine.op.INV_TRANSMIT => {
+            let (inv, com) = s.pop2()
+            let kind = check_inv(cache, inv)?.id
+            let _ = check_not_null(com)?
+            let p = w.active_player(s)?
+            w.players[p].inv_listen_on_com(cache, kind, com, w.players[p].uid)
+        }
+        engine.op.INVOTHER_TRANSMIT => {
+            let (uid, inv, com) = s.pop3()
+            let _ = check_not_null(uid)?
+            let kind = check_inv(cache, inv)?.id
+            let _ = check_not_null(com)?
+            w.players[w.active_player(s)?].inv_listen_on_com(cache, kind, com, uid)
+        }
+        engine.op.INV_STOPTRANSMIT => {
+            let com = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].inv_stop_listen_on_com(com)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Whether the script may change an inventory of the player on `side`.
+priv fn may_change(s: ScriptState, side: u64, inv: rscache.InvType) -> bool { s.is_protected(side) || !inv.protect || inv.scope == rscache.SCOPE_SHARED }
+
+priv fn access_fault(what: str, inv: rscache.InvType) -> ScriptFault { ScriptFault { why: "$what requires protected access: ${inv.debugname}" } }
+
+priv fn check_access(s: ScriptState, inv: rscache.InvType) fails { ScriptFault } { if !may_change(s, s.side(), inv) { fail access_fault("$$inv", inv) } }
+
+/// Fails unless the script may move items from one inventory to another. A shared one that items come
+/// from lets them go to any.
+priv fn check_move(s: ScriptState, from: rscache.InvType, to: rscache.InvType) fails { ScriptFault } {
+    check_access(s, from)?
+    if !s.is_protected(s.side()) && to.protect && from.scope != rscache.SCOPE_SHARED { fail access_fault("$$inv", to) }
+}
+
+/// Items that only stand for something belong in the inventories for them.
+priv fn check_dummy(obj: rscache.ObjType, inv: rscache.InvType) fails { ScriptFault } {
+    if inv.dummyinv || obj.dummyitem == 0 { return }
+    fail ScriptFault { why: "dummyitem in non-dummyinv: ${obj.debugname} -> ${inv.debugname}" }
+}
+
+/// Lets what a player had no room for fall at its feet: as one pile, or each by itself when they do
+/// not stack.
+priv fn World.spill(mut w: World, cache: rscache.Cache, p: u64, obj: i32, count: i32) {
+    if count <= 0 { return }
+    let stacks = if cache.objs.get(obj) is .Some(kind) { kind.stackable } else { false }
+    if stacks { return w.spill_pile(cache, p, obj, count) }
+    for _ in 0..count { w.spill_pile(cache, p, obj, 1) }
+}
+
+priv fn World.spill_pile(mut w: World, cache: rscache.Cache, p: u64, obj: i32, count: i32) {
+    let _ = w.ground.add_obj(cache, Obj.new(w.players[p].mob.at, .Despawn, obj, count), w.players[p].name37, OVERFLOW_TICKS)
+}
+
+/// Runs a command that moves items between inventories. False when it is none.
+priv fn World.run_inv_move_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    let cache = d.cache
+    match op {
+        engine.op.INV_MOVEFROMSLOT => {
+            let (a, b, slot) = s.pop3()
+            let from = check_inv(cache, a)?
+            let to = check_inv(cache, b)?
+            check_move(s, from, to)?
+            let p = w.active_player(s)?
+            let left = w.inv_move_from_slot(d, p, from.id, to.id, slot)?
+            w.spill(cache, p, left.id, left.count)
+        }
+        engine.op.INV_MOVETOSLOT => {
+            let (a, b, from_slot, to_slot) = s.pop4()
+            let from = check_inv(cache, a)?
+            let to = check_inv(cache, b)?
+            check_move(s, from, to)?
+            w.inv_move_to_slot(d, w.active_player(s)?, from.id, to.id, from_slot, to_slot)?
+        }
+        engine.op.INV_MOVEITEM | engine.op.INV_MOVEITEM_CERT | engine.op.INV_MOVEITEM_UNCERT => {
+            let (a, b, id, count) = s.pop4()
+            let from = check_inv(cache, a)?
+            let to = check_inv(cache, b)?
+            let obj = check_obj(cache, id)?
+            let _ = check_stack(count)?
+            check_move(s, from, to)?
+            let p = w.active_player(s)?
+            let taken = w.inv_del(d, p, from.id, obj.id, count, -1)?
+            if taken == 0 { return true }
+            let is_note = obj.certtemplate >= 0
+            let new = match op {
+                engine.op.INV_MOVEITEM_CERT => if obj.certtemplate == -1 && obj.certlink >= 0 { obj.certlink } else { obj.id }
+                engine.op.INV_MOVEITEM_UNCERT => if is_note && obj.certlink >= 0 { obj.certlink } else { obj.id }
+                _ => obj.id
+            }
+            let added = w.inv_add(d, p, to.id, new, taken)?
+            // Scripts that ask to move more than there is get the rest from nowhere, so none should.
+            match op {
+                engine.op.INV_MOVEITEM => w.spill(cache, p, new, count - added)
+                engine.op.INV_MOVEITEM_CERT => if count > added { w.spill_pile(cache, p, new, count - added) }
+                // Whatever has no room is lost.
+                _ => ()
+            }
+        }
+        engine.op.BOTH_MOVEINV => w.move_whole_inv(d, mut s)?
+        _ => return false
+    }
+    true
+}
+
+/// The items of the wealth log, one entry for each kind, and what they cost together.
+priv struct WealthTally {
+    items: Vec<accounts.WealthItem> = []
+    value: i64 = 0
+}
+
+priv fn WealthTally.add(mut t: WealthTally, kind: rscache.ObjType, count: i32) {
+    t.value += kind.cost.to_i64() * count.to_i64()
+    if t.items.find_index({ i => i.id == .Some(kind.id) }) is .Some(i) { t.items[i].count += count.to_i64() } else { t.items.push(wealth_item(kind, count)) }
+}
+
+priv fn WealthTally.is_for_quests(t: WealthTally) -> bool { t.items.all({ i => if i.name is .Some(name) { is_partner_quest_item(name) } else { false } }) }
+
+/// Gives everything in an inventory of one active player to the other. With a dot, the other way
+/// round.
+priv fn World.move_whole_inv(mut w: World, d: GameData, mut s: ScriptState) needs { ScriptServices } fails { ScriptFault } {
+    let cache = d.cache
+    let (a, b) = s.pop2()
+    let from = check_inv(cache, a)?
+    let to = check_inv(cache, b)?
+    let (giver, taker) = w.both_players(s)?
+    if !may_change(s, s.side(), from) { fail access_fault("$$from_inv", from) }
+    if !s.is_protected(1 - s.side()) && to.protect && from.scope != rscache.SCOPE_SHARED { fail access_fault("$$to_inv", to) }
+
+    let (.Some(source), .Some(_)) = (w.find_inv(d, giver, from.id), w.find_inv(d, taker, to.id)) else { fail ScriptFault { why: "inv is null" } }
+    let given = WealthTally {}
+    for i in 0..w.inv_at(giver, source).items.len() {
+        let .Some(item) = w.inv_at(giver, source).items[i] else { continue }
+        w.change_inv(giver, source, { v => v.set(i, .None) })
+        w.spill(cache, taker, item.id, item.count - w.inv_add(d, taker, to.id, item.id, item.count)?)
+        if cache.objs.get(item.id) is .Some(kind) { given.add(kind, item.count) }
+    }
+
+    let is_trade = from.debugname == "tradeoffer"
+    if from.debugname == "dueloffer" {
+        if given.items.is_empty() { return }
+        w.players[giver].ironman.disqualify(engine.ironman_reason.DUEL_STAKE)
+        w.players[taker].ironman.disqualify(engine.ironman_reason.DUEL_STAKE)
+        let event = wealth_of(engine.wealth.STAKE, given.items, given.value)
+        event.other_session = .Some(w.players[taker].session.clone())
+        w.log_wealth(d, giver, event)
+        return
+    }
+    // The second half of a trade was logged with the first.
+    if s.side() == 1 {
+        if is_trade && !given.is_for_quests() { w.disqualify_traders(giver, taker) }
+        return
+    }
+    let got = WealthTally {}
+    if w.find_inv(d, taker, from.id) is .Some(offer) {
+        for held in w.inv_at(taker, offer).items { if held is .Some(item) && cache.objs.get(item.id) is .Some(kind) { got.add(kind, item.count) } }
+    }
+    if given.items.is_empty() && got.items.is_empty() { return }
+    if is_trade && !(given.is_for_quests() && got.is_for_quests()) { w.disqualify_traders(giver, taker) }
+    let event = wealth_of(engine.wealth.TRADE, given.items.clone(), given.value)
+    event.other_session = .Some(w.players[taker].session.clone())
+    event.other_items = .Some(got.items.clone())
+    event.other_value = .Some(got.value)
+    w.log_wealth(d, giver, event)
+    w.record_trade(d, giver, taker, given.items, got.items, given.value, got.value)
+}
+
+priv fn World.disqualify_traders(mut w: World, a: u64, b: u64) {
+    w.players[a].ironman.disqualify(engine.ironman_reason.TRADE)
+    w.players[b].ironman.disqualify(engine.ironman_reason.TRADE)
+}
+
+/// The active player on the side of the command, and the other one.
+priv fn World.both_players(w: World, s: ScriptState) -> (u64, u64) fails { ScriptFault } {
+    if w.held_player(s, s.side()) is .Some(a) && w.held_player(s, 1 - s.side()) is .Some(b) { return (a, b) }
+    fail ScriptFault { why: "player is null" }
+}
+
+/// Runs a command that puts items of an inventory on the ground. False when it is none.
+priv fn World.run_inv_drop_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    let cache = d.cache
+    match op {
+        engine.op.INV_DROPITEM | engine.op.INV_DROPITEM_DELAYED => {
+            let delay = if op == engine.op.INV_DROPITEM_DELAYED { s.pop_int() } else { 0 }
+            let a = s.pop_ints(5)
+            let from = check_inv(cache, a[0])?
+            let at = check_coord(a[1])?
+            let kind = check_obj(cache, a[2])?.id
+            let count = check_stack(a[3])?
+            let ticks = check_duration(a[4])?
+            check_access(s, from)?
+            let p = w.active_player(s)?
+            let taken = w.inv_del(d, p, from.id, kind, count, -1)?
+            if taken == 0 { return true }
+            let name = w.players[p].name37
+            let obj = Obj.new(at, .Despawn, kind, taken)
+            if op == engine.op.INV_DROPITEM_DELAYED {
+                w.delayed_objs.push(DelayedObj { obj: Obj { owner: name, origin: .PlayerDrop, ..obj }, receiver: name, ticks, delay })
+            } else {
+                w.drop_obj(cache, mut s, dropped_from(obj, from, name), name, ticks)
+            }
+        }
+        engine.op.INV_DROPSLOT => {
+            let (inv, coord, slot, ticks) = s.pop4()
+            let from = check_inv(cache, inv)?
+            let _ = check_duration(ticks)?
+            let at = check_coord(coord)?
+            check_access(s, from)?
+            let p = w.active_player(s)?
+            let (item, kind) = w.need_item(d, p, from, slot)?
+            // Ammunition falls all the time in a fight, which is not worth a line each.
+            if from.scope == rscache.SCOPE_PERM {
+                w.log_wealth(d, p, wealth_of(engine.wealth.DROP, [wealth_item(kind, item.count)], item.count.to_i64() * kind.cost.to_i64()))
+            }
+            let taken = w.inv_del(d, p, from.id, item.id, item.count, slot)?
+            if taken == 0 { return true }
+            let name = w.players[p].name37
+            w.drop_objs(cache, mut s, dropped_from(Obj.new(at, .Despawn, item.id, taken), from, name), name, ticks)
+        }
+        engine.op.BOTH_DROPSLOT => {
+            let (inv, coord, slot, ticks) = s.pop4()
+            let from = check_inv(cache, inv)?
+            let _ = check_duration(ticks)?
+            let at = check_coord(coord)?
+            let (loser, winner) = w.both_players(s)?
+            if !may_change(s, s.side(), from) { fail access_fault("inv", from) }
+            let (item, kind) = w.need_item(d, loser, from, slot)?
+            if from.scope == rscache.SCOPE_PERM {
+                let event = wealth_of(engine.wealth.PVP, [wealth_item(kind, item.count)], item.count.to_i64() * kind.cost.to_i64())
+                event.other_session = .Some(w.players[winner].session.clone())
+                w.log_wealth(d, loser, event)
+            }
+            let taken = w.inv_del(d, loser, from.id, item.id, item.count, slot)?
+            if taken == 0 { return true }
+            let obj = Obj { owner: w.players[loser].name37, origin: if kind.tradeable { .PvpLoot } else { .PlayerDrop }, ..Obj.new(at, .Despawn, item.id, taken) }
+            // Only the loser gets back what cannot be traded.
+            let _ = w.ground.add_obj(cache, obj, w.players[if kind.tradeable { winner } else { loser }].name37, ticks)
+        }
+        engine.op.INV_DROPALL => {
+            let (inv, coord, ticks) = s.pop3()
+            let from = check_inv(cache, inv)?
+            let _ = check_duration(ticks)?
+            let at = check_coord(coord)?
+            check_access(s, from)?
+            let p = w.active_player(s)?
+            let .Some(place) = w.find_inv(d, p, from.id) else { return true }
+            let name = w.players[p].name37
+            let lost = WealthTally {}
+            for i in 0..w.inv_at(p, place).items.len() {
+                let .Some(item) = w.inv_at(p, place).items[i] else { continue }
+                let kind = check_obj(cache, item.id)?
+                if from.scope == rscache.SCOPE_PERM { lost.add(kind, item.count) }
+                w.change_inv(p, place, { v => v.set(i, .None) })
+                let obj = Obj { owner: name, origin: .PlayerDrop, ..Obj.new(at, .Despawn, item.id, item.count) }
+                let _ = w.ground.add_obj(cache, obj, if kind.tradeable { NOBODY } else { name }, ticks)
+            }
+            if !lost.items.is_empty() { w.log_wealth(d, p, wealth_of(engine.wealth.DEATH, lost.items, lost.value)) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// What a slot holds, which must be something.
+priv fn World.need_item(mut w: World, d: GameData, p: u64, inv: rscache.InvType, slot: i32) -> (Item, view rscache.ObjType) fails { ScriptFault } {
+    let .Some(item) = w.inv_get_slot(d, p, inv.id, slot)? else { fail ScriptFault { why: "$$slot is empty" } }
+    (item, check_obj(d.cache, item.id)?)
+}
+
+/// Marks an item with who dropped it from an inventory. What comes from a shared one is nobody's.
+priv fn dropped_from(obj: Obj, inv: rscache.InvType, name: i64) -> Obj {
+    if inv.scope == rscache.SCOPE_SHARED { Obj { owner: SHARED_OWNER, origin: .PartyRoom, ..obj } } else { Obj { owner: name, origin: .PlayerDrop, ..obj } }
+}
