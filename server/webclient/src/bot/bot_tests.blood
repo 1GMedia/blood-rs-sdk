@@ -321,3 +321,27 @@ test "a page reads the dialog and answers it" {
     assert c.wrote([(OUT_RESUME_PAUSEBUTTON, [9230])])
     assert [c.page_says("isWaitingForDialog"), c.page_says("clickDialogOption")] == ["true", "false"]
 }
+
+test "the browser remembers ten dialogs, and tells the code of a component that has one" {
+    let c = test_bot()
+    for i in 0..13i32 {
+        let id = 9300 + i * 2
+        c.define(Component { id, kind: LAYER, children: [Child { id: id + 1, x: 0, y: 0 }] })
+        c.define(Component { id: id + 1, kind: TEXT, text: "Line $i", client_code: i })
+        c.open_chat(id)
+        let _ = c.bot_state(i, true)
+    }
+    let state = c.bot_state(13, true)
+    assert [d.text[0].clone() for d in state.recent_dialogs] == ["Line ${12 - i}" for i in 0..10]
+    assert [p.client_code for p in state.dialog.all_components] == [.None, .Some(12)]
+    assert !std.json.encode(state.dialog.all_components[0]).contains("clientCode")
+}
+
+test "a frame rate is read as far as it is a number" {
+    assert [wanted_fps(t) for t in ["30", " 30abc", "0", "99999999999", "abc", "", "-5", "+7"]] == [30, 30, 50, 50, 50, 50, 0, 7]
+    let s = Shell {}
+    s.target_fps = 0
+    assert s.rest(5.0) == 0.0
+    s.target_fps = 25
+    assert s.rest(5.0) == 35.0
+}

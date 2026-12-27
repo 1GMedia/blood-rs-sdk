@@ -110,6 +110,8 @@ pub fn execute(desk: Desk, shop: Workshop, id: u64, order: Order) -> RunAnswer
         std.sys.IoError { kind, path } => { return refuse(.Exception, "Could not prepare the run: $path: $kind", built - started) }
     }
     let command = std.sys.command("$place/program")
+    // The SDK looks for the world map from there.
+    command.cwd = shop.root.clone()
     command.env = .Some(run_environment(shop.environment, order, env, folder))
     let logs = Console {}
     let end = run_command(desk, id, command, order.limit_ms + KILL_AFTER_MS, mut logs)
@@ -166,7 +168,7 @@ priv fn compile_now(desk: Desk, shop: Workshop, id: u64, bot: str, source: Sourc
 }
 
 /// Runs the compiler once.
-priv fn build_program(desk: Desk, shop: Workshop, id: u64, main: str, place: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Fs, std.sys.Process } {
+priv fn build_program(desk: Desk, shop: Workshop, id: u64, main: str, place: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Process } {
     let build = std.sys.command(shop.compiler)
     build.args = ["build", "--dev", main.clone(), "-o", "$place/program"]
     build.cwd = shop.workspace.clone()

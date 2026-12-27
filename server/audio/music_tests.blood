@@ -70,7 +70,18 @@ test "damaged songs and fonts are empty or refused" {
     }
 }
 
-test "music stays two seconds ahead of the clock and ends" {
+test "music is rendered eight seconds ahead of the clock and no further" {
+    let m = Music.new(provide { std.sys.SystemFs } { font()? })
+    m.play(midi([[0, 0x90, 60, 100, 0x8f, 0, 60, 0, 0, 0xff, 0x2f, 0]]), 0.0, false)
+    let end = 0.0
+    for i in 0..100 {
+        let t = m.tick(i.to_f64() * 20.0, 1.0)
+        if !t.samples.is_empty() { end = t.at + (t.samples.len() / 2).to_f64() / 22050.0 }
+    }
+    assert end > 9.0 && end < 9.2
+}
+
+test "a song ends" {
     let m = Music.new(provide { std.sys.SystemFs } { font()? })
     let idle = m.tick(0.0, 0.0)
     assert !idle.stop && idle.samples.is_empty()

@@ -21,6 +21,7 @@ priv const TOUCH: i32 = 256
 pub struct Shell {
     /// Milliseconds a turn takes.
     pub turn: i32 = 14
+    /// Frames a second to keep to. 50 and 0 are no limit.
     pub target_fps: i32 = 50
     pub fps: i32 = 0
     starts: [f64; 10] = [0.0; 10]
@@ -29,6 +30,8 @@ pub struct Shell {
     delta: i32 = 1
     count: i32 = 0
     began: f64 = 0.0
+    /// Logs the clock after the next frame.
+    pub debug: bool = false
 
     pub focus: bool = true
     pub last_input: f64 = 0.0
@@ -138,10 +141,24 @@ pub fn Shell.end_turn(mut s: Shell) {
     s.count += s.ratio
 }
 
+/// Logs the clock if somebody asked for it.
+pub fn Shell.report(mut s: Shell) needs { webhost.Browser } {
+    if !s.debug { return }
+    s.debug = false
+    webhost.log("ntime:${s.began}")
+    for i in 0..10 {
+        let at = (s.at + 9 - i) % 10
+        webhost.log("otim$at:${s.starts[at]}")
+    }
+    webhost.log("fps:${s.fps} ratio:${s.ratio} count:${s.count}")
+    webhost.log("del:${s.delta} deltime:${s.turn} mindel:1")
+    webhost.log("opos:${s.at}")
+}
+
 /// How long a slowed-down game rests after a frame.
 pub fn Shell.rest(s: Shell, now: f64) -> f64 {
-    if s.target_fps >= 50 { return 0.0 }
-    std.f64.max(0.0, 1000.0 / max(s.target_fps, 1).to_f64() - (now - s.began))
+    if s.target_fps >= 50 || s.target_fps <= 0 { return 0.0 }
+    std.f64.max(0.0, 1000.0 / s.target_fps.to_f64() - (now - s.began))
 }
 
 /// What a key means to the game: a character, one of the `KEY_` numbers, or 0.

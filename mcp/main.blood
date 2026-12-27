@@ -57,6 +57,7 @@ priv fn serve() -> u8
     }
     let claim = Claim.take(root)
     defer Claim.release(move claim)
+    let first = trim_cache(claim.folder, CACHE_LIMIT) == 0
     let shop = Workshop.open(root, claim.folder) catch { Trouble { message, .. } => {
         std.sys.Stdio.eprintln("[MCP Server] Fatal error: $message")
         return 1
@@ -76,6 +77,9 @@ priv fn serve() -> u8
     let inbox: std.sync.Channel<Inbound> = std.sync.Channel.unbounded<Inbound>()
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
     std.sys.Stdio.eprintln("[MCP Server] RS-Agent MCP server runs on stdio. Bots connect with their execute_code calls.")
+    if first {
+        std.sys.Stdio.eprintln("[MCP Server] Compiling the SDK, which can take a minute this first time. Calls wait for it.")
+    }
     scope {
         let reader = fork { read_client(inbox) }
         let crew = fork { std.tasks.run_workers(CREW, { _ => staff(office, inbox, jobs) }) }

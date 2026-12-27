@@ -349,14 +349,14 @@ pub fn BoardState.bank_page(s: BoardState, ask: Ask) -> Option<str> needs { std.
     let form = "<form method=\"GET\" action=\"/hiscores/bank\" autocomplete=\"off\">\n<b><label for=\"bank-item-search\">Search by item</label></b><br>\n<input id=\"bank-item-search\" type=\"text\" size=\"12\" name=\"q\" value=\"$term\" placeholder=\"e.g. shrimp\" autocomplete=\"off\">\n<input type=\"hidden\" name=\"profile\" value=\"${a.profile}\">\n${ironman_field(a)}\n<br>\n<input type=\"submit\" value=\"Search\">\n$clear\n</form>"
     let content = "<b>Bank</b><br>\n<p style=\"margin:4px 0 8px;font-size:11px\">$note</p>\n${wide_box(list)}"
     let body = "${title_box(350, "${a.heading()}$name", board_links(a))}${two_columns(menu, 400, content)}\n<br>\n<!-- Item search box -->\n${stone_box(form)}"
-    .Some(hiscore_html("${a.title()}$name", body, BANK_SCRIPT))
+    .Some(hiscore_html("${a.title()}$name", body, ""))
 }
 
 priv fn bank_row(a: BoardAsk, i: u64, name: str, value: f64, items: str) -> str {
     "\n<tr>\n<td align=\"right\">${i + 1}</td>\n<td>${player_link(name, a)}</td>\n<td align=\"right\" class=\"yellow\" title=\"${grouped(.Some(value))} gp\">${short_gold(value)}</td>\n<td style=\"font-size:11px\">$items</td>\n</tr>\n"
 }
 
-/// Up to six items. The page's script draws their icons.
+/// Up to six items. A name stands in for an icon that cannot be drawn.
 priv fn bank_items(items: [BankItem]) -> str {
     let out = ""
     for i in 0..std.num.min(items.len(), 6) {
@@ -368,8 +368,9 @@ priv fn bank_items(items: [BankItem]) -> str {
             out.push("<span title=\"$value gp\">$titled</span>")
             continue
         }
+        let icon = item_sprite_url(std.num.clamp(id, 0, 999_999).to_i32(), std.num.clamp(item.count, 1.0, 2147483647.0).to_i32())
         let mark = if label.is_empty() { "" } else { "<span style=\"position:absolute;bottom:0;right:1px;font-size:9px;color:#ff0;text-shadow:-1px 0 #000,0 1px #000,1px 0 #000,0 -1px #000;line-height:1\">$label</span>" }
-        out.push("<span style=\"display:inline-block;position:relative;vertical-align:middle;margin:0 1px;width:32px;height:32px\"><canvas class=\"item-icon\" data-item-id=\"$id\" data-item-count=\"${item.count.to_i64()}\" title=\"$titled ($value gp)\" width=\"32\" height=\"32\" style=\"image-rendering:pixelated\"></canvas>$mark</span>")
+        out.push("<span style=\"display:inline-block;position:relative;vertical-align:middle;margin:0 1px;width:32px;height:32px\"><img src=\"$icon\" title=\"$titled ($value gp)\" alt=\"$titled\" width=\"32\" height=\"32\" loading=\"lazy\" style=\"image-rendering:pixelated\">$mark</span>")
     }
     out
 }
@@ -393,50 +394,3 @@ pub fn BoardState.runite_page(s: BoardState, ask: Ask) -> Option<str> needs { st
     let body = "${title_box(350, "${a.heading()}Lava Maze Runite", board_links(a))}$picture${two_columns(menu, 400, content)}"
     .Some(hiscore_html("${a.title()}Lava Maze Runite Hiscores", body, ""))
 }
-
-/// Draws the banks' item icons, or puts their names where one cannot be drawn.
-priv const BANK_SCRIPT: str = r#"<!-- Hidden canvas required by viewer internals -->
-<canvas id="canvas" width="256" height="256" style="display:none"></canvas>
-<script type="module">
-    import { ItemViewer } from '/viewer/viewer.js';
-
-    const icons = document.querySelectorAll('canvas.item-icon');
-    if (icons.length > 0) {
-        const viewer = new ItemViewer();
-        try {
-            await viewer.init('');
-            let rendered = 0, failed = 0;
-            for (const el of icons) {
-                const id = parseInt(el.dataset.itemId);
-                const count = parseInt(el.dataset.itemCount) || 1;
-                if (isNaN(id)) continue;
-                try {
-                    const icon = viewer.renderItemIconAsImageData(id, count);
-                    if (icon) {
-                        el.getContext('2d').putImageData(icon, 0, 0);
-                        rendered++;
-                    } else {
-                        el.style.display = 'none';
-                        const fallback = document.createElement('span');
-                        fallback.textContent = el.title.split(' (')[0];
-                        fallback.title = el.title;
-                        el.parentNode.insertBefore(fallback, el);
-                        failed++;
-                    }
-                } catch (renderErr) {
-                    failed++;
-                }
-            }
-        } catch (err) {
-            console.error('ItemViewer init failed:', err);
-            for (const el of icons) {
-                const fallback = document.createElement('span');
-                fallback.textContent = el.title.split(' (')[0];
-                fallback.title = el.title;
-                el.parentNode.insertBefore(fallback, el);
-                el.style.display = 'none';
-            }
-        }
-    }
-</script>
-"#
