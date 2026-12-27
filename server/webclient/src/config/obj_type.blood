@@ -1,0 +1,186 @@
+namespace client
+
+/// How an object is worn or shown on a head, for one gender.
+@derive(Copy)
+priv struct Worn { wear: i32 = -1, wear2: i32 = -1, wear3: i32 = -1, offset: i32 = 0, head: i32 = -1, head2: i32 = -1 }
+
+pub struct ObjType {
+    pub id: i32 = -1
+    pub model: i32 = 0
+    pub name: str = ""
+    pub desc: str = ""
+    recolours: Vec<Recolour> = []
+    /// How the picture of it is taken.
+    pub zoom2d: i32 = 2000
+    pub xan2d: i32 = 0
+    pub yan2d: i32 = 0
+    pub zan2d: i32 = 0
+    pub xof2d: i32 = 0
+    pub yof2d: i32 = 0
+    pub stackable: bool = false
+    pub cost: i32 = 1
+    pub members: bool = false
+    /// What can be done with it on the ground, and in the inventory.
+    pub ops: Vec<str> = []
+    pub iops: Vec<str> = []
+    worn: [Worn; 2] = [Worn {}; 2]
+    /// Other objects to look like: from how many, and which.
+    pub counts: Vec<(i32, i32)> = []
+    pub certlink: i32 = -1
+    pub certtemplate: i32 = -1
+    pub resizex: i32 = 128
+    pub resizey: i32 = 128
+    pub resizez: i32 = 128
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+    pub team: i32 = 0
+}
+
+pub fn ObjType.table(jag: rsio.Jagfile, members: bool) -> Table<ObjType> {
+    let p = config_file(jag, "obj.dat")
+    let t = Table { blank: ObjType {} }
+    for at in offsets(jag, "obj") {
+        p.pos = at
+        t.rows.push(ObjType.read(mut p, t.rows.len().to_i32()))
+    }
+    for i in 0..t.rows.len() {
+        if t.rows[i].certtemplate != -1 {
+            let look = t.at(t.rows[i].certtemplate).to_owned()
+            let of = t.at(t.rows[i].certlink).to_owned()
+            t.rows[i].become_note(look, of)
+        }
+    }
+    if !members {
+        for o in mut t.rows {
+            if !o.members { continue }
+            o.name = "Members Object"
+            o.desc = "Login to a members' server to use this object."
+            o.ops = []
+            o.iops = []
+        }
+    }
+    t
+}
+
+priv fn ObjType.read(mut p: rsio.Packet, id: i32) -> ObjType {
+    let o = ObjType { id }
+    while true {
+        let code = p.g1()
+        match code {
+            0 => { break }
+            1 => { o.model = p.g2() }
+            2 => { o.name = p.gjstr() }
+            3 => { o.desc = p.gjstr() }
+            4 => { o.zoom2d = p.g2() }
+            5 => { o.xan2d = p.g2() }
+            6 => { o.yan2d = p.g2() }
+            7 => { o.xof2d = p.g2s() }
+            8 => { o.yof2d = p.g2s() }
+            10 => { p.skip(2) }
+            11 => { o.stackable = true }
+            12 => { o.cost = p.g4s() }
+            16 => { o.members = true }
+            23 | 25 => {
+                let who = if code == 23 { 0 } else { 1 }
+                o.worn[who].wear = p.g2()
+                o.worn[who].offset = p.g1b()
+            }
+            24 => { o.worn[0].wear2 = p.g2() }
+            26 => { o.worn[1].wear2 = p.g2() }
+            40 => { o.recolours = take_recolours(mut p) }
+            78 => { o.worn[0].wear3 = p.g2() }
+            79 => { o.worn[1].wear3 = p.g2() }
+            90 => { o.worn[0].head = p.g2() }
+            91 => { o.worn[1].head = p.g2() }
+            92 => { o.worn[0].head2 = p.g2() }
+            93 => { o.worn[1].head2 = p.g2() }
+            95 => { o.zan2d = p.g2() }
+            97 => { o.certlink = p.g2() }
+            98 => { o.certtemplate = p.g2() }
+            110 => { o.resizex = p.g2() }
+            111 => { o.resizey = p.g2() }
+            112 => { o.resizez = p.g2() }
+            113 => { o.ambient = p.g1b() }
+            114 => { o.contrast = p.g1b() * 5 }
+            115 => { o.team = p.g1() }
+            _ => {
+                if code >= 30 && code < 35 {
+                    set_op(mut o.ops, code - 30, p.gjstr())
+                } else if code >= 35 && code < 40 {
+                    if o.iops.is_empty() { o.iops = Vec.filled(5, "") }
+                    o.iops[(code - 35).to_u64()] = p.gjstr()
+                } else if code >= 100 && code < 110 {
+                    if o.counts.is_empty() { o.counts = Vec.filled(10, (0, 0)) }
+                    let like = p.g2()
+                    o.counts[(code - 100).to_u64()] = (p.g2(), like)
+                }
+            }
+        }
+    }
+    o
+}
+
+/// Makes this the bank note for `of`, looking like `look`.
+priv fn ObjType.become_note(mut o: ObjType, look: ObjType, of: ObjType) {
+    o.model = look.model
+    o.zoom2d = look.zoom2d
+    o.xan2d = look.xan2d
+    o.yan2d = look.yan2d
+    o.zan2d = look.zan2d
+    o.xof2d = look.xof2d
+    o.yof2d = look.yof2d
+    o.recolours = look.recolours.clone()
+    o.name = of.name.clone()
+    o.members = of.members
+    o.cost = of.cost
+    let vowel = false
+    for v in ["A", "E", "I", "O", "U"] { if of.name.starts_with(v) { vowel = true } }
+    let article = if vowel { "an" } else { "a" }
+    o.desc = "Swap this note at any bank for $article ${of.name}."
+    o.stackable = true
+}
+
+/// The object that `count` of these look like.
+pub fn ObjType.like(o: ObjType, count: i32) -> i32 {
+    let id = o.id
+    if count > 1 { for (from, like) in o.counts { if from != 0 && count >= from { id = like } } }
+    id
+}
+
+pub fn ObjType.for_gender(o: ObjType, gender: i32) -> Worn { if gender == 1 { o.worn[1] } else { o.worn[0] } }
+
+pub fn ObjType.wear_ready(o: ObjType, mut files: ModelFiles, gender: i32) -> bool {
+    let w = o.for_gender(gender)
+    w.wear == -1 || files.all_ready([w.wear, w.wear2, w.wear3])
+}
+
+pub fn ObjType.wear_model(o: ObjType, mut files: ModelFiles, gender: i32) -> Option<Model> {
+    let w = o.for_gender(gender)
+    let ids: Vec<i32> = [w.wear]
+    if w.wear2 != -1 {
+        ids.push(w.wear2)
+        if w.wear3 != -1 { ids.push(w.wear3) }
+    }
+    let .Some(m) = o.join_worn(mut files, ids) else { return .None }
+    if w.offset != 0 { m.shift(0, w.offset, 0) }
+    .Some(move m)
+}
+
+pub fn ObjType.head_ready(o: ObjType, mut files: ModelFiles, gender: i32) -> bool {
+    let w = o.for_gender(gender)
+    w.head == -1 || files.all_ready([w.head, w.head2])
+}
+
+pub fn ObjType.head_model(o: ObjType, mut files: ModelFiles, gender: i32) -> Option<Model> {
+    let w = o.for_gender(gender)
+    let ids: Vec<i32> = [w.head]
+    if w.head2 != -1 { ids.push(w.head2) }
+    o.join_worn(mut files, ids)
+}
+
+priv fn ObjType.join_worn(o: ObjType, mut files: ModelFiles, ids: [i32]) -> Option<Model> {
+    if ids[0] == -1 || !files.all_ready(ids) { return .None }
+    let .Some(m) = files.load_joined(ids) else { return .None }
+    m.recolour_all(o.recolours)
+    .Some(move m)
+}

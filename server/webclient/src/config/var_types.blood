@@ -1,0 +1,65 @@
+namespace client
+
+@derive(Copy)
+pub struct VarpType {
+    /// The setting this variable drives in the client itself.
+    pub clientcode: i32 = 0
+}
+
+pub fn VarpType.table(jag: rsio.Jagfile) -> Table<VarpType> {
+    let p = config_file(jag, "varp.dat")
+    let t = Table { blank: VarpType {} }
+    for _ in 0..p.g2() {
+        let v = VarpType {}
+        while true {
+            match p.g1() {
+                0 => { break }
+                1 | 2 => { p.skip(1) }
+                5 => { v.clientcode = p.g2() }
+                7 | 12 => { p.skip(4) }
+                10 => { let _ = p.gjstr() }
+                _ => {}
+            }
+        }
+        t.rows.push(v)
+    }
+    t
+}
+
+/// A few bits of a variable.
+pub struct VarBitType {
+    pub basevar: i32 = -1
+    pub startbit: i32 = 0
+    pub endbit: i32 = 0
+    pub debugname: str = ""
+}
+
+pub fn VarBitType.table(jag: rsio.Jagfile) -> Table<VarBitType> {
+    let p = config_file(jag, "varbit.dat")
+    let t = Table { blank: VarBitType {} }
+    for _ in 0..p.g2() {
+        let v = VarBitType {}
+        while true {
+            match p.g1() {
+                0 => { break }
+                1 => {
+                    v.basevar = p.g2()
+                    v.startbit = p.g1()
+                    v.endbit = p.g1()
+                }
+                3 | 4 => { p.skip(4) }
+                10 => { v.debugname = p.gjstr() }
+                _ => {}
+            }
+        }
+        t.rows.push(move v)
+    }
+    t
+}
+
+@overflow(wrap)
+pub fn VarBitType.read(v: VarBitType, vars: [i32]) -> i32 {
+    let wide = v.endbit - v.startbit + 1
+    let mask: u32 = if wide >= 32 { 0xffff_ffff } else if wide <= 0 { 0 } else { (1u32 << wide.to_u32()) - 1 }
+    ((cell(vars, v.basevar).to_u32() >> v.startbit.to_u32()) & mask).to_i32()
+}

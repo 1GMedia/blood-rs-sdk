@@ -1,0 +1,494 @@
+namespace client
+
+/// How far floor colours blend, in squares.
+priv const BLEND: i32 = 5
+/// Rows and columns of corners in the loaded area.
+priv const CORNER_ROWS: i32 = AREA + 1
+
+/// Which of a level's walls and floors hide what is behind them. A square has these three bits for
+/// each level it can be seen from.
+priv const WALL_X: i32 = 1
+priv const WALL_Z: i32 = 2
+priv const FLAT_FLOOR: i32 = 4
+priv const FROM_ALL_X: i32 = 0x249
+priv const FROM_ALL_Z: i32 = 0x492
+priv const FROM_ALL_FLOOR: i32 = 0x924
+
+/// How far the colours on the map are off this time. It wanders a little with every map.
+@derive(Copy)
+pub struct MapTint {
+    pub hue: i32
+    pub light: i32
+}
+
+pub fn MapTint.new(mut random: JavaRandom) -> MapTint { MapTint { hue: random.below(17) - 8, light: random.below(33) - 16 } }
+
+/// The floors and shadows of a map being put together.
+pub struct MapBuild {
+    pub low_mem: bool
+    /// The level to show in low detail.
+    pub level: i32
+    under: Vec<u8>
+    over: Vec<u8>
+    shapes: Vec<u8>
+    turns: Vec<u8>
+    shadows: Vec<u8>
+    hides: Vec<i32>
+}
+
+pub fn MapBuild.new(low_mem: bool, level: i32) -> MapBuild {
+    let corners = (LEVELS * CORNER_ROWS * CORNER_ROWS).to_u64()
+    MapBuild {
+        low_mem
+        level
+        under: Vec.filled(corners, 0)
+        over: Vec.filled(corners, 0)
+        shapes: Vec.filled(corners, 0)
+        turns: Vec.filled(corners, 0)
+        shadows: Vec.filled(corners, 0)
+        hides: Vec.filled(corners, 0)
+    }
+}
+
+@inline
+priv fn spot(level: i32, x: i32, z: i32) -> u64 { ((level * CORNER_ROWS + x) * CORNER_ROWS + z).to_u64() }
+
+@inline
+priv fn on_map(x: i32, z: i32) -> bool { x >= 0 && z >= 0 && x < AREA && z < AREA }
+
+/// Fades the edge of a missing map square into its neighbours.
+pub fn MapBuild.fade(mut b: MapBuild, mut w: World, start_x: i32, start_z: i32, width: i32, length: i32) {
+    for z in start_z..start_z + length + 1 {
+        for x in start_x..start_x + width + 1 {
+            if !on_map(x, z) { continue }
+            b.shadows[spot(0, x, z)] = 127
+            if x == start_x && x > 0 { w.set_height(0, x, z, w.height(0, x - 1, z)) }
+            if x == start_x + width && x < AREA - 1 { w.set_height(0, x, z, w.height(0, x + 1, z)) }
+            if z == start_z && z > 0 { w.set_height(0, x, z, w.height(0, x, z - 1)) }
+            if z == start_z + length && z < AREA - 1 { w.set_height(0, x, z, w.height(0, x, z + 1)) }
+        }
+    }
+}
+
+/// Reads the ground of one map square, which starts at (`x0`, `z0`) in the area. (`origin_x`,
+/// `origin_z`) is where the area is in the world.
+pub fn MapBuild.read_ground(mut b: MapBuild, mut w: World, r: Raster, src: [u8], origin_x: i32, origin_z: i32, x0: i32, z0: i32) {
+    let p = rsio.Packet.of(src)
+    for level in 0..LEVELS {
+        for x in x0..x0 + 64 {
+            for z in z0..z0 + 64 {
+                let here = on_map(x, z)
+                let at: u64 = if here { spot(level, x, z) } else { 0 }
+                if here { w.set_flags(level, x, z, 0) }
+                while true {
+                    let code = p.g1()
+                    if code <= 1 {
+                        let drop = if code == 1 { p.g1() } else { -1 }
+                        if !here { break }
+                        let base = if level == 0 { 0 } else { w.height(level - 1, x, z) }
+                        if code == 1 {
+                            w.set_height(level, x, z, base - if drop == 1 { 0 } else { drop * 8 })
+                        } else if level == 0 {
+                            w.set_height(0, x, z, -hills(r, x + origin_x + 932731, z + origin_z + 556238) * 8)
+                        } else {
+                            w.set_height(level, x, z, base - 240)
+                        }
+                        break
+                    }
+                    if code <= 49 {
+                        let floor = p.g1()
+                        if here {
+                            b.over[at] = floor.to_u8()
+                            b.shapes[at] = ((code - 2) / 4).to_u8()
+                            b.turns[at] = (code - 2 & 3).to_u8()
+                        }
+                    } else if here && code <= 81 {
+                        w.set_flags(level, x, z, code - 49)
+                    } else if here {
+                        b.under[at] = (code - 81).to_u8()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How high the natural ground is at a place in the world.
+priv fn hills(r: Raster, x: i32, z: i32) -> i32 {
+    let v = smooth(r, x + 45365, z + 91923, 4) + ((smooth(r, x + 10294, z + 37821, 2) - 128) >> 1) + ((smooth(r, x, z, 1) - 128) >> 2) - 128
+    max(min((v.to_f64() * 0.3).to_i32() + 35, 60), 10)
+}
+
+priv fn smooth(r: Raster, x: i32, z: i32, scale: i32) -> i32 {
+    let ix = x / scale
+    let iz = z / scale
+    let fx = x & scale - 1
+    let near = mix(r, noise_around(ix, iz), noise_around(ix + 1, iz), fx, scale)
+    let far = mix(r, noise_around(ix, iz + 1), noise_around(ix + 1, iz + 1), fx, scale)
+    mix(r, near, far, z & scale - 1, scale)
+}
+
+priv fn mix(r: Raster, a: i32, b: i32, x: i32, scale: i32) -> i32 {
+    let f = (65536 - cell(r.cos, x * 1024 / scale)) >> 1
+    ((a * (65536 - f)) >> 16) + ((b * f) >> 16)
+}
+
+priv fn noise_around(x: i32, z: i32) -> i32 {
+    let corners = noise(x - 1, z - 1) + noise(x + 1, z - 1) + noise(x - 1, z + 1) + noise(x + 1, z + 1)
+    let sides = noise(x - 1, z) + noise(x + 1, z) + noise(x, z - 1) + noise(x, z + 1)
+    corners / 16 + sides / 8 + noise(x, z) / 4
+}
+
+@overflow(wrap)
+priv fn noise(x: i32, z: i32) -> i32 {
+    let n = x + z * 57
+    let m = (n << 13) ^ n
+    ((m * (m * m * 15731 + 789221) + 1376312589) & 0x7fffffff) >> 19 & 0xff
+}
+
+/// One loc in a map file, at a place in its map square.
+@derive(Copy)
+priv struct MapLoc { id: i32, level: i32, x: i32, z: i32, shape: i32, angle: i32 }
+
+/// Every loc in a map file.
+priv fn map_locs(src: [u8]) -> Vec<MapLoc> {
+    let p = rsio.Packet.of(src)
+    let locs: Vec<MapLoc> = []
+    let id: i32 = -1
+    while true {
+        let step = p.gsmart_unsigned()
+        if step == 0 { break }
+        id += step
+        let at: i32 = 0
+        while true {
+            let on = p.gsmart_unsigned()
+            if on == 0 { break }
+            at += on - 1
+            let info = p.g1()
+            locs.push(MapLoc { id, level: at >> 12, x: at >> 6 & 63, z: at & 63, shape: info >> 2, angle: info & 3 })
+        }
+    }
+    locs
+}
+
+/// Whether the models of all the locs in a map file are here; asks for those that are not.
+pub fn map_ready(mut lib: Library, src: [u8], x0: i32, z0: i32, low_mem: bool) -> bool {
+    let ready = true
+    let seen: i32 = -1
+    for l in map_locs(src) {
+        let x = x0 + l.x
+        let z = z0 + l.z
+        if l.id == seen || x <= 0 || z <= 0 || x >= AREA - 1 || z >= AREA - 1 { continue }
+        let t: view LocType = lib.kinds.locs.at(l.id)
+        if l.shape == GROUND_DECOR && low_mem && !t.active && !t.forcedecor { continue }
+        if !t.all_ready(mut lib.files) { ready = false }
+        seen = l.id
+    }
+    ready
+}
+
+/// The models of every loc in a map file.
+pub fn map_models(kinds: Kinds, src: [u8]) -> Vec<i32> {
+    let models: Vec<i32> = []
+    let seen: i32 = -1
+    for l in map_locs(src) {
+        if l.id == seen { continue }
+        seen = l.id
+        for id in kinds.locs.at(l.id).models { models.push(id) }
+    }
+    models
+}
+
+/// Stands the locs of one map square in the world.
+pub fn MapBuild.read_locs(mut b: MapBuild, mut w: World, mut cast: Cast, r: Raster, mut walk: [Collision], src: [u8], x0: i32, z0: i32) {
+    for l in map_locs(src) {
+        let x = x0 + l.x
+        let z = z0 + l.z
+        if x <= 0 || z <= 0 || x >= AREA - 1 || z >= AREA - 1 || l.level >= LEVELS { continue }
+        let bridge = w.flag(1, x, z, BRIDGE)
+        if b.low_mem && (w.flag(l.level, x, z, DETAIL) || w.shown_from(l.level, x, z) != b.level) { continue }
+        let t: view LocType = cast.lib.kinds.locs.at(l.id)
+        if l.shape == GROUND_DECOR && b.low_mem && !t.active && !t.forcedecor { continue }
+        let shadow = t.shadow
+        let occlude = t.occlude
+        let wallwidth = t.wallwidth
+        let placed = w.place(mut cast, r, mut walk, if bridge { l.level - 1 } else { l.level }, l.level, l.level, x, z, l.id, l.shape, l.angle)
+        if placed.stands && shadow { b.shade_under(mut w, mut cast, r, l, placed.radius, x, z) }
+        if l.shape < DECOR { b.shade_wall(l, x, z, shadow, occlude) }
+        if l.shape >= ROOF && l.shape <= ROOF_FLAT && l.shape != ROOF_WITH_EDGE && l.level > 0 { b.hides[spot(l.level, x, z)] |= FROM_ALL_FLOOR }
+        if (l.shape == WALL_STRAIGHT || l.shape == WALL_L) && wallwidth != 16 { w.move_decor(l.level, x, z, wallwidth) }
+    }
+}
+
+/// Darkens the ground around scenery.
+priv fn MapBuild.shade_under(mut b: MapBuild, mut w: World, mut cast: Cast, r: Raster, l: MapLoc, still_radius: i32, x: i32, z: i32) {
+    let radius = still_radius
+    if radius == -1 {
+        let .Some(m) = cast.lib.loc_model(r, l.id, CENTREPIECE, l.angle, w.corners(l.level, x, z), -1) else { return }
+        radius = m.radius
+    }
+    let t: view LocType = cast.lib.kinds.locs.at(l.id)
+    let sideways = l.angle == NORTH || l.angle == SOUTH
+    let shade = min(radius / 4, 30).to_u8()
+    for tx in x..x + if sideways { t.length } else { t.width } + 1 {
+        for tz in z..z + if sideways { t.width } else { t.length } + 1 {
+            let at = spot(l.level, tx, tz)
+            if shade > b.shadows[at] { b.shadows[at] = shade }
+        }
+    }
+}
+
+/// Darkens the ground along a wall, and notes what it hides.
+priv fn MapBuild.shade_wall(mut b: MapBuild, l: MapLoc, x: i32, z: i32, shadow: bool, occlude: bool) {
+    // The corners at the two ends of the side it is on, going clockwise, and the edge of the square
+    // to put on record: the south or west one of the squares that share it.
+    let sw = spot(l.level, x, z)
+    let nw = spot(l.level, x, z + 1)
+    let ne = spot(l.level, x + 1, z + 1)
+    let se = spot(l.level, x + 1, z)
+    let (from, to): (u64, u64) = match l.angle { WEST => (sw, nw), NORTH => (nw, ne), EAST => (ne, se), _ => (se, sw) }
+    let along = l.angle == WEST || l.angle == EAST
+    if l.shape == WALL_STRAIGHT {
+        if shadow {
+            b.shadows[from] = 50
+            b.shadows[to] = 50
+        }
+        if occlude { b.hides[match l.angle { NORTH => nw, EAST => se, _ => sw }] |= if along { FROM_ALL_X } else { FROM_ALL_Z } }
+    } else if l.shape == WALL_L {
+        if !occlude { return }
+        match l.angle {
+            WEST => {
+                b.hides[sw] |= FROM_ALL_X
+                b.hides[nw] |= FROM_ALL_Z
+            }
+            NORTH => {
+                b.hides[nw] |= FROM_ALL_Z
+                b.hides[se] |= FROM_ALL_X
+            }
+            EAST => {
+                b.hides[se] |= FROM_ALL_X
+                b.hides[sw] |= FROM_ALL_Z
+            }
+            _ => { b.hides[sw] |= FROM_ALL_X | FROM_ALL_Z }
+        }
+    } else if shadow {
+        b.shadows[to] = 50
+    }
+}
+
+/// Sums of floor colours, which a running total can take away again.
+@derive(Copy)
+priv struct Blend { hue: i32 = 0, saturation: i32 = 0, lightness: i32 = 0, chroma: i32 = 0, count: i32 = 0 }
+
+priv fn Blend.add(mut b: Blend, c: Blend, times: i32) {
+    b.hue += c.hue * times
+    b.saturation += c.saturation * times
+    b.lightness += c.lightness * times
+    b.chroma += c.chroma * times
+    b.count += c.count * times
+}
+
+/// Lays the floors, lights everything, and works out what hides what.
+pub fn MapBuild.finish(mut b: MapBuild, mut w: World, mut r: Raster, flos: Table<FloType>, mut walk: [Collision], mut tint: MapTint, mut random: JavaRandom) {
+    for level in 0..LEVELS {
+        for x in 0..AREA {
+            for z in 0..AREA {
+                if !w.flag(level, x, z, CLOSED) { continue }
+                let on = if w.flag(1, x, z, BRIDGE) { level - 1 } else { level }
+                if on.to_u64() < walk.len() { walk[on.to_u64()].block_floor(x, z) }
+            }
+        }
+    }
+    tint.hue = max(min(tint.hue + random.below(5) - 2, 8), -8)
+    tint.light = max(min(tint.light + random.below(5) - 2, 16), -16)
+
+    for level in 0..LEVELS {
+        b.lay_floors(mut w, mut r, flos, tint, level)
+        for z in 1..AREA - 1 { for x in 1..AREA - 1 { w.set_draw_level(level, x, z, w.shown_from(level, x, z)) } }
+    }
+    w.share_light(64, 768, -50, -10, -50)
+    for x in 0..AREA { for z in 0..AREA { if w.flag(1, x, z, BRIDGE) { w.push_down(x, z) } } }
+    b.add_occluders(mut w)
+}
+
+/// How light the ground is at each corner of a level.
+priv fn MapBuild.light(b: MapBuild, w: World, level: i32) -> Vec<i32> {
+    let light: Vec<i32> = Vec.filled((CORNER_ROWS * CORNER_ROWS).to_u64(), 0)
+    // The sun's direction is (-50, -10, -50), 71 long; its strength is 768 of 256.
+    let strength = (768 * 71) >> 8
+    for z in 1..AREA - 1 {
+        for x in 1..AREA - 1 {
+            let dx = w.height(level, x + 1, z) - w.height(level, x - 1, z)
+            let dz = w.height(level, x, z + 1) - w.height(level, x, z - 1)
+            let len = root((dx * dx + 65536 + dz * dz).to_f64())
+            let nx = (dx << 8) / len
+            let ny = 65536 / len
+            let nz = (dz << 8) / len
+            let shade = (b.shadow(level, x - 1, z) >> 2) + (b.shadow(level, x + 1, z) >> 3) + (b.shadow(level, x, z - 1) >> 2)
+                + (b.shadow(level, x, z + 1) >> 3) + (b.shadow(level, x, z) >> 1)
+            light[spot(0, x, z)] = 96 + (-50 * nx + -10 * ny + -50 * nz) / strength - shade
+        }
+    }
+    light
+}
+
+priv fn MapBuild.shadow(b: MapBuild, level: i32, x: i32, z: i32) -> i32 { b.shadows[spot(level, x, z)].to_i32() }
+
+priv fn MapBuild.under_colour(b: MapBuild, flos: Table<FloType>, level: i32, x: i32, z: i32) -> Blend {
+    let id = b.under[spot(level, x, z)].to_i32()
+    if id == 0 { return Blend {} }
+    let f: view FloType = flos.at(id - 1)
+    Blend { hue: f.underlay_hue, saturation: f.saturation, lightness: f.lightness, chroma: f.chroma, count: 1 }
+}
+
+priv fn MapBuild.lay_floors(mut b: MapBuild, mut w: World, mut r: Raster, flos: Table<FloType>, tint: MapTint, level: i32) {
+    let light = b.light(w, level)
+    let rows: Vec<Blend> = Vec.filled(AREA.to_u64(), Blend {})
+    for x in -BLEND..AREA + BLEND {
+        for z in 0..AREA {
+            if x + BLEND < AREA { rows[z.to_u64()].add(b.under_colour(flos, level, x + BLEND, z), 1) }
+            if x - BLEND >= 0 { rows[z.to_u64()].add(b.under_colour(flos, level, x - BLEND, z), -1) }
+        }
+        if x < 1 || x >= AREA - 1 { continue }
+        let sum = Blend {}
+        for z in -BLEND..AREA + BLEND {
+            if z + BLEND < AREA { sum.add(rows[(z + BLEND).to_u64()], 1) }
+            if z - BLEND >= 0 { sum.add(rows[(z - BLEND).to_u64()], -1) }
+            if z < 1 || z >= AREA - 1 { continue }
+            if b.low_mem && (w.flag(level, x, z, DETAIL) || w.shown_from(level, x, z) != b.level) { continue }
+            b.lay_floor(mut w, mut r, flos, tint, light, sum, level, x, z)
+        }
+    }
+}
+
+priv fn MapBuild.lay_floor(mut b: MapBuild, mut w: World, mut r: Raster, flos: Table<FloType>, tint: MapTint, light: [i32], sum: Blend, level: i32, x: i32, z: i32) {
+    let at = spot(level, x, z)
+    let under = b.under[at].to_i32()
+    let over = b.over[at].to_i32()
+    if under == 0 && over == 0 { return }
+    let y = w.corners(level, x, z)
+    let lit = Corners { sw: light[spot(0, x, z)], se: light[spot(0, x + 1, z)], ne: light[spot(0, x + 1, z + 1)], nw: light[spot(0, x, z + 1)] }
+
+    let colour: i32 = -1
+    let under_rgb: i32 = 0
+    if under > 0 {
+        let hue = div(sum.hue * 256, sum.chroma)
+        let saturation = div(sum.saturation, sum.count)
+        let lightness = div(sum.lightness, sum.count)
+        colour = pack_hsl(hue, saturation, lightness)
+        under_rgb = cell(r.colours, under_light(pack_hsl(hue + tint.hue & 255, saturation, byte(lightness + tint.light)), 96))
+    }
+    let f: view FloType = flos.at(over - 1)
+    if level > 0 && (under != 0 || b.shapes[at] == 0) && (over == 0 || f.occlude) && y.level() { b.hides[at] |= FROM_ALL_FLOOR }
+    let unders = Corners { sw: under_light(colour, lit.sw), se: under_light(colour, lit.se), ne: under_light(colour, lit.ne), nw: under_light(colour, lit.nw) }
+    if over == 0 {
+        w.set_ground(level, x, z, 0, 0, -1, y, unders, Corners { sw: 0, se: 0, ne: 0, nw: 0 }, under_rgb, 0)
+        return
+    }
+    let texture = f.texture
+    let over_colour = TEXTURE_LIGHT
+    let over_rgb: i32 = 0
+    if texture >= 0 {
+        over_rgb = r.texture_average(texture)
+    } else if f.colour == MAGENTA {
+        over_colour = INVISIBLE
+        texture = -1
+    } else {
+        over_colour = pack_hsl(f.hue, f.saturation, f.lightness)
+        over_rgb = cell(r.colours, over_light(f.overlay_hsl, 96))
+    }
+    let overs = Corners { sw: over_light(over_colour, lit.sw), se: over_light(over_colour, lit.se), ne: over_light(over_colour, lit.ne), nw: over_light(over_colour, lit.nw) }
+    w.set_ground(level, x, z, b.shapes[at].to_i32() + 1, b.turns[at].to_i32(), texture, y, unders, overs, under_rgb, over_rgb)
+}
+
+/// Floors whose light goes to a texture, and floors that are not drawn.
+priv const TEXTURE_LIGHT: i32 = -1
+priv const INVISIBLE: i32 = -2
+
+@overflow(wrap)
+priv fn lit(hsl: i32, light: i32) -> i32 { (hsl & 0xff80) + max(min(light * (hsl & 0x7f) / 128, 126), 2) }
+
+priv fn under_light(hsl: i32, light: i32) -> i32 { if hsl == -1 { NO_COLOUR } else { lit(hsl, light) } }
+
+priv fn over_light(hsl: i32, light: i32) -> i32 {
+    if hsl == INVISIBLE { NO_COLOUR } else if hsl == TEXTURE_LIGHT { 127 - max(min(light, 127), 0) } else { lit(hsl, light) }
+}
+
+/// Joins squares that hide what is behind them into walls and floors as large as can be.
+priv fn MapBuild.add_occluders(mut b: MapBuild, mut w: World) {
+    for top in 0..LEVELS {
+        let up = top * 3
+        for level in 0..top + 1 {
+            for z in 0..CORNER_ROWS {
+                for x in 0..CORNER_ROWS {
+                    b.occlude_x(mut w, WALL_X << up, top, level, x, z)
+                    b.occlude_z(mut w, WALL_Z << up, top, level, x, z)
+                    b.occlude_floor(mut w, FLAT_FLOOR << up, top, level, x, z)
+                }
+            }
+        }
+    }
+}
+
+priv fn MapBuild.has(b: MapBuild, bit: i32, level: i32, x: i32, z: i32) -> bool {
+    level >= 0 && level < LEVELS && x >= 0 && z >= 0 && x <= AREA && z <= AREA && b.hides[spot(level, x, z)] & bit != 0
+}
+
+/// Whether every square of a block has `bit`.
+priv fn MapBuild.all_have(b: MapBuild, bit: i32, level: i32, x0: i32, x1: i32, z0: i32, z1: i32) -> bool {
+    for x in x0..x1 + 1 { for z in z0..z1 + 1 { if !b.has(bit, level, x, z) { return false } } }
+    true
+}
+
+priv fn MapBuild.take_bits(mut b: MapBuild, bit: i32, l0: i32, l1: i32, x0: i32, x1: i32, z0: i32, z1: i32) {
+    for l in l0..l1 + 1 { for x in x0..x1 + 1 { for z in z0..z1 + 1 { b.hides[spot(l, x, z)] &= ~bit } } }
+}
+
+/// The largest run of levels up to `top` where the whole row has `bit`.
+priv fn MapBuild.levels_of(b: MapBuild, bit: i32, level: i32, top: i32, x0: i32, x1: i32, z0: i32, z1: i32) -> (i32, i32) {
+    let low = level
+    let high = level
+    while low > 0 && b.all_have(bit, low - 1, x0, x1, z0, z1) { low -= 1 }
+    while high < top && b.all_have(bit, high + 1, x0, x1, z0, z1) { high += 1 }
+    (low, high)
+}
+
+priv fn MapBuild.occlude_x(mut b: MapBuild, mut w: World, bit: i32, top: i32, level: i32, x: i32, z: i32) {
+    if !b.has(bit, level, x, z) { return }
+    let z0 = z
+    let z1 = z
+    while b.has(bit, level, x, z0 - 1) { z0 -= 1 }
+    while b.has(bit, level, x, z1 + 1) { z1 += 1 }
+    let (low, high) = b.levels_of(bit, level, top, x, x, z0, z1)
+    if (high + 1 - low) * (z1 + 1 - z0) < 8 { return }
+    w.add_occluder(top, 1, x * 128, w.height(high, x, z0) - 240, z0 * 128, x * 128, w.height(low, x, z0), z1 * 128 + 128)
+    b.take_bits(bit, low, high, x, x, z0, z1)
+}
+
+priv fn MapBuild.occlude_z(mut b: MapBuild, mut w: World, bit: i32, top: i32, level: i32, x: i32, z: i32) {
+    if !b.has(bit, level, x, z) { return }
+    let x0 = x
+    let x1 = x
+    while b.has(bit, level, x0 - 1, z) { x0 -= 1 }
+    while b.has(bit, level, x1 + 1, z) { x1 += 1 }
+    let (low, high) = b.levels_of(bit, level, top, x0, x1, z, z)
+    if (high + 1 - low) * (x1 + 1 - x0) < 8 { return }
+    w.add_occluder(top, 2, x0 * 128, w.height(high, x0, z) - 240, z * 128, x1 * 128 + 128, w.height(low, x0, z), z * 128)
+    b.take_bits(bit, low, high, x0, x1, z, z)
+}
+
+priv fn MapBuild.occlude_floor(mut b: MapBuild, mut w: World, bit: i32, top: i32, level: i32, x: i32, z: i32) {
+    if !b.has(bit, level, x, z) { return }
+    let z0 = z
+    let z1 = z
+    while b.has(bit, level, x, z0 - 1) { z0 -= 1 }
+    while b.has(bit, level, x, z1 + 1) { z1 += 1 }
+    let x0 = x
+    let x1 = x
+    while b.all_have(bit, level, x0 - 1, x0 - 1, z0, z1) { x0 -= 1 }
+    while b.all_have(bit, level, x1 + 1, x1 + 1, z0, z1) { x1 += 1 }
+    if (x1 + 1 - x0) * (z1 + 1 - z0) < 4 { return }
+    let y = w.height(level, x0, z0)
+    w.add_occluder(top, 4, x0 * 128, y, z0 * 128, x1 * 128 + 128, y, z1 * 128 + 128)
+    b.take_bits(bit, level, level, x0, x1, z0, z1)
+}
