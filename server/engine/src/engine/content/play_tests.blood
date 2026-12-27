@@ -6,6 +6,8 @@ namespace engine
 /// What the tests of the content run with: the real files, but no time, no output and no exchange.
 pub bundle Quiet = { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed }
 
+priv const FIREMAKING: u64 = 11
+
 /// The world and what it is run with. Players in it have no client.
 pub struct Play {
     d: GameData
@@ -324,12 +326,12 @@ pub fn Play.until_asked(mut g: Play, p: u64) -> bool needs { ScriptServices } {
     false
 }
 
-/// Whether nothing was reported, such as a script that failed. That there is no key for logins does
-/// not count.
-priv fn is_quiet() -> bool needs { std.sys.Stdio.CaptureControl } {
+/// What was reported, such as a script that failed. That there is no key for logins does not count.
+priv fn complaints() -> str needs { std.sys.Stdio.CaptureControl } {
     let said: Option<str> = try std.sys.Stdio.Capture.stderr_text()
-    for line in (said ?? "?").split("\n") { if !line.is_empty() && !line.starts_with("No usable key") { return false } }
-    true
+    let out: Vec<str> = []
+    for line in (said ?? "not text").split("\n") { if !line.is_empty() && !line.starts_with("No usable key") { out.push(line.to_owned()) } }
+    std.text.join(out, "\n")
 }
 
 /// The id of the script that waits for a player, or 0.
