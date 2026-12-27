@@ -291,18 +291,6 @@ pub fn Client.withdraw(mut c: Client, slot: i32, amount: i32) -> bool { c.send_i
 
 // Chat.
 
-/// Text cut to a number of characters, and whether anything was cut.
-priv fn cut_text(text: str, limit: u64) -> (str, bool) {
-    let out = std.bytes.Bytes.new()
-    let count: u64 = 0
-    for c: u32 in text.chars() {
-        if count == limit { return (std.bytes.Bytes.into_str_lossy(move out), true) }
-        let _ = out.push_scalar(c)
-        count += 1
-    }
-    (std.bytes.Bytes.into_str_lossy(move out), false)
-}
-
 /// Says something in public. Text that starts with `::` is a command.
 pub fn Client.say(mut c: Client, game: Game, message: str) -> bridge.Said {
     if !c.in_game { return bridge.Said {} }
@@ -317,7 +305,7 @@ pub fn Client.say(mut c: Client, game: Game, message: str) -> bridge.Said {
         c.out.p.pjstr(command)
         return bridge.Said { ok: true, text: message.clone() }
     }
-    let (text, truncated) = cut_text(message, c.chat_limit)
+    let (text, truncated) = bridge.cut_text(message, c.chat_limit)
     c.out.op(lite.client_prot.MESSAGE_PUBLIC)
     let start = c.out.p.pos
     c.out.p.p1(0)
@@ -335,7 +323,7 @@ pub fn Client.say(mut c: Client, game: Game, message: str) -> bridge.Said {
 pub fn Client.tell(mut c: Client, game: Game, name: str, message: str) -> bridge.Said {
     let to = rsio.to_base37(name)
     if !c.in_game || to == 0 { return bridge.Said {} }
-    let (text, truncated) = cut_text(message, c.chat_limit)
+    let (text, truncated) = bridge.cut_text(message, c.chat_limit)
     c.out.op(lite.client_prot.MESSAGE_PRIVATE)
     let start = c.out.p.pos
     c.out.p.p1(0)

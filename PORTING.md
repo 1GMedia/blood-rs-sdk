@@ -142,16 +142,6 @@ reference output. Print reference values from the original code and put them in 
   - Code for client scripts, such as hooks, is left out. The original's server compiler never
     reaches it.
   - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
-- `engine` waits when a packet's size bytes have not arrived. The original read whatever its buffer held
-  from before, and lost its place in the stream.
-- `engine` cuts a message that is too long for its one-byte size. The original sent a wrong size,
-  which broke everything after it.
-- `engine` frees a loc or item that a script added once it is gone. Its key then finds nothing, so a
-  script that still needs its type keeps a copy.
-- `engine` reports map files that name an unknown item. The original stopped with an error.
-- `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
-  threads are not listed as workers.
-- `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.
 - `web` runs the public site, the live connections and the management port in one process. The original
   passed everything through a worker thread over loopback, which it called "WebTransport". That was HTTP
   and WebSocket, never HTTP/3, and no client opens a browser WebTransport session, so nothing is lost.
@@ -165,13 +155,3 @@ reference output. Print reference values from the original code and put them in 
   JavaScript engine has. `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
 - `web` packs each WebSocket message by itself with its own encoder. The packed bytes differ from the
   original's; the messages are the same.
-- The world map page asks again when the map archive is damaged. The original stopped with a dead page. It
-  also refuses player positions and traces that make no sense, some of which hung the original.
-- The world map keeps time in steps of 14 ms, and one that falls behind skips what it missed. The original
-  guessed its speed from the last ten turns.
-- `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
-  its pictures were never quite the same twice. It always unpacks models on first use.
-- `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
-  server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
-- The world map leaves out place names when the archive has no fonts for them. The original drew them in a
-  system font. The shipped archive has the fonts.
