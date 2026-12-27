@@ -1,0 +1,248 @@
+namespace engine
+
+/// A quester with level 50 in everything.
+priv fn Play.quester(mut g: Play, x: i32, z: i32) -> u64 needs { ScriptServices } {
+    let p = g.join("quester", x, z)
+    for stat in 0..STAT_COUNT { g.set_level(p, stat, 50) }
+    g.step(1)
+    p
+}
+
+/// Queues the same script several times, as happens while an open window holds the queue, and lets
+/// all of them run.
+priv fn Play.drain(mut g: Play, p: u64, name: str, times: i32) needs { ScriptServices } {
+    let script = g.script(name)
+    for _ in 0..times { g.w.players[p].enqueue(script, .Normal, 0, []) }
+    for _ in 0..times * 6 {
+        g.close(p)
+        g.step(1)
+    }
+    must(!g.w.players[p].queue.any({ q => q.script == script }), "some of $name are still queued")
+}
+
+test "quests: a chisel makes one set of bone beads, and only of the pommel" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.quester(3210, 3424)
+        g.give(p, "zqbonebeads", 1)
+        g.use_item(p, "zqbonebeads")
+        g.run(p, "[opheldu,chisel]", .None, [])
+        g.close(p)
+        g.step(3)
+        assert g.count(p, "zqbonebeads") == 1
+
+        g.give(p, "zqbevsword", 1)
+        g.use_item(p, "zqbevsword")
+        g.run(p, "[opheldu,chisel]", .None, [])
+        assert g.is_waiting(p)
+        g.go_on(p)
+        assert g.count(p, "zqbevsword") == 0
+        assert g.count(p, "zqbonebeads") == 2
+    }
+}
+
+test "quests: the rocks of Cairn Isle teach nothing to those they refuse" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.quester(2795, 2979)
+        let before = g.w.players[p].stats[engine.stat.AGILITY]
+        let north = g.loc("zqclimbingrocks", 2795, 2978)
+        g.run(p, "[oploc1,zqclimbingrocks]", .Loc(north), [])
+        assert g.w.players[p].stats[engine.stat.AGILITY] == before
+        let beside = g.loc("zqclimbingrocks", 2794, 2979)
+        g.w.players[p].levels[engine.stat.AGILITY] = 1
+        g.run(p, "[oploc1,zqclimbingrocks]", .Loc(beside), [])
+        assert g.w.players[p].stats[engine.stat.AGILITY] == before
+        g.w.players[p].levels[engine.stat.AGILITY] = 50
+        g.run(p, "[oploc1,zqclimbingrocks]", .Loc(beside), [])
+        assert g.w.players[p].stats[engine.stat.AGILITY] > before
+    }
+}
+
+test "quests: a reward is paid once however often it is queued" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for name in ["[queue,complete_olaf_trial]", "[queue,complete_swensen_trial]", "[queue,reveller_trial_complete]"] {
+            let p = g.quester(2658, 3667)
+            g.set_var(p, "viking", 1)
+            g.drain(p, name, 7)
+            let votes = g.var(p, "viking") - 1
+            must(votes == 1, "$name gave $votes votes")
+        }
+
+        let hunter = g.quester(2999, 3383)
+        g.set_var(hunter, "hunt", 3)
+        g.drain(hunter, "[queue,hunt_quest_complete]", 5)
+        assert g.count(hunter, "coins") == 450
+        assert g.count(hunter, "emerald") == 1
+
+        for (name, stat, quest, stage) in [("[queue,quest_vampire_complete]", engine.stat.ATTACK, "vampire", 2i32), ("[queue,dragon_complete]", engine.stat.STRENGTH, "dragonquest", 9)] {
+            let paid: Vec<i32> = []
+            for times in 1i32..3 {
+                let p = g.quester(3210, 3424)
+                g.set_var(p, quest, stage)
+                let before = g.w.players[p].stats[stat]
+                g.drain(p, name, times)
+                paid.push(g.w.players[p].stats[stat] - before)
+            }
+            must(paid[0] > 0, "$name pays nothing")
+            must(paid[1] == paid[0], "$name paid twice")
+        }
+
+        // One that is done already.
+        let done = g.quester(39 * 64 + 24, 72 * 64 + 36)
+        g.set_var(done, "deephorror", 10)
+        let before = g.w.players[done].stats[engine.stat.MAGIC]
+        g.drain(done, "[queue,quest_horror_complete]", 1)
+        assert g.w.players[done].stats[engine.stat.MAGIC] == before
+    }
+}
+
+test "quests: ogre arrows move the chompy hunt on only when Rantz asked for them" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (stage, after) in [(65i32, 65i32), (5, 10)] {
+            let p = g.quester(2630, 2980)
+            g.set_var(p, "chompybird", stage)
+            g.set_var(p, "chompybird_kills", 1)
+            g.give(p, "ogre_arrow", 10)
+            g.use_item(p, "ogre_arrow")
+            let rantz = g.npc("rantz", 2631, 2980)
+            g.run(p, "[opnpcu,rantz]", .Npc(rantz), [])
+            for _ in 0..12 {
+                if !g.is_waiting(p) || stage == 5 && g.var(p, "chompybird") != 5 { break }
+                g.go_on(p)
+            }
+            assert g.var(p, "chompybird") == after
+            if stage == 65 { assert g.count(p, "ogre_arrow") == 10 }
+        }
+    }
+}
+
+test "quests: the intelligence report lets no Black Arm member join the Phoenix Gang" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (black_arm, after) in [(3i32, 8i32), (0, 9)] {
+            let p = g.quester(3247, 9781)
+            g.set_var(p, "phoenixgang", 8)
+            g.set_var(p, "blackarmgang", black_arm)
+            g.give(p, "intelligence_report", 1)
+            g.use_item(p, "intelligence_report")
+            let straven = g.npc("straven", 3248, 9781)
+            g.run(p, "[opnpcu,straven]", .Npc(straven), [])
+            let _ = g.finish(p, 20)
+            assert g.var(p, "phoenixgang") == after
+        }
+    }
+}
+
+test "quests: a rope goes on the winches of the Digsite with a permit only" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (stage, left) in [(2i32, 1i32), (6, 0)] {
+            for winch in ["digwinch1", "digwinch2"] {
+                let p = g.quester(3353, 3417)
+                g.set_var(p, "itexamlevel", stage)
+                g.give(p, "rope", 1)
+                g.use_item(p, "rope")
+                let id = g.loc(winch, 3353, 3416)
+                g.run(p, "[oplocu,$winch]", .Loc(id), [])
+                let ropes = g.count(p, "rope")
+                must(ropes == left, "$ropes left at $winch, stage $stage")
+            }
+        }
+    }
+}
+
+test "quests: the mine's guards lock up prisoners where their quest has got to" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (stage, x, z) in [(9i32, 51i32 * 64 + 21, 47i32 * 64 + 26), (17, 51 * 64 + 24, 147 * 64 + 29)] {
+            let p = g.quester(51 * 64 + 12, 147 * 64 + 7)
+            g.set_var(p, "desertrescue", stage)
+            g.run(p, "[proc,desertrescue_teleport_to_cell]", .None, [])
+            assert g.w.players[p].mob.at.x == x
+            assert g.w.players[p].mob.at.z == z
+        }
+    }
+}
+
+test "quests: Vanstrom asks nothing of those who have not finished Nature Spirit" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let pages: Vec<i32> = []
+        for stage in [5i32, 110] {
+            let p = g.quester(3503, 3477)
+            g.set_var(p, "druidspirit", stage)
+            let vanstrom = g.npc("route_vanstrom_klause_sitting", 3504, 3477)
+            g.run(p, "[label,vanstrom_sitting_dialogue]", .Npc(vanstrom), [])
+            pages.push(g.finish(p, 6))
+        }
+        assert pages[0] == 4
+        assert pages[1] > pages[0]
+    }
+}
+
+test "quests: beating an earlier Kolodion undoes nothing of the Mage Arena" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (name, stage) in [("kolhuman", 1i32), ("kologre", 2), ("kolspider", 3), ("kolethereal", 4), ("koldemon", 5)] {
+            for (from, to) in [(stage, stage + 1), (8i32, 8i32)] {
+                let p = g.quester(3105, 3934)
+                g.set_var(p, "magearena", from)
+                let npc = g.npc(name, 3106, 3934)
+                g.w.npcs[npc.slot].hero_points.add(g.w.players[p].name37, 50)
+                let script = g.script("[ai_queue3,$name]")
+                let s = g.w.new_script(g.d, script, .Npc(npc), .None, [])
+                g.w.run_npc_script(g.d, npc.slot, move s)
+                for _ in 0..6 {
+                    g.step(1)
+                    g.w.run_npcs(g.d)
+                }
+                let now = g.var(p, "magearena")
+                must(now == to, "$name brought stage $from to $now")
+                g.leave(p)
+            }
+        }
+    }
+}
+
+test "quests: the cart to Shilo Village costs a tenth, and at most 200" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (coins, fare) in [(100i32, 10i32), (1000, 50), (1_000_000, 200), (429_496_730, 200), (2_147_483_647, 200)] {
+            let p = g.quester(2780, 3212)
+            g.give(p, "coins", coins)
+            let on = g.me(p)
+            assert g.answer("[proc,calc_shilocart_cost]", on, .None, []) == fare
+        }
+    }
+}
+
+test "quests: nothing is staked or offered from a slot that is empty by now" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for label in ["movetoduel", "removefromduel", "movetotrade", "removefromtrade"] {
+            let p = g.quester(3210, 3424)
+            let on = g.me(p)
+            let _ = g.run_through("[label,$label]", on, .None, [.Int(5), .Int(1)])
+            assert g.carried(p).is_empty()
+        }
+    }
+}
+
+test "quests: only the one it came for may use magic on a clue's guardian" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let owner = g.quester(3210, 3424)
+        let friend = g.quester(3211, 3424)
+        let hunted = id_in(g.d.cache.varns, "npc_aggressive_player").to_u64()
+        for name in ["trail_hard", "trail_hard2"] {
+            let npc = g.npc(name, 3212, 3424)
+            g.w.npcs[npc.slot].vars[hunted] = g.w.players[owner].uid
+            let (a, b) = (g.me(friend), g.me(owner))
+            assert g.answer("[proc,npc_is_attackable_opt]", a, .Npc(npc), []) == 0
+            assert g.answer("[proc,npc_is_attackable_opt]", b, .Npc(npc), []) == 1
+        }
+    }
+}

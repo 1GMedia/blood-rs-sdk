@@ -1,0 +1,25 @@
+namespace engine
+
+/// What the hiscores will count in a player's bank once they are saved, as ids and amounts.
+priv fn Play.banked(g: Play, game: accounts.GameData, p: u64) -> Vec<(i32, i32)> fails { accounts.SaveError } {
+    let save = accounts.read_save(g.w.players[p].save_bytes(g.d.cache), game.invs, game.varps)?
+    let out: Vec<(i32, i32)> = []
+    for held in accounts.bank_of(game, save) { if held is .Some(item) { out.push((item.id, item.count)) } }
+    out
+}
+
+test "bank: the hiscores see what was put in and what was taken out, to the last item" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let game = accounts.GameData.load("${engine_dir()}/data/pack", true)?
+        let p = g.join("snapshot", 3200, 3200)
+        assert g.banked(game, p)?.is_empty()
+        let hat = g.obj("blue_partyhat")
+        assert hat == 1042
+        g.give_in(p, "bank", "blue_partyhat", 2)
+        assert g.banked(game, p)? == [(hat, 2)]
+        let bank = id_in(g.d.cache.invs, "bank")
+        assert g.w.inv_del(g.d, p, bank, hat, 2, -1)? == 2
+        assert g.banked(game, p)?.is_empty()
+    }
+}

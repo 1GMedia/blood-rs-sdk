@@ -1,0 +1,362 @@
+namespace engine
+
+/// Runs commands for a player, with another player and an item to act on. Anything but an end fails
+/// the test.
+priv fn Play.command(mut g: Play, p: u64, other: Option<u64>, target: Target, move ops: Vec<ScriptOp>) -> ScriptState needs { ScriptServices } {
+    ops.push(RETURN)
+    g.d.scripts.all.push(Script { id: -1, name: "[proc,test]", path: "test.rs2", key: engine.trigger.PROC, lines: [], int_locals: 0, text_locals: 0, int_args: 0, ops, texts: [], switches: [] })
+    let on = g.me(p)
+    let s = g.w.new_script(g.d, ScriptRef { index: g.d.scripts.all.len() - 1 }, on, target, [])
+    s.pointers |= engine.pointer.PROTECTED_PLAYER
+    if other is .Some(q) {
+        s.players[1] = .Some(g.w.player_ref(q))
+        s.pointers |= engine.pointer.PLAYER2 | engine.pointer.PROTECTED_PLAYER2
+    }
+    g.w.execute(g.d, mut s)
+    assert s.execution == .Finished
+    s
+}
+
+priv fn Play.inv(g: Play, name: str) -> i32 { id_in(g.d.cache.invs, name) }
+
+priv fn Play.is_iron(g: Play, p: u64) -> bool { g.w.players[p].ironman.eligible }
+
+priv fn Play.lost_for(g: Play, p: u64, reason: i32) -> bool { !g.is_iron(p) && g.w.players[p].ironman.reason == reason }
+
+/// Picks an item up.
+priv fn Play.pick_up(mut g: Play, p: u64, key: ObjKey) needs { ScriptServices } {
+    let inv = g.inv("inv")
+    let _ = g.command(p, .None, .Obj(key), [int(inv), op(engine.op.OBJ_TAKEITEM, 0)])
+}
+
+/// Drops the first of an item in the backpack, where all can see it. Returns it.
+priv fn Play.drop_for_all(mut g: Play, p: u64, item: str, at: Coord) -> Option<ObjKey> needs { ScriptServices } {
+    let obj = g.obj(item)
+    let slot = -1i32
+    for i in 0i32..28 { if slot == -1 && g.item_in(p, "inv", i) == obj { slot = i } }
+    let inv = g.inv("inv")
+    let _ = g.command(p, .None, .None, [int(inv), int(at.pack()), int(slot), int(200), op(engine.op.INV_DROPSLOT, 0)])
+    let key = g.w.ground.find_obj_of(at, obj, g.w.players[p].name37)?
+    g.w.ground.reveal_obj(g.d.cache, key)
+    .Some(key)
+}
+
+/// Moves what two players offer each other to `to`.
+priv fn Play.exchange(mut g: Play, a: u64, b: u64, from: str, to: str, side: i32) needs { ScriptServices } {
+    let (source, target) = (g.inv(from), g.inv(to))
+    let _ = g.command(a, .Some(b), .None, [int(source), int(target), op(engine.op.BOTH_MOVEINV, side)])
+}
+
+priv fn Play.swap_items(mut g: Play, a: u64, b: u64, from_a: [str], from_b: [str]) needs { ScriptServices } {
+    for item in from_a { g.give_in(a, "tradeoffer", item, 1) }
+    for item in from_b { g.give_in(b, "tradeoffer", item, 1) }
+    for side in 0i32..2 { g.exchange(a, b, "tradeoffer", "inv", side) }
+}
+
+priv fn Play.newcomer(mut g: Play, name: str) -> u64 { g.join(name, 3222, 3222) }
+
+/// Writes a save's checksum over its last four bytes.
+priv fn seal_save(mut bytes: Vec<u8>) {
+    let end = bytes.len() - 4
+    let sum = std.hash.crc32(bytes[0..end])
+    bytes.truncate(end)
+    for shift in [24u32, 16, 8, 0] { bytes.push((sum >> shift).to_u8()) }
+}
+
+test "ironman: standing, limits and the first reason survive a save" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.newcomer("fresh_im")
+        assert g.w.players[p].ironman == Ironman { eligible: true, reason: engine.ironman_reason.NONE, pvp_xp: 0, shop_advantage: 0 }
+        // Exactly at both limits.
+        g.w.players[p].ironman.add_pvp_xp(100_000)
+        g.w.players[p].ironman.buy(9000, 10_000)
+        assert g.is_iron(p)
+        let bytes = g.w.players[p].save_bytes(g.d.cache)
+        let again = g.reload(bytes)?
+        assert again.ironman == Ironman { eligible: true, reason: engine.ironman_reason.NONE, pvp_xp: 100_000, shop_advantage: 1000 }
+
+        again.ironman.add_pvp_xp(1)
+        assert !again.ironman.eligible && again.ironman.reason == engine.ironman_reason.PVP_XP
+        again.ironman.disqualify(engine.ironman_reason.TRADE)
+        assert again.ironman.reason == engine.ironman_reason.PVP_XP
+        let last = g.reload(again.save_bytes(g.d.cache))?
+        assert !last.ironman.eligible && last.ironman.reason == engine.ironman_reason.PVP_XP && last.ironman.pvp_xp == 100_001
+
+        // The version stays, or older servers would lock players out after a rollback.
+        assert (bytes[2], bytes[3]) == (0, 10)
+        // Without both blocks, as before there were iron men: 14 and 92 bytes.
+        let plain = bytes[0..bytes.len() - 106].to_vec()
+        seal_save(mut plain)
+        assert accounts.save_is_valid(plain)
+        let legacy = g.reload(plain)?
+        assert !legacy.ironman.eligible && legacy.ironman.reason == engine.ironman_reason.LEGACY
+        assert g.reload(legacy.save_bytes(g.d.cache))?.ironman.reason == engine.ironman_reason.LEGACY
+        // Without the count of logins only.
+        let earlier = bytes[0..bytes.len() - 92].to_vec()
+        seal_save(mut earlier)
+        let kept = g.reload(earlier)?
+        assert kept.ironman.eligible && kept.ironman.shop_advantage == 1000 && kept.relogs == 0
+    }
+}
+
+test "ironman: one may pick up what the world and oneself put down, and nothing of others" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let (logs, coins) = (g.obj("logs"), g.obj("coins"))
+        let (alice, bob) = (g.newcomer("alice_im"), g.newcomer("bob_im"))
+        let here = Coord { level: 0, x: 3222, z: 3222 }
+        let spawn = g.w.ground.add_obj(g.d.cache, Obj.new(here, .Respawn, logs, 1), NOBODY, 0)
+        g.pick_up(alice, spawn)
+        assert g.count(alice, "logs") == 1
+        assert g.is_iron(alice)
+
+        // Its owner is known also when all can see it.
+        let dropped = g.drop_for_all(alice, "logs", here)
+        assert dropped is .Some(_)
+        if dropped is .Some(key) {
+            assert g.w.ground.obj(key) is .Some(o) && o.receiver == NOBODY && o.owner == g.w.players[alice].name37
+            g.pick_up(alice, key)
+        }
+        assert g.count(alice, "logs") == 1
+        assert g.is_iron(alice)
+
+        // What one leaves in death.
+        let grave = Coord { x: 3223, ..here }
+        let inv = g.inv("inv")
+        let _ = g.command(alice, .None, .None, [int(inv), int(grave.pack()), int(200), op(engine.op.INV_DROPALL, 0)])
+        assert g.count(alice, "logs") == 0
+        let pile = g.w.ground.find_obj(grave, logs, g.w.players[alice].name37)
+        assert pile is .Some(_)
+        if pile is .Some(key) {
+            assert g.w.ground.obj(key) is .Some(o) && o.owner == g.w.players[alice].name37
+            g.pick_up(alice, key)
+        }
+        assert g.count(alice, "logs") == 1
+        assert g.is_iron(alice)
+
+        let left = g.drop_for_all(alice, "logs", Coord { x: 3224, ..here })
+        assert left is .Some(_)
+        if left is .Some(key) { g.pick_up(bob, key) }
+        assert g.count(bob, "logs") == 1
+        assert g.lost_for(bob, engine.ironman_reason.GROUND_PICKUP)
+
+        // Coins of two that became one pile.
+        let (a, b) = (g.newcomer("stack_a"), g.newcomer("stack_b"))
+        let there = Coord { x: 3225, ..here }
+        for owner in [a, b] {
+            let obj = Obj { owner: g.w.players[owner].name37, origin: .PlayerDrop, ..Obj.new(there, .Despawn, coins, 50) }
+            let _ = g.w.ground.add_obj(g.d.cache, obj, NOBODY, 200)
+        }
+        let merged = g.w.ground.find_obj(there, coins, g.w.players[a].name37)
+        assert merged is .Some(_)
+        if merged is .Some(key) {
+            assert g.w.ground.obj(key) is .Some(o) && o.count == 100 && o.owner == SHARED_OWNER
+            g.pick_up(a, key)
+        }
+        assert g.lost_for(a, engine.ironman_reason.GROUND_PICKUP)
+        assert is_quiet()
+    }
+}
+
+test "ironman: loot of players and of the party room costs one's standing" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let logs = g.obj("logs")
+        let inv = g.inv("inv")
+        let (killer, victim) = (g.newcomer("killer_im"), g.newcomer("victim_im"))
+        let here = Coord { level: 0, x: 3226, z: 3222 }
+        g.give(victim, "logs", 1)
+        let _ = g.command(victim, .Some(killer), .None, [int(inv), int(here.pack()), int(0), int(200), op(engine.op.BOTH_DROPSLOT, 0)])
+        let loot = g.w.ground.find_obj_of(here, logs, g.w.players[killer].name37)
+        assert loot is .Some(_)
+        if loot is .Some(key) {
+            assert g.w.ground.obj(key) is .Some(o) && o.origin == .PvpLoot && o.owner == g.w.players[victim].name37
+            g.pick_up(killer, key)
+        }
+        assert g.lost_for(killer, engine.ironman_reason.PVP_LOOT)
+
+        let guest = g.newcomer("party_im")
+        let there = Coord { x: 3227, ..here }
+        let room = g.inv("partyroom_dropinv")
+        g.give_in(guest, "partyroom_dropinv", "logs", 1)
+        let s = g.command(guest, .None, .None, [int(room), int(there.pack()), int(logs), int(1), int(100), op(engine.op.INV_DROPITEM, 0)])
+        let held: Option<ObjKey> = if s.objs[0] is .Some(o) { o.key } else { .None }
+        assert held is .Some(_)
+        if held is .Some(key) {
+            assert g.w.ground.obj(key) is .Some(o) && o.origin == .PartyRoom && o.owner == SHARED_OWNER
+            g.pick_up(guest, key)
+        }
+        assert g.lost_for(guest, engine.ironman_reason.PARTY_ROOM)
+        assert is_quiet()
+    }
+}
+
+test "ironman: trades and stakes cost both their standing, but not when nothing changes hands" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        for (from, to, item, count, reason) in [("tradeoffer", "inv", "logs", 1i32, engine.ironman_reason.TRADE), ("dueloffer", "duelwinnings", "coins", 500, engine.ironman_reason.DUEL_STAKE)] {
+            let (a, b) = (g.newcomer("trade_a"), g.newcomer("trade_b"))
+            g.exchange(a, b, from, to, 0)
+            assert g.is_iron(a) && g.is_iron(b)
+            g.give_in(a, from, item, count)
+            g.exchange(a, b, from, to, 0)
+            assert g.lost_for(a, reason) && g.lost_for(b, reason)
+        }
+        assert is_quiet()
+    }
+}
+
+test "ironman: partners in a quest may hand each other its items, and only those" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        for item in ["phoenixkey2", "arravshield1", "arravshield2", "arravcertificate", "misc_key", "grip_keys", "petecandlestick"] {
+            assert g.obj(item) != -1
+            assert is_partner_quest_item(item)
+        }
+        let (a, b) = (g.newcomer("quest_a"), g.newcomer("quest_b"))
+        g.swap_items(a, b, ["arravshield1"], ["petecandlestick"])
+        g.swap_items(a, b, ["cert_petecandlestick"], [])
+        assert g.count(b, "arravshield1") == 1
+        assert g.count(a, "petecandlestick") == 1
+        assert g.is_iron(a) && g.is_iron(b)
+
+        let shield = g.obj("arravshield1")
+        let drop = g.w.ground.add_obj(g.d.cache, Obj.new(Coord { level: 0, x: 3228, z: 3222 }, .Despawn, shield, 1), g.w.players[a].name37, 200)
+        g.w.ground.reveal_obj(g.d.cache, drop)
+        g.pick_up(b, drop)
+        assert g.count(b, "arravshield1") == 2
+        assert g.is_iron(b)
+
+        g.swap_items(a, b, ["arravshield1"], ["logs"])
+        assert !g.is_iron(a) && !g.is_iron(b)
+        assert is_quiet()
+    }
+}
+
+test "ironman: the commands for shops and fights count at the world's rate" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let first = g.newcomer("shop_a")
+        let _ = g.command(first, .None, .None, [int(5), int(-1), op(engine.op.IRONMAN_SHOP_BUY, 0)])
+        assert g.lost_for(first, engine.ironman_reason.SHOP_UNSTOCKED)
+
+        let p = g.newcomer("shop_b")
+        // Less than a tenth off is ordinary.
+        let _ = g.command(p, .None, .None, [int(91_000), int(100_000), op(engine.op.IRONMAN_SHOP_BUY, 0)])
+        assert g.w.players[p].ironman.shop_advantage == 0
+        let _ = g.command(p, .None, .None, [int(9000), int(10_000), op(engine.op.IRONMAN_SHOP_BUY, 0)])
+        assert g.w.players[p].ironman.shop_advantage == 1000
+        assert g.is_iron(p)
+        let _ = g.command(p, .None, .None, [int(9), int(10), op(engine.op.IRONMAN_SHOP_BUY, 0)])
+        assert g.lost_for(p, engine.ironman_reason.SHOP_PRICE_MANIPULATION)
+
+        g.d.config.node.xp_rate = 25
+        let fighter = g.newcomer("pvp_a")
+        let _ = g.command(fighter, .None, .None, [int(4000), op(engine.op.IRONMAN_PVP_XP, 0)])
+        assert g.is_iron(fighter)
+        assert g.w.players[fighter].ironman.pvp_xp == 100_000
+        let _ = g.command(fighter, .None, .None, [int(1), op(engine.op.IRONMAN_PVP_XP, 0)])
+        assert g.lost_for(fighter, engine.ironman_reason.PVP_XP)
+        assert is_quiet()
+    }
+}
+
+/// A customer with money at a shop.
+priv fn Play.shopper(mut g: Play, name: str, shop: str, buys: i32, sells: i32, haggle: i32, coins: i32) -> u64 {
+    let p = g.newcomer(name)
+    g.set_var(p, "shop", g.inv(shop))
+    g.set_var(p, "shop_buy", buys)
+    g.set_var(p, "shop_sell", sells)
+    g.set_var(p, "shop_haggle", haggle)
+    g.give(p, "coins", coins)
+    p
+}
+
+priv fn Play.buy(mut g: Play, p: u64, item: str, count: i32) needs { ScriptServices } {
+    let obj = g.obj(item)
+    g.run(p, "[label,buy_item]", .None, [.Int(obj), .Int(count)])
+    assert !g.is_waiting(p)
+}
+
+test "ironman: shops cost one's standing for what others sold there or left cheap" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        // Neither is stock of theirs.
+        for (shop, buys, sells, item, coins) in [("generalshop1", 400i32, 1300i32, "logs", 1000i32), ("fishingguild", 700, 1000, "raw_lobster", 5000)] {
+            let p = g.shopper("shop_gen", shop, buys, sells, 30, coins)
+            g.give_in(p, shop, item, 1)
+            g.buy(p, item, 1)
+            must(g.count(p, item) == 1, "$shop sold no $item")
+            assert g.lost_for(p, engine.ironman_reason.SHOP_UNSTOCKED)
+        }
+
+        let runes = g.shopper("shop_rune", "runeshop", 700, 1000, 1, 10_000)
+        g.buy(runes, "firerune", 10)
+        assert g.count(runes, "firerune") == 10
+        assert g.is_iron(runes)
+        assert g.w.players[runes].ironman.shop_advantage == 0
+
+        // Someone dumped fifty swords.
+        let bargain = g.shopper("shop_manip", "swordshop", 600, 1000, 20, 1_000_000)
+        g.give_in(bargain, "swordshop", "adamant_sword", 50)
+        g.buy(bargain, "adamant_sword", 10)
+        assert g.lost_for(bargain, engine.ironman_reason.SHOP_PRICE_MANIPULATION)
+
+        // Two more than usual is nothing out of the ordinary.
+        let little = g.shopper("shop_little", "runiteshop", 700, 1000, 20, 1_000_000)
+        g.give_in(little, "runiteshop", "rune_platelegs", 2)
+        g.buy(little, "rune_platelegs", 1)
+        assert g.count(little, "rune_platelegs") == 1
+        assert g.w.players[little].ironman.shop_advantage == 0
+
+        // Selling to an empty shelf does not count, nor does buying it back.
+        let seller = g.shopper("shop_sell", "swordshop", 600, 1000, 20, 100_000)
+        let stock = g.count_in(seller, "swordshop", "adamant_sword")
+        let sword = g.obj("adamant_sword")
+        assert g.w.inv_del(g.d, seller, g.inv("swordshop"), sword, stock, -1)? == stock
+        g.give(seller, "adamant_sword", 1)
+        g.run(seller, "[label,sell_item]", .None, [.Int(sword), .Int(1)])
+        assert g.count(seller, "adamant_sword") == 0
+        g.buy(seller, "adamant_sword", 1)
+        assert g.count(seller, "adamant_sword") == 1
+        assert g.w.players[seller].ironman.shop_advantage == 0
+        assert g.is_iron(seller)
+        assert is_quiet()
+    }
+}
+
+test "ironman: to burn logs that another dropped costs one's standing" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.clear_ground(3230, 3230, 0)
+        let logs = g.obj("logs")
+        for (own, x) in [(true, 3230i32), (false, 3234)] {
+            let p = g.newcomer("fm_test")
+            let at = Coord { level: 0, x, z: 3230 }
+            let owner = if own { g.w.players[p].name37 } else { 999 }
+            let key = g.w.ground.add_obj(g.d.cache, Obj.new(at, .Despawn, logs, 1), owner, 200)
+            g.run(p, "[proc,firemaking_success]", .Obj(key), [.Int(at.pack()), .Int(logs)])
+            assert g.w.players[p].stats[FIREMAKING] > 0
+            if own { assert g.is_iron(p) } else { assert g.lost_for(p, engine.ironman_reason.GROUND_PICKUP) }
+        }
+        assert is_quiet()
+    }
+}
+
+test "ironman: experience from fighting players counts after the world's multiplier" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.d.config.node.xp_rate = 25
+        let p = g.newcomer("pvp_script")
+        // One damage gives 4 experience in attack and 1.3 in hitpoints.
+        g.run(p, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(1), .Int(1000)])
+        assert g.is_iron(p)
+        assert g.w.players[p].ironman.pvp_xp == 1325
+        for _ in 0..7 { g.run(p, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(10), .Int(1000)]) }
+        assert g.is_iron(p)
+        g.run(p, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(10), .Int(1000)])
+        assert g.lost_for(p, engine.ironman_reason.PVP_XP)
+        assert is_quiet()
+    }
+}

@@ -1,0 +1,372 @@
+// A world with all of the game's content and nobody but the test in it, for tests of what the
+// content's scripts do. It needs the packed data: run `packer build` in the engine's directory first.
+
+namespace engine
+
+/// What the tests of the content run with: the real files, but no time, no output and no exchange.
+pub bundle Quiet = { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed }
+
+/// The world and what it is run with. Players in it have no client.
+pub struct Play {
+    d: GameData
+    w: World
+}
+
+/// Fails the test with a reason.
+priv fn must(ok: bool, why: str) {
+    let wrong = if ok { "" } else { why.clone() }
+    assert wrong == ""
+}
+
+/// Where the engine is from here: tests run in its directory or in the repository's.
+priv fn engine_dir() -> str needs { std.sys.Fs } {
+    let near: Option<bool> = try std.sys.Fs.exists("data/symbols")
+    if near == .Some(true) { "." } else { "server/engine" }
+}
+
+/// The content without its map: no ground, no npcs.
+pub fn Play.bare() -> Play needs { std.sys.Fs, std.sys.Stdio } fails { LoadFault } {
+    let dir = engine_dir()
+    let config = WorldConfig {}
+    config.build.src_dir = "$dir/../content"
+    let d = GameData.load(config, "$dir/data/pack", Scripts.new()) catch {
+        e => {
+            must(false, "the packed data does not load: ${e.why}")
+            fail e
+        }
+    }
+    let w = World.new(d)
+    // The clock stands still at 0, which would stand for a world that was never asked when it began.
+    w.boot_id = 1_000_000
+    let g = Play { d, w }
+    g.set_tick(1)
+    g.shuffle(1)
+    g
+}
+
+/// The content with its map and everyone who lives there.
+pub fn Play.full() -> Play needs { std.sys.Fs, std.sys.Stdio } fails { LoadFault } {
+    let g = Play.bare()?
+    g.w.load_maps(g.d)?
+    g
+}
+
+/// Lets the dice fall as `seed` says, for the next half a million throws.
+pub fn Play.shuffle(mut g: Play, seed: u64) { g.w.dice.pool = std.rand.stream_bytes(seed, 4_000_000) }
+
+/// Makes flat empty ground around a tile.
+pub fn Play.clear_ground(mut g: Play, x: i32, z: i32, level: i32) {
+    for dx in [-8i32, 0, 8] { for dz in [-8i32, 0, 8] { g.w.ground.collision.allocate(x + dx, z + dz, level) } }
+}
+
+/// The id of a config that must exist.
+priv fn id_in<T>(all: rscache.Configs<T>, name: str) -> i32 {
+    let id = all.id_of(name)
+    must(id != -1, "there is no $name")
+    id
+}
+
+pub fn Play.obj(g: Play, name: str) -> i32 { id_in(g.d.cache.objs, name) }
+
+pub fn Play.com(g: Play, name: str) -> i32 {
+    let id = g.d.cache.components.id_of(name)
+    must(id != -1, "there is no component $name")
+    id
+}
+
+/// The window a component belongs to.
+pub fn Play.window_of(g: Play, name: str) -> i32 { if g.d.cache.components.get(g.com(name)) is .Some(c) { c.root_layer } else { -1 } }
+
+pub fn Play.script(g: Play, name: str) -> ScriptRef {
+    let found = g.d.scripts.by_name(name)
+    must(found.is_some(), "there is no script $name")
+    found ?? ScriptRef { index: 0 }
+}
+
+// ---- players ----
+
+/// Puts a new player in the world, without its login script.
+pub fn Play.join(mut g: Play, name: str, x: i32, z: i32) -> u64 { g.join_at(name, Coord { level: 0, x, z }) }
+
+pub fn Play.join_at(mut g: Play, name: str, at: Coord) -> u64 { g.bring(name, accounts.SavedPlayer.fresh(), at) }
+
+/// Puts a saved player in the world, at a tile of its own.
+pub fn Play.bring(mut g: Play, name: str, saved: accounts.SavedPlayer, at: Coord) -> u64 {
+    let slot = 1u64
+    while g.w.players[slot].slot != -1 { slot += 1 }
+    let me = Player.restore(g.d.cache, name, saved)
+    me.mob.at = at
+    me.mob.active = true
+    me.safe_at = at
+    me.slot = slot.to_i32()
+    me.serial = g.w.new_serial()
+    g.w.last_uid += 1
+    me.uid = g.w.last_uid
+    g.w.players[slot] = move me
+    let _ = g.w.uids.insert(g.w.last_uid, g.w.player_ref(slot))
+    g.w.turns[0].push(slot)
+    g.w.infos.add_player(slot.to_i32())
+    g.w.ground.enter_player(at, slot.to_i32())
+    slot
+}
+
+/// Takes a player out of the world, without its logout script.
+pub fn Play.leave(mut g: Play, p: u64) {
+    let slot = g.w.players[p].slot
+    g.w.ground.leave_player(g.w.players[p].mob.at, slot)
+    g.w.infos.remove_player(slot)
+    let _ = g.w.uids.remove(g.w.players[p].uid)
+    for group in mut g.w.turns { group.retain { other => other != p } }
+    g.w.players[p] = Player.blank()
+}
+
+/// Lets a player's client show its backpack, as a login does.
+pub fn Play.show_bag(mut g: Play, p: u64) {
+    let com = g.com("inventory:inv")
+    let window = g.window_of("inventory:inv")
+    g.w.players[p].tabs[3] = window
+    let uid = g.w.players[p].uid
+    g.w.players[p].inv_listen_on_com(g.d.cache, g.d.cache.inv, com, uid)
+}
+
+/// Gives a player a client that takes everything it is sent.
+pub fn Play.connect(mut g: Play, p: u64) {
+    g.w.players[p].client = .Some(Client { socket: p, reader: PacketReader.new(), writer: PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0])) })
+}
+
+/// Whether a client was sent these messages since it was connected, and nothing else.
+pub fn Play.was_sent(g: Play, p: u64, messages: [ServerMessage]) -> bool {
+    let writer = PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0]))
+    let bytes: Vec<u8> = []
+    for m in messages { bytes.push_bytes(writer.write(m)) }
+    if g.w.players[p].client is .Some(c) { c.out == bytes } else { false }
+}
+
+/// Whether a text is anywhere in what a client was sent since it was connected.
+pub fn Play.was_told(g: Play, p: u64, text: str) -> bool {
+    let wanted = std.bytes.of_str(text)
+    let .Some(c) = g.w.players[p].client else { return false }
+    if c.out.len() < wanted.len() { return false }
+    for i in 0..c.out.len() - wanted.len() + 1 { if std.bytes.eq(c.out[i..i + wanted.len()], wanted) { return true } }
+    false
+}
+
+pub fn Play.var(g: Play, p: u64, name: str) -> i32 { g.w.players[p].vars[id_in(g.d.cache.varps, name).to_u64()] }
+
+pub fn Play.set_var(mut g: Play, p: u64, name: str, value: i32) { g.w.players[p].vars[id_in(g.d.cache.varps, name).to_u64()] = value }
+
+pub fn Play.varbit(g: Play, p: u64, name: str) -> i32 { g.w.players[p].get_varbit(g.d.cache, id_in(g.d.cache.varbits, name)) }
+
+pub fn Play.set_varbit(mut g: Play, p: u64, name: str, value: i32) { g.w.players[p].set_varbit(g.d.cache, id_in(g.d.cache.varbits, name), value) }
+
+/// Sets a skill's level, with and without boosts.
+pub fn Play.set_level(mut g: Play, p: u64, stat: u64, level: i32) {
+    g.w.players[p].levels[stat] = level
+    g.w.players[p].base_levels[stat] = level
+}
+
+// ---- items ----
+
+/// How many of an item a player has in one of its inventories.
+pub fn Play.count_in(mut g: Play, p: u64, inv: str, item: str) -> i32 {
+    let obj = g.obj(item)
+    let id = id_in(g.d.cache.invs, inv)
+    let at = g.w.find_inv(g.d, p, id)
+    if at is .Some(place) { g.w.inv_at(p, place).count(obj) } else { -1 }
+}
+
+pub fn Play.count(mut g: Play, p: u64, item: str) -> i32 { g.count_in(p, "inv", item) }
+
+pub fn Play.give_in(mut g: Play, p: u64, inv: str, item: str, count: i32) {
+    let obj = g.obj(item)
+    let id = id_in(g.d.cache.invs, inv)
+    let got: Option<i32> = try g.w.inv_add(g.d, p, id, obj, count)
+    must(got == .Some(count), "no room for $count of $item")
+}
+
+pub fn Play.give(mut g: Play, p: u64, item: str, count: i32) { g.give_in(p, "inv", item, count) }
+
+pub fn Play.take(mut g: Play, p: u64, item: str, count: i32) {
+    let obj = g.obj(item)
+    let got: Option<i32> = try g.w.inv_del(g.d, p, g.d.cache.inv, obj, count, -1)
+    must(got == .Some(count), "there were not $count of $item")
+}
+
+/// Puts items in a slot, in place of what is there.
+pub fn Play.put(mut g: Play, p: u64, inv: str, slot: i32, item: str, count: i32) {
+    let obj = g.obj(item)
+    let id = id_in(g.d.cache.invs, inv)
+    let done = try g.w.inv_set(g.d, p, id, obj, count, slot)
+    must(done is .Ok(_), "slot $slot of $inv does not exist")
+}
+
+/// The id of the item in a slot, or -1.
+pub fn Play.item_in(mut g: Play, p: u64, inv: str, slot: i32) -> i32 {
+    let id = id_in(g.d.cache.invs, inv)
+    let .Some(place) = g.w.find_inv(g.d, p, id) else { return -1 }
+    if g.w.inv_at(p, place).get(slot) is .Some(item) { item.id } else { -1 }
+}
+
+/// The ids of what a player carries.
+pub fn Play.carried(mut g: Play, p: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for slot in 0i32..28 {
+        let id = g.item_in(p, "inv", slot)
+        if id != -1 { out.push(id) }
+    }
+    out
+}
+
+/// Makes an item in the backpack the one that is used on something.
+pub fn Play.use_item(mut g: Play, p: u64, item: str) {
+    let obj = g.obj(item)
+    g.w.players[p].last_use_item = obj
+    g.w.players[p].last_use_slot = 0
+    for slot in 0i32..28 { if g.item_in(p, "inv", slot) == obj { g.w.players[p].last_use_slot = slot } }
+}
+
+// ---- npcs and locs ----
+
+pub fn Play.npc(mut g: Play, name: str, x: i32, z: i32) -> NpcRef { g.npc_at(name, Coord { level: 0, x, z }) }
+
+/// Adds an npc for the next few hours.
+pub fn Play.npc_at(mut g: Play, name: str, at: Coord) -> NpcRef {
+    let kind = id_in(g.d.cache.npcs, name)
+    let npc = match g.d.cache.npcs.get(kind) { .Some(k) => Npc.new(g.d.cache, at, k, .Despawn), .None => Npc.blank() }
+    let added = g.w.add_npc(g.d, move npc, 50_000)
+    assert added.is_some()
+    added ?? NpcRef { slot: 0, serial: 0 }
+}
+
+/// Adds a piece of scenery that lies as the map would have it.
+pub fn Play.loc(mut g: Play, name: str, x: i32, z: i32) -> LocKey {
+    let id = id_in(g.d.cache.locs, name)
+    let (width, length) = if g.d.cache.locs.get(id) is .Some(kind) { (kind.width, kind.length) } else { (1i32, 1i32) }
+    g.w.ground.add_loc(g.d.cache, Loc.new(Coord { level: 0, x, z }, width, length, .Despawn, id, 10, 0), 50_000)
+}
+
+// ---- scripts ----
+
+/// Runs a script for a player with protected access, as a click does. It may be left waiting.
+pub fn Play.run(mut g: Play, p: u64, name: str, target: Target, move args: Vec<ScriptArg>) needs { ScriptServices } {
+    let script = g.script(name)
+    g.run_ref(p, script, target, move args)
+}
+
+pub fn Play.run_ref(mut g: Play, p: u64, script: ScriptRef, target: Target, move args: Vec<ScriptArg>) needs { ScriptServices } {
+    let me = g.w.player_ref(p)
+    let s = g.w.new_script(g.d, script, .Player(me), target, move args)
+    must(g.w.run_player_script(g.d, p, move s, true, false), "the player is not free to run ${g.d.scripts.get(script).name}")
+}
+
+/// The script of a trigger for a type of config, which must exist.
+pub fn Play.trigger(g: Play, trigger: i32, kind: i32, category: i32) -> ScriptRef {
+    let found = g.d.scripts.by_trigger(trigger, kind, category)
+    must(found.is_some(), "trigger $trigger has no script for $kind")
+    found ?? ScriptRef { index: 0 }
+}
+
+/// Runs a script that ends at once.
+pub fn Play.run_through(mut g: Play, name: str, on: Target, target: Target, move args: Vec<ScriptArg>) -> ScriptState needs { ScriptServices } {
+    let script = g.script(name)
+    let s = g.w.new_script(g.d, script, on, target, move args)
+    g.w.execute(g.d, mut s)
+    must(s.execution == .Finished, "$name did not end")
+    s
+}
+
+/// The number that a script answers.
+pub fn Play.answer(mut g: Play, name: str, on: Target, target: Target, move args: Vec<ScriptArg>) -> i32 needs { ScriptServices } {
+    let s = g.run_through(name, on, target, move args)
+    s.pop_int()
+}
+
+pub fn Play.me(g: Play, p: u64) -> Target { .Player(g.w.player_ref(p)) }
+
+/// Lets the script that waits for a player go on, whatever it waits for.
+pub fn Play.go_on(mut g: Play, p: u64) needs { ScriptServices } {
+    g.w.players[p].mob.delayed = false
+    let waiting = std.mem.take(mut g.w.players[p].active_script)
+    if move waiting is .Some(s) { let _ = g.w.run_player_script(g.d, p, move s, true, true) }
+}
+
+pub fn Play.is_waiting(g: Play, p: u64) -> bool { g.w.players[p].active_script is .Some(_) }
+
+/// Lets the waiting script go on until it ends, and returns how many times it waited.
+pub fn Play.finish(mut g: Play, p: u64, most: i32) -> i32 needs { ScriptServices } {
+    let times = 0i32
+    while times < most && g.is_waiting(p) {
+        g.go_on(p)
+        times += 1
+    }
+    times
+}
+
+/// Answers the script that asks a player for a number.
+pub fn Play.enter(mut g: Play, p: u64, number: i32) needs { ScriptServices } {
+    assert g.is_asked_for_number(p)
+    let waiting = std.mem.take(mut g.w.players[p].active_script)
+    if move waiting is .Some(s) {
+        s.last_int = number
+        let _ = g.w.run_player_script(g.d, p, move s, true, true)
+    }
+}
+
+pub fn Play.is_asked_for_number(g: Play, p: u64) -> bool { if g.w.players[p].active_script is .Some(s) { s.execution == .CountDialog } else { false } }
+
+/// Lets the waiting script go on until it asks for a number. False when it ends without that.
+pub fn Play.until_asked(mut g: Play, p: u64) -> bool needs { ScriptServices } {
+    for _ in 0..50 {
+        if g.is_asked_for_number(p) { return true }
+        if !g.is_waiting(p) { return false }
+        g.go_on(p)
+    }
+    false
+}
+
+/// Whether nothing was reported, such as a script that failed. That there is no key for logins does
+/// not count.
+priv fn is_quiet() -> bool needs { std.sys.Stdio.CaptureControl } {
+    let said: Option<str> = try std.sys.Stdio.Capture.stderr_text()
+    for line in (said ?? "?").split("\n") { if !line.is_empty() && !line.starts_with("No usable key") { return false } }
+    true
+}
+
+/// The id of the script that waits for a player, or 0.
+pub fn Play.waiting_id(g: Play, p: u64) -> u64 { if g.w.players[p].active_script is .Some(s) { s.id } else { 0 } }
+
+/// Lets a player die as far as to where its script waits. Returns that script's id.
+pub fn Play.start_dying(mut g: Play, p: u64) -> u64 needs { ScriptServices } {
+    g.run(p, "[queue,player_death]", .None, [.Int(0)])
+    assert g.var(p, "death") == 1
+    assert g.w.players[p].mob.delayed && g.is_waiting(p)
+    g.waiting_id(p)
+}
+
+/// The player that a save makes.
+pub fn Play.reload(g: Play, bytes: [u8]) -> Player fails { accounts.SaveError } {
+    Player.restore(g.d.cache, "reloaded", accounts.read_save(bytes, g.d.cache.invs, g.d.cache.varps)?)
+}
+
+/// Queues a script for a player.
+pub fn Play.queue(mut g: Play, p: u64, name: str, kind: QueueKind, delay: i32, move args: Vec<ScriptArg>) {
+    let script = g.script(name)
+    g.w.players[p].enqueue(script, kind, delay, move args)
+}
+
+pub fn Play.pass_tick(mut g: Play) { g.set_tick(g.w.tick + 1) }
+
+pub fn Play.set_tick(mut g: Play, tick: i32) {
+    g.w.tick = tick
+    g.w.ground.tick = tick
+}
+
+/// Gives every player that many turns.
+pub fn Play.step(mut g: Play, times: i32) needs { ScriptServices } {
+    for _ in 0..times {
+        g.pass_tick()
+        for p in g.w.online() { g.w.player_turn(g.d, p) }
+    }
+}
+
+pub fn Play.close(mut g: Play, p: u64) needs { ScriptServices } { g.w.close_modal(g.d, p, true) }
