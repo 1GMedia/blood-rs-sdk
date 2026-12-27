@@ -1,0 +1,128 @@
+namespace sdk
+
+/// Something the game client can do. `reason` is a note for its logs.
+@derive(std.Json, std.Eq)
+@std.Json(tag: "type", rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum Action {
+    None { reason: str = "SDK" }
+    Wait {
+        reason: str = "SDK"
+        @std.Json(omit_empty: true)
+        ticks: Option<i32> = .None
+    }
+    TalkToNpc { npc_index: i32, reason: str = "SDK" }
+    InteractNpc { npc_index: i32, option_index: i32, reason: str = "SDK" }
+    InteractPlayer {
+        player_index: i32
+        option_index: i32
+        @std.Json(omit_empty: true)
+        approach: Option<bool> = .None
+        reason: str = "SDK"
+    }
+    ClickDialogOption {
+        option_index: i32
+        reason: str = "SDK"
+        @std.Json(omit_empty: true)
+        guard: Option<DialogGuard> = .None
+    }
+    /// Presses a plain button or a spell.
+    ClickComponent { component_id: i32, reason: str = "SDK" }
+    /// Picks an option on an item slot of an interface, such as "Make 5" at an anvil.
+    ClickComponentWithOption {
+        component_id: i32
+        option_index: i32
+        @std.Json(omit_empty: true)
+        slot: Option<i32> = .None
+        reason: str = "SDK"
+    }
+    AcceptCharacterDesign { reason: str = "SDK" }
+    RandomizeCharacterDesign { reason: str = "SDK" }
+    WalkTo {
+        x: i32
+        z: i32
+        @std.Json(omit_empty: true)
+        running: Option<bool> = .None
+        reason: str = "SDK"
+    }
+    UseInventoryItem {
+        slot: i32
+        option_index: i32
+        @std.Json(omit_empty: true)
+        interface_id: Option<i32> = .None
+        reason: str = "SDK"
+    }
+    UseEquipmentItem { slot: i32, option_index: i32, reason: str = "SDK" }
+    DropItem { slot: i32, reason: str = "SDK" }
+    PickupItem { x: i32, z: i32, item_id: i32, reason: str = "SDK" }
+    InteractGroundItem { x: i32, z: i32, item_id: i32, option_index: i32, reason: str = "SDK" }
+    InteractLoc { x: i32, z: i32, loc_id: i32, option_index: i32, reason: str = "SDK" }
+    ShopBuy { slot: i32, amount: i32, reason: str = "SDK" }
+    ShopSell { slot: i32, amount: i32, reason: str = "SDK" }
+    CloseShop { reason: str = "SDK" }
+    CloseModal { reason: str = "SDK" }
+    SetCombatStyle { style: i32, reason: str = "SDK" }
+    SetSpecialAttack { on: bool, reason: str = "SDK" }
+    UseItemOnItem { source_slot: i32, target_slot: i32, reason: str = "SDK" }
+    UseItemOnLoc { item_slot: i32, x: i32, z: i32, loc_id: i32, reason: str = "SDK" }
+    UseItemOnNpc { item_slot: i32, npc_index: i32, reason: str = "SDK" }
+    Say { message: str, reason: str = "SDK" }
+    PrivateMessage { target_name: str, message: str, reason: str = "SDK" }
+    SpellOnNpc { npc_index: i32, spell_component: i32, reason: str = "SDK" }
+    SpellOnPlayer { player_index: i32, spell_component: i32, reason: str = "SDK" }
+    SpellOnItem { slot: i32, spell_component: i32, reason: str = "SDK" }
+    SpellOnGroundItem { x: i32, z: i32, item_id: i32, spell_component: i32, reason: str = "SDK" }
+    SpellOnLoc { x: i32, z: i32, loc_id: i32, spell_component: i32, reason: str = "SDK" }
+    SetTab { tab_index: i32, reason: str = "SDK" }
+    BankDeposit { slot: i32, amount: i32, reason: str = "SDK" }
+    BankWithdraw { slot: i32, amount: i32, reason: str = "SDK" }
+    @std.Json(rename: "searchGE")
+    SearchGe { query: str, reason: str = "SDK" }
+    SubmitCountDialog { value: i32, reason: str = "SDK" }
+    ScanNearbyLocs {
+        @std.Json(omit_empty: true)
+        radius: Option<i32> = .None
+        reason: str = "SDK"
+    }
+    ScanGroundItems {
+        @std.Json(omit_empty: true)
+        radius: Option<i32> = .None
+        reason: str = "SDK"
+    }
+    TogglePrayer { prayer_index: i32, reason: str = "SDK" }
+}
+
+/// The page and button a dialog click was meant for. The client refuses the click if either changed.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DialogGuard {
+    pub page_id: str
+    pub component_id: i32
+}
+
+/// How far an action got.
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum Phase {
+    Validation
+    Routing
+    Dispatch
+    Observation
+    Completion
+}
+
+/// The answer to an action. For the `send_*` calls, `success` means that the client sent it. It
+/// doesn't mean that the game server applied it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ActionResult {
+    pub success: bool
+    pub message: str = ""
+    /// Extra values, such as what a scan found.
+    @std.Json(omit_empty: true)
+    pub data: Option<std.json.Value> = .None
+    /// Why it failed, in one word: `cant_reach`, `no_match`, `timeout`.
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub phase: Option<Phase> = .None
+}
