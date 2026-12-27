@@ -1,0 +1,207 @@
+namespace engine
+
+/// Sets the ticks until an npc comes back, changes back or goes. -1 stands for never.
+pub fn Npc.set_life(mut n: Npc, ticks: i32, now: i32) {
+    n.timer = if ticks == -1 { -1 } else { std.num.max(ticks, 1) }
+    n.timer_set = now
+}
+
+/// The next free npc id: ids go round, so that clients do not take a new npc for one just gone. None
+/// when the world is full.
+pub fn World.free_nid(w: World) -> Option<u64> {
+    let start = w.last_npc + 1
+    for i in start..MAX_NPCS { if !w.npcs[i].listed { return .Some(i) } }
+    for i in 0..std.num.min(start, MAX_NPCS) { if !w.npcs[i].listed { return .Some(i) } }
+    .None
+}
+
+/// Puts a new npc in the world, for `ticks` or, with -1, for good. None when the world is full.
+pub fn World.add_npc(mut w: World, d: GameData, move npc: Npc, ticks: i32) -> Option<NpcRef> {
+    let n = w.free_nid()?
+    let serial = w.new_serial()
+    w.last_npc = n
+    w.npcs[n] = move npc
+    w.npcs[n].serial = serial
+    w.npcs[n].listed = true
+    w.npcs[n].nid = n.to_i32()
+    w.infos.add_npc(n.to_i32(), w.npcs[n].kind)
+    w.start_npc(d, n, ticks)
+    .Some(w.npc_ref(n))
+}
+
+/// Starts the life of an npc at its spawn, the first time or again.
+priv fn World.start_npc(mut w: World, d: GameData, n: u64, ticks: i32) {
+    // It comes back on the level it was last on.
+    let at = Coord { level: w.npcs[n].mob.at.level, x: w.npcs[n].start.x, z: w.npcs[n].start.z }
+    w.npcs[n].mob.at = at
+    w.npcs[n].mob.active = true
+    w.ground.enter_npc(at, w.npcs[n].nid)
+    w.ground.block_mob(w.npcs[n].mob, at, .Add)
+    w.npcs[n].renew(d.cache)
+    if w.npc_script(d, n, engine.trigger.AI_SPAWN) is .Some(script) { w.npc_events.push(NpcEvent { script, npc: w.npc_ref(n) }) }
+    if ticks > -1 { w.npcs[n].set_life(ticks, w.tick) }
+}
+
+/// Takes an npc out of the world. One of the map comes back after `ticks`, sooner when many play, and
+/// never with -1.
+pub fn World.remove_npc(mut w: World, d: GameData, n: u64, ticks: i32) {
+    if !w.npcs[n].mob.active { return }
+    let at = w.npcs[n].mob.at
+    let nid = w.npcs[n].nid
+    w.ground.leave_npc(at, nid)
+    w.npcs[n].mob.active = false
+    w.ground.block_mob(w.npcs[n].mob, at, .Remove)
+    if w.npcs[n].mob.life == .Despawn {
+        w.infos.remove_npc(nid)
+        w.npcs[n].retire()
+    } else if w.npcs[n].mob.life == .Respawn && ticks > -1 {
+        w.npcs[n].set_life(w.ground.scale_by_population(ticks), w.tick)
+    }
+}
+
+/// Frees its id for another. Until that comes, scripts can still tell what it was.
+priv fn Npc.retire(mut n: Npc) {
+    n.listed = false
+    n.nid = -1
+    n.uid = -1
+    n.drop_scripts()
+    n.hunt_target = .None
+}
+
+priv fn Npc.drop_scripts(mut n: Npc) {
+    n.active_script = .None
+    n.active_script_id = 0
+    n.mob.delayed = false
+    n.mob.delayed_until = -1
+    n.queue.clear()
+}
+
+/// Makes it as it was when it was new, where it stands.
+priv fn Npc.renew(mut n: Npc, cache: rscache.Cache) {
+    n.set_kind(n.base_kind)
+    n.mob.unface()
+    // Else it may come back with its last movement.
+    n.animate(cache, -1, 0)
+    n.hero_points.clear()
+    n.drop_scripts()
+    n.mob.clear_waypoints()
+    for i in 0..n.vars.len() {
+        let kind = cache.varns.all[i].var_type
+        if kind != rscache.var_type.STRING { n.vars[i] = if kind == rscache.var_type.INT { 0 } else { -1 } }
+        n.text_vars[i] = ""
+    }
+    if cache.npcs.get(n.kind) is .Some(kind) {
+        n.levels = kind.stats
+        n.base_levels = kind.stats
+        n.reset_mode(kind)
+    }
+    n.mob.tele = true
+}
+
+@overflow(wrap)
+priv fn Npc.set_kind(mut n: Npc, kind: i32) {
+    n.kind = kind
+    n.uid = (kind << 16) | n.nid
+}
+
+/// Gives up on its target, and goes back to what its type does by itself.
+pub fn Npc.reset_mode(mut n: Npc, kind: rscache.NpcType) {
+    n.mob.clear_interaction()
+    n.mob.target_op = kind.defaultmode
+    n.hunt_mode = kind.huntmode
+    n.hunt_range = kind.huntrange
+    n.hunt_clock = 0
+    n.hunt_target = .None
+    n.script_interval = kind.timer
+}
+
+/// Turns an npc into another type for some ticks. With `reset`, it gets the levels of the new type,
+/// less the damage it has, and starts afresh when it turns back.
+pub fn World.change_npc(mut w: World, d: GameData, n: u64, kind: i32, ticks: i32, reset: bool) {
+    let .Some(new) = d.cache.npcs.get(kind) else { return }
+    if !w.npcs[n].mob.active || ticks < 1 { return }
+    w.npcs[n].set_kind(kind)
+    w.npcs[n].mob.masks |= engine.npc_mask.CHANGE_TYPE
+    w.npcs[n].reset_on_revert = reset
+    if reset {
+        for i in 0..6u64 {
+            let lost = w.npcs[n].base_levels[i] - w.npcs[n].levels[i]
+            w.npcs[n].levels[i] = std.num.max(new.stats[i] - lost, 0)
+            w.npcs[n].base_levels[i] = new.stats[i]
+        }
+    }
+    let back = kind == w.npcs[n].base_kind && w.npcs[n].mob.life == .Respawn
+    w.npcs[n].set_life(if back { -1 } else { ticks }, w.tick)
+}
+
+/// Turns an npc back into what it was.
+priv fn World.revert_npc(mut w: World, d: GameData, n: u64) {
+    if w.npcs[n].reset_on_revert {
+        w.remove_npc(d, n, -1)
+        w.start_npc(d, n, -1)
+    } else {
+        w.npcs[n].set_kind(w.npcs[n].base_kind)
+        w.npcs[n].mob.masks |= engine.npc_mask.CHANGE_TYPE
+    }
+}
+
+/// What happens to an npc when its time is up.
+pub fn World.end_npc_life(mut w: World, d: GameData, n: u64) {
+    match w.npcs[n].mob.life {
+        .Respawn => if w.npcs[n].mob.active { w.revert_npc(d, n) } else { w.start_npc(d, n, -1) }
+        .Despawn => {
+            let npc = w.npc_ref(n)
+            w.remove_npc(d, n, -1)
+            if w.npc_script(d, n, engine.trigger.AI_DESPAWN) is .Some(script) { w.npc_events.push(NpcEvent { script, npc }) }
+        }
+        _ => {}
+    }
+}
+
+/// The script of a trigger for an npc's type or category.
+pub fn World.npc_script(w: World, d: GameData, n: u64, trigger: i32) -> Option<ScriptRef> {
+    let kind = d.cache.npcs.get(w.npcs[n].kind)?
+    d.scripts.by_trigger(trigger, kind.id, kind.category)
+}
+
+// ---- what others see ----
+
+/// Plays an animation, unless a more important one plays. -1 stops it.
+pub fn Npc.animate(mut n: Npc, cache: rscache.Cache, anim: i32, delay: i32) {
+    if anim != -1 {
+        let .Some(new) = cache.seqs.get(anim) else { return }
+        if cache.seqs.get(n.mob.anim) is .Some(old) && new.priority < old.priority { return }
+    }
+    n.mob.anim = anim
+    n.mob.anim_delay = delay
+    n.mob.masks |= engine.npc_mask.ANIM
+}
+
+pub fn Npc.show_spotanim(mut n: Npc, spotanim: i32, height: i32, delay: i32) {
+    n.mob.spotanim = spotanim
+    n.mob.spotanim_height = height
+    n.mob.spotanim_delay = delay
+    n.mob.masks |= engine.npc_mask.SPOT_ANIM
+}
+
+pub fn Npc.say(mut n: Npc, move text: str) {
+    if text.is_empty() { return }
+    n.mob.say = .Some(move text)
+    n.mob.masks |= engine.npc_mask.SAY
+}
+
+/// Takes hitpoints, no more than it has, and shows it. Two hits a tick can be seen.
+@overflow(wrap)
+pub fn Npc.damage(mut n: Npc, amount: i32, kind: i32) {
+    let left = n.levels[rscache.npc_stat.HITPOINTS.to_u64()]
+    let damage = if left - amount <= 0 { left } else { amount }
+    n.levels[rscache.npc_stat.HITPOINTS.to_u64()] = left - damage
+    if n.mob.hits % 2 == 1 {
+        n.mob.hit2 = Hit { damage, kind }
+        n.mob.masks |= engine.npc_mask.DAMAGE2
+    } else {
+        n.mob.hit = Hit { damage, kind }
+        n.mob.masks |= engine.npc_mask.DAMAGE
+    }
+    n.mob.hits += 1
+}

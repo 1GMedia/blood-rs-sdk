@@ -1,0 +1,79 @@
+namespace engine
+
+/// Milliseconds since 1970.
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Whether a player may say something this tick.
+priv fn World.may_speak(w: World, d: GameData, p: u64, input: [u8]) -> bool needs { std.sys.Clock } {
+    let me = w.players[p]
+    !me.social_protect && input.len() <= most_chars(d) && me.muted_until <= wall_ms()
+}
+
+/// The longest message, in characters and in packed bytes.
+priv fn most_chars(d: GameData) -> u64 { std.num.max(d.config.node.max_message_length, 0).to_u64() }
+
+pub fn World.say_privately(mut w: World, d: GameData, p: u64, to: i64, input: [u8]) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if !w.may_speak(d, p, input) { return false }
+    let packed = rsio.Packet.from_vec(input.to_vec())
+    w.send_private_message(d, p, to, rscache.unpack_words(mut packed, input.len(), most_chars(d)))
+    w.players[p].social_protect = true
+    true
+}
+
+/// Shows what a player says over their head, and in the chat box of everyone further away.
+pub fn World.say_publicly(mut w: World, d: GameData, p: u64, input: [u8], colour: i32, effect: i32) -> bool needs { std.sys.Clock } {
+    if colour < 0 || colour > 11 || effect < 0 || effect > 5 || !w.may_speak(d, p, input) { return false }
+    let packed = rsio.Packet.from_vec(input.to_vec())
+    let said = rscache.unpack_words(mut packed, input.len(), most_chars(d))
+    let out = rsio.Packet.new()
+    rscache.pack_words(mut out, d.words.filter(said), most_chars(d))
+    let text: Vec<u8> = out.written().to_vec()
+    let staff_level = w.players[p].staff_level
+    w.players[p].chat = .Some(ChatLine { text: text.clone(), colour, effect, staff_level: std.num.min(staff_level, 2) })
+    w.players[p].mob.masks |= engine.player_mask.CHAT
+    w.players[p].log_message = .Some(said)
+    w.players[p].social_protect = true
+
+    if staff_level < 1 {
+        match w.chat_throttle.check(w.players[p].username, wall_ms()) {
+            .Everyone => {}
+            .Nearby => return true
+            .NearbyFrom { wait_ms } => {
+                w.players[p].message_game("You've sent a lot of messages today, so only nearby players will see your chat for about ${wait_text(wait_ms)}.")
+                return true
+            }
+        }
+    }
+    let at = w.players[p].mob.at
+    let from = w.players[p].name37
+    for other in w.online() {
+        let there = w.players[other].mob.at
+        // Those this near see it over the player's head.
+        if other == p || there.level == at.level && square_distance(at.x, at.z, there.x, there.z) <= 14 { continue }
+        w.players[other].write(.MessagePublic { from, text: text.clone() })
+    }
+    true
+}
+
+/// A time in whole minutes or, from an hour on, hours.
+priv fn wait_text(ms: i64) -> str {
+    let minutes = std.num.max((ms + 59_999) / 60_000, 1)
+    let (n, unit) = if minutes < 60 { (minutes, "minute") } else { ((minutes + 30) / 60, "hour") }
+    if n == 1 { "$n $unit" } else { "$n ${unit}s" }
+}
+
+priv const LAST_REPORT_REASON: i32 = 11
+priv const TWO_DAYS_MS: i64 = 172_800_000
+
+/// Passes on a report of another player, one a tick. Staff can mute that player with it.
+pub fn World.take_report(mut w: World, d: GameData, p: u64, offender: i64, reason: i32, mute: bool) -> bool needs { std.sys.Clock } {
+    if w.players[p].report_protect || reason < 0 || reason > LAST_REPORT_REASON { return false }
+    let name = rsio.from_base37(offender)
+    if mute && w.players[p].staff_level > 0 && d.config.node.production {
+        w.mute_player(w.players[p].username.clone(), name, wall_ms() + TWO_DAYS_MS)
+    }
+    w.report_player(p, name, reason)
+    w.players[p].message_game("Thank-you, your abuse report has been received")
+    w.players[p].report_protect = true
+    true
+}
