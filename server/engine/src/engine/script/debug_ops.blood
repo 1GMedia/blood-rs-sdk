@@ -3,12 +3,19 @@ namespace engine
 /// Prints a line. A closed output is no reason for a script to fail.
 priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
 
+/// The runite rocks in the lava maze, for which there is a leaderboard, as packed coordinates.
+priv const CONTESTED_ROCKS: [i32; 2] = [3885 | 3059 << 14, 3884 | 3060 << 14]
+
 /// Runs the debugging command `op`. False when it is none.
 pub fn World.run_debug_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
     match op {
         engine.op.GE_OPEN => {
             let at = Coord.unpack(s.pop_int())
             if at.level == 0 { w.open_exchange(d, w.active_player(s)?, at.x, at.z) }
+        }
+        engine.op.RUNITE_MINED => {
+            let rock = s.pop_int()
+            if rock == CONTESTED_ROCKS[0] || rock == CONTESTED_ROCKS[1] { w.notify_runite_mined(w.active_player(s)?) }
         }
         engine.op.IRONMAN_SHOP_BUY => {
             let (paid, normal) = s.pop2()
@@ -42,7 +49,7 @@ pub fn World.run_debug_op(mut w: World, d: GameData, op: i32, mut s: ScriptState
 }
 
 /// Why taking or using this item costs the player called `name` their Iron Man standing.
-priv fn Obj.ironman_reason(o: Obj, cache: rscache.Cache, name: i64) -> i32 {
+pub fn Obj.ironman_reason(o: Obj, cache: rscache.Cache, name: i64) -> i32 {
     if o.life != .Despawn || o.owner == NOBODY || o.owner == name { return engine.ironman_reason.NONE }
     if cache.objs.get(o.kind) is .Some(kind) && is_partner_quest_item(kind.debugname) { return engine.ironman_reason.NONE }
     match o.origin {
