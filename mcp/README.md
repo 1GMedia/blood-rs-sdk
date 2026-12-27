@@ -21,6 +21,15 @@ Claude Code auto-discovers the MCP server via `.mcp.json`. Just:
    Execute code on "mybot" to chop some trees
    ```
 
+### Starting it from another folder
+
+`blood run` works only inside the repository. For a tool that starts its servers somewhere else, build
+the server into the repository and name the file. It then finds the repository from its own place:
+
+```bash
+blood build rsmcp.main -o mcp/rsmcp
+```
+
 ## Tools
 
 ### `get_market`
@@ -97,7 +106,9 @@ hands over a result with `sdk.output(value)`.
 #### How long a call takes to compile
 
 The server compiles the SDK when it starts, and calls wait for that. The compiler keeps
-what it built, so later calls and later sessions compile only the code of the call.
+what it built, so later calls and later sessions compile only the code of the call. Programs
+are built one after the other, in `~/.cache/rs-mcp` (or under `XDG_CACHE_HOME`), and run at
+the same time.
 The time that took is in the server's log: `[MCP] mybot: compiled in 1520 ms`.
 `BLOOD` names the compiler if it is neither in `~/.blood/bin` nor on the `PATH`.
 

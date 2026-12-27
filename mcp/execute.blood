@@ -89,7 +89,7 @@ pub fn execute(desk: Desk, shop: Workshop, id: u64, order: Order) -> RunAnswer
         if desk.stop_reason(id) is .Some(reason) { return stop_answer(reason, sdk.Link.now() - started) }
         sdk.Link.sleep(LOOK_MS)
     }
-    let env = sdk.BotEnv.find(order.bot) ?? {
+    let env = sdk.BotEnv.find(order.bot, shop.root) ?? {
         return refuse(.NotConnected, "Bot \"${order.bot}\" not found. Create it first with: blood run bots.create.main -- ${order.bot}", sdk.Link.now() - started)
     }
     if env.get("PASSWORD").is_empty() { return refuse(.NotConnected, "No password provided for bot \"${order.bot}\"", sdk.Link.now() - started) }
@@ -135,13 +135,25 @@ priv enum CompileEnd {
     Refused(Trouble)
 }
 
-/// Builds `program` in the bot's folder.
+/// Builds `program` in the bot's folder, once no other build is going on.
 priv fn compile(desk: Desk, shop: Workshop, id: u64, bot: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Fs, std.sys.Process } {
+    while !desk.begin_build() {
+        if desk.stop_reason(id) is .Some(reason) { return .Some(.Stopped(reason)) }
+        sdk.Link.sleep(LOOK_MS)
+    }
+    let end = compile_now(desk, shop, id, bot, source)
+    desk.end_build()
+    end
+}
+
+priv fn compile_now(desk: Desk, shop: Workshop, id: u64, bot: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Fs, std.sys.Process } {
     let place = shop.place(bot)
-    let main = shop.lay_out(bot, source) catch { Trouble { kind, message } => return .Some(.Refused(Trouble { kind, message })) }
+    let made: Option<()> = try std.sys.Fs.make_dir_all(place)
+    if made is .None { return .Some(.Refused(Trouble { kind: .Exception, message: "Could not make the folder $place" })) }
+    let main = shop.lay_out(source) catch { Trouble { kind, message } => return .Some(.Refused(Trouble { kind, message })) }
     let build = std.sys.command(shop.compiler)
     build.args = ["build", "--dev", main, "-o", "$place/program"]
-    build.cwd = place
+    build.cwd = shop.workspace.clone()
     let console = Console { first_most: 60, last_most: 0 }
     let end = run_command(desk, id, build, BUILD_LIMIT_MS, mut console)
     if end is .Stopped(reason) { return .Some(.Stopped(reason.clone())) }
