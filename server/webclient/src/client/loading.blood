@@ -22,13 +22,19 @@ priv enum LoadStep {
     ModelsComing
     Maps
     MapsComing
+    /// Unpacking the files of the archive `Loading.file`, before `Loading.after`.
+    Open
     Media
+    Sprites
     Textures
+    TextureImages
     Config
+    Kinds
     Sounds
     Interfaces
     Engine
-    Ready
+    Survey
+    Words
     Done
 }
 
@@ -57,6 +63,8 @@ priv const VERSIONS: u64 = 7
 /// The map squares around where new players start, and those of the tutorial.
 priv const FIRST_MAPS: [(i32, i32); 6] = [(47, 48), (48, 48), (49, 48), (47, 47), (48, 47), (48, 148)]
 priv const PROBE_KEY: str = "probe"
+/// How many milliseconds a turn may go on unpacking before the page gets its say.
+priv const UNPACK_TIME: f64 = 25.0
 
 /// How far the start of the game is.
 pub struct Loading {
@@ -81,6 +89,9 @@ pub struct Loading {
     error: str = ""
     file: u64 = 0
     files: Vec<rsio.Jagfile> = []
+    /// What is unpacked so far of the archive that is being opened, and how many of its files were read.
+    opened: rsio.Jagfile = rsio.Jagfile.new(true)
+    read: u64 = 0
     asked: u64 = 0
 }
 
@@ -107,6 +118,27 @@ priv fn Loading.wait_for(mut l: Loading, call: i32, step: LoadStep) {
     l.step = step
 }
 
+/// Starts unpacking the files of archive `which`, because most reads of a sprite need two of them.
+priv fn Loading.open(mut l: Loading, which: u64, then: LoadStep) {
+    l.file = which
+    l.opened = rsio.Jagfile.new(true)
+    l.read = 0
+    l.after = then
+    l.step = .Open
+}
+
+/// Unpacks one more file. One that is damaged will be missing.
+priv fn Loading.open_more(mut l: Loading) {
+    if l.read < l.files[l.file].entries.len() {
+        let _: Option<()> = try l.opened.take(l.files[l.file], l.read)
+        l.read += 1
+        return
+    }
+    std.mem.swap(mut l.files[l.file], mut l.opened)
+    l.opened = rsio.Jagfile.new(true)
+    l.step = l.after
+}
+
 /// Notes a failure, after which `again` runs once the pause is over.
 priv fn Loading.fail(mut l: Loading, move error: str, again: LoadStep) {
     l.error = move error
@@ -124,8 +156,14 @@ priv fn Client.fail_loading(mut c: Client, move text: str) {
     c.trouble_text = move text
 }
 
-/// Goes on with loading, and returns how long to wait before the next step.
+/// Goes on with loading, and returns how long to wait before the next turn.
 pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
+    let wait = c.load_step()
+    while (c.load.step == .Open || c.load.step == .Survey) && webhost.Browser.now() < c.now + UNPACK_TIME { wait = c.load_step() }
+    wait
+}
+
+priv fn Client.load_step(mut c: Client) -> f64 needs { webhost.Browser } {
     let step = c.load.step
     match step {
         .Start => {
@@ -192,18 +230,28 @@ pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
         }
         .Media => {
             c.show_progress("Unpacking media", 80)
+            c.load.open(MEDIA, .Sprites)
+        }
+        .Open => c.load.open_more()
+        .Sprites => {
             let jag = c.load.files[MEDIA].clone()
             c.unpack_media(jag)
             c.load.step = .Textures
         }
         .Textures => {
             c.show_progress("Unpacking textures", 83)
+            c.load.open(TEXTURE_FILE, .TextureImages)
+        }
+        .TextureImages => {
             c.r.load_textures(c.load.files[TEXTURE_FILE])
             c.brighten(0.8)
             c.load.step = .Config
         }
         .Config => {
             c.show_progress("Unpacking config", 86)
+            c.load.open(CONFIG, .Kinds)
+        }
+        .Kinds => {
             c.cast.lib.kinds = Kinds.read(c.load.files[CONFIG], c.setup.members, mut c.cast.random) catch {
                 MissingFile { name } => {
                     c.fail_archive(name)
@@ -237,7 +285,15 @@ pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
         }
         .Engine => {
             c.show_progress("Preparing game engine", 100)
-            c.prepare_engine()
+            c.cut_map()
+            c.load.step = .Survey
+        }
+        .Survey => {
+            let distances = [((((i * 32 + 143) * 3 + 600) * c.r.sin[(i * 32 + 143).to_u64()]) >> 16) for i in 0..9i32]
+            if !c.world.view.survey_more(c.r, distances, 500, 800, 512, 334) { c.load.step = .Words }
+        }
+        .Words => {
+            c.read_words()
             c.load.files.clear()
             c.load.step = .Done
         }
@@ -411,6 +467,7 @@ pub fn Client.request_models(mut c: Client) needs { webhost.Browser } {
 
 /// Hands out the files that came.
 pub fn Client.demand_turn(mut c: Client) needs { webhost.Browser } {
+    c.demand.cycle += 1
     c.demand.ingame = c.ingame
     c.request_models()
     while true {
@@ -520,7 +577,8 @@ priv fn Client.unpack_media(mut c: Client, jag: rsio.Jagfile) {
     for p in mut c.art.map_scenes { p.tint(r + all, g + all, b + all) }
 }
 
-priv fn Client.prepare_engine(mut c: Client) {
+/// Finds where the frame around the map and the compass is open.
+priv fn Client.cut_map(mut c: Client) {
     let back: view Pix8 = c.art.map_back
     for y in 0..33i32 {
         let (start, end) = gap(back, y, 0, 34, 0)
@@ -532,12 +590,9 @@ priv fn Client.prepare_engine(mut c: Client) {
         c.map_mask.starts.push(start - 25)
         c.map_mask.widths.push(end - start)
     }
-    let distances: Vec<i32> = []
-    for i in 0..9i32 {
-        let angle: i32 = i * 32 + 128 + 15
-        distances.push(((angle * 3 + 600) * c.r.sin[angle.to_u64()]) >> 16)
-    }
-    c.world.view.survey(c.r, distances, 500, 800, 512, 334)
+}
+
+priv fn Client.read_words(mut c: Client) {
     let words = rscache.WordEnc.load(c.load.files[WORDS]) catch {
         _ => {
             c.fail_archive("wordenc")

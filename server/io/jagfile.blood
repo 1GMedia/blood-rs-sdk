@@ -80,6 +80,15 @@ pub fn Jagfile.read(j: Jagfile, name: str) -> Packet fails { JagfileError, NotFo
     j.at(i)?
 }
 
+/// Adds file `i` of `from`, which spares unpacking it at every read if this archive is `whole`.
+pub fn Jagfile.take(mut j: Jagfile, from: Jagfile, i: u64) fails { JagfileError, NotFound } {
+    let file = from.at(i)?
+    let e: view JagEntry = from.entries[i]
+    let packed: Vec<u8> = []
+    if j.whole { packed.push_bytes(file.data) } else { packed = rsio.bzip2_compress(file.data) }
+    j.entries.push(JagEntry { hash: e.hash, name: e.name.clone(), unpacked_size: file.len(), packed: move packed })
+}
+
 /// Adds `name`, or replaces it in place.
 pub fn Jagfile.write(mut j: Jagfile, name: str, bytes: [u8]) {
     let hash = rsio.gen_hash(name)

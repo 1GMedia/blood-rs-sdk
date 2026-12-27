@@ -17,7 +17,6 @@ priv const PLAYER_FACING: i32 = 32768
 priv const EDGE: i32 = SCENE_SIZE * 128
 
 pub const PRAYER_COUNT: u64 = 15
-priv const MAX_DIALOGS: u64 = 20
 
 priv const HITPOINTS: u64 = 3
 priv const PRAYER: u64 = 5
@@ -100,6 +99,7 @@ pub struct Watch {
     priv lines: Map<i64, Seen> = Map.new()
     /// Earlier dialogs, newest last, and the interface of the last one.
     priv dialogs: Vec<DialogPage> = []
+    priv max_dialogs: u64 = 20
     priv last_dialog: i32 = -1
     pub pages: Pages = Pages {}
     /// Leaves out whether targets can be reached, which takes a search of the whole build area.
@@ -111,8 +111,9 @@ priv fn facing_target(facing: i32) -> (sdk.TargetType, i32) {
     if facing < 0 { (.None, -1) } else if facing >= PLAYER_FACING { (.Player, facing - PLAYER_FACING) } else { (.Npc, facing) }
 }
 
-/// `prefix` starts the ids of dialog pages. Ids of different clients should not look alike.
-pub fn Watch.new(prefix: str = "") -> Watch { Watch { pages: Pages { prefix: prefix.clone() } } }
+/// `prefix` starts the ids of dialog pages. Ids of different clients should not look alike. `dialogs`
+/// is how many earlier dialogs to keep.
+pub fn Watch.new(prefix: str = "", dialogs: u64 = 20) -> Watch { Watch { pages: Pages { prefix: prefix.clone() }, max_dialogs: dialogs } }
 
 /// Which tiles the player can walk to, on a level blocked by a map.
 priv struct Reach { map: CollisionMap, from: Flood }
@@ -532,7 +533,7 @@ priv fn Watch.capture_dialog<C: Avatar<W>, W>(mut w: Watch, c: C, world: W) {
     let text = dialog_text(c, world)
     if text.is_empty() { return }
     w.dialogs.push(DialogPage { text, interface_id: id })
-    if w.dialogs.len() > MAX_DIALOGS { w.dialogs.drop_front(1) }
+    if w.dialogs.len() > w.max_dialogs { w.dialogs.drop_front(1) }
     w.last_dialog = id
 }
 
