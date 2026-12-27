@@ -1,0 +1,183 @@
+namespace client
+
+priv const FIRE_W: u64 = 128
+priv const H: u64 = 256
+priv const CELLS: u64 = FIRE_W * H
+/// Pixels of a title area behind a flame.
+priv const BACKDROP: u64 = 33920
+
+/// The two fires on the title screen.
+pub struct Flames {
+    pub on: bool = false
+    /// Shapes that cool the fire as they rise through it.
+    pub runes: Vec<Pix8> = []
+    left: Vec<i32> = []
+    right: Vec<i32> = []
+    heat: Vec<i32>
+    spread: Vec<i32>
+    cooling: Vec<i32>
+    colours: Vec<i32>
+    red: Vec<i32>
+    green: Vec<i32>
+    blue: Vec<i32>
+    /// How far each row leans.
+    lean: Vec<i32>
+    cooling_at: u64 = 0
+    green_time: i32 = 0
+    blue_time: i32 = 0
+    pub due: f64 = 0.0
+    count: i32 = 0
+    since: f64 = 0.0
+    delay: i32 = 20
+}
+
+/// A fire's colours from cold to hot: three ramps from black that light one channel after another.
+priv fn ramp(first: i32, second: i32, third: i32) -> Vec<i32> {
+    [match i / 64 {
+        0 => i * first
+        1 => (i - 64) * second + colour_part(first)
+        2 => (i - 128) * third + colour_part(first) + colour_part(second)
+        _ => WHITE
+    } for i in 0..256i32]
+}
+
+/// The full colour of the channel that `step`, a quarter of its size for a 64th, raises.
+priv fn colour_part(step: i32) -> i32 { step / 4 * 255 }
+
+pub fn Flames.new() -> Flames {
+    Flames {
+        heat: Vec.filled(CELLS, 0)
+        spread: Vec.filled(CELLS, 0)
+        cooling: Vec.filled(CELLS, 0)
+        colours: Vec.filled(256, 0)
+        red: ramp(262144, 1024, 4)
+        green: ramp(1024, 4, 262144)
+        blue: ramp(4, 262144, 1024)
+        lean: Vec.filled(H, 0)
+    }
+}
+
+/// Lights the fires in front of what `left` and `right` show now.
+pub fn Flames.start(mut f: Flames, left: Canvas, right: Canvas, mut random: JavaRandom, now: f64) {
+    if f.on { return }
+    f.on = true
+    f.left = left.px[..BACKDROP].to_vec()
+    f.right = right.px[..BACKDROP].to_vec()
+    f.heat = Vec.filled(CELLS, 0)
+    f.cool(-1, mut random)
+    f.due = now
+    f.since = now
+    f.count = 0
+    f.delay = 20
+}
+
+/// Makes a new pattern of cold spots, with rune `rune` cut out of it unless that is -1.
+priv fn Flames.cool(mut f: Flames, rune: i32, mut random: JavaRandom) {
+    fill(mut f.cooling, 0)
+    for _ in 0..5000 {
+        let at = random.below(CELLS.to_i32())
+        f.cooling[at.to_u64()] = random.below(256)
+    }
+    let other = Vec.filled<i32>(CELLS, 0)
+    for _ in 0..20 {
+        blur(f.cooling, mut other)
+        std.mem.swap(mut f.cooling, mut other)
+    }
+    if rune < 0 || rune.to_u64() >= f.runes.len() { return }
+    let p: view Pix8 = f.runes[rune.to_u64()]
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let at = (x + p.xof + 16 + ((y + p.yof + 16) << 7)).to_u64()
+            if p.data[(x + y * p.w).to_u64()] != 0 && at < CELLS { f.cooling[at] = 0 }
+        }
+    }
+}
+
+/// Sets each cell of `to`, but for the edges, to the average of its four neighbours in `from`.
+priv fn blur(from: [i32], mut to: [i32]) {
+    for y in 1..H - 1 {
+        for i in y * FIRE_W + 1..y * FIRE_W + FIRE_W - 1 { to[i] = (from[i - 1] + from[i + 1] + from[i - FIRE_W] + from[i + FIRE_W]) / 4 }
+    }
+}
+
+priv fn Flames.burn(mut f: Flames, mut random: JavaRandom, cycle: i32) {
+    for x in 10..117 { if random.below(100) < 50 { f.heat[x + (H - 2) * FIRE_W] = 255 } }
+    for _ in 0..100 {
+        let x = random.below(124) + 2
+        let y = random.below(128) + 128
+        f.heat[(x + (y << 7)).to_u64()] = 192
+    }
+    blur(f.heat, mut f.spread)
+    f.cooling_at += 128
+    if f.cooling_at > CELLS {
+        f.cooling_at -= CELLS
+        f.cool(random.below(12), mut random)
+    }
+    for y in 1..H - 1 {
+        for i in y * FIRE_W + 1..y * FIRE_W + FIRE_W - 1 { f.heat[i] = max(f.spread[i + FIRE_W] - f.cooling[(i + f.cooling_at) & (CELLS - 1)] / 5, 0) }
+    }
+    for i in 0..H - 1 { f.lean[i] = f.lean[i + 1] }
+    let t = cycle.to_f64()
+    f.lean[H - 1] = (std.f64.sin(t / 14.0) * 16.0 + std.f64.sin(t / 15.0) * 14.0 + std.f64.sin(t / 16.0) * 12.0).to_i32()
+    if f.green_time > 0 { f.green_time -= 4 }
+    if f.blue_time > 0 { f.blue_time -= 4 }
+    if f.green_time == 0 && f.blue_time == 0 {
+        let chance = random.below(2000)
+        if chance == 0 { f.green_time = 1024 } else if chance == 1 { f.blue_time = 1024 }
+    }
+}
+
+priv fn Flames.tint(mut f: Flames) {
+    let time = max(f.green_time, f.blue_time)
+    for i in 0..256 {
+        let to = if f.green_time > 0 { f.green[i] } else { f.blue[i] }
+        f.colours[i] = if time <= 0 {
+            f.red[i]
+        } else if time > 768 {
+            blend(to, f.red[i], 1024 - time)
+        } else if time > 256 {
+            to
+        } else {
+            blend(f.red[i], to, 256 - time)
+        }
+    }
+}
+
+/// Draws the frame that is due, if one is.
+pub fn Flames.turn(mut f: Flames, mut left: Canvas, mut right: Canvas, mut random: JavaRandom, cycle: i32, now: f64) -> bool {
+    if !f.on || now < f.due { return false }
+    f.burn(mut random, cycle)
+    f.burn(mut random, cycle)
+    f.tint()
+    f.draw(mut left, false)
+    f.draw(mut right, true)
+    f.count += 1
+    if f.count > 10 {
+        f.delay = max(40 - ((now - f.since).to_i32() / 10 - f.delay), 5)
+        f.count = 0
+        f.since = now
+    }
+    f.due = now + f.delay.to_f64()
+    true
+}
+
+priv fn Flames.draw(f: Flames, mut to: Canvas, mirrored: bool) {
+    let back: view Vec<i32> = if mirrored { f.right } else { f.left }
+    for i in 0..BACKDROP { to.px[i] = back[i] }
+    let from: i32 = 0
+    let at: i32 = if mirrored { 1176 } else { 1152 }
+    for y in 1..H.to_i32() - 1 {
+        let lean = f.lean[y.to_u64()] * (H.to_i32() - y) / H.to_i32()
+        // The left fire is cut off on its left side and the right one on its right side.
+        let skip = if mirrored { 0 } else { max(lean + 22, 0) }
+        let end = if mirrored { 103 - lean } else { FIRE_W.to_i32() }
+        if mirrored { at += lean }
+        for x in skip..end {
+            let heat = cell(f.heat, from + x)
+            let i = (at + x - skip).to_u64()
+            if heat != 0 && i < to.px.len() { to.px[i] = blend(f.colours[heat.to_u64()], to.px[i], heat) }
+        }
+        from += FIRE_W.to_i32()
+        at += FIRE_W.to_i32() - if mirrored { lean } else { 0 }
+    }
+}

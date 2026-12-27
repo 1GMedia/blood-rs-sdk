@@ -1,0 +1,614 @@
+namespace client
+
+/// Packets that name a component first, which an older copy of the interfaces may not have.
+priv const ABOUT_COMPONENT: [i32; 6] = [IN_IF_SETTEXT, IN_IF_SETHIDE, IN_IF_SETCOLOUR, IN_IF_SETOBJECT, IN_IF_SETPOSITION, IN_UPDATE_INV_FULL]
+/// Where names of addresses are asked for.
+priv const NAME_SERVER: str = "https://cloudflare-dns.com/dns-query"
+
+/// Handles the next packet, and returns whether there was one.
+pub fn Client.read_packet(mut c: Client) -> bool needs { webhost.Browser } {
+    if c.stream.available() == 0 { return false }
+    if c.ptype == -1 {
+        c.ptype = (c.stream.byte() - c.in_key.next()) & 0xff
+        c.psize = IN_SIZES[c.ptype.to_u64()]
+    }
+    if c.psize == -1 {
+        if c.stream.available() == 0 { return false }
+        c.psize = c.stream.byte()
+    }
+    if c.psize == -2 {
+        if c.stream.available() < 2 { return false }
+        c.psize = c.stream.byte() << 8
+        c.psize += c.stream.byte()
+    }
+    if c.stream.available() < c.psize.to_u64() { return false }
+    c.in = rsio.Packet.from_vec(c.stream.take(c.psize.to_u64()))
+    c.last_read = c.now
+    c.ptypes = [c.ptype, c.ptypes[0], c.ptypes[1]]
+    let op = c.ptype
+    c.ptype = -1
+    if c.note_missing(op) { return true }
+    if op == IN_LOGOUT {
+        c.logout()
+        return false
+    }
+    let known = try { c.take_window(op) || c.take_component(op) || c.take_social(op) || c.take_state(op) || c.take_world(op)? } catch { e => {
+        webhost.warn("T2 - $op,${c.psize} - ${c.ptypes[1]},${c.ptypes[2]} - ${bad_text(e)}")
+        c.logout()
+        return true
+    } }
+    if !known {
+        webhost.warn("T1 - $op,${c.psize} - ${c.ptypes[1]},${c.ptypes[2]}")
+        c.logout()
+    }
+    true
+}
+
+priv fn bad_text(e: BadPeople) -> str { match e { .Extra => "too many people", .Unknown => "someone unknown", .Size => "wrong size" } }
+
+/// Skips a packet about a component that is not there, and tells the player once.
+priv fn Client.note_missing(mut c: Client, op: i32) -> bool needs { webhost.Browser } {
+    let about = false
+    for a in ABOUT_COMPONENT { if a == op { about = true } }
+    if !about { return false }
+    let id = c.in.g2()
+    c.in.pos = 0
+    if c.ui.all.at(id).id != -1 { return false }
+    webhost.warn("Ignoring interface update $op for missing component $id; reload the page to update the interface cache.")
+    if !c.warned_reload {
+        c.warned_reload = true
+        c.add_line(LINE_GAME, "The game interface has changed. Please reload this page.", "")
+    }
+    true
+}
+
+priv fn Client.drop_side_modal(mut c: Client) {
+    if c.side_modal == -1 { return }
+    c.side_modal = -1
+    c.redraw_side = true
+    c.redraw_tabs = true
+}
+
+priv fn Client.drop_chat_modal(mut c: Client) {
+    if c.chat_modal != -1 {
+        c.chat_modal = -1
+        c.redraw_chat = true
+    }
+    if c.dialog_open {
+        c.dialog_open = false
+        c.redraw_chat = true
+    }
+}
+
+/// Handles a packet that opens or closes a window.
+priv fn Client.take_window(mut c: Client, op: i32) -> bool needs { webhost.Browser } {
+    match op {
+        IN_IF_OPENCHAT => {
+            let id = c.in.g2()
+            c.restart_anims(id)
+            c.drop_side_modal()
+            c.chat_modal = id
+            c.redraw_chat = true
+            c.main_modal = -1
+            c.paused_button = false
+            c.forget_page()
+        }
+        IN_IF_OPENMAIN_SIDE => {
+            c.drop_chat_modal()
+            c.main_modal = c.in.g2()
+            c.side_modal = c.in.g2()
+            c.redraw_side = true
+            c.redraw_tabs = true
+            c.paused_button = false
+        }
+        IN_IF_CLOSE => {
+            c.drop_side_modal()
+            c.drop_chat_modal()
+            c.main_modal = -1
+            c.paused_button = false
+        }
+        IN_IF_SETICON => {
+            let id = none_at(c.in.g2())
+            let tab = c.in.g1()
+            if tab < 15 { c.tabs[tab.to_u64()] = id }
+            c.redraw_side = true
+            c.redraw_tabs = true
+        }
+        IN_IF_OPENMAIN => {
+            let id = c.in.g2()
+            c.restart_anims(id)
+            c.drop_side_modal()
+            c.drop_chat_modal()
+            c.main_modal = id
+            c.paused_button = false
+        }
+        IN_IF_OPENSIDE => {
+            let id = c.in.g2()
+            c.restart_anims(id)
+            c.drop_chat_modal()
+            c.side_modal = id
+            c.redraw_side = true
+            c.redraw_tabs = true
+            c.main_modal = -1
+            c.paused_button = false
+        }
+        IN_IF_SHOWICON => {
+            c.tab = c.in.g1()
+            c.redraw_side = true
+            c.redraw_tabs = true
+        }
+        IN_IF_OPENOVERLAY => {
+            c.overlay = c.in.g2s()
+            if c.overlay >= 0 { c.restart_anims(c.overlay) }
+        }
+        IN_TUT_FLASH => {
+            c.flash_tab = c.in.g1()
+            if c.flash_tab == c.tab {
+                c.tab = if c.flash_tab == 3 { 1 } else { 3 }
+                c.redraw_side = true
+            }
+        }
+        IN_TUT_OPEN => {
+            c.tutorial = c.in.g2s()
+            c.redraw_chat = true
+        }
+        IN_P_COUNTDIALOG => {
+            c.social_open = false
+            c.dialog_open = true
+            c.dialog_input = ""
+            c.redraw_chat = true
+            if c.shell.mobile { c.keyboard.show(0, 0) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Handles a packet that changes a component.
+priv fn Client.take_component(mut c: Client, op: i32) -> bool {
+    match op {
+        IN_IF_SETCOLOUR | IN_IF_SETHIDE | IN_IF_SETOBJECT | IN_IF_SETMODEL | IN_IF_SETANIM | IN_IF_SETPLAYERHEAD | IN_IF_SETTEXT | IN_IF_SETNPCHEAD | IN_IF_SETPOSITION | IN_IF_SETSCROLLPOS | IN_UPDATE_INV_STOP_TRANSMIT | IN_UPDATE_INV_FULL | IN_UPDATE_INV_PARTIAL => {}
+        _ => return false
+    }
+    let id = c.in.g2()
+    if op == IN_UPDATE_INV_FULL || op == IN_UPDATE_INV_PARTIAL { c.redraw_side = true }
+    if c.ui.all.at(id).id == -1 { return true }
+    let own = c.own_head()
+    let com = Component {}
+    std.mem.swap(mut com, mut c.ui.all.rows[id.to_u64()])
+    match op {
+        IN_IF_SETCOLOUR => {
+            let rgb = c.in.g2()
+            com.colour = ((rgb >> 10 & 31) << 19) + ((rgb >> 5 & 31) << 11) + ((rgb & 31) << 3)
+        }
+        IN_IF_SETHIDE => com.hide = c.in.g1() == 1
+        IN_IF_SETOBJECT => {
+            let obj = c.in.g2()
+            let zoom = c.in.g2()
+            if obj == 65535 {
+                com.model = ModelRef {}
+            } else {
+                let o: view ObjType = c.cast.lib.kinds.objs.at(obj)
+                com.model = ModelRef { kind: MODEL_OBJECT, id: obj }
+                com.xan = o.xan2d
+                com.yan = o.yan2d
+                com.zoom = div(o.zoom2d * 100, zoom)
+            }
+        }
+        IN_IF_SETMODEL => com.model = ModelRef { kind: MODEL_FILE, id: c.in.g2() }
+        IN_IF_SETNPCHEAD => com.model = ModelRef { kind: MODEL_NPC_HEAD, id: c.in.g2() }
+        IN_IF_SETPLAYERHEAD => { if own is .Some(which) { com.model = ModelRef { kind: MODEL_OWN_HEAD, id: which } } }
+        IN_IF_SETANIM => {
+            com.anim = c.in.g2s()
+            if com.anim == -1 {
+                com.anim_frame = 0
+                com.anim_cycle = 0
+            }
+        }
+        IN_IF_SETTEXT => {
+            com.text = c.in.gjstr()
+            if com.layer == c.tabs[(c.tab & 15).to_u64() % 15] { c.redraw_side = true }
+        }
+        IN_IF_SETPOSITION => {
+            com.x = c.in.g2s()
+            com.y = c.in.g2s()
+        }
+        IN_IF_SETSCROLLPOS => { if com.kind == LAYER { com.scroll = max(min(c.in.g2(), com.scroll_height - com.height), 0) } }
+        IN_UPDATE_INV_STOP_TRANSMIT => { for s in mut com.slots { s.obj = 0 } }
+        IN_UPDATE_INV_FULL => {
+            let size = c.in.g2().to_u64()
+            for i in 0..std.num.max(size, com.slots.len()) {
+                let s = if i < size { take_slot(mut c.in) } else { Slot {} }
+                if i < com.slots.len() { com.slots[i] = s }
+            }
+        }
+        _ => {
+            while c.in.available() > 0 {
+                let i = c.in.gsmart_unsigned().to_u64()
+                let s = take_slot(mut c.in)
+                if i < com.slots.len() { com.slots[i] = s }
+            }
+        }
+    }
+    std.mem.swap(mut com, mut c.ui.all.rows[id.to_u64()])
+    if op == IN_IF_SETTEXT || op == IN_IF_SETHIDE { let _ = c.dialog_page() }
+    true
+}
+
+priv fn take_slot(mut p: rsio.Packet) -> Slot {
+    let obj = p.g2()
+    let count = p.g1()
+    Slot { obj, count: if count == 255 { p.g4s() } else { count } }
+}
+
+/// One number for how the player's head looks.
+@overflow(wrap)
+priv fn Client.own_head(c: Client) -> Option<i32> {
+    let .Some(me) = c.me() else { return .None }
+    let p: view Player = c.cast.players.slab.items[me]
+    if p.transmog != -1 { return .Some(p.transmog + 305419896) }
+    .Some((p.colours[0] << 24) + (p.colours[4] << 18) + (p.appearance[0] << 12) + (p.appearance[8] << 6) + p.appearance[11])
+}
+
+/// Handles a packet about chat, friends or requests.
+priv fn Client.take_social(mut c: Client, op: i32) -> bool {
+    match op {
+        IN_MESSAGE_GAME => c.take_message(c.in.gjstr())
+        IN_UPDATE_IGNORELIST => c.ignores = [c.in.g8() for _ in 0..c.psize / 8]
+        IN_CHAT_FILTER_SETTINGS => {
+            c.public_mode = c.in.g1()
+            c.private_mode = c.in.g1()
+            c.trade_mode = c.in.g1()
+            c.redraw_modes = true
+            c.redraw_chat = true
+        }
+        IN_MESSAGE_PUBLIC => {
+            let from = c.in.g8()
+            if !c.ignores.contains(from) && c.chat_disabled == 0 {
+                let text = c.censor(rscache.unpack_words(mut c.in, max(c.psize - 8, 0).to_u64(), MAX_PACKED))
+                c.add_line(LINE_PUBLIC, text, name_of(from))
+            }
+        }
+        IN_MESSAGE_PRIVATE => {
+            let from = c.in.g8()
+            let id = c.in.g4s()
+            let staff = c.in.g1()
+            if c.message_ids.contains(id) || staff <= 1 && c.ignores.contains(from) || c.chat_disabled != 0 { return true }
+            c.message_ids[c.message_count.to_u64()] = id
+            c.message_count = (c.message_count + 1) % 100
+            let text = c.censor(rscache.unpack_words(mut c.in, max(c.psize - 13, 0).to_u64(), MAX_PACKED))
+            let crown = match staff { 1 => "@cr1@", 2 | 3 => "@cr2@", _ => "" }
+            c.add_line(if crown.is_empty() { LINE_PRIVATE } else { LINE_PRIVATE_STAFF }, text, "$crown${name_of(from)}")
+        }
+        IN_FRIENDLIST_LOADED => {
+            c.friend_state = c.in.g1()
+            c.redraw_side = true
+        }
+        IN_UPDATE_FRIENDLIST => {
+            let hash = c.in.g8()
+            c.update_friend(hash, c.in.g1())
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Handles a message from the game, which may be a request from another player.
+priv fn Client.take_message(mut c: Client, text: str) {
+    let request = text.ends_with(":tradereq:") || text.ends_with(":duelreq:") || text.ends_with(":chalreq:")
+    if !request {
+        c.add_line(LINE_GAME, text, "")
+        return
+    }
+    let colon = std.text.find(text, ":") catch { std.NotFound { .. } => return }
+    let from: str = text[..colon].clone()
+    if c.ignores.contains(rsio.to_base37(from)) || c.chat_disabled != 0 { return }
+    if text.ends_with(":tradereq:") {
+        c.add_line(LINE_TRADE, "wishes to trade with you.", from)
+    } else if text.ends_with(":duelreq:") {
+        c.add_line(LINE_DUEL, "wishes to duel with you.", from)
+    } else {
+        let end = text.len() - 9
+        c.add_line(LINE_DUEL, if colon + 1 < end { text[colon + 1..end].clone() } else { "" }, from)
+    }
+}
+
+priv fn Client.update_friend(mut c: Client, hash: i64, node: i32) {
+    let name = name_of(hash)
+    let known = false
+    for i in 0..c.friends.len() {
+        if c.friends[i].hash != hash { continue }
+        known = true
+        if c.friends[i].node == node { break }
+        c.friends[i].node = node
+        c.redraw_side = true
+        c.add_line(LINE_PRIVATE_INFO, "$name has logged ${if node == 0 { "out" } else { "in" }}.", "")
+        break
+    }
+    if !known && c.friends.len() < 200 {
+        c.friends.push(Friend { name, hash, node })
+        c.redraw_side = true
+    }
+    // Those on this world first, then on others, then the rest.
+    let own = c.setup.node
+    let sorted = false
+    while !sorted {
+        sorted = true
+        for i in 1..c.friends.len() {
+            let before = c.friends[i - 1].node
+            let after = c.friends[i].node
+            if before != own && after == own || before == 0 && after != 0 {
+                c.friends.swap(i - 1, i)
+                c.redraw_side = true
+                sorted = false
+            }
+        }
+    }
+}
+
+/// Handles a packet about the player or the camera.
+priv fn Client.take_state(mut c: Client, op: i32) -> bool needs { webhost.Browser } {
+    match op {
+        IN_CAM_LOOKAT => {
+            c.cinema = true
+            c.look_at = CameraGoal { x: c.in.g1(), z: c.in.g1(), height: c.in.g2(), rate: c.in.g1(), rate2: c.in.g1() }
+            if c.look_at.rate2 >= 100 {
+                let (pitch, yaw) = c.aim()
+                c.eye.pitch = pitch
+                c.eye.yaw = yaw
+            }
+        }
+        IN_CAM_MOVETO => {
+            c.cinema = true
+            c.move_to = CameraGoal { x: c.in.g1(), z: c.in.g1(), height: c.in.g2(), rate: c.in.g1(), rate2: c.in.g1() }
+            if c.move_to.rate2 >= 100 {
+                c.eye.x = c.move_to.x * 128 + 64
+                c.eye.z = c.move_to.z * 128 + 64
+                c.eye.y = c.world.ground_height(c.eye.x, c.eye.z, c.level) - c.move_to.height
+            }
+        }
+        IN_CAM_SHAKE => {
+            let i = c.in.g1()
+            let shake = Shake { on: true, axis: c.in.g1(), random: c.in.g1(), amp: c.in.g1(), cycle: 0 }
+            if i < 5 { c.shakes[i.to_u64()] = shake }
+        }
+        IN_CAM_RESET => {
+            c.cinema = false
+            for s in mut c.shakes { s.on = false }
+        }
+        IN_UNSET_MAP_FLAG => {
+            c.flag_x = 0
+            c.flag_clears += 1
+        }
+        IN_UPDATE_RUNWEIGHT => {
+            if c.tab == 12 { c.redraw_side = true }
+            c.run_weight = c.in.g2s()
+        }
+        IN_UPDATE_RUNENERGY => {
+            if c.tab == 12 { c.redraw_side = true }
+            c.run_energy = c.in.g1()
+        }
+        IN_HINT_ARROW => c.take_hint()
+        IN_UPDATE_REBOOT_TIMER => c.reboot_timer = c.in.g2() * 30
+        IN_UPDATE_STAT => {
+            c.redraw_side = true
+            let i = c.in.g1().to_u64()
+            let xp = c.in.g4s()
+            let level = c.in.g1()
+            if i >= SKILLS { return true }
+            c.stat_xp[i] = xp
+            c.stat_levels[i] = level
+            c.stat_bases[i] = 1
+            for k in 0..98u64 { if xp >= c.xp_table[k] { c.stat_bases[i] = k.to_i32() + 2 } }
+        }
+        IN_UPDATE_PID => {
+            c.self_slot = c.in.g2()
+            c.members_account = c.in.g1()
+        }
+        IN_LAST_LOGIN_INFO => c.take_login_info()
+        IN_SET_MULTIWAY => c.multizone = c.in.g1()
+        IN_SET_PLAYER_OP => {
+            let i = c.in.g1()
+            let low = c.in.g1() == 0
+            let text = c.in.gjstr()
+            if i < 1 || i > 5 { return true }
+            c.player_ops[(i - 1).to_u64()] = if text.lower() == "null" { "" } else { text }
+            c.player_ops_first[(i - 1).to_u64()] = low
+        }
+        IN_MINIMAP_TOGGLE => c.minimap_state = c.in.g1()
+        IN_VARP_SMALL | IN_VARP_LARGE => {
+            let id = c.in.g2()
+            let value = if op == IN_VARP_SMALL { c.in.g1b() } else { c.in.g4s() }
+            if id.to_u64() >= c.server_vars.len() { return true }
+            c.server_vars[id.to_u64()] = value
+            if c.cast.vars[id.to_u64()] != value && c.tutorial != -1 { c.redraw_chat = true }
+            c.set_var(id, value)
+        }
+        IN_VARP_SYNC => { for id in 0..c.server_vars.len() { c.set_var(id.to_i32(), c.server_vars[id]) } }
+        IN_SYNTH_SOUND => {
+            let id = c.in.g2()
+            let loops = c.in.g1()
+            c.queue_effect(id, loops, c.in.g2())
+        }
+        IN_MIDI_SONG => c.set_song(c.in.g2())
+        IN_MIDI_JINGLE => {
+            let id = c.in.g2()
+            c.play_jingle(id, c.in.g2())
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Client.take_hint(mut c: Client) {
+    let kind = c.in.g1()
+    c.hint.kind = kind
+    if kind == 1 { c.hint.npc = c.in.g2() }
+    if kind == 10 { c.hint.player = c.in.g2() }
+    if kind < 2 || kind > 6 { return }
+    let offsets: [(i32, i32); 5] = [(64, 64), (0, 64), (128, 64), (64, 0), (64, 128)]
+    let (offset_x, offset_z) = offsets[(kind - 2).to_u64()]
+    c.hint = Hint { kind: 2, x: c.in.g2(), z: c.in.g2(), height: c.in.g1(), offset_x, offset_z, ..c.hint }
+}
+
+/// Opens the welcome screen.
+priv fn Client.take_login_info(mut c: Client) needs { webhost.Browser } {
+    c.last_address = c.in.g4s()
+    c.login_days = c.in.g2()
+    c.recovery_days = c.in.g1()
+    c.unread = c.in.g2()
+    c.members_warning = c.in.g1()
+    if c.last_address == 0 || c.main_modal != -1 { return }
+    c.last_host = ""
+    let a = c.last_address
+    if a >> 24 & 255 != 127 { c.host_call = webhost.Browser.fetch("$NAME_SERVER?name=${a & 255}.${a >> 8 & 255}.${a >> 16 & 255}.${a >> 24 & 255}.in-addr.arpa&type=PTR", "application/dns-json") }
+    c.close_modal()
+    c.report_input = ""
+    c.report_mute = false
+    let id = c.ui.with_code(if c.recovery_days != 201 || c.members_warning == 1 { CC_LAST_LOGIN_INFO2 } else { CC_LAST_LOGIN_INFO })
+    if id != -1 { c.main_modal = c.ui.all.at(id).layer }
+}
+
+@derive(std.Json)
+priv struct NameAnswer { type: i32 = 0, data: str = "" }
+
+@derive(std.Json)
+priv struct NameReply { Status: i32 = -1, Answer: Vec<NameAnswer> = [] }
+
+/// Takes the name of the last address, if `call` asked for it.
+pub fn Client.take_host_name(mut c: Client, call: i32, body: [u8]) -> bool {
+    if c.host_call == -1 || call != c.host_call { return false }
+    c.host_call = -1
+    let reply: NameReply = std.json.decode_bytes(body) catch { _ => return true }
+    if reply.Status != 0 { return true }
+    for a in reply.Answer {
+        if a.type != 12 { continue }
+        c.last_host = if a.data.ends_with(".") { a.data[..a.data.len() - 1].clone() } else { a.data.clone() }
+        return true
+    }
+    true
+}
+
+/// Handles a packet about the world and who is in it.
+priv fn Client.take_world(mut c: Client, op: i32) -> bool needs { webhost.Browser } fails { BadPeople } {
+    match op {
+        IN_NPC_INFO => c.read_npcs()?
+        IN_PLAYER_INFO => {
+            if c.last_tick > 0.0 {
+                c.tick_length = c.tick_length * 0.8 + (c.now - c.last_tick) * 0.2
+                c.tick_speed = std.f64.max(1.0, 420.0 / c.tick_length)
+            }
+            c.last_tick = c.now
+            c.read_players()?
+            c.awaiting_players = false
+            c.ticks += 1
+            c.bot_turn()
+        }
+        IN_RESET_ANIMS => {
+            for i in 0..c.player_ids.len() { if c.cast.players.find(c.player_ids[i]) is .Some(at) { c.cast.players.slab.items[at].body.anim = -1 } }
+            if c.me() is .Some(me) { c.cast.players.slab.items[me].body.anim = -1 }
+            for i in 0..c.npc_ids.len() { if c.cast.npcs.find(c.npc_ids[i]) is .Some(at) { c.cast.npcs.slab.items[at].body.anim = -1 } }
+        }
+        IN_REBUILD_NORMAL => {
+            let x = c.in.g2()
+            c.move_map(x, c.in.g2())
+        }
+        IN_UPDATE_ZONE_PARTIAL_FOLLOWS => {
+            c.zone_x = c.in.g1()
+            c.zone_z = c.in.g1()
+        }
+        IN_UPDATE_ZONE_FULL_FOLLOWS => {
+            c.zone_x = c.in.g1()
+            c.zone_z = c.in.g1()
+            c.clear_zone()
+        }
+        IN_UPDATE_ZONE_PARTIAL_ENCLOSED => {
+            c.zone_x = c.in.g1()
+            c.zone_z = c.in.g1()
+            while c.in.available() > 0 { c.zone_packet(c.in.g1()) }
+        }
+        IN_OBJ_COUNT | IN_P_LOCMERGE | IN_OBJ_REVEAL | IN_MAP_ANIM | IN_MAP_PROJANIM | IN_OBJ_DEL | IN_OBJ_ADD | IN_LOC_ANIM | IN_LOC_DEL | IN_LOC_ADD_CHANGE | IN_SOUND_AREA => c.zone_packet(op)
+        _ => return false
+    }
+    true
+}
+
+/// Takes everything off the ground of the zone, and puts its locs back.
+priv fn Client.clear_zone(mut c: Client) {
+    for x in c.zone_x..c.zone_x + 8 {
+        for z in c.zone_z..c.zone_z + 8 {
+            if !inside(x, z) || c.ground[ground_at(c.level, x, z)].is_empty() { continue }
+            c.ground[ground_at(c.level, x, z)].clear()
+            c.show_objects(x, z)
+        }
+    }
+    for l in mut c.loc_changes { if l.x >= c.zone_x && l.x < c.zone_x + 8 && l.z >= c.zone_z && l.z < c.zone_z + 8 && l.level == c.level { l.end = 0 } }
+}
+
+/// Moves the map so that zone (`zone_x`, `zone_z`) is in its middle, and asks for its files.
+priv fn Client.move_map(mut c: Client, zone_x: i32, zone_z: i32) needs { webhost.Browser } {
+    if c.centre_zone_x == zone_x && c.centre_zone_z == zone_z && c.scene_state == 2 { return }
+    c.centre_zone_x = zone_x
+    c.centre_zone_z = zone_z
+    c.base_x = (zone_x - 6) * 8
+    c.base_z = (zone_z - 6) * 8
+    c.on_tutorial_island = (zone_x / 8 == 48 || zone_x / 8 == 49) && zone_z / 8 == 48 || zone_x / 8 == 48 && zone_z / 8 == 148
+    c.scene_state = 1
+    c.scene_start = c.now
+    c.show_loading()
+
+    c.map_parts.clear()
+    for x in (zone_x - 6) / 8..(zone_x + 6) / 8 + 1 {
+        for z in (zone_z - 6) / 8..(zone_z + 6) / 8 + 1 {
+            let part = MapPart { square: (x << 8) + z, land_file: -1, loc_file: -1 }
+            if !(c.on_tutorial_island && (z == 49 || z == 149 || z == 147 || x == 50 || x == 49 && z == 47)) {
+                part.land_file = c.demand.map_file(x, z, 0)
+                part.loc_file = c.demand.map_file(x, z, 1)
+                if part.land_file != -1 { c.demand.request(MAPS, part.land_file) }
+                if part.loc_file != -1 { c.demand.request(MAPS, part.loc_file) }
+            }
+            c.map_parts.push(move part)
+        }
+    }
+
+    let dx = c.base_x - c.prev_base_x
+    let dz = c.base_z - c.prev_base_z
+    c.prev_base_x = c.base_x
+    c.prev_base_z = c.base_z
+    for n in mut c.cast.npcs.slab.items { n.body.shift(dx, dz) }
+    for p in mut c.cast.players.slab.items { p.body.shift(dx, dz) }
+    c.awaiting_players = true
+    c.shift_ground(dx, dz)
+    for l in mut c.loc_changes {
+        l.x -= dx
+        l.z -= dz
+    }
+    c.loc_changes.retain { l => inside(l.x, l.z) }
+    if c.flag_x != 0 {
+        c.flag_x -= dx
+        c.flag_z -= dz
+    }
+    c.cinema = false
+}
+
+priv fn Body.shift(mut b: Body, dx: i32, dz: i32) {
+    for i in 0..10 {
+        b.route_x[i] -= dx
+        b.route_z[i] -= dz
+    }
+    b.x -= dx * 128
+    b.z -= dz * 128
+}
+
+priv fn Client.shift_ground(mut c: Client, dx: i32, dz: i32) {
+    if dx == 0 && dz == 0 { return }
+    let moved: Vec<Vec<GroundObj>> = [[] for _ in 0..c.ground.len()]
+    for level in 0..LEVELS {
+        for x in 0..AREA {
+            for z in 0..AREA {
+                if inside(x + dx, z + dz) { std.mem.swap(mut moved[ground_at(level, x, z)], mut c.ground[ground_at(level, x + dx, z + dz)]) }
+            }
+        }
+    }
+    c.ground = move moved
+}

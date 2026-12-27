@@ -13,9 +13,13 @@ pub fn serve_hiscores(config: Config, boards: HiscoreBoards, port: u16)
     std.sys.Stdio.eprintln("Hiscores server listening on port ${site.port()}")
     scope {
         let work = fork { provide { HiscoreWorker(config, boards), http.SseHub.None } { pool.run() } }
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let reader = fork { boards.refresh({ => stop.load(.Relaxed) }) }
         defer {
+            stop.store(true, .Relaxed)
             pool.close()
             std.tasks.Task.join_ok(move work)
+            std.tasks.Task.join_ok(move reader)
         }
         provide { HiscoreRoutes, http.WorkerLane.FromPool(pool), http.Ticker.None, http.SseHub.None, http.PipeLane.None } { site.run()? }
     }

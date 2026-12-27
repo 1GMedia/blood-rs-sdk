@@ -1,0 +1,396 @@
+namespace client
+
+// How SDK programs see the game client and play it.
+
+/// How deep the reports about open interfaces look.
+priv const DIALOG_DEPTH: i32 = 5
+priv const LINES_DEPTH: i32 = 3
+priv const SHOP_SIDE: i32 = 3822
+/// How many prayers there are.
+priv const PRAYERS: u64 = 15
+
+/// What it offers, numbered from 1.
+priv fn offers(ops: [str]) -> Vec<sdk.MenuOption> { [sdk.MenuOption { text: ops[i].clone(), op_index: i.to_i32() + 1 } for i in 0..ops.len() if !ops[i].is_empty()] }
+
+priv fn Body.seen(b: Body) -> bridge.Body {
+    bridge.Body {
+        tile_x: b.route_x[0], tile_z: b.route_z[0], x: b.x, z: b.z, combat_until: b.combat_cycle, health: b.health, max_health: b.total_health,
+        hit_damage: b.damage, hit_until: b.damage_cycles, facing: b.face_entity, anim: b.anim, spotanim: b.spot
+    }
+}
+
+priv fn Client.person(c: Client, index: i32) -> Option<bridge.Person> {
+    let .Some(at) = c.cast.players.find(index) else { return .None }
+    let p: view Player = c.cast.players.slab.items[at]
+    .Some(bridge.Person {
+        index
+        body: p.body.seen()
+        name: p.name.clone()
+        combat_level: p.combat_level
+        headicons: p.headicons
+        weapon: std.num.max(p.appearance[3] - 512, -1)
+    })
+}
+
+/// The variable that says whether this button's prayer is on, or nothing for other buttons.
+priv fn Component.prayer_var(com: Component) -> Option<i32> {
+    if com.button != BUTTON_TOGGLE || com.scripts.is_empty() || com.compares.is_empty() || com.compares[0] != (1, 1) { return .None }
+    let script: view Vec<i32> = com.scripts[0]
+    if script.len() < 2 || script[0] != 5 { return .None }
+    .Some(script[1])
+}
+
+/// Numbers as JavaScript writes out a typed array.
+priv fn indexed(values: [i32]) -> str {
+    let out = "{"
+    for i in 0..values.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"$i\":${values[i]}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn indexed_all(lists: [Vec<i32>]) -> str {
+    let all = std.text.join([indexed(values) for values in lists], ",")
+    "[$all]"
+}
+
+impl bridge.Avatar<()> for Client {
+    fn cycle(c: Self) -> i32 { c.cast.cycle }
+    fn in_game(c: Self) -> bool { c.ingame }
+    fn place(c: Self) -> bridge.Place { bridge.Place { base_x: c.base_x, base_z: c.base_z, level: c.level } }
+    fn me(c: Self, _w: ()) -> Option<bridge.Person> { c.person(SELF) }
+    fn people(c: Self, _w: ()) -> Vec<bridge.Person> {
+        let out: Vec<bridge.Person> = []
+        for id in c.player_ids { if id != SELF && c.person(id) is .Some(p) { out.push(p) } }
+        out
+    }
+    fn npcs(c: Self, _w: ()) -> Vec<bridge.Npc> {
+        let out: Vec<bridge.Npc> = []
+        for index in c.npc_ids {
+            let .Some(at) = c.cast.npcs.find(index) else { continue }
+            let n: view Npc = c.cast.npcs.slab.items[at]
+            let kinds: view Table<NpcType> = c.cast.lib.kinds.npcs
+            let can_attack = kinds.at(n.kind).ops.any({ o => o.lower() == "attack" })
+            let look: Option<bridge.NpcLook> = .None
+            let seen = c.cast.seen_npc(n.kind)
+            if kinds.has(seen) {
+                let t: view NpcType = kinds.at(seen)
+                look = .Some(bridge.NpcLook { id: seen, name: named(t.name), combat_level: std.num.max(t.vislevel, 0), size: t.size, options: offers(t.ops) })
+            }
+            out.push(bridge.Npc { index, body: n.body.seen(), can_attack, look })
+        }
+        out
+    }
+    fn locs_at(c: Self, _w: (), x: i32, z: i32) -> Vec<bridge.Loc> {
+        let out: Vec<bridge.Loc> = []
+        let codes: [i32; 4] = [c.world.scenery_code(c.level, x, z), c.world.wall_code(c.level, x, z), c.world.decor_code(c.level, x, z), c.world.ground_decor_code(c.level, x, z)]
+        for i in 0..codes.len() {
+            if codes[i] == 0 { continue }
+            let id = codes[i] >> 14 & 0x7fff
+            let l: view LocType = c.cast.lib.kinds.locs.at(id)
+            if l.name.is_empty() { continue }
+            out.push(bridge.Loc { id, name: l.name.clone(), options: offers(l.ops), goal: c.loc_goal(x, z, id), scenery: i == 0 })
+        }
+        out
+    }
+    fn objects_at(c: Self, x: i32, z: i32) -> Vec<bridge.Object> {
+        let at = ground_at(c.level, x, z)
+        if x < 0 || z < 0 || x >= AREA || z >= AREA || at >= c.ground.len() { return [] }
+        [bridge.Object { id: o.id, count: o.count } for o in c.ground[at]]
+    }
+    fn collision(mut c: Self, _w: ()) -> Option<bridge.CollisionMap> { .Some(bridge.CollisionMap { flags: c.walk[c.level.to_u64()].flags.clone() }) }
+    fn vitals(c: Self) -> bridge.Vitals {
+        bridge.Vitals {
+            levels: c.stat_levels.clone(), base_levels: c.stat_bases.clone(), xp: c.stat_xp.clone()
+            run_energy: c.run_energy, run_weight: c.run_weight, map_flags_cleared: c.flag_clears
+        }
+    }
+    fn setting(c: Self, id: i32) -> i32 { cell(c.cast.vars, id) }
+    fn line(c: Self, n: u64) -> Option<bridge.Line> {
+        if n >= c.lines.len() { return .None }
+        let l: view Line = c.lines[n]
+        .Some(bridge.Line { key: l.sequence.to_i64(), kind: l.kind, text: l.text.clone(), sender: l.sender.clone() })
+    }
+    fn menu(c: Self) -> Vec<sdk.MenuAction> { [sdk.MenuAction { option: e.text.clone(), action_code: e.action, param_a: e.a, param_b: e.b, param_c: e.c } for e in c.menu.entries] }
+    fn screens(c: Self) -> bridge.Screens { bridge.Screens { main: c.main_modal, chat: c.chat_modal, combat: c.tabs[0], waiting: c.paused_button } }
+    fn part(c: Self, _w: (), id: i32) -> Option<bridge.Part> {
+        let com: view Component = c.ui.all.at(id)
+        if com.id == -1 { return .None }
+        .Some(bridge.Part {
+            id
+            kind: com.kind
+            button: com.button
+            label: com.button_text.clone()
+            width: com.width
+            height: com.height
+            client_code: com.client_code
+            operand: if com.compares.is_empty() { .None } else { .Some(com.compares[0].1) }
+            children: [child.id for child in com.children]
+        })
+    }
+    fn text(c: Self, _w: (), id: i32) -> str { c.ui.all.at(id).text.clone() }
+    fn hidden(c: Self, _w: (), id: i32) -> bool { c.ui.all.at(id).hide }
+    fn script(c: Self, _w: (), id: i32, n: u64) -> i32 { c.script_value(c.ui.all.at(id), n) }
+    fn slots(c: Self, id: i32) -> Vec<bridge.Slot> { [bridge.Slot { item: s.obj, count: s.count } for s in c.ui.all.at(id).slots] }
+    fn item(c: Self, _w: (), id: i32) -> Option<bridge.Item> {
+        if !c.cast.lib.kinds.objs.has(id) { return .None }
+        let o: view ObjType = c.cast.lib.kinds.objs.at(id)
+        .Some(bridge.Item { name: named(o.name), cost: o.cost, options: offers(o.iops) })
+    }
+    fn prayers(c: Self, _w: ()) -> Vec<(i32, i32)> {
+        // A prayer's button is told by what it tests, and the book is the interface with all of them.
+        let books: Vec<(i32, Vec<(i32, i32)>)> = []
+        for com in c.ui.all.rows {
+            let .Some(on) = com.prayer_var() else { continue }
+            let at: u64 = 0
+            while at < books.len() && books[at].0 != com.layer { at += 1 }
+            if at == books.len() { books.push((com.layer, [])) }
+            books[at].1.push((com.id, on))
+        }
+        for (_, buttons) in books { if buttons.len() == PRAYERS { return buttons.clone() } }
+        []
+    }
+    fn shop_open(c: Self) -> bool { c.main_modal == bridge.SHOP && c.side_modal == SHOP_SIDE }
+    fn bank_open(c: Self) -> bool { c.main_modal == bridge.BANK || (c.main_modal != -1 && c.ui.all.at(bridge.BANK_BACKPACK).slots.any({ s => s.obj > 0 })) }
+    fn bank_name(_c: Self, id: i32) -> str { "Unknown($id)" }
+    fn dialog_parts(c: Self, w: ()) -> Vec<sdk.DialogComponent> {
+        let out: Vec<sdk.DialogComponent> = []
+        if c.chat_modal == -1 { return out }
+        bridge.walk(
+            c
+            w
+            c.chat_modal
+            DIALOG_DEPTH
+            { part, _ =>
+                let com: view Component = c.ui.all.at(part.id)
+                out.push(
+                    sdk.DialogComponent {
+                        id: part.id
+                        kind: com.kind
+                        button_type: com.button
+                        option: com.button_text.clone()
+                        text: bridge.cut_text(com.text, 50).0
+                        scripts: if com.scripts.is_empty() { .None } else { .Some(indexed_all(com.scripts)) }
+                        script_operand: if com.compares.is_empty() { .None } else { .Some(indexed([to for (_, to) in com.compares])) }
+                    }
+                )
+                true
+            }
+        )
+        out
+    }
+    fn interface_lines(c: Self, w: ()) -> Vec<str> {
+        let root = c.main_modal
+        if c.ui.all.at(root).id == -1 { return ["Interface $root: Component not found"] }
+        let out: Vec<str> = ["Interface $root: ${c.ui.all.at(root).children.len()} children"]
+        bridge.walk(
+            c
+            w
+            root
+            LINES_DEPTH
+            { part, depth =>
+                let com: view Component = c.ui.all.at(part.id)
+                let ops = [o.clone() for o in com.ops if !o.is_empty()]
+                if com.button <= 0 && ops.is_empty() && com.button_text.is_empty() { return true }
+                let line = "  ".repeat(depth.to_u64())
+                line.push("${part.id}:")
+                if com.button > 0 { line.push(" buttonType=${com.button}") }
+                if !com.button_text.is_empty() { line.push(" option=\"${com.button_text}\"") }
+                if !ops.is_empty() {
+                    let all = std.text.join(ops, ", ")
+                    line.push(" iop=[$all]")
+                }
+                if !com.text.is_empty() { line.push(" text=\"${com.text}\"") }
+                out.push(move line)
+                true
+            }
+        )
+        out
+    }
+    fn interface_options(c: Self, w: ()) -> Vec<sdk.InterfaceOption> { bridge.interface_options(c, w, true) }
+    fn count_open(c: Self) -> bool { c.dialog_open }
+    fn chat_limit(c: Self) -> u64 { c.setup.max_message }
+
+    // The bots always run.
+    fn walk_to(mut c: Self, _w: (), x: i32, z: i32, _run: bool) -> bridge.Walk { c.bot_walk(x, z) }
+    fn use_npc(mut c: Self, _w: (), index: i32, option: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        if index < 0 { return refused("invalid_target") }
+        if !bridge.option_ok(option) { return refused("invalid_option") }
+        c.bot_use_npc(index, pick(OP_NPC, option), [])
+    }
+    fn use_player(mut c: Self, _w: (), index: i32, option: i32, approach: bool) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        if index < 0 { return refused("invalid_target") }
+        if !bridge.option_ok(option) { return refused("invalid_option") }
+        c.bot_use_player(index, approach, pick(OP_PLAYER, option), [])
+    }
+    fn use_loc(mut c: Self, _w: (), x: i32, z: i32, id: i32, option: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        if id < 0 { return refused("invalid_target") }
+        if !bridge.option_ok(option) { return refused("invalid_option") }
+        c.act_on_loc(x, z, id, pick(OP_LOC, option), [])
+    }
+    fn use_object(mut c: Self, _w: (), x: i32, z: i32, id: i32, option: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        if !bridge.option_ok(option) { return refused("invalid_option") }
+        let .Some((sx, sz)) = c.square_of(x, z) else { return refused("out_of_scene") }
+        // An object on a table is taken from beside it.
+        let ok = c.go_beside(sx, sz, 0) || c.go_beside(sx, sz, 1)
+        c.send_all(pick(OP_OBJ, option), [x, z, id])
+        if c.spot_of(x, z) is .Some(p) { c.mark(p, ACTION_CROSS) }
+        bridge.routed(ok)
+    }
+    fn use_item(mut c: Self, slot: i32, option: i32, inventory: i32) -> bool {
+        // Only the backpack's options belong to the object. Others are buttons of the interface.
+        if inventory == bridge.BACKPACK { c.click_item(OP_HELD, inventory, slot, option) } else { bridge.option_ok(option) && c.press_slot(inventory, option, slot) }
+    }
+    fn use_equipment(mut c: Self, slot: i32, option: i32) -> bool { c.click_item(OP_INV, bridge.EQUIPMENT, slot, option) }
+    fn use_item_on_item(mut c: Self, source: i32, target: i32) -> bool {
+        if !c.ingame { return false }
+        let .Some(from) = c.item_in(bridge.BACKPACK, source) else { return false }
+        let .Some(to) = c.item_in(bridge.BACKPACK, target) else { return false }
+        c.send_all(OUT_OPHELDU, [to, target, bridge.BACKPACK, from, source, bridge.BACKPACK])
+        true
+    }
+    fn use_item_on_npc(mut c: Self, _w: (), slot: i32, index: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        let .Some(item) = c.item_in(bridge.BACKPACK, slot) else { return refused("item_not_found") }
+        c.bot_use_npc(index, OUT_OPNPCU, [item, slot, bridge.BACKPACK])
+    }
+    fn use_item_on_loc(mut c: Self, _w: (), slot: i32, x: i32, z: i32, id: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        let .Some(item) = c.item_in(bridge.BACKPACK, slot) else { return refused("item_not_found") }
+        c.act_on_loc(x, z, id, OUT_OPLOCU, [item, slot, bridge.BACKPACK])
+    }
+    fn cast_on_npc(mut c: Self, _w: (), index: i32, spell: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        if index < 0 { return refused("invalid_target") }
+        c.bot_use_npc(index, OUT_OPNPCT, [spell])
+    }
+    fn cast_on_player(mut c: Self, _w: (), index: i32, spell: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        if index < 0 { return refused("invalid_target") }
+        c.bot_use_player(index, true, OUT_OPPLAYERT, [spell])
+    }
+    fn cast_on_loc(mut c: Self, _w: (), x: i32, z: i32, id: i32, spell: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        if !c.cast.lib.kinds.locs.has(id) { return refused("invalid_target") }
+        c.act_on_loc(x, z, id, OUT_OPLOCT, [spell])
+    }
+    fn cast_on_object(mut c: Self, _w: (), x: i32, z: i32, id: i32, spell: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        let .Some((sx, sz)) = c.square_of(x, z) else { return refused("out_of_scene") }
+        let ok = c.go_beside(sx, sz, 0)
+        c.send_all(OUT_OPOBJT, [x, z, id, spell])
+        bridge.routed(ok)
+    }
+    fn cast_on_item(mut c: Self, slot: i32, spell: i32) -> bool {
+        if !c.ingame { return false }
+        let .Some(item) = c.item_in(bridge.BACKPACK, slot) else { return false }
+        c.send_all(OUT_OPHELDT, [item, slot, bridge.BACKPACK, spell])
+        true
+    }
+    fn press(mut c: Self, _w: (), component: i32) -> bool {
+        if !c.ingame { return false }
+        if c.click_market(component) { return true }
+        // The server has nothing to run for these, so the window would stay open.
+        if c.ui.all.at(component).button == BUTTON_CLOSE { Client.close_modal(mut c) } else { c.send_all(OUT_IF_BUTTON, [component]) }
+        true
+    }
+    fn press_slot(mut c: Self, component: i32, option: i32, slot: i32) -> bool {
+        if !c.ingame || option < 1 || c.ui.all.at(component).id == -1 { return false }
+        // An empty slot sends object 0. The server looks at what is there.
+        c.send_all(pick(OP_INV, option), [c.item_in(component, slot) ?? 0, slot, component])
+        true
+    }
+    fn click_dialog(mut c: Self, w: (), option: i32) -> bool {
+        if !c.ingame { return false }
+        let .Some((component, continues)) = bridge.dialog_button(c, w, option) else { return false }
+        c.send_all(if continues { OUT_RESUME_PAUSEBUTTON } else { OUT_IF_BUTTON }, [component])
+        if continues { c.paused_button = true }
+        true
+    }
+    fn search_exchange(mut c: Self, _w: (), query: str) -> bool {
+        if !c.ingame || c.dialog_open { return false }
+        c.sync_market()
+        let .Some(s) = c.market.set_query(mut c.ui, query) else { return false }
+        c.send_search(s)
+        true
+    }
+    fn buy(mut c: Self, slot: i32, amount: i32) -> bool { c.shop_open() && c.click_item(OP_INV, bridge.SHOP_ITEMS, slot, shop_choice(amount)) }
+    fn sell(mut c: Self, slot: i32, amount: i32) -> bool { c.shop_open() && c.click_item(OP_INV, bridge.SHOP_BACKPACK, slot, shop_choice(amount)) }
+    fn close_shop(mut c: Self) -> bool {
+        if !c.ingame || !c.shop_open() { return false }
+        Client.close_modal(mut c)
+        true
+    }
+    fn close_modal(mut c: Self) -> bool {
+        // Even when nothing seems open: between the two screens of a trade the server knows better.
+        if !c.ingame { return false }
+        Client.close_modal(mut c)
+        true
+    }
+    fn deposit(mut c: Self, slot: i32, amount: i32) -> bool { c.click_item(OP_INV, bridge.BANK_BACKPACK, slot, bridge.bank_option(amount)) }
+    fn withdraw(mut c: Self, slot: i32, amount: i32) -> bool { c.click_item(OP_INV, bridge.BANK_ITEMS, slot, bridge.bank_option(amount)) }
+    fn submit_count(mut c: Self, value: i32) -> bool {
+        if !c.ingame || !c.dialog_open { return false }
+        c.answer_count(value.to_i64())
+        c.dialog_open = false
+        c.redraw_chat = true
+        true
+    }
+    fn set_combat_style(mut c: Self, w: (), style: i32) -> bool {
+        if !c.ingame || c.tabs[0] == -1 { return false }
+        let found: Option<i32> = .None
+        bridge.walk(
+            c
+            w
+            c.tabs[0]
+            2
+            { part, depth =>
+                if found is .None && depth > 0 && part.button == BUTTON_SELECT && part.operand == .Some(style) { found = .Some(part.id) }
+                found is .None
+            }
+        )
+        let .Some(id) = found else { return false }
+        c.send_all(OUT_IF_BUTTON, [id])
+        true
+    }
+    fn set_tab(mut c: Self, tab: i32) -> bool {
+        if !c.ingame || tab < 0 || tab > 13 || c.tabs[tab.to_u64()] == -1 { return false }
+        c.tab = tab
+        c.redraw_side = true
+        c.redraw_tabs = true
+        true
+    }
+    fn accept_design(mut c: Self, _w: ()) -> bool { c.keep_design() }
+    fn randomize_design(mut c: Self) { c.shuffle_design() }
+    fn say(mut c: Self, _w: (), message: str) -> bridge.Said { c.bot_say(message) }
+    fn tell(mut c: Self, _w: (), name: str, message: str) -> bridge.Said { c.bot_tell(name, message) }
+    fn warn_unreachable(mut c: Self, target: str) { c.unreachable.push(target.clone()) }
+}
+
+/// A name as programs see it.
+priv fn named(name: str) -> str { if name.is_empty() { "Unknown" } else { name.clone() } }
+
+impl bridge.Player<()> for Client {
+    fn state(mut p: Self, _w: (), tick: i32) -> sdk.WorldState { p.bot_state(tick) }
+    fn do_action(mut p: Self, w: (), action: sdk.Action) -> bridge.Outcome {
+        let watch = std.mem.take(mut p.watch)
+        let outcome = bridge.execute(mut p, w, mut watch, action)
+        p.watch = move watch
+        outcome
+    }
+    fn give_count(mut p: Self, w: (), value: i32, message: str, waited_ms: i64) -> Option<sdk.ActionResult> { bridge.answer_count(mut p, w, value, message, waited_ms) }
+}
+
+/// The state SDK programs get. With `publish` it counts as sent to them, and gets the next revision.
+pub fn Client.bot_state(mut c: Client, tick: i32, publish: bool = true) -> sdk.WorldState {
+    let watch = std.mem.take(mut c.watch)
+    let state = watch.collect(mut c, (), tick, publish)
+    c.watch = move watch
+    state
+}
