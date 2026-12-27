@@ -1,0 +1,122 @@
+namespace engine
+
+/// Lets npcs that someone sees look for players. The rest of the hunting is in each npc's turn.
+pub fn World.hunt_players(mut w: World, d: GameData) needs { std.sys.Random } {
+    if w.player_count() == 0 { return }
+    for n in 0..w.npcs.len() {
+        if !w.npcs[n].listed || !w.npcs[n].mob.active || w.npcs[n].hunt_mode == -1 { continue }
+        let .Some(hunt) = d.cache.hunts.get(w.npcs[n].hunt_mode) else { continue }
+        // They look even while they are delayed.
+        if hunt.target == rscache.hunt.PLAYER && w.infos.npc_observers(w.npcs[n].nid) > 0 { w.look(d, n, hunt) }
+    }
+}
+
+/// An npc's own hunting, for anything but players.
+pub fn World.npc_hunt(mut w: World, d: GameData, n: u64) needs { std.sys.Random } {
+    let .Some(hunt) = d.cache.hunts.get(w.npcs[n].hunt_mode) else { return }
+    let for_players = hunt.target == rscache.hunt.PLAYER
+    if hunt.nobody_near == rscache.hunt.NOBODY_NEAR_PAUSEHUNT && !for_players && w.infos.npc_observers(w.npcs[n].nid) <= 0 { return }
+    if !for_players { w.look(d, n, hunt) }
+    w.npcs[n].hunt_clock += 1
+}
+
+/// Picks one of all that an npc can hunt now.
+priv fn World.look(mut w: World, d: GameData, n: u64, hunt: rscache.HuntType) needs { std.sys.Random } {
+    w.npcs[n].hunt_target = .None
+    let range = w.npcs[n].hunt_range
+    if w.npcs[n].hunt_clock < hunt.rate - 1 || hunt.target == rscache.hunt.OFF || range < 1 { return }
+    let wanted = match hunt.target {
+        rscache.hunt.NPC => hunt.check_npc
+        rscache.hunt.OBJ => hunt.check_obj
+        rscache.hunt.SCENERY => hunt.check_loc
+        _ => -1
+    }
+    let found = w.hunt(d, w.npcs[n].mob.at, range, hunt.check_vis, hunt.target, wanted, hunt.check_category)
+    if hunt.target == rscache.hunt.PLAYER {
+        found.retain { t => if t is .Player(r) && w.player(r) is .Some(p) { w.is_prey(d, n, p, hunt) } else { false } }
+    }
+    if !found.is_empty() { w.npcs[n].hunt_target = found[w.dice.below(found.len().to_i32()).to_u64()] }
+}
+
+/// Everything of one sort, `rscache.hunt.PLAYER` to `SCENERY`, within `range` tiles of `at`. `vis` is
+/// one of `rscache.hunt.VIS_*`; -1 is any type or category. Those furthest east come first, by zones,
+/// and in a zone those that came last.
+pub fn World.hunt(w: World, d: GameData, at: Coord, range: i32, vis: i32, sort: i32, kind: i32, category: i32) -> Vec<Target> {
+    let found: Vec<Target> = []
+    let zones = 1 + range / 8
+    for i in 0..zones * 2 + 1 { for j in 0..zones * 2 + 1 {
+        let x = ((at.x >> 3) + zones - i) << 3
+        let z = ((at.z >> 3) + zones - j) << 3
+        let .Some(zone) = w.ground.zone(zone_index(Coord { level: at.level, x, z })) else { continue }
+        let near: Vec<Target> = match sort {
+            rscache.hunt.PLAYER => [.Player(w.player_ref(p.to_u64())) for p in zone.players]
+            rscache.hunt.NPC => [.Npc(w.npc_ref(n.to_u64())) for n in zone.npcs]
+            rscache.hunt.OBJ => [.Obj(key) for key in zone.objs]
+            _ => [.Loc(key) for key in zone.locs]
+        }
+        for k in 0..near.len() {
+            let t = near[near.len() - 1 - k]
+            if !w.is_target_valid(t, 0) { continue }
+            let .Some(spot) = w.spot(d.cache, t) else { continue }
+            if kind != -1 && spot.kind != kind || category != -1 && spot.category != category { continue }
+            let there = spot.area
+            if square_distance(at.x, at.z, there.x, there.z) > range { continue }
+            // Players are seen from where they are, and everything else from the hunter.
+            let (from_x, from_z, to_x, to_z) = if sort == rscache.hunt.PLAYER { (there.x, there.z, at.x, at.z) } else { (at.x, at.z, there.x, there.z) }
+            if vis == rscache.hunt.VIS_LINEOFSIGHT && !w.ground.is_line_of_sight(at.level, from_x, from_z, to_x, to_z) { continue }
+            if vis == rscache.hunt.VIS_LINEOFWALK && !w.ground.is_line_of_walk(at.level, from_x, from_z, to_x, to_z) { continue }
+            found.push(t)
+        }
+    } }
+    found
+}
+
+/// Whether an npc may hunt this player.
+priv fn World.is_prey(mut w: World, d: GameData, n: u64, p: u64, hunt: rscache.HuntType) -> bool {
+    let me = w.npcs[n]
+    let prey = w.players[p]
+    if hunt.check_not_busy && prey.is_busy() || hunt.check_afk && prey.is_afk() { return false }
+    let .Some(kind) = d.cache.npcs.get(me.kind) else { return false }
+    if hunt.check_not_too_strong == rscache.hunt.TOO_STRONG_OUTSIDE_WILDERNESS && !prey.is_in_wilderness() && prey.combat_level > kind.vislevel * 2 { return false }
+    // Outside multicombat areas it leaves those alone who fought in the last eight ticks.
+    if me.mob.target != .Player(w.player_ref(p)) && !w.ground.is_multiway(prey.mob.at) {
+        if hunt.check_not_combat != -1 && prey.get_var(hunt.check_not_combat).to_i64() + 8 > w.tick.to_i64() { return false }
+        if hunt.check_not_combat_self != -1 && me.get_var(hunt.check_not_combat_self).to_i64() + 8 > w.tick.to_i64() { return false }
+    }
+    for c in hunt.check_vars {
+        if c.varp != -1 && !rscache.hunt_condition(prey.get_var(c.varp), c.condition, c.val) { return false }
+    }
+    if hunt.check_inv == -1 { return true }
+    let held: Option<i32> = if hunt.check_obj != -1 {
+        try w.inv_total(d, p, hunt.check_inv, hunt.check_obj)
+    } else if hunt.check_obj_param != -1 {
+        try w.inv_total_param(d, p, hunt.check_inv, hunt.check_obj_param, false)
+    } else if hunt.check_obj_cat != -1 {
+        try w.inv_total_cat(d, p, hunt.check_inv, hunt.check_obj_cat)
+    } else {
+        .Some(0)
+    }
+    if held is .Some(count) { rscache.hunt_condition(count, hunt.check_inv_condition, hunt.check_inv_val) } else { false }
+}
+
+pub fn Npc.get_var(n: Npc, id: i32) -> i32 { if id >= 0 && id.to_u64() < n.vars.len() { n.vars[id.to_u64()] } else { 0 } }
+
+/// Goes after what the hunt found.
+pub fn World.take_hunt_target(mut w: World, d: GameData, n: u64) needs { ScriptServices } {
+    let prey = w.npcs[n].hunt_target
+    let .Some(hunt) = d.cache.hunts.get(w.npcs[n].hunt_mode) else { return }
+    if prey == .None || hunt.target == rscache.hunt.OFF { return }
+    if hunt.find_new_mode >= rscache.npc_mode.QUEUE1 && hunt.find_new_mode <= rscache.npc_mode.QUEUE20 {
+        let trigger = engine.trigger.AI_QUEUE1 + hunt.find_new_mode - rscache.npc_mode.QUEUE1
+        if w.npc_script(d, n, trigger) is .Some(script) {
+            let state = w.new_script(d, script, .Npc(w.npc_ref(n)), .None, [])
+            w.execute(d, mut state)
+        }
+    } else {
+        let _ = w.set_npc_target(d, n, prey, hunt.find_new_mode, -1)
+    }
+    w.npcs[n].hunt_target = .None
+    w.npcs[n].hunt_clock = 0
+    // It hunts again once it gives up on this one.
+    if !hunt.find_keep_hunting { w.npcs[n].hunt_mode = -1 }
+}
