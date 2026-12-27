@@ -1,0 +1,136 @@
+namespace engine
+
+/// A column as scripts name it: a table, a column of it, and a member of its tuples or none.
+@derive(Copy)
+priv struct ColumnRef {
+    packed: i32
+    table: i32
+    column: i32
+    /// The tuple member, or -1 for all of them.
+    member: i32
+}
+
+priv fn ColumnRef.of(packed: i32) -> ColumnRef {
+    ColumnRef { packed, table: packed >> 12 & 0xffff, column: packed >> 4 & 0x7f, member: (packed & 0xf) - 1 }
+}
+
+/// The rows whose column holds the value on the stack, which its type, 2 for text, says where to
+/// find. The column is below it.
+priv fn pop_search(cache: rscache.Cache, mut s: ScriptState) -> (ColumnRef, Vec<i32>) needs { std.sys.Stdio } fails { ScriptFault } {
+    let value: rscache.Value = if s.pop_int() == 2 { .Str(s.pop_text()) } else { .Int(s.pop_int()) }
+    let at = ColumnRef.of(s.pop_int())
+    let table = check_table(cache, at.table)?
+    let .Some(rows) = cache.db_index.find(value, at.packed) else {
+        let column = if table.columns.get_view(at.column.to_u64()) is .Some(c) { c.name.clone() } else { "undefined" }
+        print_line("dbtable ${table.debugname}:$column is not INDEXED, finding will fail")
+        return (at, [])
+    }
+    (at, move rows)
+}
+
+priv fn check_table(cache: rscache.Cache, id: i32) -> view rscache.DbTableType fails { ScriptFault } { check_type(cache.db_tables, id, "Dbtable")? }
+
+priv fn ScriptState.found_rows(mut s: ScriptState, move rows: Vec<i32>, with_count: bool) {
+    let count = rows.len().to_i32()
+    s.search.at = -1
+    s.search.rows = move rows
+    if with_count { s.push_int(count) }
+}
+
+priv fn find_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) needs { std.sys.Stdio } fails { ScriptFault } {
+    let (_, rows) = pop_search(cache, mut s)?
+    s.search.started = true
+    s.found_rows(move rows, with_count)
+}
+
+priv fn list_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) fails { ScriptFault } {
+    let id = s.pop_int()
+    let _ = check_table(cache, id)?
+    s.search.started = true
+    s.found_rows([r.id for r in cache.db_rows.all if r.table == id], with_count)
+}
+
+/// Keeps those rows found before that match this as well.
+priv fn refine_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) needs { std.sys.Stdio } fails { ScriptFault } {
+    let (_, rows) = pop_search(cache, mut s)?
+    let also: Set<i32> = Set.new()
+    for r in rows { also.insert(r) }
+    let kept = [r for r in s.search.rows if also.contains(r)]
+    s.found_rows(move kept, with_count)
+}
+
+/// Pushes the row at `index` of those found, or -1 when there are no more. False when it is past the
+/// end.
+priv fn push_row(cache: rscache.Cache, mut s: ScriptState, index: i64) -> bool fails { ScriptFault } {
+    if index < 0 || index >= s.search.rows.len().to_i64() {
+        s.push_int(-1)
+        return false
+    }
+    s.push_int(check_type(cache.db_rows, s.search.rows[index.to_u64()], "Dbrow")?.id)
+    true
+}
+
+priv fn push_field(cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let (row_id, packed, index) = s.pop3()
+    let at = ColumnRef.of(packed)
+    let row = check_type(cache.db_rows, row_id, "Dbrow")?
+    let table = check_table(cache, at.table)?
+    let .Some(column) = table.columns.get_view(at.column.to_u64()) else { fail no_column(table, at.column) }
+    let size = column.types.len().to_i32()
+    if at.member >= size { fail ScriptFault { why: "Tuple index out-of-bounds. Requested: ${at.member}, Max: $size" } }
+    let values = if row.table == at.table { row.read(cache.db_tables, at.column, index) } else { table.default_of(at.column) }
+    for i in 0..size.to_u64() {
+        if at.member >= 0 && i != at.member.to_u64() { continue }
+        if column.types[i] == rscache.var_type.STRING {
+            s.push_text(if values.get_view(i) is .Some(.Str(t)) { t.clone() } else { "" })
+        } else {
+            s.push_int(if values.get_view(i) is .Some(.Int(n)) { n } else { 0 })
+        }
+    }
+}
+
+priv fn no_column(table: rscache.DbTableType, column: i32) -> ScriptFault { ScriptFault { why: "${table.debugname} has no column $column" } }
+
+priv fn push_field_count(cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let (row_id, packed) = s.pop2()
+    let at = ColumnRef.of(packed)
+    let row = check_type(cache.db_rows, row_id, "Dbrow")?
+    let table = check_table(cache, at.table)?
+    if row.table != at.table {
+        s.push_int(0)
+        return
+    }
+    let .Some(column) = table.columns.get_view(at.column.to_u64()) else { fail no_column(table, at.column) }
+    let size = column.types.len()
+    let count = if row.cells.get_view(at.column.to_u64()) is .Some(cell) { cell.values.len() } else { 0 }
+    s.push_int(if size == 0 { 0 } else { (count / size).to_i32() })
+}
+
+priv fn check_searched(s: ScriptState) fails { ScriptFault } { if !s.search.started { fail ScriptFault { why: "No table selected" } } }
+
+/// Runs the database command `op`. False when it is none.
+priv fn run_db_op(cache: rscache.Cache, op: i32, mut s: ScriptState) -> bool needs { std.sys.Stdio } fails { ScriptFault } {
+    match op {
+        engine.op.DB_FIND => find_rows(cache, mut s, false)?
+        engine.op.DB_FIND_WITH_COUNT => find_rows(cache, mut s, true)?
+        engine.op.DB_LISTALL => list_rows(cache, mut s, false)?
+        engine.op.DB_LISTALL_WITH_COUNT => list_rows(cache, mut s, true)?
+        engine.op.DB_FIND_REFINE => refine_rows(cache, mut s, false)?
+        engine.op.DB_FIND_REFINE_WITH_COUNT => refine_rows(cache, mut s, true)?
+        engine.op.DB_FINDNEXT => {
+            check_searched(s)?
+            let next = s.search.at + 1
+            if push_row(cache, mut s, next)? { s.search.at = next }
+        }
+        engine.op.DB_FINDBYINDEX => {
+            check_searched(s)?
+            let index = s.pop_int().to_i64()
+            let _ = push_row(cache, mut s, index)?
+        }
+        engine.op.DB_GETFIELD => push_field(cache, mut s)?
+        engine.op.DB_GETFIELDCOUNT => push_field_count(cache, mut s)?
+        engine.op.DB_GETROWTABLE => s.push_int(check_type(cache.db_rows, s.pop_int(), "Dbrow")?.table)
+        _ => return false
+    }
+    true
+}

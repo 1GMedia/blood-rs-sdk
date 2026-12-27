@@ -1,0 +1,156 @@
+/// The questions the hiscore pages ask of the account database. Every board leaves out staff and the
+/// names in `hidden`, which are in lower case.
+namespace accounts
+
+/// Logging out wipes action cooldowns and stops the playtime clock, so an attack followed by a relog
+/// costs about one tick of playtime instead of four or five. The boards rank and show playtime with
+/// this many ticks added per relog. Relogs are stored raw, so changing it re-ranks everyone.
+pub const RELOG_PENALTY_TICKS: i64 = 6
+
+/// Which of a board's players count.
+pub struct BoardFilter {
+    pub profile: str
+    /// Only those who still are iron men.
+    pub ironman: bool = false
+    pub hidden: Vec<str> = []
+}
+
+pub struct RankedRow {
+    pub username: str
+    pub level: i64
+    /// In ticks, with the penalty for relogs.
+    pub playtime: i64
+}
+
+/// A player's own row on one board.
+pub struct ScoreRow {
+    pub kind: i64
+    pub level: i64
+    pub playtime: i64
+}
+
+/// The value of what somebody wears or keeps in the bank, with the items as the JSON stored.
+pub struct WealthRow {
+    pub username: str
+    pub value: i64
+    pub items: str
+    /// What the player looks like as JSON, for worn items.
+    pub appearance: Option<str> = .None
+}
+
+pub struct RuniteRow {
+    pub username: str
+    pub ore: i64
+}
+
+pub struct IronmanRecord {
+    pub username: str
+    pub staff_level: i64
+    /// None for an account from before iron men.
+    pub status: Option<IronmanStatus>
+}
+
+pub struct IronmanStatus {
+    pub ironman: bool
+    pub reason: str
+    pub pvp_xp_tenths: i64
+    pub shop_advantage_gp: i64
+}
+
+/// The end of a board's `FROM` and its `WHERE`, for `table`, and the values it asks for. The caller
+/// has joined `account`.
+priv fn board_clause(f: BoardFilter, table: str) -> (str, Vec<bsqlite.OwnedVal>) {
+    let join = if f.ironman { " JOIN account_ironman ON account_ironman.account_id = account.id AND account_ironman.profile = $table.profile" } else { "" }
+    let sql = "$join WHERE $table.profile = ? AND account.staffmodlevel <= 1"
+    if f.ironman { sql.push(" AND account_ironman.ironman = 1") }
+    let values: Vec<bsqlite.OwnedVal> = [sql_text(f.profile)]
+    if !f.hidden.is_empty() {
+        sql.push(" AND lower(account.username) NOT IN (${std.text.join(["?" for _ in f.hidden], ", ")})")
+        for name in f.hidden { values.push(sql_text(name)) }
+    }
+    (sql, values)
+}
+
+/// Everyone on a board, best first. Board 0 is the total level, and [[QUEST_POINTS_TYPE]] the quest
+/// points; any other is a skill's number plus one.
+pub fn ranked_board(mut db: bsqlite.Database, f: BoardFilter, category: i64) -> Vec<RankedRow>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let table = if category == 0 { "hiscore_large" } else { "hiscore" }
+    let (clause, values) = board_clause(f, table)
+    values.push(.Int(category))
+    let time = "$table.playtime + $table.relogs * $RELOG_PENALTY_TICKS"
+    let rows = db_query(mut db, "SELECT account.username, $table.level, $time FROM $table JOIN account ON account.id = $table.account_id$clause AND $table.type = ? ORDER BY $table.level DESC, $time ASC", values)?
+    [RankedRow { username: cell_text(rows, r, 0), level: cell_int(rows, r, 1), playtime: cell_int(rows, r, 2) } for r in 0..rows.len()]
+}
+
+/// The account of exactly this name, unless it is staff or hidden.
+pub fn board_player(mut db: bsqlite.Database, username: str, hidden: [str]) -> Option<(i64, str)>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut db, "SELECT id, username FROM account WHERE username = ? AND staffmodlevel <= 1", [sql_text(username)])?
+    if rows.len() == 0 { return .None }
+    let name = cell_text(rows, 0, 1)
+    for h in hidden { if h == name.lower() { return .None } }
+    .Some((cell_int(rows, 0, 0), name))
+}
+
+/// A player's rows on every board, the total level as kind 0.
+pub fn scores_of(mut db: bsqlite.Database, id: i64, profile: str) -> Vec<ScoreRow> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let out: Vec<ScoreRow> = []
+    for sql in [
+        "SELECT type, level, playtime, relogs FROM hiscore_large WHERE account_id = ? AND profile = ? AND type = 0",
+        "SELECT type, level, playtime, relogs FROM hiscore WHERE account_id = ? AND profile = ?",
+    ] {
+        let rows = db_query(mut db, sql, [.Int(id), sql_text(profile)])?
+        for r in 0..rows.len() {
+            let playtime = cell_int(rows, r, 2) + cell_int(rows, r, 3) * RELOG_PENALTY_TICKS
+            out.push(ScoreRow { kind: cell_int(rows, r, 0), level: cell_int(rows, r, 1), playtime })
+        }
+    }
+    out
+}
+
+pub fn outfit_board(mut db: bsqlite.Database, f: BoardFilter, limit: i64) -> Vec<WealthRow>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (clause, values) = board_clause(f, "hiscore_outfit")
+    values.push(.Int(limit))
+    let rows = db_query(mut db, "SELECT account.username, hiscore_outfit.value, hiscore_outfit.items, hiscore_outfit.appearance FROM hiscore_outfit JOIN account ON account.id = hiscore_outfit.account_id$clause ORDER BY hiscore_outfit.value DESC LIMIT ?", values)?
+    [WealthRow { username: cell_text(rows, r, 0), value: cell_int(rows, r, 1), items: cell_text(rows, r, 2), appearance: cell_text_opt(rows, r, 3) } for r in 0..rows.len()]
+}
+
+/// The richest banks. A negative `limit` is for all of them.
+pub fn bank_board(mut db: bsqlite.Database, f: BoardFilter, limit: i64) -> Vec<WealthRow>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (clause, values) = board_clause(f, "hiscore_bank")
+    values.push(.Int(limit))
+    let rows = db_query(mut db, "SELECT account.username, hiscore_bank.value, hiscore_bank.items FROM hiscore_bank JOIN account ON account.id = hiscore_bank.account_id$clause ORDER BY hiscore_bank.value DESC, account.username ASC LIMIT ?", values)?
+    [WealthRow { username: cell_text(rows, r, 0), value: cell_int(rows, r, 1), items: cell_text(rows, r, 2) } for r in 0..rows.len()]
+}
+
+/// Who mined the most runite in the Lava Maze since `since`, or ever. Of two who mined as much, the
+/// one who got there first is ahead.
+pub fn runite_board(mut db: bsqlite.Database, f: BoardFilter, since: Option<std.time.Timestamp>, limit: i64) -> Vec<RuniteRow>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let (clause, values) = board_clause(f, "runite_mine")
+    if since is .Some(at) {
+        clause.push(" AND runite_mine.timestamp > ?")
+        values.push(sql_text(db_date(at)))
+    }
+    values.push(.Int(limit))
+    let rows = db_query(mut db, "SELECT runite_mine.username, count(*) AS ore, max(runite_mine.timestamp) AS last_mined FROM runite_mine JOIN account ON account.username = runite_mine.username$clause GROUP BY runite_mine.username ORDER BY ore DESC, last_mined ASC LIMIT ?", values)?
+    [RuniteRow { username: cell_text(rows, r, 0), ore: cell_int(rows, r, 1) } for r in 0..rows.len()]
+}
+
+/// The account called `typed` or, failing that, `safe`. Both must match exactly, so that the index on
+/// names is used; a few old accounts have capitals.
+pub fn ironman_record(mut db: bsqlite.Database, typed: str, safe: str, profile: str) -> Option<IronmanRecord>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut db, "SELECT account.username, account.staffmodlevel, i.ironman, i.disqualified_reason, i.pvp_xp, i.shop_advantage_gp FROM account LEFT JOIN account_ironman i ON i.account_id = account.id AND i.profile = ? WHERE account.username IN (?, ?) ORDER BY account.username = ? DESC", [sql_text(profile), sql_text(typed), sql_text(safe), sql_text(typed)])?
+    if rows.len() == 0 { return .None }
+    let status: Option<IronmanStatus> = if cell_int_opt(rows, 0, 2) is .Some(on) {
+        .Some(IronmanStatus {
+            ironman: on == 1, reason: cell_text_opt(rows, 0, 3) ?? "none"
+            pvp_xp_tenths: cell_int(rows, 0, 4), shop_advantage_gp: cell_int(rows, 0, 5)
+        })
+    } else { .None }
+    .Some(IronmanRecord { username: cell_text(rows, 0, 0), staff_level: cell_int(rows, 0, 1), status })
+}
