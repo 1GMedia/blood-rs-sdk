@@ -1,0 +1,133 @@
+// Which interfaces a player has open.
+
+namespace engine
+
+/// Forgets the script that waited for an answer in an interface that is closed or covered now.
+pub fn Player.drop_dialog_script(mut p: Player) {
+    let asks = if p.active_script is .Some(s) { s.execution == .CountDialog || s.execution == .PauseButton } else { false }
+    if asks { p.drop_script() }
+}
+
+/// Forgets the script that waits for the player.
+pub fn Player.drop_script(mut p: Player) {
+    p.active_script = .None
+    p.active_script_id = 0
+    p.resume_buttons.clear()
+}
+
+/// Closes the interfaces of a kind, without their scripts.
+priv fn Player.cover(mut p: Player, kind: u32) {
+    if p.modals & kind == 0 { return }
+    p.write(.IfClose)
+    p.modals &= ~kind
+    match kind {
+        engine.modal.MAIN => p.modal_main = -1
+        engine.modal.CHAT => p.modal_chat = -1
+        _ => p.modal_side = -1
+    }
+}
+
+pub fn Player.open_main_modal(mut p: Player, com: i32) {
+    p.cover(engine.modal.CHAT)
+    p.cover(engine.modal.SIDE)
+    p.modals |= engine.modal.MAIN
+    p.modal_main = com
+    p.refresh_modal = true
+    p.drop_dialog_script()
+}
+
+pub fn Player.open_chat_modal(mut p: Player, com: i32) {
+    p.cover(engine.modal.MAIN)
+    p.cover(engine.modal.SIDE)
+    p.modals |= engine.modal.CHAT
+    p.modal_chat = com
+    p.refresh_modal = true
+    p.drop_dialog_script()
+}
+
+pub fn Player.open_side_modal(mut p: Player, com: i32) {
+    p.cover(engine.modal.MAIN)
+    p.cover(engine.modal.CHAT)
+    p.modals |= engine.modal.SIDE
+    p.modal_side = com
+    p.refresh_modal = true
+    p.drop_dialog_script()
+}
+
+pub fn Player.open_main_side_modal(mut p: Player, main: i32, side: i32) {
+    p.cover(engine.modal.CHAT)
+    p.modals |= engine.modal.MAIN | engine.modal.SIDE
+    p.modal_main = main
+    p.modal_side = side
+    p.refresh_modal = true
+    p.drop_dialog_script()
+}
+
+pub fn Player.open_tutorial(mut p: Player, com: i32) {
+    p.write(.TutOpen { com })
+    p.modals |= engine.modal.TUTORIAL
+    p.modal_tutorial = com
+}
+
+/// Shows an overlay on the main view, or none with -1.
+pub fn World.open_main_overlay(mut w: World, d: GameData, p: u64, com: i32) {
+    if w.players[p].overlay == com { return }
+    if com == -1 { w.players[p].clear_com_listeners(d.cache, w.players[p].overlay) }
+    w.players[p].overlay = com
+}
+
+/// Stops showing inventories on the components of an interface.
+pub fn Player.clear_com_listeners(mut p: Player, cache: rscache.Cache, root: i32) {
+    if root == -1 { return }
+    let i = 0u64
+    while i < p.inv_listeners.len() {
+        let com = p.inv_listeners[i].com
+        let inside = if cache.components.get(com) is .Some(c) { c.root_layer == root } else { false }
+        if inside { p.inv_stop_listen_on_com(com) } else { i += 1 }
+    }
+}
+
+pub fn Player.set_tab(mut p: Player, com: i32, tab: i32) {
+    if tab < 0 || tab.to_u64() >= p.tabs.len() { return }
+    p.tabs[tab.to_u64()] = com
+    p.write(.IfSetTab { com, tab })
+}
+
+/// Whether the player has the interface open that a component is part of.
+pub fn Player.sees_component(p: Player, cache: rscache.Cache, com: i32) -> bool {
+    let .Some(kind) = cache.components.get(com) else { return false }
+    let root = kind.root_layer
+    if p.modal_main == root || p.modal_chat == root || p.modal_side == root || p.modal_tutorial == root { return true }
+    if p.modals & engine.modal.SIDE != 0 { return false }
+    for tab in p.tabs { if tab == root { return true } }
+    false
+}
+
+/// Tells the client which interfaces opened and closed this tick.
+pub fn Player.send_interfaces(mut p: Player) {
+    if p.modal_main != p.last_modal_main || p.modal_chat != p.last_modal_chat || p.modal_side != p.last_modal_side || p.refresh_modal_close {
+        if p.refresh_modal_close { p.write(.IfClose) }
+        p.refresh_modal_close = false
+        p.last_modal_main = p.modal_main
+        p.last_modal_chat = p.modal_chat
+        p.last_modal_side = p.modal_side
+    }
+    if p.refresh_modal {
+        p.refresh_modal = false
+        let main = p.modals & engine.modal.MAIN != 0
+        let side = p.modals & engine.modal.SIDE != 0
+        if main && side {
+            p.write(.IfOpenMainSide { main: p.modal_main, side: p.modal_side })
+        } else if main {
+            p.write(.IfOpenMain { com: p.modal_main })
+        } else if p.modals & engine.modal.CHAT != 0 {
+            p.write(.IfOpenChat { com: p.modal_chat })
+        } else if side {
+            p.write(.IfOpenSide { com: p.modal_side })
+        }
+    }
+    if p.overlay != p.last_overlay {
+        p.write(.IfOpenOverlay { com: p.overlay })
+        p.last_overlay = p.overlay
+    }
+}
