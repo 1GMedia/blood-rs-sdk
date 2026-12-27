@@ -21,6 +21,7 @@ same commit that finishes the replacement.
 | `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
 | `lite` | `server/lite` | web client `src/lite` |
 | `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
+| `webhost` | `server/webhost` | the browser half of the web client: page, canvas, input, sockets, storage, audio |
 | `client` | `server/webclient` | the rest of `server/webclient` |
 | `wiki` | `wiki` | `wiki` |
 | `bots` | `bots` | `bots` |
@@ -52,3 +53,7 @@ reference output. Print reference values from the original code and put them in 
 ## Differences
 
 - `rsio.gzip` writes different compressed bytes than zlib. The unpacked bytes are the same.
+- `server/webhost/host.js` (about 300 lines, 14 KB) is JavaScript. A browser starts WebAssembly only from
+  JavaScript and gives it no access to the page, so this file lends it canvas, input, sockets, storage and
+  audio. It holds no game logic. It replaces two workers of the original: files now download on the page's
+  own thread, and one worker only keeps time.

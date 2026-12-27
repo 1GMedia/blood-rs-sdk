@@ -1,0 +1,255 @@
+namespace webhost
+
+/// The browser, as `host.js` lends it. Nothing here waits: a call that takes time returns a number
+/// at once, and the matching `Event` carries the same number later.
+///
+/// A program that uses it exports three functions, all with the state handle `app_start` returned:
+///
+/// - `app_start(args: [u8]) -> u64`: `args` is the page's own start-up text.
+/// - `app_tick(app: u64, now: f64, date: f64) -> f64`: runs one turn and returns how many
+///   milliseconds to wait before the next, or a negative number to stop.
+/// - `app_event(app: u64, kind: i32, id: i32, a: f64, b: f64, data: [u8]) -> i32`: returns 1 to
+///   cancel the browser's own reaction.
+///
+/// `app_call(app: u64, name: [u8], args: [u8])` is optional: it answers scripts on the page through
+/// `Browser.reply`.
+///
+/// Calls that answer with text or bytes return the size, and `take` then copies them out.
+pub extern service Browser {
+    fn log(level: i32, text: [u8]) = "host_log";
+    /// Text the page knows: `search`, `host`, `protocol`, `hostname`, `agent`, or `touch` ("1").
+    fn info(name: [u8]) -> u32 = "host_info";
+    fn take(mut out: [u8]) = "host_take";
+    fn reply(json: [u8]) = "host_reply";
+    fn random() -> f64 = "host_random";
+    fn open_url(url: [u8]) = "host_open_url";
+    fn copy_text(text: [u8]) = "host_copy_text";
+
+    fn canvas_width() -> i32 = "host_canvas_width";
+    fn canvas_height() -> i32 = "host_canvas_height";
+    fn canvas_resize(w: i32, h: i32) = "host_canvas_resize";
+    /// Copies `w * h` pixels, each `0xAABBGGRR`, to the canvas at `x`, `y`.
+    fn canvas_put(px: [u32], w: i32, h: i32, x: i32, y: i32) = "host_canvas_put";
+    fn canvas_fill(color: [u8], x: f64, y: f64, w: f64, h: f64) = "host_canvas_fill";
+    fn canvas_stroke(color: [u8], x: f64, y: f64, w: f64, h: f64) = "host_canvas_stroke";
+    /// Left-aligned text on the baseline `y`.
+    fn canvas_text(font: [u8], color: [u8], text: [u8], x: f64, y: f64) = "host_canvas_text";
+    fn canvas_measure(font: [u8], text: [u8]) -> f64 = "host_canvas_measure";
+    fn canvas_cursor(css: [u8]) = "host_canvas_cursor";
+    /// The canvas as a PNG data URL.
+    fn canvas_png() -> u32 = "host_canvas_png";
+
+    /// Opens a socket; `protocol` may be empty. Answers with `SocketOpen` or `SocketClose`.
+    fn socket_open(url: [u8], protocol: [u8]) -> i32 = "host_socket_open";
+    fn socket_send(id: i32, bytes: [u8]) -> bool = "host_socket_send";
+    fn socket_send_text(id: i32, text: [u8]) -> bool = "host_socket_send_text";
+    /// Bytes accepted by `socket_send` that have not left yet.
+    fn socket_buffered(id: i32) -> u32 = "host_socket_buffered";
+    fn socket_close(id: i32) = "host_socket_close";
+
+    /// Answers with `Fetched`; `a` is the HTTP status, or 0 when no answer came. `accept` may be empty.
+    fn fetch(url: [u8], accept: [u8]) -> i32 = "host_fetch";
+    /// Reads the page's own IndexedDB store. Answers with `Stored`; `a` is 1 when the key exists.
+    fn db_get(key: [u8]) -> i32 = "host_db_get";
+    fn db_put(key: [u8], bytes: [u8]) = "host_db_put";
+    /// Reads localStorage. A missing key answers with `u32.MAX`.
+    fn local_get(key: [u8]) -> u32 = "host_local_get";
+    fn local_set(key: [u8], text: [u8]) = "host_local_set";
+    /// Decodes a compressed picture. Answers with `Picture`: `a` by `b` pixels as RGBA bytes.
+    fn image_decode(mime: [u8], bytes: [u8]) -> i32 = "host_image_decode";
+
+    /// Plays interleaved samples through `bus` at `at` seconds on the audio clock, or now for 0.
+    /// Without audio support these calls do nothing and the clock stays at 0.
+    fn audio_play(bus: i32, samples: [f32], channels: i32, rate: i32, at: f64) = "host_audio_play";
+    fn audio_time() -> f64 = "host_audio_time";
+    /// Sets the linear volume of `bus`.
+    fn audio_gain(bus: i32, gain: f64) = "host_audio_gain";
+    fn audio_stop(bus: i32) = "host_audio_stop";
+
+    /// Inserts `html` at the end of the element with id `parent`, or of the body when there is none.
+    fn dom_append(parent: [u8], html: [u8]) = "host_dom_append";
+    fn dom_remove(id: [u8]) = "host_dom_remove";
+    fn dom_text(id: [u8], text: [u8]) = "host_dom_text";
+    fn dom_style(id: [u8], name: [u8], value: [u8]) = "host_dom_style";
+    /// A number the element with this id reports, such as `offsetWidth` or `scrollTop`.
+    fn dom_number(id: [u8], name: [u8]) -> f64 = "host_dom_number";
+    fn dom_set(id: [u8], name: [u8], value: [u8]) = "host_dom_set";
+    fn dom_get(id: [u8], name: [u8]) -> u32 = "host_dom_get";
+    /// Moves the keyboard to the element with this id, or away from it.
+    fn dom_focus(id: [u8], on: i32) = "host_dom_focus";
+    /// Reports `name` events on the element with this id as `Dom` events numbered `tag`.
+    fn dom_listen(id: [u8], name: [u8], tag: i32) = "host_dom_listen";
+    /// Calls the page's own function `name` with one number, if the page has it.
+    fn page_call(name: [u8], value: f64) = "host_page_call";
+}
+
+/// What happened, as numbered by `host.js`.
+@derive(Copy, Eq)
+pub enum EventKind {
+    /// `a`, `b` are the pointer in the window, `id` the button, `data` a `Bounds`.
+    MouseDown
+    MouseUp
+    PointerDown
+    PointerUp
+    PointerEnter
+    PointerLeave
+    PointerMove
+    /// The same, for the whole window rather than the canvas.
+    WindowUp
+    WindowMove
+    /// `id` holds `KEY_CTRL` and the other bits; `data` is the key's name.
+    KeyDown
+    KeyUp
+    Focus
+    Blur
+    /// `a` by `b` is the window's new size.
+    Resize
+    /// `a` is the turn of the wheel.
+    Wheel
+    SocketOpen
+    /// `a` is 1 for text.
+    SocketData
+    SocketClose
+    Fetched
+    Stored
+    Picture
+    /// `a`, `b` are the pointer in the window; `data` is what an input element holds.
+    Dom
+}
+
+/// Bits of a key event's `id`.
+pub const KEY_CTRL: i32 = 1
+pub const KEY_SHIFT: i32 = 2
+/// The page made the event up and named no physical key.
+pub const KEY_FAKE: i32 = 4
+
+priv const KINDS: [EventKind; 22] = [
+    .MouseDown, .MouseUp, .PointerDown, .PointerUp, .PointerEnter, .PointerLeave, .PointerMove,
+    .WindowUp, .WindowMove, .KeyDown, .KeyUp, .Focus, .Blur, .Resize, .Wheel, .SocketOpen,
+    .SocketData, .SocketClose, .Fetched, .Stored, .Picture, .Dom,
+]
+
+pub fn EventKind.of(raw: i32) -> Option<EventKind> {
+    let i = raw.to_u32().to_u64()
+    if i < KINDS.len() { .Some(KINDS[i]) } else { .None }
+}
+
+/// Where the canvas lies in the window.
+@derive(Copy)
+pub struct Bounds {
+    pub left: f64 = 0.0
+    pub top: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub window_width: f64 = 0.0
+    pub window_height: f64 = 0.0
+    pub fullscreen: bool = false
+}
+
+/// Reads the seven little-endian doubles a pointer event carries.
+pub fn Bounds.of(data: [u8]) -> Bounds {
+    if data.len() < 56 { return Bounds {} }
+    let at: [f64; 7] = [0.0; 7]
+    for i in 0..7 { at[i] = std.f64.from_bits(std.bytes.load_u64_le(data, i * 8)) }
+    Bounds {
+        left: at[0]
+        top: at[1]
+        width: at[2]
+        height: at[3]
+        window_width: at[4]
+        window_height: at[5]
+        fullscreen: at[6] != 0.0
+    }
+}
+
+/// A pointer position in canvas pixels, held inside a canvas of `w` by `h`. A fullscreen canvas keeps
+/// its shape and is centred, so the browser's bounds do not apply to it.
+pub fn Bounds.to_canvas(r: Bounds, x: f64, y: f64, w: i32, h: i32) -> (i32, i32) {
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    let px = x - r.left
+    let py = y - r.top
+    let bw = r.width
+    let bh = r.height
+    if r.fullscreen && r.window_height > 0.0 && fh > 0.0 {
+        let shape = fw / fh
+        if r.window_width / r.window_height >= shape {
+            bw = r.window_height * shape
+            bh = r.window_height
+            px -= (r.window_width - bw) / 2.0
+        } else {
+            bw = r.window_width
+            bh = r.window_width / shape
+            py -= (r.window_height - bh) / 2.0
+        }
+    }
+    let cx = (px * (fw / bw)).to_i32()
+    let cy = (py * (fh / bh)).to_i32()
+    (std.num.clamp(cx, 0, w), std.num.clamp(cy, 0, h))
+}
+
+pub fn log(text: str) needs { Browser } { Browser.log(0, text) }
+
+pub fn warn(text: str) needs { Browser } { Browser.log(1, text) }
+
+/// The bytes the last call left behind.
+priv fn take(size: u32) -> Vec<u8> needs { Browser } {
+    let out = Vec.filled<u8>(size.to_u64(), 0)
+    if size > 0 { Browser.take(mut out.view_of_mut()) }
+    out
+}
+
+pub fn info(name: str) -> str needs { Browser } { std.text.from_utf8_lossy(take(Browser.info(name))) }
+
+pub fn canvas_png() -> str needs { Browser } { std.text.from_utf8_lossy(take(Browser.canvas_png())) }
+
+pub fn local_get(key: str) -> Option<str> needs { Browser } {
+    let size = Browser.local_get(key)
+    if size == std.u32.MAX { return .None }
+    .Some(std.text.from_utf8_lossy(take(size)))
+}
+
+/// A text property of the element with this id, or an empty string.
+pub fn dom_get(id: str, name: str) -> str needs { Browser } {
+    std.text.from_utf8_lossy(take(Browser.dom_get(id, name)))
+}
+
+/// A value from the page's query string, decoded.
+pub fn query(name: str) -> Option<str> needs { Browser } { webhost.query_value(webhost.info("search"), name) }
+
+/// The first value of `name` in a query string, with or without its `?`.
+pub fn query_value(search: str, name: str) -> Option<str> {
+    let from: u64 = if search.starts_with("?") { 1 } else { 0 }
+    let text: str = search[from..].clone()
+    let parts = text.split("&")
+    for part in parts {
+        let eq = part.find("=") ?? part.len()
+        if decode(part[..eq]) == name {
+            return .Some(if eq < part.len() { decode(part[eq + 1..]) } else { "" })
+        }
+    }
+    .None
+}
+
+/// Undoes form encoding. A `%` that starts no escape stays.
+priv fn decode(s: [u8]) -> str {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '%' && i + 2 < s.len() && hex(s[i + 1]) is .Some(hi) && hex(s[i + 2]) is .Some(lo) {
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(if c == '+' { ' ' } else { c })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
