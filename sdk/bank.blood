@@ -1,0 +1,191 @@
+namespace sdk
+
+/// A bank item by name, by slot, or one that was found before.
+pub trait BankTarget { fn choose_bank_item(t: Self) -> Choice<BankItem> from {}; }
+impl BankTarget for str { fn choose_bank_item(t: Self) -> Choice<BankItem> { .Name(t.clone()) } }
+impl BankTarget for BankItem { fn choose_bank_item(t: Self) -> Choice<BankItem> { .This(t.clone()) } }
+impl BankTarget for i32 { fn choose_bank_item(t: Self) -> Choice<BankItem> { .This(BankItem { slot: t, id: -1, name: "slot $t" }) } }
+
+/// Deposits and withdrawals of at most this many. A stack can't hold more.
+priv const MAX_BANK_AMOUNT: i32 = 2_147_483_646
+
+/// The buttons in the bank that choose between notes and items.
+priv const NOTE_BUTTON: i32 = 5386
+priv const ITEM_BUTTON: i32 = 5387
+
+/// The nearest booth or chest that opens the bank. A "Closed bank booth" between the open ones looks
+/// the same but does nothing.
+priv fn Bot.bank_booth(b: Bot) -> Option<NearbyLoc> {
+    let useful = Pattern.new("bank|use")
+    let best: Option<NearbyLoc> = .None
+    let best_rank: i64 = 0
+    for l in b.state.nearby_locs {
+        let name = l.name.lower()
+        if !(name.contains("bank booth") || name.contains("bank chest")) || name.starts_with("closed") || l.options_with_index.is_empty() { continue }
+        let rank = l.distance.to_i64() + if find_option(l.options_with_index, useful) is .Some { .. } { 0 } else { 1_000_000 }
+        if best is .None || rank < best_rank {
+            best = .Some(l.clone())
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// Opens the nearest bank, walking there first.
+pub fn Bot.open_bank(mut b: Bot, timeout_ms: u64 = 10_000) -> Outcome needs { Link } fails { Halt } {
+    let at = b.bank_booth().map({ move l => (l.x, l.z) })
+    let how = b.open_bank_once(timeout_ms)?
+    for _ in 0..2 {
+        if how.reason != "cant_reach" || !b.try_another_way(at)? { return how }
+        how = b.open_bank_once(timeout_ms)?
+    }
+    how
+}
+
+priv fn Bot.open_bank_once(mut b: Bot, timeout_ms: u64) -> Outcome needs { Link } fails { Halt } {
+    if b.state.interface.is_open { return did("Bank already open") }
+    b.dismiss_blocking_ui()?
+    let none = did_not("no_bank_found", "No banker NPC or bank booth found nearby")
+    // A booth comes first. It stays where it is, and bankers stand behind a counter.
+    let (x, z, distance) = match b.bank_booth() {
+        .Some(l) => (l.x, l.z, l.distance),
+        .None => match b.npc("banker") { .Some(n) => (n.x, n.z, n.distance), .None => return none },
+    }
+    if distance > 2 {
+        let walk = b.walk_to(x, z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach bank: ${walk.message}") }
+    }
+    let mark = b.message_mark()
+    if !b.click_bank()? { return none }
+    let end = Link.now().saturating_add(timeout_ms)
+    while Link.now() < end {
+        // The window counts first: an earlier try may have left a "can't reach" behind.
+        if b.state.interface.is_open { return did("Bank opened (interface ${b.state.interface.interface_id})") }
+        if b.cannot_reach(mark) { return did_not("cant_reach", "Can't reach bank") }
+        if b.state.dialog.is_open {
+            let first = if b.state.dialog.options.is_empty() { 0 } else { b.state.dialog.options[0].index }
+            let _ = b.send_click_dialog(first)?
+            let _ = b.wait_ticks(1)?
+        } else {
+            let _ = b.next_state(end)?
+        }
+    }
+    if b.state.interface.is_open { return did("Bank opened (interface ${b.state.interface.interface_id})") }
+    did_not("timeout", "Timeout waiting for bank interface to open")
+}
+
+/// Clicks the booth, or else the banker. False if neither offers the bank.
+priv fn Bot.click_bank(mut b: Bot) -> bool needs { Link } fails { Halt } {
+    match b.bank_booth() {
+        .Some(l) => {
+            let options = l.options_with_index
+            let bank = option_named(options, "bank")
+            if bank is .None { bank = find_option(options, Pattern.new("use.quickly")) }
+            if bank is .None { bank = option_with(options, "use") }
+            match bank {
+                .Some(o) => { let _ = b.send_interact_loc(l.x, l.z, l.id, o.op_index)?; return true }
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    let banker = b.npc("banker") ?? return false
+    let bank = option_named(banker.options_with_index, "bank") ?? return false
+    let _ = b.send_interact_npc(banker.index, bank.op_index)?
+    true
+}
+
+/// Puts an item into the open bank, all of it with `-1`. Then a name that matches several kinds of item
+/// puts in all of them, so `"^(shark|burnt shark)"` empties both.
+pub fn Bot.deposit_item<I: ItemTarget>(mut b: Bot, target: I, amount: i32 = -1) -> Outcome needs { Link } fails { Halt } {
+    if amount != -1 { match bad_amount(amount, MAX_BANK_AMOUNT) { .Some(o) => return o, .None => () } }
+    if !b.state.interface.is_open { return did_not("bank_not_open", "Bank is not open") }
+    let choice = ItemTarget.choose_item(target)
+    let kinds: Vec<i32> = []
+    match choice {
+        .Name(name) if amount == -1 => {
+            let pattern = Pattern.new(name)
+            for i in b.state.inventory { if pattern.matches(i.name) && !kinds.contains(i.id) { kinds.push(i.id) } }
+        }
+        _ => (),
+    }
+    if kinds.len() < 2 {
+        let held = b.pick_item(choice) ?? return did_not("item_not_found", "Item not found in inventory: ${choice.label()}")
+        return b.deposit_kind(held, amount)?
+    }
+    let total: i32 = 0
+    let names: Vec<str> = []
+    let failures: Vec<str> = []
+    let reason = ""
+    for id in kinds {
+        let held = b.state.inventory.find({ i => i.id == id }) ?? continue
+        let one = b.deposit_kind(held, -1)?
+        total = total.saturating_add(one.amount)
+        names.push(held.name.clone())
+        // One that fails must not keep the others in the inventory.
+        if !one.success { failures.push("${held.name}: ${one.message}"); reason = one.reason.clone() }
+    }
+    let message = "Deposited $total across ${std.text.join(names, ", ")}"
+    if failures.is_empty() { return Outcome { requested: total, amount: total, ..did(message) } }
+    Outcome { amount: total, ..did_not(reason, "$message; failed: ${std.text.join(failures, "; ")}") }
+}
+
+priv fn Bot.deposit_kind(mut b: Bot, held: InventoryItem, amount: i32) -> Outcome needs { Link } fails { Halt } {
+    let before = count_held(b.state, held.id)
+    let requested = if amount == -1 { before } else { amount }
+    let _ = b.send_bank_deposit(held.slot, amount)?
+    if !b.wait_until(5_000, { s => count_held(s, held.id) < before })? {
+        return Outcome { requested, ..did_not("timeout", "Timeout waiting for ${held.name} to be deposited") }
+    }
+    amount_outcome("Deposited", held.name, requested, before - count_held(b.state, held.id))
+}
+
+/// Takes an item out of the open bank, all of it with `-1`.
+///
+/// `as_note` takes it as a banknote. Something that has no note comes as it is.
+pub fn Bot.withdraw_item<I: BankTarget>(mut b: Bot, target: I, amount: i32 = 1, as_note: bool = false) -> Outcome
+    needs { Link } fails { Halt } {
+    if amount != -1 { match bad_amount(amount, MAX_BANK_AMOUNT) { .Some(o) => return o, .None => () } }
+    if !b.state.interface.is_open { return did_not("bank_not_open", "Bank is not open") }
+    let choice = BankTarget.choose_bank_item(target)
+    let stored = b.pick_bank_item(choice) ?? return did_not("item_not_found", "Bank item not found: ${choice.label()}")
+    let requested = if amount == -1 { stored.count } else { amount }
+    // The server remembers the choice from the last time.
+    if b.state.bank.note_mode != as_note {
+        let _ = b.send_click_component(if as_note { NOTE_BUTTON } else { ITEM_BUTTON })?
+        if !b.wait_until(3_000, { s => s.bank.note_mode == as_note })? {
+            let mode = if as_note { "note" } else { "item" }
+            return Outcome { requested, ..did_not("timeout", "Bank $mode withdrawal toggle did not register") }
+        }
+    }
+    let before = count_taken(b.state, stored, as_note)
+    let _ = b.send_bank_withdraw(stored.slot, amount)?
+    if !b.wait_until(5_000, { s => count_taken(s, stored, as_note) > before })? {
+        return Outcome { requested, ..did_not("timeout", "Timeout waiting for ${stored.name} to be withdrawn") }
+    }
+    let how = amount_outcome("Withdrew", stored.name, requested, count_taken(b.state, stored, as_note) - before)
+    how.item = match b.state.inventory.find({ i => as_note && i.name == stored.name && i.id != stored.id }) {
+        .Some(note) => .Some(note),
+        .None => b.state.inventory.find({ i => i.id == stored.id }),
+    }
+    how
+}
+
+priv fn Bot.pick_bank_item(b: Bot, c: Choice<BankItem>) -> Option<BankItem> {
+    let items = b.state.bank.items
+    match c {
+        .Name(name) => best_match(items, Pattern.new(name)),
+        .This(x) => match items.find({ i => i.slot == x.slot && (x.id == -1 || i.id == x.id) }) {
+            .Some(i) => .Some(i),
+            .None => items.find({ i => i.id == x.id }),
+        },
+    }
+}
+
+/// How many of a bank item the inventory holds. A note has another id but the same name.
+priv fn count_taken(s: WorldState, stored: BankItem, as_note: bool) -> i32 {
+    if !as_note { return count_held(s, stored.id) }
+    let total: i32 = 0
+    for i in s.inventory { if i.name == stored.name { total = total.saturating_add(i.count) } }
+    total
+}
