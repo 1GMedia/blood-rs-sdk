@@ -1,0 +1,15 @@
+namespace client
+
+test "a thing with several looks shows the one that its variable picks" {
+    // No varbit, variable 2, and the looks for 0 to 2: 40, nothing, 41.
+    let m = Multi.take(mut rsio.Packet.from_vec([255, 255, 0, 2, 2, 0, 40, 255, 255, 0, 41]))
+    let bits = Table { blank: VarBitType {} }
+    bits.rows.push(VarBitType { basevar: 1, startbit: 4, endbit: 5 })
+    assert !m.is_none() && Multi {}.is_none()
+    assert [m.choose(bits, [9, 9, i]) for i in [0i32, 1, 2, 3, -1]] == [40, -1, 41, -1, -1]
+    // A client that was told of no variables yet takes them as 0.
+    assert m.choose(bits, []) == 40
+    let by_bits = Multi { varbit: 0, varp: 2, ids: m.ids.clone() }
+    assert [by_bits.choose(bits, [9, i, 1]) for i in [0x4fi32, 0x1f, 0x20, 0x30]] == [40, -1, 41, -1]
+    assert Multi { ids: [40] }.choose(bits, [0]) == -1
+}

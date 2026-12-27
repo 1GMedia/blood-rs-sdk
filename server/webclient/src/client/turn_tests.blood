@@ -1,0 +1,39 @@
+namespace client
+
+test "a client asks to be logged out ten minutes after the last input" {
+    let c = Client.new(Setup {}, 7)
+    c.shell.last_input = 5_000.0
+    let asked: Vec<f64> = []
+    let now: f64 = 5_000.0
+    while now < 630_000.0 {
+        c.now = now
+        if c.idle_turn() {
+            assert c.last_op == OUT_IDLE_TIMER && c.logout_timer == 250
+            asked.push(now - 5_000.0)
+        }
+        now += 1000.0
+    }
+    assert asked == [601_000.0, 611_000.0, 621_000.0]
+    // A touch starts it over.
+    c.shell.last_input = now
+    c.now = now + 599_000.0
+    assert !c.idle_turn()
+}
+
+test "a turn takes 14 ms, however long the frames are" {
+    for frame in [4.0f64, 16.0, 33.0, 100.0] {
+        let s = Shell {}
+        let now: f64 = 1000.0
+        s.start(now)
+        let turns = 0i64
+        while now < 21_000.0 {
+            while s.begin_turn() {
+                turns += 1
+                s.end_turn()
+            }
+            now += std.f64.max(s.pace(now), frame)
+        }
+        let each = 20_000.0 / turns.to_f64()
+        assert "$frame ms: ${each > 13.5 && each < 14.5}" == "$frame ms: true"
+    }
+}

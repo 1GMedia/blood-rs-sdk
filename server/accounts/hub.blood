@@ -278,7 +278,8 @@ priv fn step(mut p: Peer, mut events: Vec<HubEvent>) needs { std.sys.Net, std.sy
         let fd = std.os.from_raw(p.fd)
         defer { let _ = std.os.into_raw(move fd) }
         try { std.sys.Net.connect_finish(fd)? } catch {
-            _ => {
+            // Whoever dialled hears of it as a closed connection.
+            std.sys.IoError { .. } => {
                 p.broken = true
                 return
             }
@@ -428,7 +429,8 @@ priv fn push_frame(mut p: Peer, opcode: u8, payload: [u8]) needs { std.sys.Rando
     let mask: Option<[u8; 4]> = .None
     if p.key is .Some(_) {
         let four = try { std.sys.Random.bytes(4)? } catch {
-            _ => {
+            // Without randomness no frame can be sent, so the connection ends.
+            std.os.Errno { .. } => {
                 p.broken = true
                 return
             }
