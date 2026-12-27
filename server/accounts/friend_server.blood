@@ -1,0 +1,423 @@
+/// The friend server: who is online on which world, friend and ignore lists, private messages, and
+/// the moderators' commands one world sends to another.
+///
+/// Names travel as base 37 numbers in decimal text.
+namespace accounts
+
+/// What a world sends, by number in `type`.
+priv const FROM_WORLD_CONNECT: i64 = 0
+priv const FROM_FRIEND_ADD: i64 = 1
+priv const FROM_FRIEND_DEL: i64 = 2
+priv const FROM_IGNORE_ADD: i64 = 3
+priv const FROM_IGNORE_DEL: i64 = 4
+priv const FROM_LOGIN: i64 = 5
+priv const FROM_LOGOUT: i64 = 6
+priv const FROM_CHAT_MODE: i64 = 7
+priv const FROM_PRIVATE_MESSAGE: i64 = 8
+priv const FROM_PUBLIC_CHAT: i64 = 9
+/// The first command passed on to another world. Its number there is seven less.
+priv const FROM_RELAY_FIRST: i64 = 10
+priv const FROM_RELAY_LAST: i64 = 18
+priv const RELAY_SHIFT: i64 = 7
+
+/// What a world receives.
+priv const TO_FRIENDS: i64 = 0
+priv const TO_IGNORES: i64 = 1
+priv const TO_PRIVATE_MESSAGE: i64 = 2
+
+priv const WORLD_PLAYER_LIMIT: u64 = 2000
+
+@derive(Copy, Eq, Show)
+pub enum PrivateChat { On, Friends, Off }
+
+/// The mode a world names by number; anything unknown counts as on.
+pub fn PrivateChat.of(code: Option<i64>) -> PrivateChat {
+    match code {
+        .Some(1) => .Friends,
+        .Some(2) => .Off,
+        _ => .On,
+    }
+}
+
+priv struct FriendWorld {
+    priv id: i64
+    priv peer: u64
+    /// Slots of online players; a free one is `None`.
+    priv players: Vec<Option<i64>> = []
+}
+
+/// What is known about one player, by username. The lists stay after a logout until they are read again.
+priv struct Person {
+    priv world: Option<i64> = .None
+    priv chat: PrivateChat = .Off
+    priv staff: bool = false
+    priv friends: Option<Vec<i64>> = .None
+    priv ignores: Vec<i64> = []
+}
+
+pub linear struct FriendServer {
+    pub db: bsqlite.Database,
+    priv profile: str,
+    priv worlds: Vec<FriendWorld>,
+    priv people: std.OrderedMap<str, Person>,
+    /// Which world each connection speaks for.
+    priv speakers: Map<u64, i64>,
+    /// Messages to send, as connection and text.
+    pub outbox: Vec<(u64, str)>,
+    /// Connections to cut.
+    pub cut: Vec<u64>,
+}
+
+pub fn FriendServer.open(database: str, profile: str) -> FriendServer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+    FriendServer {
+        db: open_account_db(database)?,
+        profile: profile.clone(),
+        worlds: [],
+        people: std.OrderedMap.new(),
+        speakers: Map.new(),
+        outbox: [],
+        cut: [],
+    }
+}
+
+pub fn FriendServer.close(move f: FriendServer) needs { std.sys.Fs } {
+    let FriendServer { db, profile: _, worlds: _, people: _, speakers: _, outbox: _, cut: _ } = move f
+    bsqlite.Database.close(move db)
+}
+
+/// Forgets a connection that closed. Its world's players stay known until the world speaks again.
+pub fn FriendServer.gone(mut f: FriendServer, peer: u64) { let _ = f.speakers.remove(peer) }
+
+pub enum FriendFault {
+    Malformed { why: str }
+    Store(bsqlite.Error)
+}
+
+priv fn name37(msg: std.json.Value, key: str) -> i64 fails { FriendFault } {
+    let at = msg.get_view(key) ?? fail FriendFault.Malformed { why: "no $key" }
+    if at.as_i64() is .Some(n) { return n }
+    std.num.parse_i64(at.as_str() ?? "") ?? fail FriendFault.Malformed { why: "bad $key" }
+}
+
+/// Acts on one message from `peer`, leaving the answers in `outbox`.
+pub fn FriendServer.receive(mut f: FriendServer, peer: u64, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { FriendFault } {
+    let msg = std.json.Value.parse(text) ?? fail FriendFault.Malformed { why: "not JSON" }
+    let kind = json_int(msg, "type") ?? -1
+    if kind == FROM_PUBLIC_CHAT {
+        try {
+            let _ = db_run(mut f.db, "INSERT INTO public_chat (session_uuid, timestamp, coord, message) VALUES (?, ?, ?, ?)",
+                [json_cell(msg, "session_uuid"), json_date(msg, "nodeTime"), json_cell(msg, "coord"), json_cell(msg, "chat")])?
+        } catch { e => fail FriendFault.Store(e) }
+        return
+    }
+    if kind >= FROM_RELAY_FIRST && kind <= FROM_RELAY_LAST {
+        f.relay(kind, msg)
+        return
+    }
+    if kind < FROM_WORLD_CONNECT || kind > FROM_PRIVATE_MESSAGE { fail FriendFault.Malformed { why: "unknown type $kind" } }
+
+    let known = f.speakers.get_cloned(peer)
+    if kind == FROM_WORLD_CONNECT && known is .Some(_) { return }
+    // A world that has not introduced itself does so with its first message.
+    let world = known ?? {
+        let id = json_int(msg, "world") ?? fail FriendFault.Malformed { why: "no world" }
+        if kind == FROM_WORLD_CONNECT && json_text(msg, "profile") != f.profile {
+            f.cut.push(peer)
+            fail FriendFault.Malformed { why: "world $id has profile ${json_text(msg, "profile")}" }
+        }
+        f.add_world(id, peer)
+        id
+    }
+    if kind == FROM_WORLD_CONNECT { return }
+
+    let player = name37(msg, "username37")?
+    try {
+        match kind {
+            FROM_LOGIN => f.login(world, peer, player, PrivateChat.of(json_int(msg, "privateChat")), json_int(msg, "staffLvl") ?? 0)?,
+            FROM_LOGOUT => f.unregister(player),
+            FROM_CHAT_MODE => {
+                let mode = PrivateChat.of(json_int(msg, "privateChat"))
+                f.change(player, { mut p => p.chat = mode })
+            }
+            _ => {}
+        }
+    } catch { e => fail FriendFault.Store(e) }
+    if kind >= FROM_FRIEND_ADD && kind <= FROM_IGNORE_DEL || kind == FROM_PRIVATE_MESSAGE {
+        let target = name37(msg, "targetUsername37")?
+        try {
+            match kind {
+                FROM_FRIEND_ADD => {
+                    f.add_friend(player, target)?
+                    f.tell_world(player, target)
+                }
+                FROM_FRIEND_DEL => f.delete_friend(player, target)?,
+                FROM_IGNORE_ADD => f.add_ignore(player, target)?,
+                FROM_IGNORE_DEL => f.delete_ignore(player, target)?,
+                _ => {
+                    // The message is delivered even when it cannot be logged, as for a local player
+                    // without an account.
+                    f.log_private(player, target, msg)
+                    f.send_private(player, target, msg)
+                    return
+                }
+            }
+        } catch { e => fail FriendFault.Store(e) }
+    }
+    // Followers hear of any change: a list decides who sees whom when chat is set to friends.
+    f.tell_followers(player)
+}
+
+priv fn FriendServer.add_world(mut f: FriendServer, id: i64, peer: u64) {
+    f.speakers.insert(peer, id)
+    for i in 0..f.worlds.len() {
+        if f.worlds[i].id == id {
+            if f.worlds[i].peer != peer { f.cut.push(f.worlds[i].peer) }
+            f.worlds[i].peer = peer
+            return
+        }
+    }
+    f.worlds.push(FriendWorld { id, peer })
+    f.worlds.sort_by { a, b => a.id.cmp(b.id) }
+}
+
+/// Changes what is known about a player, starting from nothing for a new one.
+priv fn FriendServer.change(mut f: FriendServer, player: i64, act: |mut Person| -> ()) {
+    let name = rsio.from_base37(player)
+    let person = f.people.remove(name) ?? Person {}
+    act(mut person)
+    f.people.insert(name, person)
+}
+
+priv fn FriendServer.world_of(f: FriendServer, player: i64) -> i64 {
+    let person = f.people.get_view(rsio.from_base37(player)) ?? return 0
+    person.world ?? 0
+}
+
+priv fn FriendServer.friends_of(f: FriendServer, player: i64) -> Vec<i64> {
+    let person = f.people.get_view(rsio.from_base37(player)) ?? return []
+    person.friends.clone() ?? []
+}
+
+/// The connection of the world `player` is on.
+priv fn FriendServer.peer_of(f: FriendServer, player: i64) -> Option<u64> {
+    let world = f.world_of(player)
+    if world == 0 { return .None }
+    for w in f.worlds { if w.id == world { return .Some(w.peer) } }
+    .None
+}
+
+priv fn FriendServer.login(mut f: FriendServer, world: i64, peer: u64, player: i64, chat: PrivateChat, staff_level: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    f.unregister(player)
+    let entered = false
+    for i in 0..f.worlds.len() {
+        if f.worlds[i].id != world { continue }
+        for slot in 0..f.worlds[i].players.len() {
+            if !entered && f.worlds[i].players[slot] is .None {
+                f.worlds[i].players[slot] = .Some(player)
+                entered = true
+            }
+        }
+        if !entered && f.worlds[i].players.len() < WORLD_PLAYER_LIMIT {
+            f.worlds[i].players.push(.Some(player))
+            entered = true
+        }
+    }
+    if !entered {
+        std.sys.Stdio.eprintln("[Friends]: World $world is full")
+        return
+    }
+    f.change(player, { mut p =>
+        p.world = .Some(world)
+        p.chat = chat
+        p.staff = staff_level > 1
+    })
+    let friends = f.load_names(player, "SELECT a.username FROM account AS a INNER JOIN friendlist AS f ON a.id = f.friend_account_id INNER JOIN account AS local ON local.id = f.account_id WHERE local.username = ? AND f.profile = ? ORDER BY f.created ASC")?
+    let ignores = f.load_names(player, "SELECT i.value FROM account AS local INNER JOIN ignorelist AS i ON local.id = i.account_id WHERE local.username = ? AND i.profile = ? ORDER BY i.created ASC")?
+    f.change(player, { mut p =>
+        p.friends = .Some(friends.clone())
+        p.ignores = ignores.clone()
+    })
+    f.outbox.push((peer, f.friend_list(player, friends)))
+    let names = std.text.join(["\"$n\"" for n in ignores], ",")
+    f.outbox.push((peer, "{\"type\":$TO_IGNORES,\"username37\":\"$player\",\"ignored\":[$names]}"))
+}
+
+/// All of `player`'s friends: the visible ones by world, then the rest as offline.
+priv fn FriendServer.friend_list(f: FriendServer, player: i64, friends: [i64]) -> str {
+    let shown: Vec<i64> = []
+    let entries: Vec<str> = []
+    for w in f.worlds {
+        for slot in w.players {
+            let other = slot ?? continue
+            if !contains_id(friends, other) || !f.sees(player, other) { continue }
+            entries.push("[${w.id},\"$other\"]")
+            shown.push(other)
+        }
+    }
+    for other in friends { if !contains_id(shown, other) { entries.push("[0,\"$other\"]") } }
+    "{\"type\":$TO_FRIENDS,\"username37\":\"$player\",\"friends\":[${std.text.join(entries, ",")}]}"
+}
+
+priv fn contains_id(list: [i64], id: i64) -> bool {
+    for x in list { if x == id { return true } }
+    false
+}
+
+priv fn FriendServer.load_names(mut f: FriendServer, player: i64, sql: str) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut f.db, sql, [sql_text(rsio.from_base37(player)), sql_text(f.profile)])?
+    [rsio.to_base37(cell_text(rows, i, 0)) for i in 0..rows.len()]
+}
+
+/// Takes a player off whatever world they are on.
+priv fn FriendServer.unregister(mut f: FriendServer, player: i64) {
+    for i in 0..f.worlds.len() {
+        for slot in 0..f.worlds[i].players.len() {
+            if f.worlds[i].players[slot] != .Some(player) { continue }
+            f.worlds[i].players[slot] = .None
+            f.change(player, { mut p =>
+                p.world = .None
+                p.chat = .Off
+                p.staff = false
+                p.friends = .None
+            })
+        }
+    }
+}
+
+/// Whether `viewer` may see that `other` is online.
+pub fn FriendServer.sees(f: FriendServer, viewer: i64, other: i64) -> bool {
+    if f.people.get_view(rsio.from_base37(viewer)) is .Some(v) && v.staff { return true }
+    let person = f.people.get_view(rsio.from_base37(other)) ?? return false
+    if contains_id(person.ignores, viewer) { return false }
+    match person.chat {
+        .On => true,
+        .Off => false,
+        .Friends => contains_id(f.friends_of(other), viewer),
+    }
+}
+
+/// Tells `viewer`'s world where `other` is, as far as `viewer` may know.
+priv fn FriendServer.tell_world(mut f: FriendServer, viewer: i64, other: i64) {
+    let peer = f.peer_of(viewer) ?? return
+    let world = if f.sees(viewer, other) { f.world_of(other) } else { 0 }
+    f.outbox.push((peer, "{\"type\":$TO_FRIENDS,\"username37\":\"$viewer\",\"friends\":[[$world,\"$other\"]]}"))
+}
+
+priv fn FriendServer.tell_followers(mut f: FriendServer, player: i64) {
+    let followers: Vec<i64> = []
+    f.people.for_each({ name, p => if p.friends is .Some(list) && contains_id(list, player) { followers.push(rsio.to_base37(name)) } })
+    for follower in followers { f.tell_world(follower, player) }
+}
+
+/// The account's id and whether it has membership.
+priv fn FriendServer.account(mut f: FriendServer, player: i64) -> Option<(i64, bool)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut f.db, "SELECT id, members FROM account WHERE username = ?", [sql_text(rsio.from_base37(player))])?
+    if rows.len() == 0 { return .None }
+    .Some((cell_int(rows, 0, 0), cell_int(rows, 0, 1) != 0))
+}
+
+priv fn FriendServer.add_friend(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let friends = f.friends_of(player)
+    f.change(player, { mut p => p.friends = .Some(friends.clone()) })
+    if contains_id(friends, target) { return }
+    let (id, members) = f.account(player)? ?? return
+    let (friend, _) = f.account(target)? ?? return
+    let count = cell_int(db_query(mut f.db, "SELECT count(*) FROM friendlist WHERE account_id = ?", [.Int(id)])?, 0, 0)
+    if count >= (if members { 200 } else { 100 }) { return }
+    let _ = db_run(mut f.db, "INSERT INTO friendlist (account_id, profile, friend_account_id) VALUES (?, ?, ?)", [.Int(id), sql_text(f.profile), .Int(friend)])?
+    friends.push(target)
+    f.change(player, { mut p => p.friends = .Some(friends.clone()) })
+}
+
+priv fn FriendServer.delete_friend(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let friends = f.friends_of(player)
+    if !contains_id(friends, target) { return }
+    let _ = db_run(mut f.db, "DELETE FROM friendlist WHERE profile = ? AND account_id IN (SELECT id FROM account WHERE username = ?) AND friend_account_id IN (SELECT id FROM account WHERE username = ?)",
+        [sql_text(f.profile), sql_text(rsio.from_base37(player)), sql_text(rsio.from_base37(target))])?
+    friends.retain({ id => id != target })
+    f.change(player, { mut p => p.friends = .Some(friends.clone()) })
+}
+
+priv fn FriendServer.ignores(f: FriendServer, player: i64, target: i64) -> bool {
+    let person = f.people.get_view(rsio.from_base37(player)) ?? return false
+    contains_id(person.ignores, target)
+}
+
+priv fn FriendServer.add_ignore(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if f.ignores(player, target) { return }
+    let (id, _) = f.account(player)? ?? return
+    let count = cell_int(db_query(mut f.db, "SELECT count(*) FROM ignorelist WHERE account_id = ?", [.Int(id)])?, 0, 0)
+    if count >= 100 { return }
+    let _ = db_run(mut f.db, "INSERT INTO ignorelist (account_id, profile, value) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+        [.Int(id), sql_text(f.profile), sql_text(rsio.from_base37(target))])?
+    f.change(player, { mut p => p.ignores.push(target) })
+}
+
+priv fn FriendServer.delete_ignore(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !f.ignores(player, target) { return }
+    let _ = db_run(mut f.db, "DELETE FROM ignorelist WHERE profile = ? AND value = ? AND account_id IN (SELECT id FROM account WHERE username = ?)",
+        [sql_text(f.profile), sql_text(rsio.from_base37(target)), sql_text(rsio.from_base37(player))])?
+    f.change(player, { mut p => p.ignores.retain({ id => id != target }) })
+}
+
+priv fn FriendServer.log_private(mut f: FriendServer, player: i64, target: i64, msg: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let from = f.account(player)?
+        let to = f.account(target)?
+        if from is .Some((from_id, _)) && to is .Some((to_id, _)) {
+            let now = db_date(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+            let _ = db_run(mut f.db, "INSERT INTO private_chat (account_id, profile, to_account_id, timestamp, coord, message) VALUES (?, ?, ?, ?, ?, ?)",
+                [.Int(from_id), json_cell(msg, "profile"), .Int(to_id), sql_text(now), json_cell(msg, "coord"), json_cell(msg, "chat")])?
+        } else {
+            std.sys.Stdio.eprintln("[Friends]: failed to log private chat: no result")
+        }
+    } catch {
+        e => std.sys.Stdio.eprintln("[Friends]: failed to log private chat: $e"),
+    }
+}
+
+/// `,"key":value` as it came, or nothing when the message has no such key.
+priv fn pass_on(msg: std.json.Value, from: str, to: str) -> str {
+    let value = msg.get_view(from) ?? return ""
+    ",\"$to\":${value.encode()}"
+}
+
+priv fn FriendServer.send_private(mut f: FriendServer, player: i64, target: i64, msg: std.json.Value) {
+    let peer = f.peer_of(target) ?? return
+    let rest = "${pass_on(msg, "staffLvl", "staffLvl")}${pass_on(msg, "pmId", "pmId")}${pass_on(msg, "chat", "chat")}"
+    f.outbox.push((peer, "{\"type\":$TO_PRIVATE_MESSAGE,\"username37\":\"$player\",\"targetUsername37\":\"$target\"$rest}"))
+}
+
+/// Passes a moderator's command on to the world it is for.
+priv fn FriendServer.relay(mut f: FriendServer, kind: i64, msg: std.json.Value) {
+    let world = json_int(msg, "nodeId") ?? return
+    let rest = ""
+    for key in ["username", "muted_until", "duration", "state", "scriptName"] { rest.push(pass_on(msg, key, key)) }
+    rest.push(pass_on(msg, "broadcast", "message"))
+    for w in f.worlds { if w.id == world { f.outbox.push((w.peer, "{\"type\":${kind - RELAY_SHIFT}$rest}")) } }
+}
+
+/// Runs the friend server on `port` until its task scope is cancelled.
+pub fn run_friend_server(port: u16, database: str, profile: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let server = FriendServer.open(database, profile)?
+    defer FriendServer.close(move server)
+    let hub = Hub.listen(port)?
+    defer Hub.close(mut hub)
+    std.sys.Stdio.eprintln("Friend server listening on port $port")
+    while !std.tasks.scope_cancelled() {
+        for event in hub.wait(1000)? {
+            match event {
+                .Text { peer, text } => try { server.receive(peer, text)? } catch {
+                    FriendFault.Malformed { why } => std.sys.Stdio.eprintln("[Friends]: message ignored: $why"),
+                    FriendFault.Store(e) => std.sys.Stdio.eprintln("[Friends]: $e"),
+                },
+                .Closed { peer } => server.gone(peer),
+                _ => {}
+            }
+            for (peer, text) in std.mem.replace(mut server.outbox, []) { hub.send(peer, text) }
+            for peer in std.mem.replace(mut server.cut, []) { hub.cut(peer) }
+        }
+    }
+}

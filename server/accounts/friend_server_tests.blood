@@ -1,0 +1,98 @@
+namespace accounts
+
+/// An account database in `dir` with the players of these tests in it.
+pub fn seeded_accounts(dir: str, names: [str]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, MigrateError } {
+    let path = std.path.join(dir, "db.sqlite")
+    let db = open_account_db(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = apply_migrations(mut db, migrations(), { _ => {} })?
+    for name in names { let _ = db_run(mut db, "INSERT INTO account (username, password) VALUES (?, 'x')", [sql_text(name)])? }
+    path
+}
+
+priv fn say(mut f: FriendServer, peer: u64, kind: i64, player: str, rest: str) -> Vec<(u64, str)>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { FriendFault } {
+    f.receive(peer, "{\"type\":$kind,\"world\":$peer,\"profile\":\"main\",\"username37\":\"${rsio.to_base37(player)}\"$rest}")?
+    std.mem.replace(mut f.outbox, [])
+}
+
+priv fn aimed(name: str) -> str { ",\"targetUsername37\":\"${rsio.to_base37(name)}\"" }
+
+priv fn placed(viewer: str, world: i64, other: str) -> str {
+    "{\"type\":0,\"username37\":\"${rsio.to_base37(viewer)}\",\"friends\":[[$world,\"${rsio.to_base37(other)}\"]]}"
+}
+
+test "friends: lists, visibility and messages across two worlds" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("friends")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = FriendServer.open(seeded_accounts(temp.path(), ["amy", "bob", "cat"])?, "main")?
+        defer FriendServer.close(move f)
+        let amy = rsio.to_base37("amy")
+        let bob = rsio.to_base37("bob")
+
+        assert say(mut f, 1, FROM_WORLD_CONNECT, "amy", "")?.is_empty()
+        assert say(mut f, 1, FROM_LOGIN, "amy", ",\"privateChat\":0,\"staffLvl\":0")? == [
+            (1, "{\"type\":0,\"username37\":\"$amy\",\"friends\":[]}"),
+            (1, "{\"type\":1,\"username37\":\"$amy\",\"ignored\":[]}"),
+        ]
+        assert say(mut f, 1, FROM_FRIEND_ADD, "amy", aimed("bob"))? == [(1, placed("amy", 0, "bob"))]
+        // Adding twice, or someone without an account, stores nothing new.
+        let _ = say(mut f, 1, FROM_FRIEND_ADD, "amy", aimed("bob"))?
+        let _ = say(mut f, 1, FROM_FRIEND_ADD, "amy", aimed("nobody"))?
+        assert cell_int(db_query(mut f.db, "SELECT count(*) FROM friendlist", [])?, 0, 0) == 1
+
+        // A second world, which never introduced itself.
+        let came = say(mut f, 2, FROM_LOGIN, "bob", ",\"privateChat\":0")?
+        assert came.len() == 3
+        assert came[2] == (1, placed("amy", 2, "bob"))
+        assert say(mut f, 2, FROM_CHAT_MODE, "bob", ",\"privateChat\":1")? == [(1, placed("amy", 0, "bob"))]
+        let _ = say(mut f, 2, FROM_FRIEND_ADD, "bob", aimed("amy"))?
+        assert f.sees(amy, bob)
+        assert say(mut f, 2, FROM_IGNORE_ADD, "bob", aimed("amy"))? == [(1, placed("amy", 0, "bob"))]
+        assert !f.sees(amy, bob)
+        assert say(mut f, 2, FROM_IGNORE_DEL, "bob", aimed("amy"))? == [(1, placed("amy", 2, "bob"))]
+        assert cell_int(db_query(mut f.db, "SELECT count(*) FROM ignorelist", [])?, 0, 0) == 0
+
+        assert say(mut f, 1, FROM_PRIVATE_MESSAGE, "amy", "${aimed("bob")},\"staffLvl\":0,\"pmId\":7,\"chat\":\"hi \\\"b\\\"\",\"coord\":5")? == [
+            (2, "{\"type\":2,\"username37\":\"$amy\",\"targetUsername37\":\"$bob\",\"staffLvl\":0,\"pmId\":7,\"chat\":\"hi \\\"b\\\"\"}"),
+        ]
+        assert cell_text(db_query(mut f.db, "SELECT message FROM private_chat", [])?, 0, 0) == "hi \"b\""
+
+        assert say(mut f, 2, FROM_LOGOUT, "bob", "")? == [(1, placed("amy", 0, "bob"))]
+        assert say(mut f, 1, FROM_PRIVATE_MESSAGE, "amy", "${aimed("bob")},\"chat\":\"late\",\"coord\":5")?.is_empty()
+        // The lists come back from the database.
+        assert say(mut f, 2, FROM_LOGIN, "bob", ",\"privateChat\":0")?[0] == (2, placed("bob", 1, "amy"))
+        assert say(mut f, 1, FROM_FRIEND_DEL, "amy", aimed("bob"))?.len() == 1
+        assert cell_int(db_query(mut f.db, "SELECT count(*) FROM friendlist", [])?, 0, 0) == 1
+    }
+}
+
+test "friends: commands reach their world and strangers are turned away" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("friends")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let f = FriendServer.open(seeded_accounts(temp.path(), [])?, "main")?
+        defer FriendServer.close(move f)
+        f.receive(1, "{\"type\":0,\"world\":10,\"profile\":\"main\"}")?
+        f.receive(2, "{\"type\":10,\"nodeId\":10,\"username\":\"eve\",\"muted_until\":\"2027-01-01\"}")?
+        f.receive(2, "{\"type\":13,\"nodeId\":10,\"broadcast\":\"news\"}")?
+        f.receive(2, "{\"type\":15,\"nodeId\":10}")?
+        f.receive(2, "{\"type\":15,\"nodeId\":11}")?
+        assert f.outbox == [
+            (1, "{\"type\":3,\"username\":\"eve\",\"muted_until\":\"2027-01-01\"}"),
+            (1, "{\"type\":6,\"message\":\"news\"}"),
+            (1, "{\"type\":8}"),
+        ]
+        f.receive(2, "{\"type\":9,\"nodeTime\":1798362669123,\"session_uuid\":\"u\",\"coord\":3,\"chat\":\"hey\"}")?
+        assert cell_text(db_query(mut f.db, "SELECT timestamp || message FROM public_chat", [])?, 0, 0) == "2026-12-27 09:11:09hey"
+
+        for bad in ["", "[]", "{\"type\":99}", "{\"type\":5,\"world\":10}", "{\"type\":5,\"world\":10,\"username37\":\"99999999999999999999\"}"] {
+            assert (try f.receive(9, bad)) is .Err(_)
+        }
+        // World 10 came back on a new connection, so the old one is cut.
+        assert f.cut == [1]
+        f.receive(3, "{\"type\":0,\"world\":3,\"profile\":\"other\"}") ?? ()
+        assert f.cut == [1, 3]
+    }
+}

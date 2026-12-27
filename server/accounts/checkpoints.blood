@@ -1,0 +1,48 @@
+/// Checkpoints of a whole world's saves into the ledger, kept consistent while the ledger is locked.
+namespace accounts
+
+/// Saves the ledger could not take yet. Without the exchange there is no ledger and nothing is owed.
+pub struct Checkpoints {
+    /// Final saves of players who left while the ledger was locked: the only copy of them.
+    priv owed: std.OrderedMap<str, Vec<u8>>,
+    priv due: bool,
+}
+
+pub fn Checkpoints.new() -> Checkpoints { Checkpoints { owed: std.OrderedMap.new(), due: false } }
+
+/// Whether the world must try again before the next tick ends.
+pub fn Checkpoints.is_due(c: Checkpoints) -> bool { c.due }
+
+/// The final save of a player who left, when it is still newer than the ledger's.
+pub fn Checkpoints.owed_save(c: Checkpoints, owner: str) -> Option<Vec<u8>> {
+    let save = c.owed.get_view(owner)?
+    .Some(save.to_owned())
+}
+
+/// Stores what is owed, then `leaving` (final saves of players on their way out), then `online`,
+/// all in one transaction; a later save replaces an earlier one of the same player.
+///
+/// When another program holds the ledger's lock past the busy timeout, nothing is stored and this
+/// returns false: the ledger keeps its previous, consistent cut, `leaving` is owed, and the world
+/// carries on. Any other failure is a real fault.
+pub fn Checkpoints.store(mut c: Checkpoints, mut s: MarketStore, leaving: [PlayerSave], online: [PlayerSave]) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let all: std.OrderedMap<str, Vec<u8>> = c.owed.clone()
+    for save in leaving { all.insert(save.owner.clone(), save.bytes.clone()) }
+    for save in online { all.insert(save.owner.clone(), save.bytes.clone()) }
+    let saves: Vec<PlayerSave> = []
+    for (owner, bytes) in move all.into_entries() { saves.push(PlayerSave { owner, bytes }) }
+    try {
+        s.checkpoint_all(saves)?
+    } catch {
+        MarketError.Store(bsqlite.Error.Busy) => {
+            for save in leaving { c.owed.insert(save.owner.clone(), save.bytes.clone()) }
+            c.due = true
+            return false
+        }
+        _ => ?
+    }
+    c.owed = std.OrderedMap.new()
+    c.due = false
+    true
+}
