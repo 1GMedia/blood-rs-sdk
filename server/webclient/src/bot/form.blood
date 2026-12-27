@@ -1,0 +1,335 @@
+namespace client
+
+// What the bot page has around the game: the login form, the button that skips the tutorial, the count
+// of players, the page's icon, and the helpers for people at the browser's console.
+
+/// What people can call at the browser's console of the bot page.
+pub const BOT_CALLS: [str; 16] = [
+    "randomUsername", "quickLogin", "autoLogin", "createAndLogin", "talkToGuide", "skipTutorial", "autoSkipTutorial", "showDialogState",
+    "clickDialog", "listNpcs", "captureScreenshot", "setFaviconConnected", "setFaviconActive", "setSize", "toggleFullscreen", "saveScreenshot",
+]
+/// Those of them that take time. The page can wait until they are done.
+pub const BOT_WAITS: [str; 4] = ["quickLogin", "createAndLogin", "skipTutorial", "captureScreenshot"]
+
+priv const NAME: str = "bot-username"
+priv const PASSWORD: str = "bot-password"
+/// The name in localStorage of a password that was made up here.
+priv const PASSWORD_KEY: str = "bot_password"
+priv const GUIDE: str = "RuneScape Guide"
+
+/// Tags of the form's page events.
+priv const ON_NAME: i32 = 9200
+priv const ON_PASSWORD: i32 = 9201
+priv const ON_RANDOM: i32 = 9202
+priv const ON_LOGIN: i32 = 9203
+priv const ON_SKIP: i32 = 9204
+
+/// How long to wait before each look at the game, in milliseconds, and before asking for the count of
+/// players again.
+priv const LOOK_EVERY: f64 = 1000.0
+priv const COUNT_EVERY: f64 = 30_000.0
+/// How often to try to get on with the tutorial, and how long to wait after a try.
+priv const SKIP_TRIES: i32 = 5
+priv const SKIP_WAIT: f64 = 600.0
+priv const DIALOG_WAIT: f64 = 800.0
+
+pub struct BotForm {
+    /// Whether the page has the form.
+    here: bool = false
+    look_at: f64 = 0.0
+    count_at: f64 = 0.0
+    /// The requests under way, or 0.
+    count_call: i32 = 0
+    picture_call: i32 = 0
+    /// What to say once the login under way is over.
+    after_login: Option<str> = .None
+    /// The frames per second to change to in the game, or 0.
+    fps: i32 = 0
+    /// How many more steps of the tutorial to take, and when.
+    skips: i32 = 0
+    skip_at: f64 = 0.0
+    /// When to take the next step of the tutorial for as long as it lasts, or 0.
+    repeat_at: f64 = 0.0
+    connected: bool = false
+    /// Whether the bot does something.
+    pub active: bool = false
+    icon: str = ""
+}
+
+/// One step of the tutorial.
+priv struct TutorialStep { done: bool, waits: bool = false, text: str }
+
+@derive(std.Json, Copy)
+priv struct PlayerCount { count: i64 = 0 }
+
+@derive(std.Json)
+priv struct Uploaded { success: bool = false, filename: str = "", error: str = "" }
+
+/// Fills the form in from the page's address, and logs in if that has a password.
+pub fn Client.form_begin(mut c: Client) needs { webhost.Browser } {
+    c.form.here = webhost.dom_get("bot-status", "id") == "bot-status"
+    if !c.form.here { return }
+    if !c.setup.token.is_empty() { webhost.Browser.dom_set("", "cookie", "per_deployment_token=\"${c.setup.token}\"; Domain=${webhost.info("hostname")}") }
+    let asked = webhost.query_value(c.setup.query, "password") ?? ""
+    let name = webhost.query_value(c.setup.query, "bot") ?? ""
+    if name.is_empty() {
+        name = random_name()
+        c.set_address("bot", name)
+    }
+    webhost.Browser.dom_set(NAME, "value", name)
+    webhost.Browser.dom_set(PASSWORD, "value", if asked.is_empty() { webhost.local_get(PASSWORD_KEY) ?? "" } else { asked })
+    for (id, event, tag) in [
+        (NAME, "blur", ON_NAME), (NAME, "change", ON_NAME), (PASSWORD, "blur", ON_PASSWORD), (PASSWORD, "change", ON_PASSWORD),
+        ("random-name", "click", ON_RANDOM), ("login", "click", ON_LOGIN), ("skip-tutorial", "click", ON_SKIP),
+    ] { webhost.Browser.dom_listen(id, event, tag) }
+    webhost.Browser.dom_set("login-controls", "disabled", "")
+    if asked.is_empty() {
+        say("Ready")
+        return
+    }
+    say("Auto-logging in as $name...")
+    c.auto_login(name, asked)
+    c.form.fps = std.num.parse_i32(webhost.query_value(c.setup.query, "fps") ?? "") ?? 0
+}
+
+/// Does what is due.
+pub fn Client.form_clock(mut c: Client) needs { webhost.Browser } {
+    if !c.form.here { return }
+    if c.now >= c.form.look_at {
+        c.form.look_at = c.now + LOOK_EVERY
+        c.form.connected = c.ingame
+        let tutorial = c.ingame && c.npc_named(GUIDE) >= 0
+        webhost.Browser.dom_style("login-controls", "display", if c.ingame { "none" } else { "inline" })
+        webhost.Browser.dom_style("tutorial-controls", "display", if tutorial { "inline" } else { "none" })
+        webhost.Browser.dom_style("bot-controls", "display", if !c.ingame || tutorial { "inline-block" } else { "none" })
+    }
+    if c.now >= c.form.count_at {
+        c.form.count_at = c.now + COUNT_EVERY
+        c.form.count_call = webhost.Browser.fetch("/playercount", "")
+    }
+    let icon = if c.form.active { "/favicon-active.ico" } else if c.form.connected { "/favicon.ico" } else { "/favicon-disconnected.ico" }
+    if icon != c.form.icon {
+        webhost.Browser.dom_set("favicon", "href", icon)
+        c.form.icon = icon
+    }
+    if c.form.after_login.is_some() && !c.login.due && !c.login.is_busy() {
+        if std.mem.take(mut c.form.after_login) is .Some(text) { say(text) }
+    }
+    if c.form.fps > 0 && c.ingame {
+        c.shell.target_fps = std.num.min(c.form.fps, 50)
+        webhost.log("[Bot] Set FPS to ${c.form.fps}")
+        c.form.fps = 0
+    }
+    if c.form.skips > 0 && c.now >= c.form.skip_at {
+        let step = c.tutorial_step()
+        say(step.text)
+        c.form.skips = if step.done || step.waits { c.form.skips - 1 } else { 0 }
+        c.form.skip_at = c.now + if step.waits { DIALOG_WAIT } else { SKIP_WAIT }
+    }
+    if c.form.repeat_at != 0.0 && c.now >= c.form.repeat_at {
+        c.form.repeat_at = c.now + SKIP_WAIT
+        say("Auto: ${c.tutorial_step().text}")
+    }
+}
+
+/// Takes an event of the form. `data` is what the element holds.
+pub fn Client.form_event(mut c: Client, id: i32, data: str) needs { webhost.Browser } {
+    match id {
+        ON_NAME => if !data.trim().is_empty() { c.set_address("bot", data.trim().clone()) }
+        ON_PASSWORD => if !data.is_empty() { c.set_address("password", data) }
+        ON_RANDOM => { let _ = c.new_name() }
+        ON_LOGIN => c.quick_login()
+        ON_SKIP => c.form.skips = SKIP_TRIES
+        _ => {}
+    }
+}
+
+/// Takes the answer to a request, and returns whether it was one of the form's.
+pub fn Client.form_fetched(mut c: Client, id: i32, status: i32, data: [u8]) -> bool needs { webhost.Browser } {
+    let is_count = id != 0 && id == c.form.count_call
+    let is_picture = id != 0 && id == c.form.picture_call
+    // Checked first: the sound font also comes this way, and has three million bytes.
+    if !is_count && !is_picture { return false }
+    let text = std.text.from_utf8_lossy(data)
+    if is_count {
+        c.form.count_call = 0
+        if (try std.json.decode<PlayerCount>(text)).ok() is .Some(n) { webhost.Browser.dom_text("player-count", "${n.count} online") }
+        return true
+    }
+    c.form.picture_call = 0
+    if status == 0 {
+        say("Screenshot error: the server did not answer")
+    } else {
+        match (try std.json.decode<Uploaded>(text)) {
+            .Ok(sent) => if sent.success {
+                say("Screenshot saved: ${sent.filename}")
+                webhost.log("Screenshot saved: ${sent.filename}")
+            } else {
+                say("Screenshot failed: ${sent.error}")
+            }
+            .Err(_) => say("Screenshot error: the server answered $status")
+        }
+    }
+    true
+}
+
+/// Answers the browser's console. There is no answer to a name that is not the form's.
+pub fn Client.form_call(mut c: Client, name: str, args: [u8]) -> Option<str> needs { webhost.Browser } {
+    let all = std.json.Cursor.new(args)
+    match name {
+        "busy" => if c.form.skips == 0 && c.form.picture_call == 0 { return .None } else { return .Some("true") }
+        "randomUsername" => return .Some(std.json.encode(c.new_name()))
+        "quickLogin" => c.quick_login()
+        "createAndLogin" => c.create_and_login()
+        "autoLogin" => {
+            // With a name and a password, it is the client's own.
+            if (try all.index(0)).ok() is .Some(_) { return .None }
+            c.form_login()
+        }
+        "talkToGuide" => {
+            let guide = c.npc_named(GUIDE)
+            if guide >= 0 { let _ = c.talk_to(guide) }
+        }
+        "skipTutorial" => c.form.skips = SKIP_TRIES
+        "autoSkipTutorial" => {
+            let on = c.form.repeat_at == 0.0
+            c.form.repeat_at = if on { c.now + SKIP_WAIT } else { 0.0 }
+            say(if on { "Auto-skip started (click again to stop)" } else { "Auto-skip stopped" })
+        }
+        "showDialogState" => c.show_dialog()
+        "clickDialog" => {
+            let option = page_number(all, 0) ?? 0
+            say(if c.click_dialog((), option) { "Clicked dialog option $option" } else { "Failed to click option $option" })
+        }
+        "listNpcs" => c.list_npcs()
+        "captureScreenshot" => c.form.picture_call = webhost.Browser.post("/api/screenshot", webhost.canvas_png())
+        "setFaviconConnected" => c.form.connected = (try page_flag(all, 0)).ok() ?? false
+        "setFaviconActive" => c.form.active = (try page_flag(all, 0)).ok() ?? false
+        _ => return .None
+    }
+    .Some("null")
+}
+
+priv fn say(text: str) needs { webhost.Browser } { webhost.Browser.dom_text("bot-status", text) }
+
+/// Puts a name and its value into the page's address, so that a reload finds them.
+pub fn Client.set_address(mut c: Client, name: str, value: str) needs { webhost.Browser } {
+    c.setup.query = webhost.with_query(webhost.info("search"), name, value)
+    webhost.Browser.url_replace("${webhost.info("pathname")}${c.setup.query}${webhost.info("hash")}")
+}
+
+priv fn random_text(length: u64) -> str needs { webhost.Browser } {
+    let letters: [u8] = b"abcdefghijklmnopqrstuvwxyz0123456789"
+    let out: Vec<u8> = []
+    for _ in 0..length { out.push(letters[(webhost.Browser.random() * 36.0).to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn random_name() -> str needs { webhost.Browser } { "b${random_text(5)}" }
+
+/// Fills in a new random name.
+pub fn Client.new_name(mut c: Client) -> str needs { webhost.Browser } {
+    let name = random_name()
+    webhost.Browser.dom_set(NAME, "value", name)
+    c.set_address("bot", name)
+    say("Generated: $name")
+    name
+}
+
+/// The password in the form. An empty form gets a random one, as anyone could guess a usual one.
+priv fn some_password() -> str needs { webhost.Browser } {
+    let typed = webhost.dom_get(PASSWORD, "value")
+    if !typed.is_empty() { return typed }
+    let made = random_text(12)
+    webhost.Browser.dom_set(PASSWORD, "value", made)
+    webhost.Browser.local_set(PASSWORD_KEY, made)
+    made
+}
+
+/// Logs in with the form, and makes up what it lacks.
+priv fn Client.quick_login(mut c: Client) needs { webhost.Browser } {
+    let name = webhost.dom_get(NAME, "value").trim().clone()
+    if name.is_empty() {
+        name = random_name()
+        webhost.Browser.dom_set(NAME, "value", name)
+    }
+    let password = some_password()
+    say("Logging in as $name...")
+    c.log_in_as(name, password)
+    c.form.after_login = .Some("")
+}
+
+priv fn Client.create_and_login(mut c: Client) needs { webhost.Browser } {
+    let name = webhost.dom_get(NAME, "value")
+    if name.is_empty() { name = random_name() }
+    let password = some_password()
+    webhost.Browser.dom_set(NAME, "value", name)
+    webhost.Browser.local_set(PASSWORD_KEY, password)
+    say("Logging in as $name... (new accounts auto-register)")
+    c.log_in_as(name, password)
+    c.form.after_login = .Some("Login initiated for $name")
+}
+
+/// Logs in with the form if it is filled in.
+priv fn Client.form_login(mut c: Client) needs { webhost.Browser } {
+    let (name, password) = (webhost.dom_get(NAME, "value"), webhost.dom_get(PASSWORD, "value"))
+    if name.is_empty() || password.is_empty() {
+        say("Error: Please enter username and password")
+        return
+    }
+    webhost.Browser.local_set(PASSWORD_KEY, password)
+    say("Logging in as $name...")
+    c.log_in_as(name, password)
+    c.form.after_login = .Some("Login initiated for $name")
+}
+
+priv fn Client.log_in_as(mut c: Client, name: str, password: str) needs { webhost.Browser } {
+    c.set_address("bot", name)
+    c.set_address("password", password)
+    c.auto_login(name, password)
+}
+
+/// Gets on with the tutorial: answers the dialog that is open, or talks to the guide.
+priv fn Client.tutorial_step(mut c: Client) -> TutorialStep {
+    let screens = c.screens()
+    if screens.chat == -1 {
+        for name in [GUIDE, "Guide", "Tutorial"] {
+            let npc = c.npc_named(name)
+            if npc >= 0 {
+                let _ = c.talk_to(npc)
+                return TutorialStep { done: true, text: "Talking to $name" }
+            }
+        }
+        return TutorialStep { done: false, text: "No tutorial NPC found nearby" }
+    }
+    if screens.waiting { return TutorialStep { done: false, waits: true, text: "Waiting for dialog response..." } }
+    let options = bridge.dialog_options(c, ())
+    if options.is_empty() {
+        let clicked = c.click_dialog((), 0)
+        return TutorialStep { done: clicked, text: if clicked { "Clicked continue" } else { "Dialog open but cannot interact" } }
+    }
+    let pick = options.find_index({ o => std.text.contains(o.text.lower(), "yes") }) ?? 0
+    let _ = c.click_dialog((), pick.to_i32() + 1)
+    TutorialStep { done: true, text: "Selected: ${options[pick].text}" }
+}
+
+priv fn Client.show_dialog(c: Client) needs { webhost.Browser } {
+    let screens = c.screens()
+    let options = bridge.dialog_options(c, ())
+    let open = screens.chat != -1
+    let text = "Dialog: ${if open { "OPEN" } else { "closed" }} | Interface: ${screens.chat} | Waiting: ${screens.waiting}"
+    if !options.is_empty() { text.push("\nOptions: ${std.text.join(["${o.index}: ${o.text}" for o in options], ", ")}") }
+    say(text)
+    webhost.log("Dialog state: {\"isDialog\":$open,\"chatId\":${screens.chat},\"waiting\":${screens.waiting},\"options\":${std.json.encode(options)}}")
+}
+
+priv fn Client.list_npcs(c: Client) needs { webhost.Browser } {
+    let all = c.page_npcs()
+    if all.is_empty() {
+        say("No NPCs nearby")
+        return
+    }
+    let first = ["${n.name} (#${n.index})" for n in all[..std.num.min(all.len(), 5)]]
+    say("NPCs: ${std.text.join(first, ", ")}${if all.len() > 5 { " +${all.len() - 5} more" } else { "" }}")
+    webhost.log("All nearby NPCs: ${std.json.encode(all)}")
+}

@@ -5,8 +5,13 @@ Every program of RS-SDK was written in TypeScript or JavaScript, and is now writ
 programs behave differently on purpose. "The original" is the source in the commit `d2bdcffea`, the last one before
 the port, and names of files that end in `.ts` are its files.
 
-JavaScript is left in `server/webhost/host.js`, because a browser starts WebAssembly only from JavaScript, and in the
-short scripts of the pages that load it.
+JavaScript is left where a browser needs it to start WebAssembly, and nowhere else:
+
+- `server/webhost/host.js` starts a module and lends it the page.
+- `client.js` of three lines, which `client.build.main` writes, names the settings and functions of the game client.
+- A few lines each, which load one of these, stand in the pages `server/engine/view/bot.ejs` and `client.ejs`, in the page
+  at `/mapview` (`server/web/static_files.blood`), in the object viewer `server/mapview/items/index.html` and in
+  `server/webhost/demo/index.html`.
 
 ## What was ported
 
@@ -282,9 +287,16 @@ variables and messages.
 - `client` is one WebAssembly module, `client.wasm`. The build writes a `client.js` of three lines, which makes
   the `Client` class of the pages from `pageClass` in `host.js`. That class has what the pages, the console
   helpers and the SDK's browser tests use (`client.PAGE_METHODS`), and not the original's other members.
-- The tools below the game on `/vanilla` and `/rs2.cgi` are part of `client` (`client.Tools`), where the page
-  had a script of 230 lines. Its functions that people can call at the console (`client.TOOL_CALLS`) are still
-  there. The page shows "Loading..." through its style sheet until the module runs, and if it never does.
+- What the pages have around the game is part of `client`, where they had scripts: the tools below it
+  (`client.Tools`), and on the bot page the login form, "Skip Tutorial", the count of players and the page's icon
+  (`client.BotForm`). The functions that people can call at the console (`client.TOOL_CALLS`, `client.BOT_CALLS`)
+  have kept their names; the page's inner helpers, such as `loadSettings`, are gone.
+  - The pages show their "Loading..." through the style sheet until the module runs, and if it never does. The login
+    form is disabled for as long, and its status says so. Before, it could be filled in at once.
+  - `showDialogState()` and `listNpcs()` write to the console as text, not as objects.
+  - An address with `password` but no `bot` logs in under the name that the form shows. The original made up two
+    names, and showed the other one.
+  - The client writes its messages to the browser's console. The original's build took them out.
 - `/rs2.cgi?plugin=1`, which a server in debug mode answers with the page of the Java applet, has lost its
   script. That played the applet's music through Internet Explorer's `bgsound`. No browser of today runs
   applets, and the repository never had the `loader.jar` that the page names.
@@ -324,7 +336,7 @@ variables and messages.
   its pictures were never quite the same twice. It always unpacks models on first use.
 - `mapview` unpacks the map in parts, one each turn, so no turn holds the page up. The original did it in one.
 - The page at `/mapview` starts `/client/mapview.wasm` through `/client/host.js`. A build puts both in
-  `out/standard` of the web client, where `mapview.js` was.
+  `out/standard` of the web client, and no `mapview.js`.
 - `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a

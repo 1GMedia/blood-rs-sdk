@@ -152,3 +152,15 @@ test "the bot page keeps the deployment token only when there is one" {
         }
     }
 }
+
+test "the bot page hides all but the game when the address says minimal" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, Market.None, Site.Live(Config {}) } {
+        std.sys.Fs.make_dir_all("/view")?
+        std.sys.Fs.write("/view/bot.ejs", std.bytes.of_str("<body<% if (minimal) { %> class=\"minimal\"<% } %>>"))?
+        let c = Config { view_dir: "/view" }
+        assert body_of(client_page(c, Ask { path: "/bot", query: "bot=a" }) ?? http.Response.empty(0)) == "<body>"
+        for query in ["minimal", "bot=a&minimal=1"] {
+            assert body_of(client_page(c, Ask { path: "/bot", query: query.clone() }) ?? http.Response.empty(0)) == "<body class=\"minimal\">"
+        }
+    }
+}

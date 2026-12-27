@@ -45,7 +45,8 @@ The server is made of more packages. Each folder with a `package.blood` is one, 
 | `server/previews/` | Server and client in one program: tests of the Grand Exchange's screens, and pictures of them |
 
 A browser starts WebAssembly only from JavaScript, so `server/webhost/host.js` is JavaScript. The build
-writes the short page scripts that start the modules through it. Do not add game logic to it.
+writes `client.js`, which starts the client through it, and the pages hold no more than the lines that load these. What a
+page does belongs in Blood, in `client.Tools` and `client.BotForm`. Do not add logic to the JavaScript.
 
 > The game began as a copy of [LostCity](https://github.com/LostCityRS), and `server/content` still is one, with changes of
 > ours. **[server/PATCHES.md](server/PATCHES.md)** lists what is meant to differ, why, and which test guards it. Read it
