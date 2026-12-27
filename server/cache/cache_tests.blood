@@ -81,6 +81,17 @@ test "a record with an unknown opcode or a missing end is refused" {
     assert b is .Err(.Truncated { kind }) && kind == "inv"
 }
 
+test "a loc is active when it has a centrepiece model or an option" {
+    let records = packet { mut p =>
+        p.p2(8)
+        for n in [1i32, 0, 0, 5, 0, 0, 1, 1, 0, 7, 10, 0, 1, 1, 0, 7, 0, 0, 5, 1, 0, 7, 0, 0, 30, 79, 10, 0, 5, 0, 19, 0, 0] { p.p1(n) }
+    }
+    let locs: Configs<LocType> = rscache.parse_configs(move records)?
+    // Lists no models by shape, lists no models at all, a centrepiece, a wall, one model for every
+    // shape, nothing, an option, and one that says itself that it is not.
+    assert [l.active for l in locs.all] == [0, 1, 1, 0, 1, 0, 1, 0]
+}
+
 test "an indexed table column finds its rows by any tuple member" {
     let tables = packet { mut p =>
         p.p2(1)
