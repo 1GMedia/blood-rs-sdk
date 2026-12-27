@@ -13,7 +13,7 @@ same commit that finishes the replacement.
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
-| `app` | `server/app` | the programs: engine `src/app.ts`, `login.ts`, `friend.ts`, `logger.ts`, `hiscores.ts` |
+| `app` | `server/app` | the programs: engine `src/app.ts` (`app.game.main`), `login.ts`, `friend.ts`, `logger.ts`, `hiscores.ts` |
 | `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
 | `engine` | `server/engine` | the rest of engine `src` |
 | `engine.config` | `server/engine/config` | engine `src/util/Environment.ts`, `WorldConfig.ts` |
@@ -92,6 +92,15 @@ reference output. Print reference values from the original code and put them in 
 - `engine` removes an npc whose own walk trigger removes it. The original left it in its zone as a ghost.
 - `engine` starts a patrol from the first stop when an npc turns into a type with a shorter round, and a
   hunt that asks for an inventory that does not exist finds nobody. Both stopped the original's cycle.
+- `engine` refuses a login whose save cannot be read, and tells the login server that the player is out again.
+  The same goes for a player whose first login ended before the answer came.
+- `engine` ends when a tick fails, after it saved everyone it could. The original logged some faults and went on
+  with a world it could not trust.
+- `engine` keeps the data it has when changed content cannot be read. The original was left with half of the new.
+- `engine` finds changed content by looking at sizes and dates once a second, and packs it in a process of its own
+  (`app.game.main pack`). The original had a worker with file watchers.
+- `engine` runs the login, friend and logger servers as threads with `EASY_STARTUP`. On their own they are
+  `app.services`.
 - `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The

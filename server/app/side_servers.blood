@@ -1,0 +1,62 @@
+// The login, friend and logger servers, which run beside the game or as programs of their own.
+
+namespace app
+
+/// The account database, in the engine's working directory.
+pub const ACCOUNTS_DB: str = "db.sqlite"
+
+/// How the servers beside the game are to run.
+pub struct SideServers {
+    priv login: accounts.LoginServerConfig
+    priv logger: accounts.LoggerConfig
+    priv friend_port: u16
+    priv profile: str
+}
+
+/// A port from the settings. One that cannot be is 0, which nobody can ask for.
+pub fn port_of(n: i32) -> u16 { if n > 0 && n < 65536 { n.to_u16() } else { 0 } }
+
+/// Reads their settings. Only the main thread may do this, because it reads the environment.
+pub fn SideServers.of(c: engine.WorldConfig) -> SideServers needs { std.sys.Env } {
+    let login = accounts.LoginServerConfig {
+        port: port_of(c.login.port), database: ACCOUNTS_DB, members: c.node.members, website_registration: c.website.registration
+        banned_words: c.extra.banned_words.clone(), auto_subscribe: c.node.auto_subscribe_members, hop_ms: c.node.hop_time.to_i64()
+    }
+    if web.parse_int(std.sys.Env.var("LOGIN_TAKEOVER_MIN_MS") ?? "") is .Some(ms) { login.takeover_ms = ms }
+    let logger = accounts.LoggerConfig { port: port_of(c.logger.port), database: ACCOUNTS_DB, log_dir: std.sys.Env.var("LOG_DB_DIR") ?? "" }
+    if (try std.num.parse_f64(std.sys.Env.var("TELEMETRY_COMPACT_MIN_AGE_HOURS") ?? "")) is .Ok(h) { logger.compact_age_hours = h }
+    if web.parse_int(std.sys.Env.var("TELEMETRY_COMPACT_STARTUP_DELAY_MS") ?? "") is .Some(ms) { logger.compact_delay_ms = ms }
+    SideServers { login, logger, friend_port: port_of(c.friend.port), profile: c.node.profile.clone() }
+}
+
+/// Runs the "login", "friend" or "logger" server until its task is cancelled. False if it failed,
+/// after saying why.
+pub fn SideServers.run(s: SideServers, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        match name {
+            "login" => run_login(s.login)?
+            "friend" => accounts.run_friend_server(s.friend_port, ACCOUNTS_DB, s.profile)?
+            _ => accounts.run_logger(s.logger)?
+        }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$name server error: $path: $kind")
+            return false
+        }
+        e => {
+            std.sys.Stdio.eprintln("$name server error: $e")
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_login(c: accounts.LoginServerConfig)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
+    accounts.run_login_server(c) catch {
+        rscache.CacheError.Truncated { .. } | rscache.CacheError.BadCode { .. } | rscache.CacheError.Missing { .. } | rscache.CacheError.BadArchive(_) =>
+            fail std.sys.IoError { path: engine.PACK_DIR, kind: .Invalid }
+        e => fail e
+    }
+}

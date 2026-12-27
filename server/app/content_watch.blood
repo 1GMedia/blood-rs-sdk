@@ -1,6 +1,6 @@
 // Packing the content: once when there is no packed data, and again while someone edits it.
 
-namespace engine
+namespace app
 
 /// What came of packing the content again.
 pub enum PackNews { Started, Done, Failed(str) }
@@ -11,26 +11,26 @@ priv const LOOK_MS: u64 = 1000
 /// Everything in the content that the packer reads and nobody but the author writes.
 priv const WATCHED: [str; 12] = ["maps", "songs", "jingles", "binary", "fonts", "title", "scripts", "sprites", "models", "textures", "synth", "wordenc"]
 
-priv fn pack_settings(c: BuildConfig) -> packer.Settings {
+priv fn pack_settings(c: engine.BuildConfig) -> packer.Settings {
     packer.Settings { verbose: c.verbose, verify: c.verify, verify_folder: c.verify_folder, verify_pack: c.verify_pack, src: c.src_dir.clone() }
 }
 
 /// Whether there is packed data to start with.
 priv fn is_packed() -> bool needs { std.sys.Fs } {
-    let scripts: Option<bool> = try std.sys.Fs.exists("$PACK_DIR/server/script.dat")
-    let files: Option<rsio.FileStream> = try rsio.FileStream.open(PACK_DIR)
+    let scripts: Option<bool> = try std.sys.Fs.exists("${engine.PACK_DIR}/server/script.dat")
+    let files: Option<rsio.FileStream> = try rsio.FileStream.open(engine.PACK_DIR)
     if files is .Some(f) { scripts == .Some(true) && f.count(0) == 9 && f.count(2) > 0 } else { false }
 }
 
 /// Packs the content if that was never done.
-pub fn pack_if_missing(c: BuildConfig) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { packer.PackError } {
+pub fn pack_if_missing(c: engine.BuildConfig) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { packer.PackError } {
     if is_packed() { return }
     std.sys.Stdio.eprintln("Packing cache, please wait until you see the world is ready.")
     pack_content(c)?
 }
 
 /// Packs the content that changed since the last time.
-pub fn pack_content(c: BuildConfig) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { packer.PackError } {
+pub fn pack_content(c: engine.BuildConfig) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { packer.PackError } {
     packer.pack_all(pack_settings(c))?
 }
 
@@ -62,7 +62,7 @@ priv fn mark_or(src: str, other: [u8; 32]) -> [u8; 32] needs { std.sys.Fs } {
 }
 
 /// Packs whenever the content changed or `requests` asks, until its task is cancelled.
-pub fn watch_content(c: BuildConfig, requests: std.sync.Channel<()>, news: std.sync.Channel<PackNews>)
+pub fn watch_content(c: engine.BuildConfig, requests: std.sync.Channel<()>, news: std.sync.Channel<PackNews>)
     needs { std.sys.Fs, std.sys.Process } {
     let seen = mark_or(c.src_dir, [0; 32])
     let packed = seen
