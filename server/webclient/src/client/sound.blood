@@ -6,9 +6,11 @@ priv const EFFECT_BUS: i32 = 1
 priv const FONT_URL: str = "/client/SCC1_Florestan.sf2"
 /// Effects that may wait at once.
 priv const QUEUE: u64 = 50
+/// The delay of an effect that the page could not play, and that gets one more try.
+priv const AGAIN: i32 = -5
 
 @derive(Copy)
-priv struct Wave { id: i32, loops: i32, delay: i32 }
+pub struct Wave { pub id: i32, pub loops: i32, pub delay: i32 }
 
 /// The game's music and sound effects.
 pub struct Sound {
@@ -106,7 +108,7 @@ pub fn Sound.music_turn(mut s: Sound, now: f64) needs { webhost.Browser } {
     let turn = music.tick(now, webhost.Browser.audio_time())
     if turn.stop { webhost.Browser.audio_stop(MUSIC_BUS) }
     if turn.gain is .Some(gain) { webhost.Browser.audio_gain(MUSIC_BUS, gain) }
-    if !turn.samples.is_empty() { webhost.Browser.audio_play(MUSIC_BUS, turn.samples, 2, 22050, turn.at) }
+    if !turn.samples.is_empty() { let _ = webhost.Browser.audio_play(MUSIC_BUS, turn.samples, 2, 22050, turn.at) }
     s.music = .Some(move music)
 }
 
@@ -119,21 +121,30 @@ pub fn Client.queue_effect(mut c: Client, id: i32, loops: i32, delay: i32) {
 
 /// Plays the effects that are due, and goes back to the song after a jingle.
 pub fn Client.sound_turn(mut c: Client) needs { webhost.Browser } {
-    let due: Vec<Wave> = []
-    for w in mut c.sound.queue { if w.delay <= 0 { due.push(w) } }
-    c.sound.queue.retain { w => w.delay > 0 }
-    for w in mut c.sound.queue { w.delay -= 1 }
-    for w in due { c.sound.play_effect(w, c.now) }
+    let queue = std.mem.take(mut c.sound.queue)
+    for w in queue { if w.after(w.delay > 0 || c.sound.play_effect(w, c.now)) is .Some(left) { c.sound.queue.push(left) } }
     if c.sound.jingle_left <= 0 { return }
     c.sound.jingle_left = max(c.sound.jingle_left - 20, 0)
     if c.sound.jingle_left == 0 && c.sound.music_on && !c.setup.low_mem { c.play_song(c.sound.next_song) }
 }
 
-priv fn Sound.play_effect(mut s: Sound, w: Wave, now: f64) needs { webhost.Browser } {
+/// What a turn leaves of this effect. `ok` is false when it was due and the page could not play it.
+pub fn Wave.after(w: Wave, ok: bool) -> Option<Wave> {
+    if w.delay > 0 {
+        .Some(Wave { delay: w.delay - 1, ..w })
+    } else if ok || w.delay == AGAIN {
+        .None
+    } else {
+        .Some(Wave { delay: AGAIN, ..w })
+    }
+}
+
+/// Plays `w` unless a longer effect still plays, and returns false when the page could not.
+priv fn Sound.play_effect(mut s: Sound, w: Wave, now: f64) -> bool needs { webhost.Browser } {
     if w.id != s.last.id || w.loops != s.last.loops {
-        let .Some(all) = s.effects else { return }
-        let .Some(bytes) = all.samples(w.id, w.loops) else { return }
-        if now + length_ms(bytes.len()) <= s.last_start + length_ms(s.last_samples.len()) { return }
+        let .Some(all) = s.effects else { return true }
+        let .Some(bytes) = all.samples(w.id, w.loops) else { return true }
+        if now + length_ms(bytes.len()) <= s.last_start + length_ms(s.last_samples.len()) { return true }
         s.last_samples = [(b.to_f32() - 128.0f32) / 128.0f32 for b in bytes]
         s.last_start = now
         s.last = w
