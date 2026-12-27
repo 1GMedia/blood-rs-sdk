@@ -76,7 +76,8 @@ priv fn board_clause(f: BoardFilter, table: str) -> (str, Vec<bsqlite.OwnedVal>)
 pub fn ranked_board(mut db: bsqlite.Database, f: BoardFilter, category: i64) -> Vec<RankedRow>
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let table = if category == 0 { "hiscore_large" } else { "hiscore" }
-    let (clause, values) = board_clause(f, table)
+    // Looking for hidden names in the query would cost far more than all the rest of it.
+    let (clause, values) = board_clause(BoardFilter { profile: f.profile.clone(), ironman: f.ironman }, table)
     values.push(.Int(category))
     let rows = db_query(mut db, "SELECT account.username, $table.level, $table.playtime, $table.relogs, $table.account_id FROM $table JOIN account ON account.id = $table.account_id$clause AND $table.type = ?", values)?
     // Sorting here takes a fraction of the time `ORDER BY` does.
@@ -84,10 +85,17 @@ pub fn ranked_board(mut db: bsqlite.Database, f: BoardFilter, category: i64) -> 
         Placing {
             row: r, level: cell_int(rows, r, 1), id: cell_int(rows, r, 4), raw: cell_int(rows, r, 2)
             playtime: with_relogs(cell_int(rows, r, 2), cell_int(rows, r, 3))
-        } for r in 0..rows.len()
+        } for r in 0..rows.len() if !f.hides(cell_text(rows, r, 0))
     ]
     order.sort_by { a, b => a.against(b) }
     [RankedRow { username: cell_text(rows, o.row, 0), level: o.level, playtime: o.playtime } for o in order]
+}
+
+priv fn BoardFilter.hides(f: BoardFilter, username: str) -> bool {
+    if f.hidden.is_empty() { return false }
+    let name = username.lower()
+    for h in f.hidden { if h == name { return true } }
+    false
 }
 
 @derive(Copy)

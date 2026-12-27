@@ -1,0 +1,354 @@
+namespace client
+
+priv const BAR_TRACK: i32 = 0x23201b
+priv const BAR_GRIP: i32 = 0x4d4233
+priv const BAR_LIGHT: i32 = 0x766654
+priv const BAR_DARK: i32 = 0x332d25
+/// The width of the chat box, whose light back needs other colours for text.
+priv const CHAT_WIDTH: i32 = 479
+
+/// Whether the mouse is over component `id`, or something that stands for it.
+priv fn Client.is_over(c: Client, id: i32) -> bool { c.over_main == id || c.over_side == id || c.over_chat == id }
+
+/// Draws interface `id` at (`x`, `y`), scrolled down by `scroll`, in what `r` draws on.
+pub fn Client.draw_interface(mut c: Client, id: i32, x: i32, y: i32, scroll: i32, depth: i32 = 0) {
+    let com: view Component = c.ui.all.at(id)
+    if depth > MAX_DEPTH || com.kind != LAYER || com.hide && !c.is_over(id) { return }
+    let (left, top, right, bottom) = (c.r.to.min_x, c.r.to.min_y, c.r.to.max_x, c.r.to.max_y)
+    let clip = (max(x, left), max(y, top), min(x + com.width, right), min(y + com.height, bottom))
+    if clip.2 <= clip.0 || clip.3 <= clip.1 { return }
+    c.r.to.clip(clip.0, clip.1, clip.2, clip.3)
+    let children = com.children.clone()
+    for child in children {
+        if !c.ui.all.has(child.id) { continue }
+        if c.ui.all.at(child.id).client_code > 0 { c.fill_in(child.id) }
+        let it: view Component = c.ui.all.at(child.id)
+        let at_x = child.x + x + it.x
+        let at_y = child.y + y - scroll + it.y
+        match it.kind {
+            LAYER => {
+                let (width, height, inner) = (it.width, it.height, it.scroll_height)
+                let to = max(min(it.scroll, inner - height), 0)
+                c.ui.all.rows[child.id.to_u64()].scroll = to
+                c.draw_interface(child.id, at_x, at_y, to, depth + 1)
+                if inner > height { c.draw_scrollbar(at_x + width, at_y, to, inner, height) }
+            }
+            INVENTORY => c.draw_slots(id, child.id, at_x, at_y)
+            RECT => {
+                let rgb = c.shown_colour(it)
+                let alpha = 256 - (it.trans & 0xff)
+                if it.trans == 0 {
+                    if it.fill { c.r.to.rect(at_x, at_y, it.width, it.height, rgb) } else { c.r.to.outline(at_x, at_y, it.width, it.height, rgb) }
+                } else if it.fill {
+                    c.r.to.rect_trans(at_x, at_y, it.width, it.height, rgb, alpha)
+                } else {
+                    c.r.to.outline_trans(at_x, at_y, it.width, it.height, rgb, alpha)
+                }
+            }
+            TEXT => c.draw_component_text(child.id, at_x, at_y)
+            GRAPHIC => {
+                let which = if c.is_active(it) { it.graphic_on } else { it.graphic }
+                if which.to_u64() < c.ui.sprites.len() { c.ui.sprites[which.to_u64()].plot(mut c.r.to, at_x, at_y) }
+            }
+            MODEL => c.draw_component_model(child.id, at_x, at_y)
+            INVENTORY_TEXT => c.draw_slot_names(child.id, at_x, at_y)
+            _ => {}
+        }
+    }
+    c.r.to.clip(left, top, right, bottom)
+}
+
+/// The colour of a component, by whether it is active and whether the mouse is over it.
+priv fn Client.shown_colour(c: Client, com: Component) -> i32 {
+    let (plain, over) = if c.is_active(com) { (com.colour_on, com.colour_on_over) } else { (com.colour, com.colour_over) }
+    if over != 0 && c.is_over(com.id) { over } else { plain }
+}
+
+priv fn short_count(n: i32) -> str {
+    if n < 100000 { return "$n" }
+    if n < 10000000 { "${n / 1000}K" } else { "${n / 1000000}M" }
+}
+
+/// A count with commas, after it in short when it is big.
+pub fn long_count(n: i32) -> str {
+    let text = "$n"
+    let i = text.len().to_i32() - 3
+    while i > 0 {
+        text = "${text[..i.to_u64()]},${text[i.to_u64()..]}"
+        i -= 3
+    }
+    let len = text.len()
+    if len > 8 { return " @gre@${text[..len - 8]} million @whi@($text)" }
+    if len > 4 { return " @cya@${text[..len - 4]}K @whi@($text)" }
+    " $text"
+}
+
+/// Draws the objects of inventory `id` in layer `parent`.
+priv fn Client.draw_slots(mut c: Client, parent: i32, id: i32, x: i32, y: i32) {
+    for i in 0..c.ui.all.at(id).slots.len() {
+        let com: view Component = c.ui.all.at(id)
+        let slot = com.slots[i]
+        let (at_x, at_y) = com.slot_at(i, x, y)
+        if slot.obj <= 0 {
+            let sprite = if i < com.looks.len() { com.looks[i].sprite } else { -1 }
+            if sprite.to_u64() < c.ui.sprites.len() { c.ui.sprites[sprite.to_u64()].plot(mut c.r.to, at_x, at_y) }
+            continue
+        }
+        let code = com.client_code
+        let to: view Canvas = c.r.to
+        let shows = at_x > to.min_x - 32 && at_x < to.max_x && at_y > to.min_y - 32 && at_y < to.max_y
+        let dragged = c.drag.area != 0 && c.drag.slot == i.to_i32()
+        if !shows && !dragged { continue }
+        let chosen = c.using && c.use_slot == i.to_i32() && c.use_widget == id
+        let .Some(icon) = c.cast.lib.icon(mut c.r, mut c.stage, slot.obj - 1, slot.count, if chosen { WHITE } else { 0 }) else { continue }
+        let dx: i32 = 0
+        let dy: i32 = 0
+        if dragged && c.drag.widget == id {
+            dx = c.shell.mouse_x - c.drag.x
+            dy = c.shell.mouse_y - c.drag.y
+            if abs(dx) < 5 || c.drag.cycles < 5 { dx = 0 }
+            if abs(dy) < 5 || c.drag.cycles < 5 { dy = 0 }
+            icon.plot_trans(mut c.r.to, at_x + dx, at_y + dy, 128)
+            c.scroll_by_drag(parent, at_y + dy)
+        } else if c.picked_area != 0 && c.picked_slot == i.to_i32() && c.picked_widget == id {
+            icon.plot_trans(mut c.r.to, at_x, at_y, 128)
+        } else {
+            icon.plot(mut c.r.to, at_x, at_y)
+        }
+        let found = code >= RESULT_ICON && code < RESULT_ICON + RESULTS
+        if if found { slot.count > 1 } else { icon.full_w == 33 || slot.count != 1 } {
+            let text = short_count(slot.count)
+            c.fonts[P11].draw(mut c.r.to, text, at_x + dx + 1, at_y + 10 + dy, BLACK)
+            c.fonts[P11].draw(mut c.r.to, text, at_x + dx, at_y + 9 + dy, YELLOW)
+        }
+    }
+}
+
+/// Scrolls layer `id` while an object at height `y` is dragged over its edge.
+priv fn Client.scroll_by_drag(mut c: Client, id: i32, y: i32) {
+    let com: view Component = c.ui.all.at(id)
+    let above = c.r.to.min_y - y
+    let below = y + 32 - c.r.to.max_y
+    let left = com.scroll_height - com.height - com.scroll
+    let by: i32 = 0
+    if above > 0 && com.scroll > 0 { by = -min(min(above * c.world_update / 3, c.world_update * 10), com.scroll) }
+    if below > 0 && left > 0 { by = min(min(below * c.world_update / 3, c.world_update * 10), left) }
+    c.ui.all.rows[id.to_u64()].scroll += by
+    c.drag.y -= by
+}
+
+/// The text of a component with the values of its scripts put in.
+pub fn Client.put_values(c: Client, com: Component, text: str) -> str {
+    if !std.text.contains(text, "%") { return text.clone() }
+    let out = text.clone()
+    for i in 0..5u64 {
+        let mark = "%${i + 1}"
+        if !std.text.contains(out, mark) { continue }
+        let value = c.script_value(com, i)
+        out = out.replace(mark, if value < PLENTY { "$value" } else { "*" })
+    }
+    out
+}
+
+priv fn Client.draw_component_text(mut c: Client, id: i32, x: i32, y: i32) {
+    let com: view Component = c.ui.all.at(id)
+    let text: str = if !com.text_on.is_empty() && c.is_active(com) { com.text_on.clone() } else { com.text.clone() }
+    let rgb = c.shown_colour(com)
+    if com.button == BUTTON_CONTINUE && c.paused_button {
+        text = "Please wait..."
+        rgb = com.colour
+    }
+    if c.r.to.width == CHAT_WIDTH {
+        if rgb == YELLOW { rgb = BLUE }
+        if rgb == 0xc000 { rgb = WHITE }
+    }
+    if com.font.to_u64() >= c.fonts.len() || text.is_empty() { return }
+    let f: view Font = c.fonts[com.font.to_u64()]
+    let line_y = y + f.height
+    for line in c.put_values(com, text).split("\\n") {
+        if com.centre { f.centre_tagged(mut c.r.to, line, x + com.width / 2, line_y, rgb, com.shadow) } else { f.draw_tagged(mut c.r.to, line, x, line_y, rgb, com.shadow) }
+        line_y += f.height
+    }
+}
+
+priv fn Client.draw_component_model(mut c: Client, id: i32, x: i32, y: i32) {
+    let com: view Component = c.ui.all.at(id)
+    let active = c.is_active(com)
+    let which = if active { com.model_on } else { com.model }
+    let anim = if active { com.anim_on } else { com.anim }
+    let first: i32 = -1
+    let second: i32 = -1
+    if anim != -1 {
+        let s: view SeqType = c.cast.lib.kinds.seqs.at(anim)
+        if s.frames.is_empty() { return }
+        first = s.frame(com.anim_frame)
+        second = cell(s.second_frames, com.anim_frame)
+    }
+    let (zoom, xan, yan) = (com.zoom, com.xan & 0x7ff, com.yan)
+    let origin_x = c.r.origin_x
+    let origin_y = c.r.origin_y
+    let at_x = x + com.width / 2
+    let at_y = y + com.height / 2
+    let own: Option<Player> = .None
+    if which.kind == MODEL_OWN_HEAD && c.me() is .Some(me) { own = .Some(c.cast.players.slab.items[me].clone()) }
+    let .Some(m) = c.cast.lib.widget_model(c.r, c.cast.vars, own, which, first, second) else { return }
+    c.r.origin_x = at_x
+    c.r.origin_y = at_y
+    let eye_y = (c.r.sin[xan.to_u64()] * zoom) >> 16
+    let eye_z = (c.r.cos[xan.to_u64()] * zoom) >> 16
+    m.draw(mut c.r, mut c.stage, 0, yan, 0, xan, 0, eye_y, eye_z)
+    c.r.origin_x = origin_x
+    c.r.origin_y = origin_y
+}
+
+/// Draws the names of the objects in inventory `id`.
+priv fn Client.draw_slot_names(mut c: Client, id: i32, x: i32, y: i32) {
+    let com: view Component = c.ui.all.at(id)
+    if com.font.to_u64() >= c.fonts.len() { return }
+    let f: view Font = c.fonts[com.font.to_u64()]
+    let columns = max(com.width, 1)
+    for i in 0..com.slots.len() {
+        let slot = com.slots[i]
+        if slot.obj <= 0 { continue }
+        let o: view ObjType = c.cast.lib.kinds.objs.at(slot.obj - 1)
+        let text = if o.stackable || slot.count != 1 { "${o.name} x${long_count(slot.count)}" } else { o.name.clone() }
+        let at_x = x + i.to_i32() % columns * (com.margin_x + 115)
+        let at_y = y + i.to_i32() / columns * (com.margin_y + 12)
+        if com.centre { f.centre_tagged(mut c.r.to, text, at_x + com.width / 2, at_y, com.colour, com.shadow) } else { f.draw_tagged(mut c.r.to, text, at_x, at_y, com.colour, com.shadow) }
+    }
+}
+
+/// How big the grip of a scrollbar is that shows `height` out of `inner`.
+priv fn grip_size(height: i32, inner: i32) -> i32 { max(div((height - 32) * height, inner), 8) }
+
+priv fn Client.draw_scrollbar(mut c: Client, x: i32, y: i32, scroll: i32, inner: i32, height: i32) {
+    c.art.scroll_up.plot(mut c.r.to, x, y)
+    c.art.scroll_down.plot(mut c.r.to, x, y + height - 16)
+    c.r.to.rect(x, y + 16, 16, height - 32, BAR_TRACK)
+    let size = grip_size(height, inner)
+    let at = y + div((height - size - 32) * scroll, inner - height)
+    c.r.to.rect(x, at + 16, 16, size, BAR_GRIP)
+    c.r.to.vline(x, at + 16, size, BAR_LIGHT)
+    c.r.to.vline(x + 1, at + 16, size, BAR_LIGHT)
+    c.r.to.hline(x, at + 16, 16, BAR_LIGHT)
+    c.r.to.hline(x, at + 17, 16, BAR_LIGHT)
+    c.r.to.vline(x + 15, at + 16, size, BAR_DARK)
+    c.r.to.vline(x + 14, at + 17, size - 1, BAR_DARK)
+    c.r.to.hline(x, at + size + 15, 16, BAR_DARK)
+    c.r.to.hline(x + 1, at + size + 14, 15, BAR_DARK)
+}
+
+/// Where the mouse at (`x`, `y`) moves a scrollbar at (`left`, `top`) that stands at `scroll`.
+pub fn Client.use_scrollbar(mut c: Client, x: i32, y: i32, left: i32, top: i32, height: i32, inner: i32, scroll: i32) -> Option<i32> {
+    let slack: i32 = if c.scroll_grabbed { 32 } else { 0 }
+    c.scroll_grabbed = false
+    let over = x >= left && x < left + 16
+    if over && y >= top && y < top + 16 { return .Some(scroll - c.scroll_cycle * 4) }
+    if over && y >= top + height - 16 && y < top + height { return .Some(scroll + c.scroll_cycle * 4) }
+    if x < left - slack || x >= left + slack + 16 || y < top + 16 || y >= top + height - 16 || c.scroll_cycle <= 0 { return .None }
+    c.scroll_grabbed = true
+    let size = grip_size(height, inner)
+    .Some(div((inner - height) * (y - top - size / 2 - 16), height - size - 32))
+}
+
+pub fn Client.drag_layer_scroll(mut c: Client, id: i32, x: i32, y: i32, left: i32, top: i32, height: i32, inner: i32) {
+    if c.use_scrollbar(x, y, left, top, height, inner, c.ui.all.at(id).scroll) is .Some(to) {
+        c.ui.all.rows[id.to_u64()].scroll = to
+        c.redraw_side = true
+    }
+}
+
+/// Draws the panel at the side.
+pub fn Client.draw_side(mut c: Client) needs { webhost.Browser } {
+    c.r.swap(mut c.areas.side)
+    c.art.side_back.plot(mut c.r.to, 0, 0)
+    let id = if c.side_modal != -1 { c.side_modal } else { c.tab_widget() }
+    if id != -1 { c.draw_interface(id, 0, 0, 0) }
+    if c.menu.open && c.menu.area == 1 { c.draw_menu() }
+    c.r.swap(mut c.areas.side)
+    show(c.areas.side, mut c.areas.scratch, 553, 205)
+}
+
+/// Draws the chat box, or what is asked or shown in its place.
+pub fn Client.draw_chat(mut c: Client) needs { webhost.Browser } {
+    c.r.swap(mut c.areas.chat)
+    c.art.chat_back.plot(mut c.r.to, 0, 0)
+    let asked: Option<(str, str)> = .None
+    if c.social_open {
+        asked = .Some((c.social_header.clone(), "${c.social_input}*"))
+    } else if c.dialog_open {
+        asked = .Some(("Enter amount:", "${c.dialog_input}*"))
+    } else if c.tutorial_message is .Some(text) {
+        asked = .Some((text.clone(), "Click to continue"))
+    }
+    if asked is .Some((head, line)) {
+        c.fonts[B12].centre(mut c.r.to, head, 239, 40, BLACK)
+        c.fonts[B12].centre(mut c.r.to, line, 239, 60, DARKBLUE)
+    } else if c.chat_modal != -1 {
+        c.draw_interface(c.chat_modal, 0, 0, 0)
+    } else if c.tutorial != -1 {
+        c.draw_interface(c.tutorial, 0, 0, 0)
+    } else {
+        c.draw_lines()
+    }
+    if c.menu.open && c.menu.area == 2 { c.draw_menu() }
+    c.r.swap(mut c.areas.chat)
+    show(c.areas.chat, mut c.areas.scratch, 17, 357)
+}
+
+priv fn Client.draw_lines(mut c: Client) {
+    c.r.to.clip(0, 0, 463, 77)
+    let row: i32 = 0
+    for i in 0..c.lines.len() {
+        let l: view Line = c.lines[i]
+        let (sender, crown) = sender_of(l.sender)
+        let own_line = c.split_private == 0
+        let shows = match l.kind {
+            LINE_GAME | LINE_PUBLIC_STAFF => true
+            LINE_PUBLIC => c.lets_through(c.public_mode, sender)
+            LINE_PRIVATE => own_line && c.lets_through(c.private_mode, sender)
+            LINE_PRIVATE_STAFF => own_line
+            LINE_TRADE | LINE_DUEL => c.lets_through(c.trade_mode, sender)
+            LINE_PRIVATE_INFO | LINE_PRIVATE_SENT => own_line && c.private_mode < 2
+            _ => false
+        }
+        if !shows { continue }
+        let y = c.chat_scroll + 70 - row * 14
+        row += 1
+        if y <= 0 || y >= 110 { continue }
+        let f: view Font = c.fonts[P12]
+        let x: i32 = 4
+        match l.kind {
+            LINE_GAME => f.draw(mut c.r.to, l.text, x, y, BLACK)
+            LINE_TRADE => f.draw(mut c.r.to, "$sender ${l.text}", x, y, 0x800080)
+            LINE_DUEL => f.draw(mut c.r.to, "$sender ${l.text}", x, y, 0x7e3200)
+            LINE_PRIVATE_INFO => f.draw(mut c.r.to, l.text, x, y, DARKRED)
+            LINE_PRIVATE_SENT => {
+                f.draw(mut c.r.to, "To $sender:", x, y, BLACK)
+                f.draw(mut c.r.to, l.text, f.width_tagged("To $sender") + 12, y, DARKRED)
+            }
+            _ => {
+                let private = l.kind == LINE_PRIVATE || l.kind == LINE_PRIVATE_STAFF
+                if private {
+                    f.draw(mut c.r.to, "From", x, y, BLACK)
+                    x += f.width_tagged("From ")
+                }
+                if crown != 0 && c.art.mod_icons.len() >= 2 {
+                    c.art.mod_icons[(crown - 1).to_u64()].plot(mut c.r.to, x, y - 12)
+                    x += 14
+                }
+                f.draw(mut c.r.to, "$sender:", x, y, BLACK)
+                f.draw(mut c.r.to, l.text, x + f.width_tagged(sender) + 8, y, if private { DARKRED } else { BLUE })
+            }
+        }
+    }
+    c.r.to.unclip()
+    c.chat_height = max(row * 14 + 7, 78)
+    c.draw_scrollbar(463, 0, c.chat_height - c.chat_scroll - 77, c.chat_height, 77)
+    let name = c.own_name()
+    if name.is_empty() { name = rsio.to_display_name(c.login.user) }
+    let f: view Font = c.fonts[P12]
+    f.draw(mut c.r.to, "$name:", 4, 90, BLACK)
+    f.draw(mut c.r.to, "${c.chat_input}*", f.width_tagged("$name: ") + 6, 90, BLUE)
+    c.r.to.hline(0, 77, CHAT_WIDTH, BLACK)
+}

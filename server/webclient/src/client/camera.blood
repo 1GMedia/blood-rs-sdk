@@ -1,0 +1,95 @@
+namespace client
+
+/// Units of yaw and pitch in a radian: 2048 to the circle.
+priv const PER_RADIAN: f64 = 325.949
+
+/// The height of the ground at a point, a little finer than a tile, as someone on `level` stands.
+pub fn World.ground_height(w: World, x: i32, z: i32, level: i32) -> i32 {
+    let tx = x >> 7
+    let tz = z >> 7
+    if tx < 0 || tz < 0 || tx > 103 || tz > 103 { return 0 }
+    let on = if level < 3 && w.flag(1, tx, tz, BRIDGE) { level + 1 } else { level }
+    let fx = x & 127
+    let fz = z & 127
+    let south = (w.height(on, tx, tz) * (128 - fx) + w.height(on, tx + 1, tz) * fx) >> 7
+    let north = (w.height(on, tx, tz + 1) * (128 - fx) + w.height(on, tx + 1, tz + 1) * fx) >> 7
+    (south * (128 - fz) + north * fz) >> 7
+}
+
+/// Turns the player's camera with the arrow keys and keeps it above the hills around.
+pub fn Client.follow_camera(mut c: Client) {
+    let .Some(me) = c.me() else { return }
+    let x = c.cast.players.slab.items[me].body.x + c.drift.x
+    let z = c.cast.players.slab.items[me].body.z + c.drift.z
+    if abs(c.orbit.x - x) > 500 || abs(c.orbit.z - z) > 500 {
+        c.orbit.x = x
+        c.orbit.z = z
+    }
+    c.orbit.x += (x - c.orbit.x) / 16
+    c.orbit.z += (z - c.orbit.z) / 16
+
+    let turn: i32 = if c.shell.held[1] { -24 } else if c.shell.held[2] { 24 } else { 0 }
+    let tip: i32 = if c.shell.held[3] { 12 } else if c.shell.held[4] { -12 } else { 0 }
+    c.orbit.yaw_speed = if turn == 0 { c.orbit.yaw_speed / 2 } else { c.orbit.yaw_speed + (turn - c.orbit.yaw_speed) / 2 }
+    c.orbit.pitch_speed = if tip == 0 { c.orbit.pitch_speed / 2 } else { c.orbit.pitch_speed + (tip - c.orbit.pitch_speed) / 2 }
+    c.orbit.yaw = (c.orbit.yaw + c.orbit.yaw_speed / 2) & 0x7ff
+    c.orbit.pitch = std.num.clamp(c.orbit.pitch + c.orbit.pitch_speed / 2, 128, 383)
+
+    let tx = c.orbit.x >> 7
+    let tz = c.orbit.z >> 7
+    let ground = c.world.ground_height(c.orbit.x, c.orbit.z, c.level)
+    let highest: i32 = 0
+    if tx > 3 && tz > 3 && tx < 100 && tz < 100 {
+        for near_x in tx - 4..tx + 5 {
+            for near_z in tz - 4..tz + 5 {
+                let level = if c.level < 3 && c.world.flag(1, near_x, near_z, BRIDGE) { c.level + 1 } else { c.level }
+                highest = max(highest, ground - c.world.height(level, near_x, near_z))
+            }
+        }
+    }
+    let least = std.num.clamp(highest * 192, 32768, 98048)
+    let was = c.orbit.min_pitch
+    c.orbit.min_pitch += if least > was { (least - was) / 24 } else { (least - was) / 80 }
+}
+
+/// Moves `from` towards `to` by `rate` and `share` thousandths of the way.
+priv fn glide(from: i32, to: i32, rate: i32, share: i32) -> i32 {
+    if from < to { return min(from + rate + (to - from) * share / 1000, to) }
+    if from > to { return max(from - rate - (from - to) * share / 1000, to) }
+    from
+}
+
+/// Moves the camera along the way the server set.
+pub fn Client.cinema_camera(mut c: Client) {
+    let go = c.move_to
+    let x = go.x * 128 + 64
+    let z = go.z * 128 + 64
+    c.eye.x = glide(c.eye.x, x, go.rate, go.rate2)
+    c.eye.y = glide(c.eye.y, c.world.ground_height(x, z, c.level) - go.height, go.rate, go.rate2)
+    c.eye.z = glide(c.eye.z, z, go.rate, go.rate2)
+
+    let look = c.look_at
+    let (pitch, yaw) = c.aim()
+    c.eye.pitch = glide(c.eye.pitch, pitch, look.rate, look.rate2)
+    let left = short_way(yaw - c.eye.yaw)
+    if left > 0 { c.eye.yaw += look.rate + left * look.rate2 / 1000 }
+    if left < 0 { c.eye.yaw -= look.rate - left * look.rate2 / 1000 }
+    c.eye.yaw &= 0x7ff
+    let rest = short_way(yaw - c.eye.yaw)
+    if rest < 0 && left > 0 || rest > 0 && left < 0 { c.eye.yaw = yaw }
+}
+
+priv fn short_way(turn: i32) -> i32 { if turn > 1024 { turn - 2048 } else if turn < -1024 { turn + 2048 } else { turn } }
+
+/// The pitch and yaw that look at `look_at` from where the camera is.
+pub fn Client.aim(c: Client) -> (i32, i32) {
+    let x = c.look_at.x * 128 + 64
+    let z = c.look_at.z * 128 + 64
+    let dx = (x - c.eye.x).to_f64()
+    let dy = (c.world.ground_height(x, z, c.level) - c.look_at.height - c.eye.y).to_f64()
+    let dz = (z - c.eye.z).to_f64()
+    let away = std.f64.floor(std.f64.sqrt(dx * dx + dz * dz))
+    let pitch = (std.f64.atan2(dy, away) * PER_RADIAN).to_i32() & 0x7ff
+    let yaw = (std.f64.atan2(dx, dz) * -PER_RADIAN).to_i32() & 0x7ff
+    (std.num.clamp(pitch, 128, 383), yaw)
+}

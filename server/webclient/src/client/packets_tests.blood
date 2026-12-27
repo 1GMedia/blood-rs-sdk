@@ -1,0 +1,20 @@
+namespace client
+
+priv fn JavaRandom.bytes(mut r: JavaRandom, most: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..r.below(most) { out.push(if r.below(3) == 0 { 255 } else { r.below(256).to_u8() }) }
+    out
+}
+
+test "no bytes about players or npcs can stop the client" {
+    let dice = JavaRandom.new(1)
+    let c = Client.new(Setup {}, 7)
+    for round in 0..3000i64 {
+        if round % 50 == 0 { c = Client.new(Setup { low_mem: round % 100 == 0 }, round) }
+        for op in [IN_PLAYER_INFO, IN_NPC_INFO] {
+            c.in = rsio.Packet.from_vec(dice.bytes(if round % 2 == 0 { 40 } else { 900 }))
+            c.psize = c.in.available().to_i32()
+            if op == IN_PLAYER_INFO { let _ = try c.read_players() } else { let _ = try c.read_npcs() }
+        }
+    }
+}
