@@ -76,8 +76,10 @@ After filing the bug, keep working on your goal!
 A bot is a Blood program that depends on the package `sdk`. `sdk.Run` finds the login, connects,
 reports how the run ended and gives the exit code.
 
+`blood run bots.create.main -- mybot` makes a new bot with a login and a first program in `bots/mybot/`:
+
 ```blood
-namespace mybot
+namespace bots.mybot
 
 pub fn main() -> u8 {
     provide { sdk.Online } {
@@ -94,8 +96,10 @@ priv fn play(mut bot: sdk.Bot) needs { sdk.Online } fails { sdk.Halt } {
 }
 ```
 
+Open a game client for the bot, leave that running, and start the program:
+
 ```bash
-blood run mybot.main
+blood run bots.mybot.main
 ```
 
 `Run` reads the login from `bots/mybot/bot.env`, or from `BOT_USERNAME` and `PASSWORD`. To connect
@@ -109,8 +113,9 @@ let bot = sdk.connect(sdk.Config { username: "mybot", password: "secret", gatewa
 
 ### Opening a game client
 
-A bot needs a game client that plays the character. `connect` opens one in your browser if none is
-running (`launch_browser: .Never` turns that off). You can also open the page yourself:
+A bot needs a game client that plays the character. `sdk.Run` never starts one. `sdk.connect` opens one
+in your browser if none is running, unless the `Config` says `launch_browser: .Never`. You can also open
+the page yourself:
 
 ```
 https://rs-sdk.maxbittker.com/bot?bot=mybot123&password=test
@@ -234,6 +239,16 @@ RS_LIVE_SERVER=localhost:8888 RS_LITE_RUNNER=./lite-runner blood run sdk.live.ma
 Without scene names it plays all of them, which takes about 15 minutes. `--list` shows the names and
 `--help` the other settings. A new scene is a line in `sdk/live/scenes.blood`: where the character starts,
 what it carries, and what it does.
+
+Keep a scene small, so that a failure is found within a minute:
+
+- Test one mechanic, from a character that starts at the right place with only the items it needs.
+- End as soon as the effect shows, or can no longer show.
+- Judge by what changed in the game: experience, items, position. That an interface opened, or that the
+  bot tried, is no success.
+- Do everything through `sdk.Bot`. A scene never reaches into the engine, the saves or the client while it
+  runs.
+- Log the state at the start, the important steps and the state at the end.
 
 ## Grand Exchange
 

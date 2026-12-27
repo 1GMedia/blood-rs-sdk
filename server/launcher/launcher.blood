@@ -1,0 +1,272 @@
+namespace launcher
+
+/// The program that runs the game world. It starts in `server/engine`.
+pub const WORLD: str = "app.game.main"
+
+/// Where the original Java client comes from, and the branch that fits this world.
+priv const JAVA_REPOSITORY: str = "https://github.com/LostCityRS/Client-Java"
+priv const JAVA_BRANCH: str = "274"
+
+priv const PLAY_URL: str = "http://localhost:8888/rs2.cgi"
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let server = find_server() ?? {
+        std.sys.Stdio.eprintln("This folder is not in the repository")
+        return 1
+    }
+    run(server)
+    0
+}
+
+/// The folder `server` of the repository around this folder.
+pub fn find_server() -> Option<str> needs { std.sys.Fs } {
+    let up = "."
+    for _ in 0..16 {
+        let here: Option<bool> = try std.sys.Fs.exists("$up/server/launcher/package.blood")
+        if here ?? false { return .Some("$up/server") }
+        up.push("/..")
+    }
+    .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Task {
+    Start
+    Update
+    Web
+    Java
+    Advanced
+    Quit
+    StartDev
+    CleanBuild
+    BuildWeb
+    BuildJava
+    Back
+}
+
+priv struct Choice { name: str, about: str, task: Task }
+
+priv const FIRST_MENU: [Choice; 6] = [
+    Choice { name: "Start Server", about: "Starts the server normally", task: .Start },
+    Choice { name: "Update Source", about: "Pull the latest commits", task: .Update },
+    Choice { name: "Run Web Client", about: "Opens your browser to play using the modern web client", task: .Web },
+    Choice { name: "Run Java Client", about: "Opens the legacy Java applet to play using the original client", task: .Java },
+    Choice { name: "Advanced Options", about: "View more options", task: .Advanced },
+    Choice { name: "Quit", about: "", task: .Quit },
+]
+
+priv const ADVANCED_MENU: [Choice; 5] = [
+    Choice { name: "Start Server (engine dev)", about: "Starts the server and watches for .blood file changes to reload", task: .StartDev },
+    Choice { name: "Clean-build Server", about: "", task: .CleanBuild },
+    Choice { name: "Build Web Client", about: "", task: .BuildWeb },
+    Choice { name: "Build Java Client", about: "", task: .BuildJava },
+    Choice { name: "Back", about: "Go back", task: .Back },
+]
+
+/// Why the launcher ends: a command failed, or there is no more input.
+priv struct Ended { why: str }
+
+/// Shows the menu again and again, until the person quits or a command fails.
+pub fn run(server: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let input = Input {}
+    loop {
+        let task = try choose_and_do(server, mut input)
+        match task {
+            .Ok(.Quit) => return,
+            .Ok(_) => (),
+            .Err(Ended { why }) => {
+                if !why.is_empty() { std.sys.Stdio.eprintln(why) }
+                return
+            }
+        }
+    }
+}
+
+priv fn choose_and_do(server: str, mut input: Input) -> Task
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    set_up(server)?
+    let task = ask(FIRST_MENU, mut input)?
+    if task == .Advanced { task = ask(ADVANCED_MENU, mut input)? }
+    let blood = compiler()
+    let engine = "$server/engine"
+    match task {
+        .Start => command([blood, "run", WORLD], engine)?
+        .StartDev => watch([blood, "run", WORLD], engine, server)?
+        .Update => {
+            command(["git", "pull"], server)?
+            if has(server, "javaclient") { command(["git", "pull"], "$server/javaclient")? }
+        }
+        .Web => open_page(PLAY_URL)
+        .Java => {
+            get_java(server)?
+            command(["./gradlew", "run", "--args=10 0 highmem members 32"], "$server/javaclient")?
+        }
+        .BuildJava => {
+            get_java(server)?
+            command(["./gradlew", "build"], "$server/javaclient")?
+        }
+        .CleanBuild => {
+            command([blood.clone(), "run", "packer.main", "--", "clean"], engine)?
+            command([blood, "run", "packer.main", "--", "build"], engine)?
+        }
+        .BuildWeb => command([blood, "run", "client.build.main"], "$server/webclient")?
+        .Advanced | .Back | .Quit => ()
+    }
+    task
+}
+
+/// The settings page comes up once, before a world without settings starts.
+priv fn set_up(server: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    if has(server, "engine/.env") || has(server, "engine/data/config/world.json") { return }
+    std.sys.Stdio.eprintln("This world has no settings yet. Save them on the page that opens, then press Ctrl+C there and start again.")
+    command([compiler(), "run", "setup.main"], "$server/engine")?
+}
+
+priv fn compiler() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOOD") ?? "blood" }
+
+priv fn has(folder: str, name: str) -> bool needs { std.sys.Fs } {
+    let there: Option<bool> = try std.sys.Fs.exists("$folder/$name")
+    there ?? false
+}
+
+priv fn get_java(server: str) needs { std.sys.Fs, std.sys.Process } fails { Ended } {
+    if has(server, "javaclient") { return }
+    command(["git", "clone", JAVA_REPOSITORY, "--single-branch", "-b", JAVA_BRANCH, "javaclient"], server)?
+}
+
+// --- Asking ---
+
+/// What was typed and not used yet.
+priv struct Input { waiting: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Reads one line. Fails once there is no more input.
+priv fn read_line(mut input: Input) -> str needs { std.sys.Stdio } fails { Ended } {
+    loop {
+        let bytes = input.waiting.view_of().to_vec()
+        let end = std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), '\n')
+        if end < bytes.len() {
+            input.waiting.consume(end + 1)
+            return std.text.from_utf8_lossy(bytes[0..end]).trim().clone()
+        }
+        // Nobody types that much. It is a file, or a terminal gone wrong.
+        if bytes.len() > 4096 { fail Ended { why: "That is too long" } }
+        let got: Option<u64> = try std.sys.Stdio.read_in(mut input.waiting)
+        if (got ?? 0) == 0 { fail Ended { why: "" } }
+    }
+}
+
+priv fn show(text: str) needs { std.sys.Stdio } fails { Ended } {
+    let shown: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+    if shown is .None { fail Ended { why: "" } }
+}
+
+/// Shows the choices with numbers until one of them is typed.
+priv fn ask(menu: [Choice], mut input: Input) -> Task needs { std.sys.Stdio } fails { Ended } {
+    show("\nWhat would you like to do?\n")?
+    for i in 0..menu.len() {
+        let about = if menu[i].about.is_empty() { "" } else { " - ${menu[i].about}" }
+        show("  ${i + 1}. ${menu[i].name}$about\n")?
+    }
+    loop {
+        show("Number: ")?
+        let n: Option<u64> = try read_line(mut input)?.parse_u64()
+        match n {
+            .Some(x) if x >= 1 && x <= menu.len() => return menu[x - 1].task,
+            _ => show("Type a number from 1 to ${menu.len()}.\n")?
+        }
+    }
+}
+
+// --- Doing ---
+
+priv fn plain_command(words: Vec<str>, folder: str) -> std.sys.Command {
+    let cmd = std.sys.command(words[0])
+    cmd.args = words[1..words.len()].to_vec()
+    cmd.cwd = folder.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd
+}
+
+/// The command shares this terminal, so Ctrl+C reaches it too.
+priv const SHARED: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+
+/// Runs a command to its end. Its failure ends the launcher.
+priv fn command(words: Vec<str>, folder: str) needs { std.sys.Process } fails { Ended } {
+    let shown = std.text.join(words, " ")
+    let exit: Option<std.sys.Exit> = try {
+        let child = std.sys.spawn_io(plain_command(words, folder), SHARED)?
+        child.wait()?
+    }
+    match exit {
+        .Some(.Code { code: 0 }) => (),
+        .Some(end) => fail Ended { why: "`$shown` ended with $end" },
+        .None => fail Ended { why: "`$shown` could not be started" },
+    }
+}
+
+/// How often `watch` looks at the sources.
+priv const LOOK_MS: i64 = 1000
+
+/// Runs a command, and starts it again whenever a `.blood` file under `sources` changes.
+priv fn watch(words: Vec<str>, folder: str, sources: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    loop {
+        let seen = newest_change(sources)
+        let started = try std.sys.spawn_io(plain_command(words, folder), SHARED)
+        let child = match move started { .Ok(c) => c, .Err(_) => fail Ended { why: "`${words[0]}` could not be started" } }
+        // A program that ended by itself, perhaps with an error, starts again after the next change.
+        let ended = false
+        while newest_change(sources) == seen {
+            if ended {
+                std.time.sleep(std.time.millis(LOOK_MS))
+                continue
+            }
+            let exit: Option<Option<std.sys.Exit>> = try child.wait_within(LOOK_MS.to_u64() * 1_000_000)
+            match exit ?? .Some(.Unknown) {
+                .Some(.Code { code: 0 }) => { child.abort(); return }
+                .Some(_) => { ended = true; std.sys.Stdio.eprintln("Waiting for a change") }
+                .None => (),
+            }
+        }
+        child.abort()
+        std.sys.Stdio.eprintln("Restarting")
+    }
+}
+
+/// The time of the last change, with the number of files so that a deleted one counts too.
+priv fn newest_change(folder: str) -> (i64, u64) needs { std.sys.Fs } {
+    let newest: i64 = 0
+    let count: u64 = 0
+    let folders: Vec<str> = [folder.clone()]
+    while folders.len() > 0 {
+        let next: Option<str> = try folders.pop()
+        let here = next ?? break
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(here)
+        for e in entries ?? [] {
+            let path = "$here/${e.name}"
+            if e.kind is .Dir {
+                if e.name != "node_modules" && e.name != "content" && !e.name.starts_with(".") { folders.push(path) }
+            } else if e.name.ends_with(".blood") {
+                let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+                match stat { .Some(s) => { newest = std.num.max(newest, s.modified.ns); count += 1 }, .None => () }
+            }
+        }
+    }
+    (newest, count)
+}
+
+priv fn open_page(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    // `open` is macOS, `wslview` Windows from inside WSL, `xdg-open` the rest.
+    for program in ["open", "wslview", "xdg-open"] {
+        let cmd = std.sys.command(program)
+        cmd.args.push(url.clone())
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        cmd.timeout_ns = 10_000_000_000
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) if out.status is .Code { code: 0 } => return,
+            _ => (),
+        }
+    }
+    std.sys.Stdio.eprintln("Could not open browser automatically.\nOpen this URL manually: $url")
+}

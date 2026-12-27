@@ -20,7 +20,7 @@ and reject trading and public market reads.
 
 `GET /api/market/status` returns `{ "enabled": false, "message": "Grand Exchange is not available on this server." }`
 (or `{ "enabled": true }`). It does not open the market database. Use
-`market.status()?` to check without a bot connection. MCP `read_market` supports `operation: "status"` too.
+`market.status()?` to check without a bot connection. MCP `get_market` supports `operation: "status"` too.
 
 On a disabled server, `bot.open_ge()` and other GE actions return
 `GeOutcome { success: false, reason: "ge_unavailable", message: "Grand Exchange is not available on this server." }`

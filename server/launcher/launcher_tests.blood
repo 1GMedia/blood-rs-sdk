@@ -1,0 +1,89 @@
+namespace launcher
+
+/// Somebody who types `text`, a few letters at a time.
+priv layer Typist(text: str): std.sys.Stdio {
+    let rest: std.sync.Mutex<str> = hold(text)
+    defer forget(move rest)
+
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let part = rest.with { mut s =>
+            let n = std.num.min(s.len(), 3)
+            let part = s[0..n].clone()
+            s = s[n..s.len()].clone()
+            part
+        }
+        into.push_bytes(std.bytes.of_str(part).view_of())
+        part.len()
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { let _ = into; 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn hold(text: str) -> std.sync.Mutex<str> { std.sync.Mutex.new(text.clone()) }
+
+priv fn forget(move rest: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move rest) }
+
+/// A server folder with a compiler that only notes how it was called. Returns those notes: the folder
+/// and the arguments of every call.
+priv fn calls_after(typed: str, has_settings: bool = true) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let base = "/tmp/launcher-test-${std.os.current_pid()}-${std.sys.Clock.now()}"
+    defer { let _ = (try std.sys.Fs.remove_tree(base)) }
+    std.sys.Fs.make_dir_all("$base/engine")?
+    std.sys.Fs.make_dir_all("$base/webclient")?
+    if has_settings { std.sys.Fs.write("$base/engine/.env", std.bytes.of_str(""))? }
+    let compiler = "$base/blood"
+    std.sys.Fs.write(compiler, std.bytes.of_str("#!/bin/sh\necho \"$$(basename $$(pwd)): $$*\" >> $base/calls\n[ \"$$2\" != packer.main ] || [ \"$$4\" != build ]\n"))?
+    let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "+x", compiler.clone()]))?
+    let env = std.sys.EnvMap.from([("BLOOD", compiler), ("PATH", "/usr/bin:/bin")])?
+    provide { std.sys.Env.Fixed(move env), Typist(typed) } { run(base) }
+    let notes: Option<str> = try std.sys.Fs.read_text("$base/calls")
+    std.text.split((notes ?? "").trim(), "\n").filter({ l => !l.is_empty() })
+}
+
+test "the menus start the programs of the repository" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert calls_after("1\n6\n")? == ["engine: run $WORLD"]
+        // Lines that are no choice are asked for again, and each command leads back to the first menu.
+        assert calls_after("\n9\nstart\n 1 \n5\n3\n6\n")? == ["engine: run $WORLD", "webclient: run client.build.main"]
+        assert calls_after("5\n5\n6\n")? == []
+        // The input ends.
+        assert calls_after("")? == [] && calls_after("5\n1")? == []
+        assert calls_after(std.text.repeat("1", 10_000))? == []
+    }
+}
+
+test "a command that fails ends the launcher" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert calls_after("5\n2\n1\n6\n")? == ["engine: run packer.main -- clean", "engine: run packer.main -- build"]
+    }
+}
+
+test "a world without settings gets them first" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert calls_after("6\n", false)? == ["engine: run setup.main"]
+    }
+}
+
+test "a change of a source is seen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let base = "/tmp/launcher-watch-${std.os.current_pid()}"
+        defer { let _ = (try std.sys.Fs.remove_tree(base)) }
+        std.sys.Fs.make_dir_all("$base/engine/src")?
+        std.sys.Fs.make_dir_all("$base/content")?
+        std.sys.Fs.write("$base/engine/src/a.blood", std.bytes.of_str("a"))?
+        let first = newest_change(base)
+        assert newest_change(base) == first && first.1 == 1
+        std.sys.Fs.write("$base/engine/src/notes.txt", std.bytes.of_str("a"))?
+        std.sys.Fs.write("$base/content/b.blood", std.bytes.of_str("a"))?
+        assert newest_change(base) == first
+        std.sys.Fs.write("$base/engine/b.blood", std.bytes.of_str("b"))?
+        let second = newest_change(base)
+        assert second != first
+        std.sys.Fs.remove("$base/engine/b.blood")?
+        assert newest_change(base) == first
+        assert newest_change("$base/nowhere") == (0, 0)
+    }
+}
