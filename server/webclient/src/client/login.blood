@@ -27,6 +27,8 @@ pub struct Login {
     pub pass: str = ""
     /// Whether the page's own name and password were tried.
     pub tried_page: bool = false
+    /// Set while a login that a script asked for has yet to start.
+    pub due: bool = false
     step: LoginStep = .Idle
     reconnect: bool = false
     started: f64 = 0.0
@@ -37,6 +39,27 @@ pub struct Login {
 pub fn Login.say(mut l: Login, line1: str, line2: str) {
     l.line1 = line1.clone()
     l.line2 = line2.clone()
+}
+
+/// Logs in as `user` once the game has loaded, unless a game or a login is under way.
+pub fn Client.auto_login(mut c: Client, user: str, pass: str) {
+    c.login.user = user.clone()
+    c.login.pass = pass.clone()
+    c.login.due = !c.ingame && !c.login.is_busy()
+}
+
+/// Starts the login that a script or the page's address asked for.
+pub fn Client.start_due_login(mut c: Client) needs { webhost.Browser } {
+    if c.setup.bot && !c.login.tried_page {
+        c.login.tried_page = true
+        let user = webhost.query_value(c.setup.query, "bot") ?? "default"
+        let pass = webhost.query_value(c.setup.query, "password") ?? ""
+        if user != "default" && !pass.is_empty() { c.auto_login(user, pass) }
+    }
+    if !c.login.due { return }
+    c.login.due = false
+    if c.login.screen == .Welcome { c.login.screen = .Form }
+    if c.login.screen == .Form { c.begin_login(false) }
 }
 
 pub fn Login.is_busy(l: Login) -> bool { l.step != .Idle }
