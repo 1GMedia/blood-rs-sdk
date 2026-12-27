@@ -112,7 +112,7 @@ pub linear struct LogStore {
 
 /// Opens the account database at `database` and today's file in `dir`.
 pub fn LogStore.open(database: str, dir: str) -> LogStore
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     let main = open_account_db(database)?
     errdefer bsqlite.Database.close(move main)
     let day = log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
@@ -121,7 +121,7 @@ pub fn LogStore.open(database: str, dir: str) -> LogStore
 }
 
 /// Moves on to a new file when the UTC day has changed since the last call.
-pub fn LogStore.roll(mut s: LogStore) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+pub fn LogStore.roll(mut s: LogStore) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     let day = log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
     if day == s.day { return }
     let next = open_new_day(mut s.main, s.dir, day)?
@@ -154,7 +154,7 @@ priv fn log_sequences(mut db: bsqlite.Database, mut floors: std.OrderedMap<str, 
 }
 
 priv fn open_new_day(mut main: bsqlite.Database, dir: str, day: str) -> bsqlite.Database
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     let path = log_file(dir, day)
     let exists = std.sys.Fs.exists(path) ?? fail bsqlite.Error.Io
     std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
@@ -183,6 +183,7 @@ priv fn open_new_day(mut main: bsqlite.Database, dir: str, day: str) -> bsqlite.
             let _ = db_run(mut main, "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", [sql_text(name), .Int(seq), sql_text(name)])?
         }
     }
+    if !exists { rslog.log(.Info, "Log store: created $path") }
     db
 }
 

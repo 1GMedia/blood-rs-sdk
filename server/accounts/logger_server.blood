@@ -24,7 +24,7 @@ priv const COMPACT_PAUSE_MS: i64 = 10
 /// Stores one message of the world: `session_log`, `wealth_event`, `player_telemetry`,
 /// `runite_mine`, `report` or `input_track`. Other types are ignored. A message that lacks a
 /// required value is refused whole.
-pub fn store_log_message(mut s: LogStore, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LogRefusal } {
+pub fn store_log_message(mut s: LogStore, text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LogRefusal } {
     let msg = std.json.Value.parse(text) ?? fail LogRefusal { why: "not JSON" }
     try {
         s.roll()?
@@ -146,8 +146,8 @@ pub fn run_logger(config: LoggerConfig)
     defer Hub.close(mut hub)
     let web = Hub.listen_http(config.port + 1)?
     defer Hub.close(mut web)
-    std.sys.Stdio.eprintln("Logger server listening on port ${config.port}")
-    std.sys.Stdio.eprintln("Telemetry traces listening on port ${config.port + 1}")
+    rslog.log(.Info, "Logger server listening on port ${config.port}")
+    rslog.log(.Info, "Telemetry traces listening on port ${config.port + 1}")
     let jobs: std.sync.Channel<i64> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     let done: std.sync.Channel<TraceBuild> = std.sync.Channel.unbounded()
@@ -181,7 +181,7 @@ priv fn compact_forever(dir: str, age_hours: f64, delay_ms: i64) needs { std.sys
     loop {
         try {
             let (rows, segments) = compact_telemetry(dir, age_hours)?
-            if rows > 0 { std.sys.Stdio.eprintln("Telemetry compaction: $rows rows -> $segments segments") }
+            if rows > 0 { rslog.log(.Info, "Telemetry compaction: $rows rows -> $segments segments") }
         } catch {
             e => std.sys.Stdio.eprintln("Telemetry compaction failed: $e"),
         }
