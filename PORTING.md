@@ -12,12 +12,16 @@ same commit that finishes the replacement.
 | `routefinder` | `server/routefinder` | `server/vendor/rsmod-pathfinder`, engine `src/engine/routefinder` |
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
-| `engine` | `server/engine` | engine `src` |
+| `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
+| `engine` | `server/engine` | the rest of engine `src` |
 | `packer` | `server/packer` | engine `tools` |
 | `sdk` | `sdk` | `sdk` |
 | `gateway` | `server/gateway` | `server/gateway` |
 | `rsmcp` | `mcp` | `mcp` |
-| `client` | `server/webclient` | `server/webclient` |
+| `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
+| `lite` | `server/lite` | web client `src/lite` |
+| `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
+| `client` | `server/webclient` | the rest of `server/webclient` |
 | `wiki` | `wiki` | `wiki` |
 | `bots` | `bots` | `bots` |
 
