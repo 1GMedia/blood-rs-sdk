@@ -1,0 +1,398 @@
+namespace rsaudio
+
+/// How a voice treats its sample's loop.
+@derive(Copy, Eq)
+priv enum LoopMode { Off, On, UntilRelease }
+
+/// The stages of a volume or modulation envelope. Lengths are timecents while a SoundFont is read and
+/// seconds after; `hold` and `decay` stay in timecents when they depend on the key.
+@derive(Copy)
+priv struct Stages {
+    delay: f32 = 0.0
+    attack: f32 = 0.0
+    hold: f32 = 0.0
+    decay: f32 = 0.0
+    sustain: f32 = 0.0
+    release: f32 = 0.0
+    key_to_hold: f32 = 0.0
+    key_to_decay: f32 = 0.0
+}
+
+/// One sample of an instrument with everything that shapes it, for a range of keys and velocities.
+@derive(Copy)
+priv struct Region {
+    loop_mode: LoopMode = .Off
+    sample_rate: u32 = 0
+    low_key: i32 = 0
+    high_key: i32 = 127
+    low_velocity: i32 = 0
+    high_velocity: i32 = 127
+    group: i32 = 0
+    offset: u32 = 0
+    end: u32 = 0
+    loop_start: u32 = 0
+    loop_end: u32 = 0
+    transpose: i32 = 0
+    tune: i32 = 0
+    root_key: i32 = 60
+    key_tracking: i32 = 0
+    attenuation: f32 = 0.0
+    pan: f32 = 0.0
+    volume: Stages = Stages {}
+    modulation: Stages = Stages {}
+    filter_q: i32 = 0
+    filter_cutoff: i32 = 0
+    mod_env_to_pitch: i32 = 0
+    mod_env_to_filter: i32 = 0
+    mod_lfo_to_filter: i32 = 0
+    mod_lfo_to_volume: i32 = 0
+    mod_lfo_delay: f32 = 0.0
+    mod_lfo_pitch: i32 = 0
+    mod_lfo_to_pitch: i32 = 0
+    vib_lfo_delay: f32 = 0.0
+    vib_lfo_pitch: i32 = 0
+    vib_lfo_to_pitch: i32 = 0
+}
+
+/// An instrument as a MIDI program selects it.
+priv struct Preset {
+    bank: i32
+    program: i32
+    regions: Vec<Region>
+}
+
+/// The instruments and samples of an SF2 file.
+pub struct SoundFont {
+    priv presets: Vec<Preset>
+    priv samples: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoundFontError {
+    /// Not an SF2 file, or one without instruments or samples.
+    NotSoundFont
+    /// An index points outside its table.
+    Damaged
+    /// Far more zones than a real instrument set has.
+    TooComplex
+}
+
+/// A table of `pdta`: where it starts, and how many records it holds.
+@derive(Copy)
+priv struct Table {
+    at: u64 = 0
+    count: u64 = 0
+    size: u64
+}
+
+priv struct Hydra {
+    data: rsio.Packet
+    phdr: Table = Table { size: 38 }
+    pbag: Table = Table { size: 4 }
+    pgen: Table = Table { size: 4 }
+    inst: Table = Table { size: 22 }
+    ibag: Table = Table { size: 4 }
+    igen: Table = Table { size: 4 }
+    shdr: Table = Table { size: 46 }
+    steps: u64 = 0
+}
+
+/// Zones and generators to visit before a file is refused. The shipped font needs about 30,000.
+priv const MAX_STEPS: u64 = 1_000_000
+
+/// A generator: its number and its raw 16-bit amount.
+@derive(Copy)
+priv struct Generator {
+    kind: i32
+    raw: u16
+}
+
+priv fn Generator.signed(g: Generator) -> i32 { g.raw.to_i16().to_i32() }
+
+priv fn Generator.low(g: Generator) -> i32 { (g.raw & 0xff).to_i32() }
+
+priv fn Generator.high(g: Generator) -> i32 { (g.raw >> 8).to_i32() }
+
+priv const GEN_INSTRUMENT: i32 = 41
+
+priv const GEN_SAMPLE: i32 = 53
+
+/// The 16-bit field `offset` bytes into record `i`.
+priv fn Hydra.word(h: Hydra, t: Table, i: u64, offset: u64) -> u64 fails { SoundFontError } {
+    if i >= t.count { fail SoundFontError.Damaged }
+    std.bytes.load_u16_le(h.data.data, t.at + i * t.size + offset).to_u64()
+}
+
+priv fn Hydra.long(h: Hydra, t: Table, i: u64, offset: u64) -> u32 fails { SoundFontError } {
+    if i >= t.count { fail SoundFontError.Damaged }
+    std.bytes.load_u32_le(h.data.data, t.at + i * t.size + offset)
+}
+
+priv fn Hydra.generator(mut h: Hydra, t: Table, i: u64) -> Generator fails { SoundFontError } {
+    h.steps += 1
+    if h.steps > MAX_STEPS { fail SoundFontError.TooComplex }
+    Generator { kind: h.word(t, i, 0)?.to_i32(), raw: h.word(t, i, 2)?.to_u16() }
+}
+
+/// Where the children of record `i` start and end: its own first child, and the next record's.
+priv fn Hydra.span(h: Hydra, t: Table, i: u64, offset: u64) -> (u64, u64) fails { SoundFontError } {
+    let from = h.word(t, i, offset)?
+    let to = h.word(t, i + 1, offset)?
+    if to < from { fail SoundFontError.Damaged }
+    (from, to)
+}
+
+priv fn fourcc(b: [u8], at: u64, name: [u8]) -> bool { b[at..at + 4] == name }
+
+/// Reads an SF2 file.
+pub fn SoundFont.parse(bytes: [u8]) -> SoundFont fails { SoundFontError } {
+    if bytes.len() < 12 || !fourcc(bytes, 0, b"RIFF") || !fourcc(bytes, 8, b"sfbk") { fail SoundFontError.NotSoundFont }
+    let h = Hydra { data: rsio.Packet.of(bytes) }
+    let samples: Vec<f32> = []
+    let at: u64 = 12
+    while at + 12 <= bytes.len() {
+        let end = at + 8 + std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        if end > bytes.len() { break }
+        if fourcc(bytes, at, b"LIST") { read_list(bytes, at + 8, end, mut h, mut samples) }
+        at = end
+    }
+    if samples.is_empty() || h.phdr.count == 0 || h.inst.count == 0 || h.shdr.count == 0 { fail SoundFontError.NotSoundFont }
+    let presets: Vec<Preset> = []
+    for i in 0..h.phdr.count - 1 { presets.push(h.preset(i, samples.len().to_u32())?) }
+    presets.sort_by { a, b =>
+        let by_bank = a.bank.cmp(b.bank)
+        if by_bank == .Equal { a.program.cmp(b.program) } else { by_bank }
+    }
+    SoundFont { presets: move presets, samples: move samples }
+}
+
+priv fn read_list(bytes: [u8], start: u64, end: u64, mut h: Hydra, mut samples: Vec<f32>) {
+    let tables = fourcc(bytes, start, b"pdta")
+    if !tables && !fourcc(bytes, start, b"sdta") { return }
+    let at = start + 4
+    while at + 8 <= end {
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let from = at + 8
+        if size > end - from { return }
+        if tables { read_table(bytes[at..at + 4], from, size, mut h) } else if fourcc(bytes, at, b"smpl") && samples.is_empty() {
+            samples = Vec.from_fn(size / 2) { i =>
+                (std.bytes.load_i16_le(bytes, from + i * 2).to_f64() / 32767.0).to_f32()
+            }
+        }
+        at = from + size
+    }
+}
+
+priv fn read_table(name: [u8], at: u64, size: u64, mut h: Hydra) {
+    if name == b"phdr" { h.phdr.fill(at, size) }
+    if name == b"pbag" { h.pbag.fill(at, size) }
+    if name == b"pgen" { h.pgen.fill(at, size) }
+    if name == b"inst" { h.inst.fill(at, size) }
+    if name == b"ibag" { h.ibag.fill(at, size) }
+    if name == b"igen" { h.igen.fill(at, size) }
+    if name == b"shdr" { h.shdr.fill(at, size) }
+}
+
+priv fn Table.fill(mut t: Table, at: u64, size: u64) {
+    if size % t.size != 0 { return }
+    t.at = at
+    t.count = size / t.size
+}
+
+priv fn Hydra.preset(mut h: Hydra, i: u64, samples: u32) -> Preset fails { SoundFontError } {
+    let regions: Vec<Region> = []
+    let shared = Region {}
+    let (from, to) = h.span(h.phdr, i, 24)?
+    for bag in from..to {
+        let zone = shared
+        let plays = false
+        let (first, last) = h.span(h.pbag, bag, 0)?
+        for g in first..last {
+            let gen = h.generator(h.pgen, g)?
+            if gen.kind != GEN_INSTRUMENT {
+                zone.apply(gen)
+            } else if gen.raw.to_u64() < h.inst.count {
+                h.instrument(gen.raw.to_u64(), zone, samples, mut regions)?
+                plays = true
+            }
+        }
+        // A first zone without an instrument holds defaults for the others.
+        if bag == from && !plays { shared = zone }
+    }
+    Preset { bank: h.word(h.phdr, i, 22)?.to_i32(), program: h.word(h.phdr, i, 20)?.to_i32(), regions: move regions }
+}
+
+/// Adds the regions of instrument `i`, adjusted by the preset zone that uses it.
+priv fn Hydra.instrument(mut h: Hydra, i: u64, preset: Region, samples: u32, mut out: Vec<Region>) fails { SoundFontError } {
+    let shared = default_region()
+    let (from, to) = h.span(h.inst, i, 20)?
+    for bag in from..to {
+        let zone = shared
+        let plays = false
+        let (first, last) = h.span(h.ibag, bag, 0)?
+        for g in first..last {
+            let gen = h.generator(h.igen, g)?
+            if gen.kind != GEN_SAMPLE {
+                zone.apply(gen)
+            } else if zone.overlaps(preset) {
+                zone.finish(preset, h, gen.raw.to_u64(), samples)?
+                out.push(zone)
+                plays = true
+            }
+        }
+        if bag == from && !plays { shared = zone }
+    }
+}
+
+/// The values a generator has when an instrument does not mention it.
+priv fn default_region() -> Region {
+    let stages = Stages { delay: -12000.0, attack: -12000.0, hold: -12000.0, decay: -12000.0, release: -12000.0 }
+    Region {
+        root_key: -1
+        key_tracking: 100
+        volume: stages
+        modulation: stages
+        filter_cutoff: 13500
+        mod_lfo_delay: -12000.0
+        vib_lfo_delay: -12000.0
+    }
+}
+
+priv fn Region.overlaps(r: Region, p: Region) -> bool {
+    r.high_key >= p.low_key && r.low_key <= p.high_key && r.high_velocity >= p.low_velocity && r.low_velocity <= p.high_velocity
+}
+
+/// Sets what one generator says. Sample offsets add up; everything else replaces.
+@overflow(wrap)
+priv fn Region.apply(mut r: Region, g: Generator) {
+    let v = g.signed()
+    let f = v.to_f32()
+    match g.kind {
+        0 => { r.offset += v.to_u32() }
+        1 => { r.end += v.to_u32() }
+        2 => { r.loop_start += v.to_u32() }
+        3 => { r.loop_end += v.to_u32() }
+        4 => { r.offset += (v << 15).to_u32() }
+        5 => { r.mod_lfo_to_pitch = v }
+        6 => { r.vib_lfo_to_pitch = v }
+        7 => { r.mod_env_to_pitch = v }
+        8 => { r.filter_cutoff = v }
+        9 => { r.filter_q = v }
+        10 => { r.mod_lfo_to_filter = v }
+        11 => { r.mod_env_to_filter = v }
+        12 => { r.end += (v << 15).to_u32() }
+        13 => { r.mod_lfo_to_volume = v }
+        17 => { r.pan = f }
+        21 => { r.mod_lfo_delay = f }
+        22 => { r.mod_lfo_pitch = v }
+        23 => { r.vib_lfo_delay = f }
+        24 => { r.vib_lfo_pitch = v }
+        25 => { r.modulation.delay = f }
+        26 => { r.modulation.attack = f }
+        27 => { r.modulation.hold = f }
+        28 => { r.modulation.decay = f }
+        29 => { r.modulation.sustain = f }
+        30 => { r.modulation.release = f }
+        31 => { r.modulation.key_to_hold = f }
+        32 => { r.modulation.key_to_decay = f }
+        33 => { r.volume.delay = f }
+        34 => { r.volume.attack = f }
+        35 => { r.volume.hold = f }
+        36 => { r.volume.decay = f }
+        37 => { r.volume.sustain = f }
+        38 => { r.volume.release = f }
+        39 => { r.volume.key_to_hold = f }
+        40 => { r.volume.key_to_decay = f }
+        43 => {
+            r.low_key = g.low()
+            r.high_key = g.high()
+        }
+        44 => {
+            r.low_velocity = g.low()
+            r.high_velocity = g.high()
+        }
+        45 => { r.loop_start += (v << 15).to_u32() }
+        48 => { r.attenuation = f }
+        50 => { r.loop_end += (v << 15).to_u32() }
+        51 => { r.transpose = v }
+        52 => { r.tune = v }
+        54 => { r.loop_mode = if g.raw & 3 == 3 { .UntilRelease } else if g.raw & 3 == 1 { .On } else { .Off } }
+        56 => { r.key_tracking = v }
+        57 => { r.group = g.raw.to_i32() }
+        58 => { r.root_key = v }
+        _ => {}
+    }
+}
+
+priv fn sum(a: i32, b: i32, low: i32, high: i32) -> i32 { std.num.clamp(a + b, low, high) }
+
+priv fn sum_f32(a: f32, b: f32, low: f32, high: f32) -> f32 { std.f32.min(std.f32.max(a + b, low), high) }
+
+/// Adds a preset's values to an instrument's, within the limits each may have.
+priv fn Stages.add(mut s: Stages, p: Stages, max_sustain: f32) {
+    s.delay = sum_f32(s.delay, p.delay, -12000.0, 5000.0)
+    s.attack = sum_f32(s.attack, p.attack, -12000.0, 8000.0)
+    s.hold = sum_f32(s.hold, p.hold, -12000.0, 5000.0)
+    s.decay = sum_f32(s.decay, p.decay, -12000.0, 8000.0)
+    s.sustain = sum_f32(s.sustain, p.sustain, 0.0, max_sustain)
+    s.release = sum_f32(s.release, p.release, -12000.0, 8000.0)
+    s.key_to_hold = sum_f32(s.key_to_hold, p.key_to_hold, -1200.0, 1200.0)
+    s.key_to_decay = sum_f32(s.key_to_decay, p.key_to_decay, -1200.0, 1200.0)
+}
+
+/// Timecents as seconds, with the shortest times taken for none.
+priv fn seconds(timecents: f32) -> f32 { if timecents < -11950.0 { 0.0 } else { exp2_f32(timecents / 1200.0) } }
+
+priv fn Stages.to_seconds(mut s: Stages) {
+    s.delay = seconds(s.delay)
+    s.attack = seconds(s.attack)
+    s.release = seconds(s.release)
+    if s.key_to_hold == 0.0 { s.hold = seconds(s.hold) }
+    if s.key_to_decay == 0.0 { s.decay = seconds(s.decay) }
+}
+
+/// Completes a zone that plays sample `id`: preset values added, times in seconds, positions absolute.
+@overflow(wrap)
+priv fn Region.finish(mut r: Region, p: Region, h: Hydra, id: u64, samples: u32) fails { SoundFontError } {
+    r.low_key = std.num.max(r.low_key, p.low_key)
+    r.high_key = std.num.min(r.high_key, p.high_key)
+    r.low_velocity = std.num.max(r.low_velocity, p.low_velocity)
+    r.high_velocity = std.num.min(r.high_velocity, p.high_velocity)
+
+    r.mod_lfo_to_pitch = sum(r.mod_lfo_to_pitch, p.mod_lfo_to_pitch, -12000, 12000)
+    r.vib_lfo_to_pitch = sum(r.vib_lfo_to_pitch, p.vib_lfo_to_pitch, -12000, 12000)
+    r.mod_env_to_pitch = sum(r.mod_env_to_pitch, p.mod_env_to_pitch, -12000, 12000)
+    r.filter_cutoff = sum(r.filter_cutoff, p.filter_cutoff, 1500, 13500)
+    r.filter_q = sum(r.filter_q, p.filter_q, 0, 960)
+    r.mod_lfo_to_filter = sum(r.mod_lfo_to_filter, p.mod_lfo_to_filter, -12000, 12000)
+    r.mod_env_to_filter = sum(r.mod_env_to_filter, p.mod_env_to_filter, -12000, 12000)
+    r.mod_lfo_to_volume = sum(r.mod_lfo_to_volume, p.mod_lfo_to_volume, -960, 960)
+    r.mod_lfo_pitch = sum(r.mod_lfo_pitch, p.mod_lfo_pitch, -16000, 4500)
+    r.vib_lfo_pitch = sum(r.vib_lfo_pitch, p.vib_lfo_pitch, -16000, 4500)
+    r.mod_lfo_delay = seconds(sum_f32(r.mod_lfo_delay, p.mod_lfo_delay, -12000.0, 5000.0))
+    r.vib_lfo_delay = seconds(sum_f32(r.vib_lfo_delay, p.vib_lfo_delay, -12000.0, 5000.0))
+    r.pan = std.f32.min(std.f32.max((r.pan + p.pan) * 0.001, -0.5), 0.5)
+    r.attenuation = std.f32.min(std.f32.max((r.attenuation + p.attenuation) * 0.1, 0.0), 144.0)
+    r.transpose += p.transpose
+    r.tune += p.tune
+    r.key_tracking += p.key_tracking
+    r.volume.add(p.volume, 1440.0)
+    r.volume.to_seconds()
+    r.volume.sustain = gain_f32(-r.volume.sustain / 10.0)
+    r.modulation.add(p.modulation, 1000.0)
+    r.modulation.to_seconds()
+    r.modulation.sustain = 1.0 - r.modulation.sustain / 1000.0
+
+    let loop_end = h.long(h.shdr, id, 32)?
+    r.offset += p.offset + h.long(h.shdr, id, 20)?
+    r.end += p.end + h.long(h.shdr, id, 24)?
+    r.loop_start += p.loop_start + h.long(h.shdr, id, 28)?
+    r.loop_end += p.loop_end + loop_end
+    if loop_end > 0 { r.loop_end -= 1 }
+    r.loop_end = std.num.min(r.loop_end, samples)
+    r.end = if r.end != 0 && r.end < samples { r.end + 1 } else { samples }
+    r.sample_rate = h.long(h.shdr, id, 36)?
+    let pitch = h.word(h.shdr, id, 40)?
+    if r.root_key == -1 { r.root_key = (pitch & 0xff).to_i32() }
+    r.tune += (pitch >> 8).to_u8().to_i8().to_i32()
+}
