@@ -66,7 +66,6 @@ priv fn build_all(dev: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
             rsa_n: std.sys.Env.var_non_empty("LOGIN_RSAN") ?? LOGIN_N
         }
         std.sys.Fs.write("$dir/client.js", std.bytes.of_str(page.source()))?
-        std.sys.Fs.write("$dir/mapview.js", std.bytes.of_str(page_module("MapView", "mapview.wasm", "{}, {}, {}")))?
     }
     let _ = std.sys.Fs.copy_file("../mapview/items/index.html", "out/viewer/index.html")?
     std.sys.Stdio.write_out("Build complete!\n")?
@@ -93,20 +92,21 @@ pub struct PageSettings {
 
 /// The text of `client.js`, whose `Client` class the game pages use.
 pub fn PageSettings.source(p: PageSettings) -> str {
-    let waits = std.json.encode([w.clone() for w in client.PAGE_WAITS])
-    // The bot page has functions of its own.
-    let globals = if p.bot { "[]" } else { std.json.encode([g.clone() for g in client.TOOL_CALLS]) }
-    page_module("Client", "client.wasm", "${std.json.encode(p)}, ${answers(client.PAGE_FIELDS)}, ${answers(client.PAGE_METHODS)}, $waits, $globals")
+    let waits = [w.clone() for w in client.PAGE_WAITS]
+    let globals: Vec<str> = []
+    if p.bot {
+        for w in client.BOT_WAITS { waits.push(w.clone()) }
+        for g in client.BOT_CALLS { globals.push(g.clone()) }
+    } else {
+        for g in client.TOOL_CALLS { globals.push(g.clone()) }
+    }
+    // The page's `?v=` goes on to the module, so that browsers fetch both anew.
+    let given = "${std.json.encode(p)}, ${answers(client.PAGE_FIELDS)}, ${answers(client.PAGE_METHODS)}, ${std.json.encode(waits)}, ${std.json.encode(globals)}"
+    "import { pageClass } from './host.js';\nconst url = new URL(import.meta.url);\nexport const Client = pageClass(new URL('./client.wasm' + url.search, url), $given);\n"
 }
 
 /// Names and JSON values as an object.
 priv fn answers(all: [(str, str)]) -> str {
     let rows = ["\"$name\":$value" for (name, value) in all]
     "{${std.text.join(rows, ",")}}"
-}
-
-/// A module that exports class `name`, which runs `file`. `rest` are the other arguments of `pageClass`.
-/// The page's `?v=` goes on to the file, so that browsers fetch both anew.
-priv fn page_module(name: str, file: str, rest: str) -> str {
-    "import { pageClass } from './host.js';\nconst url = new URL(import.meta.url);\nexport const $name = pageClass(new URL('./$file' + url.search, url), $rest);\n"
 }

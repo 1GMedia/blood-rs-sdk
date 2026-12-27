@@ -24,6 +24,8 @@ priv const NOTICE: i32 = 10
 
 @derive(Copy)
 pub struct Tools {
+    /// Whether this is the bot page, which has fewer of them.
+    bot: bool = false
     /// Whether the page has the tools.
     here: bool = false
     hidden: bool = false
@@ -34,10 +36,16 @@ pub struct Tools {
 
 /// Sets the page up as it was left the last time.
 pub fn Client.tools_begin(mut c: Client) needs { webhost.Browser } {
-    c.tools.here = !c.setup.bot && webhost.dom_get("controls", "id") == "controls"
+    c.tools.here = webhost.dom_get("controls", "id") == "controls"
     if !c.tools.here { return }
     for (id, name, tag) in [("size", "change", ON_SIZE), ("fullscreen", "click", ON_FULLSCREEN), ("screenshot", "click", ON_SCREENSHOT)] {
         webhost.Browser.dom_listen(id, name, tag)
+    }
+    if c.setup.bot {
+        c.tools.bot = true
+        c.tools.set_size(webhost.local_get(SIZE_KEY) ?? "auto")
+        c.form_begin()
+        return
     }
     set_filter(if webhost.local_get(FILTER_KEY) == .Some("true") { "pixelated" } else { "auto" })
     if c.shell.mobile {
@@ -72,13 +80,14 @@ pub fn Client.tools_event(mut c: Client, id: i32, data: str) -> bool needs { web
             if c.tools.hidden { c.tools.show() } else { c.tools.hide() }
             return true
         }
-        _ => {}
+        _ => c.form_event(id, data)
     }
     false
 }
 
 /// Answers the browser's console. There is no answer to a name that is not in the lists.
 pub fn Client.tools_call(mut c: Client, name: str, args: [u8]) -> Option<str> needs { webhost.Browser } {
+    if c.setup.bot && c.form_call(name, args) is .Some(answer) { return .Some(answer) }
     let all = std.json.Cursor.new(args)
     let first = (try page_text(all, 0)).ok()
     match name {
@@ -130,12 +139,14 @@ priv fn Tools.show(mut t: Tools) needs { webhost.Browser } {
 
 /// Fits the game to the window again, if that is the size that was chosen.
 pub fn Tools.refit(t: Tools) needs { webhost.Browser } {
-    if t.here && webhost.local_get(SIZE_KEY) == .Some("auto") { t.set_size("auto") }
+    if t.here && !t.bot && webhost.local_get(SIZE_KEY) == .Some("auto") { t.set_size("auto") }
 }
 
 /// Shows the game at `size`: "1", "2" or "3" times its own, or "auto" for all the room there is.
 priv fn Tools.set_size(t: Tools, size: str) needs { webhost.Browser } {
-    if size == "auto" {
+    if size == "auto" && t.bot {
+        canvas_style([("width", "100%"), ("height", "auto"), ("max-width", "${(window_size("innerHeight") - 120.0) / 503.0 * 765.0}px")])
+    } else if size == "auto" {
         let window_height = window_size("innerHeight")
         let row = if t.hidden && t.notice == 0 { 0.0 } else { std.num.max(window_height * 0.05, 40.0) }
         let height = window_height - row

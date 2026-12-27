@@ -35,7 +35,8 @@ These settings come from the environment or from `.env` in this folder:
 | `build` | The build program |
 
 The browser side - canvas, input, sockets, storage and sound - is in `server/webhost`. Its `host.js` is JavaScript,
-because a browser starts WebAssembly only from there.
+because a browser starts WebAssembly only from there. The tools and the login form around the game are in
+`src/client/tools.blood` and `src/bot/form.blood`; the pages themselves are in `server/engine/view`.
 
 ## License
 

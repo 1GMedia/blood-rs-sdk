@@ -10,7 +10,7 @@ priv fn page_with(numbers: [i32]) -> str {
 
 priv const NEAR_TREE: str = r#","nearbyLocs":[{"id":1,"name":"Tree","distance":9}]"#
 
-priv fn seen(tick: i32, more: str = "") -> str { standing_at(3200, 3201, tick, "$NEAR_TREE$more") }
+priv fn seen(tick: i32, more: str = "") -> str { standing_at(3094, 3107, tick, "$NEAR_TREE$more") }
 
 test "pages that only inform are clicked away, and a question is left alone" {
     let next = page_with([1])
@@ -32,7 +32,7 @@ test "pages that only inform are clicked away, and a question is left alone" {
     }
 }
 
-priv const GUIDE: str = r#","nearbyNpcs":[{"index":1,"name":"RuneScape Guide","x":3201,"z":3201,"distance":1,"optionsWithIndex":[{"text":"Talk-to","opIndex":1}]}]"#
+priv const GUIDE: str = r#","nearbyNpcs":[{"index":1,"name":"RuneScape Guide","x":3095,"z":3107,"distance":1,"optionsWithIndex":[{"text":"Talk-to","opIndex":1}]}]"#
 priv const DESIGN: str = r#","modalOpen":true,"modalInterface":3559"#
 priv const NO_REACH: str = r#","gameMessages":[{"type":0,"tick":2,"text":"I can't reach that!"}]"#
 
@@ -79,6 +79,18 @@ test "the guide is asked three times before giving up" {
         let how = b.skip_tutorial(false)?
         assert !how.success && how.message.contains("I can't reach that!")
         assert steps_sent() == ["talk", "talk", "talk"]
+    }
+}
+
+test "away from the island there is no tutorial to skip" {
+    // Lumbridge has a guide too, who is nobody to skip a tutorial with.
+    for (x, z, more, on_island) in [(3222i32, 3222i32, GUIDE, false), (3094, 3106, "", true), (3090, 9500, "", true)] {
+        provide { Link.Fake([rule_start(standing_at(x, z, 1, more))], "") } {
+            let b = connect(test_config())?
+            assert b.on_tutorial_island() == on_island
+            assert b.skip_tutorial()?.success != on_island
+            assert steps_sent().is_empty()
+        }
     }
 }
 
