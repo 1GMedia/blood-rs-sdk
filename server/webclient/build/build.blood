@@ -1,0 +1,109 @@
+namespace client.build
+
+const HELP: str = """
+    Builds the web client. Run it in server/webclient.
+
+      blood run client.build.main            optimised
+      blood run client.build.main -- dev     quicker to build, slower to run
+
+    Reads from the environment, or from .env:
+      BUILD_MODE                 standard, bot or both (both)
+      LOGIN_RSAE, LOGIN_RSAN     the server's public key, in decimal
+      SECURE_ORIGIN              the only host name the client may run on
+      BLOOD                      the compiler to call (blood)
+    """
+
+/// The public half of the login key the original server used from 2003 to 2010.
+priv const LOGIN_E: str = "58778699976184461502525193738213253649000149147835990136706041084440742975821"
+priv const LOGIN_N: str = "7162900525229798032761816791230527296329313291232324290237849263501208207972894053929065636522363163621000728841182238772712427862772219676577293600221789"
+
+/// A WebAssembly module and the file it becomes.
+priv struct Module { pub entry: str, pub file: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("FAILED: $path: ${kind.message()}")
+                1
+            }
+            std.sys.Nonzero { output } => {
+                std.sys.Stdio.eprintln("FAILED: ${output.stdout}${output.stderr}")
+                1
+            }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if args.is_empty() || args[0] == "dev" {
+        build_all(!args.is_empty())?
+        return 0
+    }
+    std.sys.Stdio.write_out(HELP)?
+    if args[0] == "help" || args[0] == "--help" { 0 } else { 2 }
+}
+
+priv fn build_all(dev: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let file = if std.sys.Fs.exists(".env")? { std.text.from_utf8_lossy(std.sys.Fs.read(".env")?) } else { "" }
+    let mode = setting(file, "BUILD_MODE") ?? "both"
+    let targets: Vec<(str, bool)> = []
+    if mode == "both" || mode == "standard" { targets.push(("out/standard", false)) }
+    if mode == "both" || mode == "bot" { targets.push(("out/bot", true)) }
+
+    std.sys.Fs.make_dir_all("out/viewer")?
+    compile(Module { entry: "client.web.main", file: "out/client.wasm" }, dev)?
+    compile(Module { entry: "mapview.page.main", file: "out/mapview.wasm" }, dev)?
+    compile(Module { entry: "mapview.items.main", file: "out/viewer/items.wasm" }, dev)?
+    for (dir, bot) in targets {
+        std.sys.Fs.make_dir_all(dir)?
+        for name in ["client.wasm", "mapview.wasm"] { let _ = std.sys.Fs.copy_file("out/$name", "$dir/$name")? }
+        for name in ["client.js", "mapview.js"] { let _ = std.sys.Fs.copy_file("web/$name", "$dir/$name")? }
+        let _ = std.sys.Fs.copy_file("../webhost/host.js", "$dir/host.js")?
+        let host = setting(file, "SECURE_ORIGIN") ?? "false"
+        let page = PageSettings {
+            bot
+            origin: if host == "false" { "" } else { host }
+            rsa_e: setting(file, "LOGIN_RSAE") ?? LOGIN_E
+            rsa_n: setting(file, "LOGIN_RSAN") ?? LOGIN_N
+        }
+        std.sys.Fs.write("$dir/settings.js", std.bytes.of_str(page.source()))?
+    }
+    let _ = std.sys.Fs.copy_file("../mapview/items/index.html", "out/viewer/index.html")?
+    std.sys.Stdio.write_out("Build complete!\n")?
+}
+
+priv fn compile(m: Module, dev: bool) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Stdio.write_out("Building ${m.file}...\n")?
+    let argv: Vec<str> = [std.sys.Env.var_non_empty("BLOOD") ?? "blood", "build", m.entry.clone(), "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "server/webclient/${m.file}"]
+    if dev { argv.push("--dev") }
+    let cmd = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, "../..")
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// What `client.js` learns when the client is built.
+@derive(std.Json)
+pub struct PageSettings {
+    pub bot: bool
+    /// The only host name the client may run on, or empty for any.
+    pub origin: str
+    pub rsa_e: str
+    pub rsa_n: str
+}
+
+/// The text of `settings.js`.
+pub fn PageSettings.source(p: PageSettings) -> str { "export default ${std.json.encode(p)};\n" }
+
+/// Setting `name` from the environment, or from `file`, which has the lines of a `.env`.
+pub fn setting(file: str, name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(value) { return .Some(value) }
+    for line in file.split("\n") {
+        let .Some(pair) = (try line.split_once("=")).ok() else { continue }
+        if pair.before.trim() != name { continue }
+        let value = pair.after.trim().clone()
+        for quote in ["\"", "'"] { if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) { value = value[1..value.len() - 1].clone() } }
+        return if value.is_empty() { .None } else { .Some(value) }
+    }
+    .None
+}
