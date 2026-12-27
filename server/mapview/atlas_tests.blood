@@ -1,0 +1,66 @@
+namespace mapview
+
+/// One square of tiles at 50, 50, each the bytes `tile` gives for its column and height.
+fn square(tile: (u64, u64) -> Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [50, 50]
+    for x in 0..64 { for z in 0..64 { out.push_bytes(tile(x, z)) } }
+    out
+}
+
+fn archive() -> rsio.Jagfile {
+    let jag = rsio.Jagfile.new(true)
+    let labels = rsio.Packet.new()
+    labels.p2(2)
+    labels.pjstr("Lumbridge")
+    labels.p2(3222)
+    labels.p2(3218)
+    labels.p1(2)
+    // The second label is cut short.
+    labels.pjstr("Lost")
+    jag.write("labels.dat", labels.written())
+    let colours = rsio.Packet.new()
+    colours.p2(1)
+    colours.p4(200 << 20 | 300 << 10 | 500)
+    colours.p4(0x123456)
+    jag.write("floorcol.dat", colours.written())
+    jag.write("underlay.dat", square() { _, _ => [1] })
+    jag.write("overlay.dat", square() { x, _ => if x == 3 { [1, 6] } else { [0] } })
+    jag.write("loc.dat", square() { x, z => if x == 0 && z == 1 { [28, 30, 165, 0] } else { [0] } })
+    jag.write("obj.dat", square() { x, _ => if x == 7 { [1] } else { [0] } })
+    jag
+}
+
+test "an archive's squares land on their tiles" {
+    let a = Atlas.parse(archive().encode())?
+    let x = 3200 - a.origin_x
+    let south = a.origin_z + a.height - 3200 - 1
+    assert a.floor[a.at(x + 3, south)] == 0x123456
+    assert a.shape[a.at(x + 3, south)] == 6
+    let at = a.at(x, south - 1)
+    assert (a.wall[at], a.scene[at], a.icon[at]) == (28, 2, 6)
+    assert a.spots.len() == 1
+    assert a.spots[0].icon == 5
+    assert a.marks[a.at(x + 7, south - 63)] == MARK_ITEM
+    assert a.labels.len() == 1
+    assert a.labels[0].text == "Lumbridge"
+    // Softened colours fade in from the square's edge, and stop where the world does.
+    assert a.ground[a.at(x + 32, south - 32)] != 0
+    assert a.ground[a.at(x - 1, south - 32)] == 0
+}
+
+test "damaged archives are refused or read in part" {
+    assert (try Atlas.parse([])) is .Err(_)
+    assert (try Atlas.parse([0, 0, 9, 0, 0, 5, 1, 2, 3])) is .Err(_)
+    let jag = archive()
+    jag.write("loc.dat", [50, 50, 9, 9, 9])
+    jag.write("overlay.dat", [50])
+    jag.write("mapscene.dat", [0, 0, 200])
+    jag.write("f11.dat", [1, 2, 3])
+    jag.write("index.dat", [0, 9, 0, 9, 5])
+    let a = Atlas.parse(jag.encode())?
+    assert a.scenes.len() == 0
+    let c = client.Canvas.new(64, 64)
+    a.paint(mut c, Viewport { left: 1400, top: 2700, right: 1432, bottom: 2732 }, 2.0, Layers { borders: true }, Flash {})
+    jag.delete("loc.dat")
+    assert (try Atlas.parse(jag.encode())) is .Err(_)
+}

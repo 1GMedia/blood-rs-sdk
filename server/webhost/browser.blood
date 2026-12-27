@@ -17,7 +17,8 @@ namespace webhost
 /// Calls that answer with text or bytes return the size, and `take` then copies them out.
 pub extern service Browser {
     fn log(level: i32, text: [u8]) = "host_log";
-    /// Text the page knows: `search`, `host`, `protocol`, `hostname`, `agent`, or `touch` and `fullscreen` ("1").
+    /// Text the page knows: `search`, `host`, `protocol`, `hostname`, `agent`, or "1" for `touch`,
+    /// `fullscreen` and `hidden` (while the page is out of sight).
     fn info(name: [u8]) -> u32 = "host_info";
     fn take(mut out: [u8]) = "host_take";
     fn reply(json: [u8]) = "host_reply";
@@ -42,6 +43,8 @@ pub extern service Browser {
     fn canvas_cursor(css: [u8]) = "host_canvas_cursor";
     /// The canvas as a PNG data URL.
     fn canvas_png() -> u32 = "host_canvas_png";
+    /// Saves `w` by `h` pixels, each `0xAABBGGRR`, as a PNG file called `name`.
+    fn picture_save(name: [u8], px: [u32], w: i32, h: i32) = "host_picture_save";
 
     /// Opens a socket; `protocol` may be empty. Answers with `SocketOpen` or `SocketClose`.
     fn socket_open(url: [u8], protocol: [u8]) -> i32 = "host_socket_open";
@@ -111,7 +114,7 @@ pub enum EventKind {
     Blur
     /// `a` by `b` is the window's new size.
     Resize
-    /// `a` is the turn of the wheel.
+    /// `a` is the turn of the wheel, in pixels.
     Wheel
     SocketOpen
     /// `a` is 1 for text.
@@ -122,6 +125,9 @@ pub enum EventKind {
     Picture
     /// `a`, `b` are the pointer in the window; `data` is what an input element holds.
     Dom
+    /// `id` is 0 when a finger comes down, 1 when one moves and 2 when one leaves. `a` fingers are
+    /// left; `data` holds each one's x and y in the window as little-endian doubles.
+    Touch
 }
 
 /// Bits of a key event's `id`.
@@ -130,10 +136,10 @@ pub const KEY_SHIFT: i32 = 2
 /// The page made the event up and named no physical key.
 pub const KEY_FAKE: i32 = 4
 
-priv const KINDS: [EventKind; 22] = [
+priv const KINDS: [EventKind; 23] = [
     .MouseDown, .MouseUp, .PointerDown, .PointerUp, .PointerEnter, .PointerLeave, .PointerMove,
     .WindowUp, .WindowMove, .KeyDown, .KeyUp, .Focus, .Blur, .Resize, .Wheel, .SocketOpen,
-    .SocketData, .SocketClose, .Fetched, .Stored, .Picture, .Dom,
+    .SocketData, .SocketClose, .Fetched, .Stored, .Picture, .Dom, .Touch,
 ]
 
 pub fn EventKind.of(raw: i32) -> Option<EventKind> {
@@ -166,6 +172,13 @@ pub fn Bounds.of(data: [u8]) -> Bounds {
         window_width: at[4]
         window_height: at[5]
         fullscreen: at[6] != 0.0
+    }
+}
+
+/// Reads the fingers a `Touch` event carries.
+pub fn touches_of(data: [u8]) -> Vec<(f64, f64)> {
+    Vec.from_fn<(f64, f64)>(data.len() / 16) { i =>
+        (std.f64.from_bits(std.bytes.load_u64_le(data, i * 16)), std.f64.from_bits(std.bytes.load_u64_le(data, i * 16 + 8)))
     }
 }
 

@@ -6,7 +6,7 @@ const utf8 = new TextEncoder();
 // EventKind, in order.
 const [MOUSE_DOWN, MOUSE_UP, POINTER_DOWN, POINTER_UP, POINTER_ENTER, POINTER_LEAVE, POINTER_MOVE,
     WINDOW_UP, WINDOW_MOVE, KEY_DOWN, KEY_UP, FOCUS, BLUR, RESIZE, WHEEL, SOCKET_OPEN, SOCKET_DATA,
-    SOCKET_CLOSE, FETCHED, STORED, PICTURE, DOM] = Array(22).keys();
+    SOCKET_CLOSE, FETCHED, STORED, PICTURE, DOM, TOUCH] = Array(23).keys();
 
 /** A timer in a worker, because browsers slow a hidden page's own timers to one a second. */
 function makeTimer(wake) {
@@ -114,7 +114,8 @@ export async function start(url, args = '', canvas = document.getElementById('ca
         host_info(p, n) {
             const name = str(p, n);
             const touch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
-            return keep(utf8.encode(name === 'agent' ? navigator.userAgent : name === 'touch' ? touch ? '1' : '' : name === 'fullscreen' ? document.fullscreenElement ? '1' : '' : location[name]));
+            const flags = { touch, hidden: document.hidden, fullscreen: document.fullscreenElement };
+            return keep(utf8.encode(name === 'agent' ? navigator.userAgent : name in flags ? flags[name] ? '1' : '' : location[name]));
         },
         host_take: (p, n) => bytes(p, n).set(pending),
         host_reply: (p, n) => { answer = JSON.parse(str(p, n)); },
@@ -145,6 +146,18 @@ export async function start(url, args = '', canvas = document.getElementById('ca
         host_canvas_measure: (fp, fn, p, n) => { ctx.font = str(fp, fn); return ctx.measureText(str(p, n)).width; },
         host_canvas_cursor: (p, n) => { canvas.style.cursor = str(p, n); },
         host_canvas_png: () => keep(utf8.encode(canvas.toDataURL('image/png'))),
+        host_picture_save(np, nn, p, _n, w, h) {
+            const c = document.createElement('canvas'), link = document.createElement('a');
+            c.width = w;
+            c.height = h;
+            c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(e.memory.buffer, p >>> 0, w * h * 4), w, h), 0, 0);
+            link.download = str(np, nn);
+            c.toBlob(blob => {
+                link.href = URL.createObjectURL(blob);
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+            });
+        },
 
         host_socket_open(up, un, pp, pn) {
             const id = next++, protocol = str(pp, pn);
@@ -278,11 +291,15 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             pointerenter: mouse(POINTER_ENTER), pointerleave: mouse(POINTER_LEAVE), pointermove: mouse(POINTER_MOVE),
             keydown: key(KEY_DOWN), keyup: key(KEY_UP),
             focus: () => send(FOCUS), blur: () => send(BLUR),
-            wheel: ev => { if (send(WHEEL, 0, ev.deltaY, 0, bounds())) ev.preventDefault(); },
+            wheel: ev => { if (send(WHEEL, 0, ev.deltaMode === 1 ? ev.deltaY * 33 : ev.deltaY, 0, bounds())) ev.preventDefault(); },
         });
         if ('ontouchstart' in window || navigator.maxTouchPoints > 0) {
             canvas.style.touchAction = 'pinch-zoom';
-            on(canvas, { touchend: ev => ev.preventDefault() });
+            const touch = id => ev => {
+                const at = new Float64Array([...ev.touches].flatMap(t => [t.clientX, t.clientY]));
+                if (send(TOUCH, id, ev.touches.length, 0, new Uint8Array(at.buffer)) || id === 2) ev.preventDefault();
+            };
+            on(canvas, { touchstart: touch(0), touchmove: touch(1), touchend: touch(2) });
         }
         on(window, {
             mouseup: mouse(WINDOW_UP), mousemove: mouse(WINDOW_MOVE),

@@ -1,0 +1,78 @@
+namespace rsaudio
+
+/// Every sound effect of the game's `sounds` archive.
+pub struct Sounds {
+    priv effects: Vec<Option<Effect>> = []
+    priv waves: Waves
+}
+
+/// An empty set. `seed` decides the noise some effects are made of.
+pub fn Sounds.new(seed: u32) -> Sounds { Sounds { waves: make_waves(seed) } }
+
+/// Reads `sounds.dat`: each effect behind its id, and 65535 at the end.
+pub fn Sounds.parse(mut p: rsio.Packet, seed: u32) -> Sounds fails { Truncated } {
+    let s = Sounds.new(seed)
+    while true {
+        let id = p.g2()
+        if p.overrun { fail Truncated {} }
+        if id == 65535 { break }
+        s.set(id, Effect.parse(mut p)?)
+    }
+    s
+}
+
+pub fn Sounds.set(mut s: Sounds, id: i32, move e: Effect) {
+    let at = id.to_u16().to_u64()
+    while s.effects.len() <= at { s.effects.push(.None) }
+    s.effects[at] = .Some(move e)
+}
+
+priv fn Sounds.find(s: Sounds, id: i32) -> Option<view Effect> {
+    if id < 0 { return .None }
+    let .Some(slot) = s.effects.get_view(id.to_u64()) else { return .None }
+    match slot {
+        .Some(e) => .Some(e)
+        .None => .None
+    }
+}
+
+pub fn Sounds.has(s: Sounds, id: i32) -> bool { s.find(id).is_some() }
+
+/// 20 ms ticks between asking for effect `id` and playing it. 0 for an unknown one.
+pub fn Sounds.delay(s: Sounds, id: i32) -> i32 { if s.find(id) is .Some(e) { e.delay } else { 0 } }
+
+/// Effect `id` as unsigned 8-bit mono samples at `SAMPLE_RATE`, with its looped part played `loops`
+/// times. `.None` for an unknown one.
+pub fn Sounds.samples(s: Sounds, id: i32, loops: i32) -> Option<Vec<u8>> {
+    let .Some(e) = s.find(id) else { return .None }
+    .Some(render_effect(e.to_owned(), s.waves, loops))
+}
+
+/// `Sounds.samples` as a WAV file.
+pub fn Sounds.wav(s: Sounds, id: i32, loops: i32) -> Option<Vec<u8>> {
+    let .Some(samples) = s.samples(id, loops) else { return .None }
+    .Some(wav_file(samples))
+}
+
+/// A WAV file around unsigned 8-bit mono samples at `SAMPLE_RATE`.
+pub fn wav_file(samples: [u8]) -> Vec<u8> {
+    let size = samples.len().to_i32()
+    let p = rsio.Packet.new()
+    p.pdata(b"RIFF")
+    p.ip4(size + 36)
+    p.pdata(b"WAVEfmt ")
+    p.ip4(16)
+    p.ip2(1)
+    p.ip2(1)
+    p.ip4(SAMPLE_RATE)
+    p.ip4(SAMPLE_RATE)
+    p.ip2(1)
+    p.ip2(8)
+    p.pdata(b"data")
+    p.ip4(size)
+    p.pdata(samples)
+    std.bytes.Bytes.into_vec(move p.data)
+}
+
+/// A level in decibels as a multiplier for samples.
+pub fn gain_of(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
