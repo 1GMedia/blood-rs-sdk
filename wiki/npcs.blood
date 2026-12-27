@@ -1,0 +1,445 @@
+namespace wiki.npcs
+
+priv struct Npc {
+    config_name: str
+    name: str = ""
+    desc: str = ""
+    level: str = ""
+    hitpoints: i64 = 0
+    category: str = ""
+    huntmode: str = ""
+    wander_range: i64 = 0
+    respawn_rate: i64 = 0
+    default_mode: str = ""
+    give_chase: str = ""
+    move_restrict: str = ""
+    ops: Vec<str>
+    params: Map<str, str>
+    source: str
+    patrols: bool = false
+}
+
+priv struct Spawn {
+    square: str
+    x: i64
+    z: i64
+    level: i64
+}
+
+priv struct Page {
+    name: str
+    variants: Vec<Npc>
+    spawns: Vec<Spawn> = []
+    drops: Vec<wiki.Drop> = []
+    always: Option<str> = .None
+    always_extra: Vec<wiki.AlwaysDrop> = []
+    clue_tier: Option<wiki.ClueTier> = .None
+}
+
+/// Writes a page for every NPC: `blood run wiki.npcs.main [WIKI_DIR]` from the repository root.
+pub fn main() fails { std.sys.IoError, regex.Refused } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let root = if args.len() > 0 { args[0] } else { wiki.WIKI_DIR }
+        generate(root)?
+    }
+}
+
+priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, regex.Refused } {
+    let content = wiki.CONTENT_DIR
+    wiki.say("NPC Wiki Generator\n==================\n")?
+    wiki.say("Step 1: Parsing data sources...")?
+    let ids = wiki.pack_names(wiki.read_text("$content/pack/npc.pack")?)
+    wiki.say("  npc.pack: ${ids.len()} entries")?
+    wiki.say("  obj.pack: ${wiki.pack_names(wiki.read_text("$content/pack/obj.pack")?).len()} entries")?
+
+    let configs = parse_npcs(wiki.read_text("$content/${wiki.UNPACKED_NPC}")?, wiki.UNPACKED_NPC)
+    wiki.say("  all.npc: ${configs.len()} configs")?
+    let files = wiki.files_under("$content/scripts", ".npc")?
+    let extra: Map<str, Npc> = Map.new()
+    for file in files {
+        if file.contains("_unpack") { continue }
+        for (name, npc) in move parse_npcs(wiki.read_text(file)?, wiki.content_path(file)).into_entries() { extra.insert(name, npc) }
+    }
+    wiki.say("  Area/quest NPC configs: ${extra.len()} configs from ${files.len().to_i64() - 1} files")?
+    for (name, npc) in move extra.into_entries() {
+        if configs.contains(name) {
+            let _ = configs.modify(name, { mut old => merge(mut old, npc) })
+        } else {
+            configs.insert(name, npc)
+        }
+    }
+    wiki.say("  Total merged NPC configs: ${configs.len()}")?
+
+    let items = wiki.item_names()?
+    wiki.say("  Obj display names: ${items.len()}")?
+    let spawns = npc_spawns(ids)?
+    wiki.say("  Map spawns: ${spawns.len()} NPCs with spawn data")?
+    let tables = wiki.drop_tables("$content/scripts/drop tables/scripts")?
+    wiki.say("  Drop tables: ${tables.len()} tables parsed")?
+
+    wiki.say("\nStep 2: Filtering NPCs...")?
+    let hidden = config_names("$content/scripts/tutorial/configs/tutorial.npc")?
+    hidden.append(config_names("$content/scripts/macro events/configs/antimacro.npc")?)
+    let before = configs.len()
+    configs.retain { name, npc => !hidden.contains(name) && !npc.category.starts_with("macro_event") && !npc.name.is_empty() }
+    wiki.say("  Filtered out ${before - configs.len()} NPCs (tutorial, antimacro, unnamed)")?
+    wiki.say("  Remaining: ${configs.len()} configs")?
+
+    wiki.say("\nStep 3: Deduplicating by display name...")?
+    let groups: Map<str, Vec<Npc>> = Map.new()
+    for (_, npc) in move configs.into_entries() { groups.push_entry(npc.name.clone(), npc) }
+    wiki.say("  Deduplicated to ${groups.len()} unique NPC pages")?
+
+    wiki.say("\nStep 4: Resolving drops and spawns...")?
+    let pages: Vec<Page> = []
+    for (name, variants) in move groups.into_entries() { pages.push(resolve(name, variants, spawns, tables)) }
+
+    wiki.say("\nStep 5: Generating markdown...")?
+    std.sys.Fs.make_dir_all("$root/npcs")?
+    // Two names can share a file. The last one written is the one the index describes.
+    let levels: Map<str, str> = Map.new()
+    for page in pages {
+        let file = "${wiki.slugify(page.name)}.md"
+        std.sys.write_text("$root/npcs/$file", markdown(page, items))?
+        levels.insert(file, combat_level(page))
+    }
+    wiki.say("  Generated ${pages.len()} NPC pages")?
+
+    wiki.say("\nStep 6: Updating README...")?
+    let rows: Vec<wiki.IndexRow> = []
+    for page in pages {
+        let file = "${wiki.slugify(page.name)}.md"
+        let detail = levels.get_cloned(file) ?? "None"
+        rows.push(wiki.IndexRow { name: page.name.clone(), file, detail })
+    }
+    wiki.update_readme(root, wiki.IndexTable {
+        title: "## NPCs"
+        folder: "npcs"
+        header: ["| NPC | Combat Level |", "|-----|-------------|"]
+        before: []
+        noun: "NPC"
+    }, rows)?
+    wiki.say("\nDone!")?
+}
+
+/// The section names in a config file, or none when it does not exist.
+priv fn config_names(path: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Set<str> = Set.new()
+    if !std.sys.Fs.exists(path)? { return out }
+    for line in wiki.config_lines(wiki.read_text(path)?) {
+        if line is .Section(name) { let _ = out.insert(name.clone()) }
+    }
+    out
+}
+
+priv fn number(s: str) -> i64 { wiki.leading_int(s) ?? 0 }
+
+priv fn parse_npcs(content: str, source: str) -> Map<str, Npc> {
+    let out: Map<str, Npc> = Map.new()
+    let npc: Option<Npc> = .None
+    for line in wiki.config_lines(content) {
+        match line {
+            .Section(name) => {
+                let made = Npc { config_name: name.clone(), ops: Vec.filled(5, ""), params: Map.new(), source: source.clone() }
+                if std.mem.replace(mut npc, .Some(made)) is .Some(done) { out.insert(done.config_name.clone(), done) }
+            }
+            .Entry { key, value } => {
+                let .Some(n) = std.mem.take(mut npc) else { continue }
+                set_field(mut n, key, value)
+                npc = .Some(n)
+            }
+        }
+    }
+    if npc is .Some(done) { out.insert(done.config_name.clone(), done.clone()) }
+    out
+}
+
+priv fn set_field(mut npc: Npc, key: str, value: str) {
+    match key {
+        "name" => npc.name = value.clone()
+        "desc" => npc.desc = value.clone()
+        "vislevel" => npc.level = value.clone()
+        "hitpoints" => npc.hitpoints = number(value)
+        "category" => npc.category = value.clone()
+        "huntmode" => npc.huntmode = value.clone()
+        "wanderrange" => npc.wander_range = number(value)
+        "respawnrate" => npc.respawn_rate = number(value)
+        "defaultmode" => npc.default_mode = value.clone()
+        "givechase" => npc.give_chase = value.clone()
+        "moverestrict" => npc.move_restrict = value.clone()
+        "op1" => npc.ops[0] = value.clone()
+        "op2" => npc.ops[1] = value.clone()
+        "op3" => npc.ops[2] = value.clone()
+        "op4" => npc.ops[3] = value.clone()
+        "op5" => npc.ops[4] = value.clone()
+        "param" => if wiki.cut(value, ",") is .Some((name, v)) { npc.params.insert(name, v) }
+        _ => if key.starts_with("patrol") { npc.patrols = true }
+    }
+}
+
+priv fn take_text(mut into: str, from: str) { if !from.is_empty() { into = from.clone() } }
+
+priv fn take_number(mut into: i64, from: i64) { if from != 0 { into = from } }
+
+/// Lays the fields `extra` sets over `npc`.
+priv fn merge(mut npc: Npc, extra: Npc) {
+    take_text(mut npc.name, extra.name)
+    take_text(mut npc.desc, extra.desc)
+    take_text(mut npc.level, extra.level)
+    take_number(mut npc.hitpoints, extra.hitpoints)
+    take_text(mut npc.category, extra.category)
+    take_text(mut npc.huntmode, extra.huntmode)
+    take_number(mut npc.wander_range, extra.wander_range)
+    take_number(mut npc.respawn_rate, extra.respawn_rate)
+    take_text(mut npc.default_mode, extra.default_mode)
+    take_text(mut npc.give_chase, extra.give_chase)
+    take_text(mut npc.move_restrict, extra.move_restrict)
+    npc.patrols = npc.patrols || extra.patrols
+    extra.params.for_each { k, v => npc.params.insert(k.clone(), v.clone()) }
+    for i in 0..5 { take_text(mut npc.ops[i], extra.ops[i]) }
+    npc.source = extra.source.clone()
+}
+
+priv fn npc_spawns(ids: Map<i64, str>) -> Map<str, Vec<Spawn>> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let out: Map<str, Vec<Spawn>> = Map.new()
+    for e in wiki.map_entries("NPC", 4)? {
+        let .Some(name) = ids.get_cloned(e.id()) else { continue }
+        out.push_entry(name, Spawn { square: e.square(), x: e.x(), z: e.z(), level: e.level() })
+    }
+    out
+}
+
+priv fn resolve(move name: str, move variants: Vec<Npc>, all_spawns: Map<str, Vec<Spawn>>, tables: Vec<wiki.DropTable>) -> Page {
+    let page = Page { name, variants }
+    let seen: Set<str> = Set.new()
+    for v in page.variants {
+        let .Some(spawns) = all_spawns.get_view(v.config_name) else { continue }
+        for s in spawns.view_of() {
+            if seen.insert("${s.square}_${s.level}") { page.spawns.push(s.clone()) }
+        }
+    }
+    page.always = common_death_drop(page.variants)
+    for v in page.variants {
+        for trigger in [v.config_name.clone(), "_${v.category}"] {
+            if trigger == "_" { continue }
+            let .Some(i) = tables.find_index({ t => t.triggers.contains(trigger) }) else { continue }
+            let table = tables[i]
+            page.drops = table.entries.clone()
+            page.always_extra = table.always.clone()
+            if table.clue_tier is .Some(tier) { page.clue_tier = .Some(tier) }
+            if !page.drops.is_empty() { return page }
+        }
+    }
+    page
+}
+
+/// What most variants leave behind. A combat NPC that doesn't say leaves bones.
+priv fn common_death_drop(variants: Vec<Npc>) -> Option<str> {
+    let counts: Map<str, u64> = Map.new()
+    for v in variants {
+        let named = v.params.get_cloned("death_drop") ?? ""
+        let drop = if named.is_empty() && is_combat(v) { "bones" } else { named }
+        if drop.is_empty() || drop == "null" { continue }
+        let n = counts.get_cloned(drop) ?? 0
+        counts.insert(drop, n + 1)
+    }
+    let best: Option<str> = .None
+    let most: u64 = 0
+    counts.for_each { drop, n =>
+        if n > most {
+            best = .Some(drop.clone())
+            most = n
+        }
+    }
+    best
+}
+
+priv fn is_combat(npc: Npc) -> bool { !npc.level.is_empty() && npc.level != "hide" && npc.hitpoints > 0 }
+
+priv fn movement(npc: Npc) -> str {
+    if npc.default_mode == "patrol" || npc.patrols { return "Patrol" }
+    if npc.move_restrict == "nomove" { return "Stationary" }
+    if npc.wander_range > 0 { return "Wander (range ${npc.wander_range})" }
+    if npc.move_restrict == "indoors" { return "Stationary (indoors)" }
+    "Wander"
+}
+
+priv const ATTACK_STYLES: [(str, str); 5] = [
+    ("stab", "Stab"),
+    ("slash", "Slash"),
+    ("crush", "Crush"),
+    ("magic", "Magic"),
+    ("range", "Ranged"),
+]
+
+priv fn attack_style(npc: Npc) -> str {
+    let kind = npc.params.get_cloned("damagetype") ?? ""
+    for style in ATTACK_STYLES {
+        if kind.contains(style.0) { return style.1.clone() }
+    }
+    "Crush"
+}
+
+/// The parameters shown under Combat Stats, and their labels.
+priv const STATS: [(str, str); 7] = [
+    ("attackbonus", "Attack Bonus"),
+    ("strengthbonus", "Strength Bonus"),
+    ("stabdefence", "Stab Defence"),
+    ("slashdefence", "Slash Defence"),
+    ("crushdefence", "Crush Defence"),
+    ("magicdefence", "Magic Defence"),
+    ("rangedefence", "Range Defence"),
+]
+
+/// The distinct positive values as `low-high`, or the only one.
+priv fn range_text(move values: Vec<i64>) -> Option<str> {
+    values.retain { n => n > 0 }
+    values.sort()
+    if values.is_empty() { return .None }
+    let (low, high) = (values[0], values[values.len() - 1])
+    .Some(if low == high { "$low" } else { "$low-$high" })
+}
+
+/// The levels of the variants that have one.
+priv fn combat_level(page: Page) -> str {
+    let levels: Set<str> = Set.new()
+    for v in page.variants {
+        if !v.level.is_empty() && v.level != "hide" { let _ = levels.insert(v.level.clone()) }
+    }
+    if levels.is_empty() { return "None" }
+    let numbers: Vec<i64> = []
+    for level in levels.items_view() {
+        if wiki.leading_int(level) is .Some(n) { numbers.push(n) }
+    }
+    if numbers.len() < 2 { return levels.items_view()[0].clone() }
+    numbers.sort()
+    "${numbers[0]}-${numbers[numbers.len() - 1]}"
+}
+
+priv fn yes_no(b: bool) -> str { if b { "Yes" } else { "No" } }
+
+priv fn markdown(page: Page, items: Map<str, str>) -> str {
+    let primary = page.variants[0]
+    let combat = is_combat(primary)
+    let aggressive = page.variants.any({ v => v.huntmode.contains("aggressive") })
+    let out = "# ${page.name}\n\n| Detail | |\n|---|---|\n"
+    out.push("| **Combat Level** | ${combat_level(page)} |\n")
+    out.push("| **Hitpoints** | ${range_text([v.hitpoints for v in page.variants]) ?? "N/A"} |\n")
+    out.push("| **Description** | ${wiki.or_text(primary.desc, "N/A")} |\n")
+    out.push("| **Aggressive** | ${yes_no(aggressive)} |\n")
+    out.push("| **Movement** | ${movement(primary)} |\n")
+    if combat && range_text([v.respawn_rate for v in page.variants]) is .Some(ticks) {
+        out.push("| **Respawn** | $ticks ticks |\n")
+    }
+    out.push("\n")
+    push_stats(mut out, primary)
+    push_locations(mut out, page)
+    if !combat { push_interactions(mut out, primary) }
+    push_drops(mut out, page, combat, items)
+    push_notes(mut out, page)
+    // Each section ends with a blank line and the file with one newline.
+    out[..out.len() - 1].clone()
+}
+
+priv fn push_stats(mut out: str, npc: Npc) {
+    if !STATS.any({ s => npc.params.contains(s.0) }) { return }
+    out.push("## Combat Stats\n\n| Stat | Value |\n|------|-------|\n")
+    for s in STATS { out.push("| ${s.1} | ${wiki.or_text(npc.params.get_cloned(s.0) ?? "", "0")} |\n") }
+    out.push("| Attack Style | ${attack_style(npc)} |\n\n")
+}
+
+/// How many exact coordinates one area lists.
+priv const COORDINATE_SAMPLES: u64 = 12
+
+priv struct Area {
+    squares: Set<str>
+    coordinates: Set<str>
+}
+
+priv fn push_locations(mut out: str, page: Page) {
+    let primary = page.variants[0]
+    if page.spawns.is_empty() {
+        if movement(primary) != "Patrol" { return }
+        let area = wiki.folder_area(wiki.script_folder(primary.source) ?? "") ?? "Unknown"
+        out.push("## Location\n\n| Area | Coordinates |\n|------|------------|\n| $area | Patrols around the area |\n\n")
+        return
+    }
+    out.push(if page.spawns.len() > 1 { "## Locations" } else { "## Location" })
+    out.push("\n\n| Area | Map | Coordinate samples |\n|------|-----|--------------------|\n")
+    let areas: Map<str, Area> = Map.new()
+    for s in page.spawns {
+        let i = areas.ensure(wiki.square_area(s.square), Area { squares: Set.new(), coordinates: Set.new() })
+        areas.with_value_mut(i, { mut area =>
+            let _ = area.squares.insert(s.square.clone())
+            let _ = area.coordinates.insert(wiki.coordinates(s.x, s.z, s.level))
+        })
+    }
+    let sorted = areas.into_entries()
+    sorted.sort_by { a, b => wiki.collate(a.0, b.0) }
+    for (area, group) in sorted {
+        let squares = group.squares.items()
+        squares.sort()
+        out.push("| $area | ${std.text.join(squares, ", ")} | ${wiki.samples(group.coordinates, COORDINATE_SAMPLES)} |\n")
+    }
+    out.push("\n")
+}
+
+priv fn push_interactions(mut out: str, npc: Npc) {
+    let ops = npc.ops.filter { op => !op.is_empty() && op != "Attack" }
+    if ops.is_empty() { return }
+    out.push("## Interactions\n\n| Option | Action |\n|--------|--------|\n")
+    for op in ops { out.push("| $op | $op |\n") }
+    out.push("\n")
+}
+
+priv fn push_drops(mut out: str, page: Page, combat: bool, items: Map<str, str>) {
+    out.push("## Drops\n\n")
+    if combat && page.always is .Some(drop) { out.push("Always drops: ${wiki.item_name(drop, items)}\n\n") }
+    if !page.always_extra.is_empty() {
+        for item in page.always_extra {
+            let count = if item.count > 1 { " (x${item.count})" } else { "" }
+            out.push("Always drops: ${wiki.item_name(item.item, items)}$count\n")
+        }
+        out.push("\n")
+    }
+    if !page.drops.is_empty() {
+        out.push("| Item | Rarity |\n|------|--------|\n")
+        for d in page.drops {
+            let count = if d.count == "1" { "" } else { " (x${d.count})" }
+            let members = if d.members { " (members)" } else { "" }
+            out.push("| ${wiki.item_name(d.item, items)}$count | ${d.chance}/${d.out_of}$members |\n")
+        }
+        out.push("\n")
+    } else if !combat || (page.always.is_none() && page.always_extra.is_empty()) {
+        out.push("${page.name} has no drops.\n\n")
+    }
+}
+
+priv fn push_notes(mut out: str, page: Page) {
+    let primary = page.variants[0]
+    let notes: Vec<str> = []
+    if quest_name(primary.source) is .Some(quest) { notes.push("Associated with the **$quest** quest.") }
+    if page.variants.len() > 1 {
+        let names = [v.config_name.clone() for v in page.variants]
+        notes.push("Has ${names.len()} visual variants (${std.text.join(names, ", ")}).")
+    }
+    if primary.huntmode == "cowardly" { notes.push("Will flee from combat when attacked.") }
+    if primary.give_chase == "false" { notes.push("Does not chase players.") }
+    if primary.huntmode.contains("aggressive") { notes.push("Will attack nearby players on sight.") }
+    if primary.ops.contains("Pickpocket") { notes.push("Can be pickpocketed for Thieving experience.") }
+    if !primary.category.is_empty() && !primary.category.starts_with("category_") {
+        notes.push("Category: ${wiki.pretty_item(primary.category)}.")
+    }
+    if page.clue_tier is .Some(tier) { notes.push("Can drop ${tier.label()} clue scrolls.") }
+    if notes.is_empty() { return }
+    out.push("## Notes\n\n")
+    for note in notes { out.push("- $note\n") }
+    out.push("\n")
+}
+
+/// The quest a script under `quests/quest_NAME/` belongs to.
+priv fn quest_name(source: str) -> Option<str> {
+    let (_, below) = wiki.cut(source, "quests/quest_")?
+    .Some(wiki.pretty_item(wiki.leading_folder(below)?))
+}
