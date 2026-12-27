@@ -197,8 +197,11 @@ priv fn link_browse(url: str) -> bool needs { std.sys.Process } {
 
 priv fn link_log(line: str) needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str("$line\n")
-    // Nobody is reading the output any more. The bot can still go on.
-    let _ = try std.sys.Stdio.write_out(bytes.view_of())
+    match try std.sys.Stdio.write_out(bytes.view_of()) {
+        .Ok(_) => (),
+        // Nothing reads the output any more, as after `| head`. The bot goes on without its log.
+        .Err(err) => std.sys.Stdio.eprintln("log: $err"),
+    }
 }
 
 priv fn link_get(url: str, timeout_ms: u64) -> Fetched
