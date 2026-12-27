@@ -153,7 +153,7 @@ blood run gateway.main
 
 The game is then at `http://localhost:8888`. The gateway listens on `ws://localhost:7780` by default (configurable via `AGENT_PORT` env var).
 
-The engine keeps its settings in `server/engine/data/config/world.json`. Environment variables win over that file, and some settings are only environment variables. A `server/engine/.env` from an older checkout is turned into `world.json` once; settings that `world.json` has no place for, such as the three below, are not taken over from it.
+The engine keeps its settings in `server/engine/data/config/world.json`. Environment variables win over that file, and some settings, such as the three below, are only environment variables. Each program also reads variables from a `.env` in the folder it starts in, here `server/engine/.env`; a variable that is already set wins. A `.env` from an older checkout is turned into `world.json` once.
 
 - `NODE_TICKRATE` is the tickrate in ms (default is 400, try 200 or 30 for faster gameplay, especially useful for headless testing): `NODE_TICKRATE=200 blood run app.game.main`. You can also change it at runtime with the in-game `::speed <ms>` command (minimum 20ms, doesn't persist across restarts).
 - `NODE_PROFANITY_FILTER=false` disables the chat profanity filter (default on). The server censors chat before broadcasting and injects the setting into the browser client; headless lite runners have no config channel from the server, so also set `PROFANITY_FILTER=false` in the bot's `bot.env` (or process env) to stop their local re-censoring.

@@ -17,14 +17,18 @@ namespace webhost
 /// Calls that answer with text or bytes return the size, and `take` then copies them out.
 pub extern service Browser {
     fn log(level: i32, text: [u8]) = "host_log";
-    /// Text the page knows: `search`, `host`, `protocol`, `hostname`, `agent`, or "1" for `touch`,
-    /// `fullscreen` and `hidden` (while the page is out of sight).
+    /// Text the page knows: `agent`, `zone`, `memory`, "1" for `touch`, `fullscreen` and `hidden` (while
+    /// the page is out of sight), a part of its address, such as `search` or `host`, or a property of the
+    /// window, such as `innerWidth`.
     fn info(name: [u8]) -> u32 = "host_info";
     fn take(mut out: [u8]) = "host_take";
     fn reply(json: [u8]) = "host_reply";
+    /// A number from 0 up to 1, with 32 bits that nobody can guess.
     fn random() -> f64 = "host_random";
     /// Milliseconds on the clock that `app_tick` gets.
     fn now() -> f64 = "host_now";
+    /// Changes the page's address without loading it.
+    fn url_replace(url: [u8]) = "host_url_replace";
     fn open_url(url: [u8]) = "host_open_url";
     fn copy_text(text: [u8]) = "host_copy_text";
 
@@ -58,12 +62,15 @@ pub extern service Browser {
 
     /// Answers with `Fetched`; `a` is the HTTP status, or 0 when no answer came. `accept` may be empty.
     fn fetch(url: [u8], accept: [u8]) -> i32 = "host_fetch";
+    /// Sends `text`. Answers as `fetch` does.
+    fn post(url: [u8], text: [u8]) -> i32 = "host_post";
     /// Reads the page's own IndexedDB store. Answers with `Stored`; `a` is 1 when the key exists.
     fn db_get(key: [u8]) -> i32 = "host_db_get";
     fn db_put(key: [u8], bytes: [u8]) = "host_db_put";
     /// Reads localStorage. A missing key answers with `u32.MAX`.
     fn local_get(key: [u8]) -> u32 = "host_local_get";
     fn local_set(key: [u8], text: [u8]) = "host_local_set";
+    fn local_remove(key: [u8]) = "host_local_remove";
     /// Decodes a compressed picture. Answers with `Picture`: `a` by `b` pixels as RGBA bytes.
     fn image_decode(mime: [u8], bytes: [u8]) -> i32 = "host_image_decode";
 
@@ -75,23 +82,24 @@ pub extern service Browser {
     fn audio_gain(bus: i32, gain: f64) = "host_audio_gain";
     fn audio_stop(bus: i32) = "host_audio_stop";
 
+    // An empty `id` names the document itself.
+
     /// Inserts `html` at the end of the element with id `parent`, or of the body when there is none.
     fn dom_append(parent: [u8], html: [u8]) = "host_dom_append";
-    fn dom_remove(id: [u8]) = "host_dom_remove";
+    /// Calls a method without arguments, such as `focus`, and returns whether the element has it.
+    fn dom_call(id: [u8], method: [u8]) -> bool = "host_dom_call";
     fn dom_text(id: [u8], text: [u8]) = "host_dom_text";
     fn dom_style(id: [u8], name: [u8], value: [u8]) = "host_dom_style";
     /// A number the element with this id reports, such as `offsetWidth` or `scrollTop`.
     fn dom_number(id: [u8], name: [u8]) -> f64 = "host_dom_number";
     fn dom_set(id: [u8], name: [u8], value: [u8]) = "host_dom_set";
     fn dom_get(id: [u8], name: [u8]) -> u32 = "host_dom_get";
-    /// Moves the keyboard to the element with this id, or away from it.
-    fn dom_focus(id: [u8], on: i32) = "host_dom_focus";
     /// Reports `name` events on the element with this id as `Dom` events numbered `tag`.
     fn dom_listen(id: [u8], name: [u8], tag: i32) = "host_dom_listen";
     /// Reports what is typed into the element with this id as `KeyDown` and `KeyUp`.
     fn dom_keys(id: [u8]) = "host_dom_keys";
-    /// Calls the page's own function `name` with one number, if the page has it.
-    fn page_call(name: [u8], value: f64) = "host_page_call";
+    /// Calls a function of the page with `text`, if the page has it.
+    fn page_call(name: [u8], text: [u8]) = "host_page_call";
 }
 
 /// What happened, as numbered by `host.js`.
@@ -125,7 +133,8 @@ pub enum EventKind {
     Fetched
     Stored
     Picture
-    /// `a`, `b` are the pointer in the window; `data` is what an input element holds.
+    /// `a`, `b` are the pointer in the window; `data` is what an input element holds, or for a key its
+    /// place on the keyboard, as in `Ctrl+Alt+KeyI`.
     Dom
     /// `id` is 0 when a finger comes down, 1 when one moves and 2 when one leaves. `a` fingers are
     /// left; `data` holds each one's x and y in the window as little-endian doubles.
@@ -250,6 +259,44 @@ pub fn query_value(search: str, name: str) -> Option<str> {
         }
     }
     .None
+}
+
+/// A query string with `name` set to `value`, in place of all that it had. The rest stays, encoded as a
+/// form is.
+pub fn with_query(search: str, name: str, value: str) -> str {
+    let from: u64 = if search.starts_with("?") { 1 } else { 0 }
+    let out: Vec<str> = []
+    let mine = "${encode(name)}=${encode(value)}"
+    let found = false
+    let text = search[from..].clone()
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") ?? part.len()
+        let key = decode(part[..eq])
+        if key != name {
+            out.push("${encode(key)}=${encode(if eq < part.len() { decode(part[eq + 1..]) } else { "" })}")
+        } else if !found {
+            found = true
+            out.push(mine.clone())
+        }
+    }
+    if !found { out.push(move mine) }
+    "?${std.text.join(out, "&")}"
+}
+
+priv fn encode(text: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(text) {
+        if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '*' || c == '-' || c == '.' || c == '_' {
+            out.push(c)
+        } else if c == ' ' {
+            out.push('+')
+        } else {
+            out.push('%')
+            for digit in [c >> 4, c & 15] { out.push(if digit < 10 { '0' + digit } else { 'A' + digit - 10 }) }
+        }
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 /// Undoes form encoding. A `%` that starts no escape stays.

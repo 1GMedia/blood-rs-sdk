@@ -53,6 +53,8 @@
             width: 765px;
             height: 503px;
             display: block;
+            /* Shows until the game draws. */
+            background: black url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 765 503'%3E%3Ctext x='382' y='251' text-anchor='middle' fill='white' font-family='Arial, Helvetica, sans-serif' font-size='20' font-weight='bold'%3ELoading...%3C/text%3E%3C/svg%3E") center / 100% 100%;
             /* touch-action: none; */
             -webkit-touch-callout: none;
             -webkit-user-select: none;
@@ -64,6 +66,15 @@
             -webkit-tap-highlight-color: rgba(255, 255, 255, 0);
             z-index: -1;
             image-rendering: pixelated;
+        }
+
+        /* As large as the window allows, which is also how the program begins without a touch screen. */
+        @media not (any-pointer: coarse) {
+            canvas {
+                --room: calc(100vh - max(5vh, 40px));
+                width: min(100vw, var(--room) * 765 / 503);
+                height: min(100vw * 503 / 765, var(--room));
+            }
         }
 
         html:-webkit-full-screen {
@@ -120,233 +131,6 @@
             display: none;
         }
     </style>
-
-    <script>
-        function isTouchDevice() {
-            return (('ontouchstart' in window) ||
-                (navigator.maxTouchPoints > 0) ||
-                (navigator.msMaxTouchPoints > 0));
-        }
-
-        function isMobile() {
-            if (/Android|webOS|iPhone|iPad|iPod|BlackBerry|Windows Phone|Mobile/i.test(navigator.userAgent)) {
-                return true;
-            }
-
-            return isTouchDevice();
-        }
-
-        function toggleFullscreen() {
-            if (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement) {
-                if (document.exitFullscreen) {
-                    document.exitFullscreen();
-                } else if (document.webkitExitFullscreen) {
-                    document.webkitExitFullscreen();
-                } else if (document.mozCancelFullScreen) {
-                    document.mozCancelFullScreen();
-                } else if (document.msExitFullscreen) {
-                    document.msExitFullscreen();
-                }
-            } else {
-                let element = document.getElementById('canvas');
-
-                if (element.requestFullscreen) {
-                    element.requestFullscreen();
-                } else if (element.webkitRequestFullscreen) {
-                    element.webkitRequestFullscreen();
-                } else if (element.mozRequestFullScreen) {
-                    element.mozRequestFullScreen();
-                } else if (element.msRequestFullscreen) {
-                    element.msRequestFullscreen();
-                }
-            }
-        }
-
-        function saveScreenshot() {
-            document.getElementById('screenshot').download = 'screenshot-' + Math.floor(Date.now() / 1000) + '.png';
-            document.getElementById('screenshot').href = document.getElementById('canvas').toDataURL('image/png').replace(/^data:image\/[^;]/, 'data:application/octet-stream');
-        }
-
-        function hideControls() {
-            document.getElementById('controls').style.display = 'none';
-            document.getElementById('hide-message').style.display = '';
-
-            let size = localStorage.getItem('canvasSize');
-            if (size === 'auto') { document.getElementById('canvas').style.height = '93vh'; }
-
-            countDown = 0;
-            hideMessage();
-
-            localStorage.setItem('hideControls', true);
-        }
-
-        let timer;
-        let countDown = 0;
-        let countDownMax = 10;
-        function hideMessage() {
-            if (countDown >= countDownMax) {
-                document.getElementById('hide-message').style.display = 'none';
-                let size = localStorage.getItem('canvasSize');
-                if (size) { setSize(size); }
-                return;
-            }
-
-            document.getElementById('count-down').textContent = (countDownMax - countDown) + 's';
-
-            // Recalculate canvas size while timer is showing
-            let size = localStorage.getItem('canvasSize');
-            if (size === 'auto') { setSize(size); }
-
-            countDown++;
-            timer = setTimeout(hideMessage, 1000);
-        }
-
-        function showControls() {
-            clearTimeout(timer);
-
-            document.getElementById('controls').style.display = '';
-            document.getElementById('hide-message').style.display = 'none';
-
-            let size = localStorage.getItem('canvasSize');
-            if (size) { setSize(size); }
-
-            localStorage.removeItem('hideControls');
-        }
-
-        document.addEventListener('keydown', function (e) {
-            if ((e.ctrlKey || e.metaKey) && e.altKey) {
-                if (e.code === 'KeyI') {
-                    e.preventDefault();
-                    let controls = localStorage.getItem('hideControls');
-                    if (controls) {
-                        showControls();
-                    }
-                    else {
-                        hideControls();
-                    }
-                }
-            }
-        });
-
-        // Favicon switching based on bot connection state
-        function setFaviconConnected(connected) {
-            const favicon = document.getElementById('favicon');
-            if (favicon) {
-                favicon.href = connected ? '/favicon.ico' : '/favicon-disconnected.ico';
-            }
-        }
-
-        // Expose globally for SDK to call
-        window.setFaviconConnected = setFaviconConnected;
-
-        function loadSettings() {
-            setFilter((localStorage.getItem('filtering') == 'true') ? 'pixelated' : 'auto');
-            if (isMobile()) {
-                const keyboardChoiceContainerElement = document.getElementById('mobilekeyboard-container');
-                const keyboardChoiceElement = document.getElementById('mobilekeyboard');
-                keyboardChoiceContainerElement.style.display = 'inline-block';
-                let mobilekeyboard = localStorage.getItem('mobileKeyboardMode');
-                if (mobilekeyboard === 'canvas') {
-                    keyboardChoiceElement.value = 'canvas';
-                } else if (mobilekeyboard === 'native') {
-                    keyboardChoiceElement.value = 'native';
-                } else {
-                    // Unset choice = hybrid
-                    keyboardChoiceElement.value = 'hybrid';
-                }
-            } else {
-                let size = localStorage.getItem('canvasSize') || 'auto';
-                setSize(size);
-
-                let controls = localStorage.getItem('hideControls');
-                if (controls === 'true') { hideControls(); }
-            }
-        }
-
-        function setKeyboardChoice(ev) {
-            const target = document.getElementById('mobilekeyboard').value;
-            localStorage.setItem('mobileKeyboardMode', target);
-            alert('Please reload the page to apply the changes.');
-        }
-
-        function setSize(size) {
-            let canvas = document.getElementById('canvas');
-            if (size == null) { size = document.getElementById('size').value; }
-
-            switch (size) {
-                default:
-                case '1':
-                case '2':
-                case '3':
-                    canvas.style.width = (765 * parseInt(size)) + 'px';
-                    canvas.style.height = (503 * parseInt(size)) + 'px';
-                    canvas.style.maxWidth = 'none';
-                    canvas.style.maxHeight = 'none';
-                    break;
-                case 'auto':
-                    // Calculate available space
-                    let reservedHeight;
-                    const controlsVisible = document.getElementById('controls').style.display !== 'none';
-                    const timerVisible = document.getElementById('hide-message').style.display !== 'none';
-
-                    if (controlsVisible) {
-                        // Reserve space for controls with minimum height
-                        reservedHeight = Math.max(window.innerHeight * 0.05, 32 + 8); // Increased buffer
-                    } else if (timerVisible) {
-                        // Reserve space for timer with minimum height  
-                        reservedHeight = Math.max(window.innerHeight * 0.05, 32 + 8); // Increased buffer
-                    } else {
-                        reservedHeight = 0;
-                    }
-
-                    const availableHeight = window.innerHeight - reservedHeight;
-                    const availableWidth = window.innerWidth;
-
-                    // Canvas aspect ratio (765:503)
-                    const aspectRatio = 765 / 503;
-
-                    // Calculate scale based on both dimensions
-                    const scaleByHeight = availableHeight / 503;
-                    const scaleByWidth = availableWidth / 765;
-
-                    // Use the smaller scale to ensure it fits in both directions
-                    const scale = Math.min(scaleByHeight, scaleByWidth);
-
-                    canvas.style.width = (765 * scale) + 'px';
-                    canvas.style.height = (503 * scale) + 'px';
-                    canvas.style.maxWidth = '100vw';
-                    canvas.style.maxHeight = availableHeight + 'px';
-                    break;
-            }
-            document.getElementById('size').value = size;
-            localStorage.setItem('canvasSize', size);
-        }
-
-        window.addEventListener('resize', function () {
-            let size = localStorage.getItem('canvasSize');
-            if (size === 'auto') {
-                setSize('auto');
-            }
-        });
-
-        function setFilter(type) {
-            let canvas = document.getElementById('canvas');
-            let filterSelect = 'auto';
-            switch (type) {
-                default:
-                case 'dropdown':
-                    filterSelect = document.getElementById('filtering').value;
-                    localStorage.setItem('filtering', filterSelect == 'auto' ? false : true);
-                    break;
-                case 'pixelated':
-                case 'auto':
-                    filterSelect = type;
-                    document.getElementById('filtering').value = type;
-                    break;
-            }
-            canvas.style.imageRendering = filterSelect;
-        }
-    </script>
 </head>
 
 <body>
@@ -358,7 +142,7 @@
         </div>
 
         <div class="centered" id="controls">
-            <select id="size" name="size" onchange="setSize();">
+            <select id="size" name="size">
                 <optgroup>
                     <option value="1" id="1">1x Size</option>
                     <option value="2" id="2">2x Size</option>
@@ -366,14 +150,14 @@
                     <option value="auto" id="auto" selected>Auto Sizing</option>
                 </optgroup>
             </select> |
-            <select id="filtering" name="filtering" onchange="setFilter('dropdown');">
+            <select id="filtering" name="filtering">
                 <optgroup>
                     <option value="auto" id="auto">Auto Scaling</option>
                     <option value="pixelated" id="pixelated">Pixel Scaling</option>
                 </optgroup>
             </select> |
             <span id="mobilekeyboard-container">
-                <select id="mobilekeyboard" name="mobilekeyboard" onchange="setKeyboardChoice();">
+                <select id="mobilekeyboard" name="mobilekeyboard">
                     <optgroup>
                         <option value="hybrid" id="hybrid">Hybrid keyboard</option>
                         <option value="canvas" id="canvas">Canvas keyboard</option>
@@ -381,9 +165,9 @@
                     </optgroup>
                 </select> |
             </span>
-            <a class="green" href="#" id="fullscreen" onclick="toggleFullscreen();">Go Fullscreen</a> |
-            <a class="green" href="#" id="screenshot" onclick="saveScreenshot();">Take screenshot</a> |
-            <a class="green" href="#" id="hide" onclick="hideControls();">Hide controls</a> |
+            <a class="green" href="#" id="fullscreen">Go Fullscreen</a> |
+            <a class="green" href="#" id="screenshot">Take screenshot</a> |
+            <a class="green" href="#" id="hide">Hide controls</a> |
             <a class="green" href="/mapview/" target="_blank">Map</a> |
             <a class="green" href="/hiscores">Hiscores</a> |
             <a class="green" href="https://discord.gg/3DcuU5cMJN" target="_blank">Discord</a> |
@@ -395,30 +179,10 @@
         </div>
     </center>
 
-    <script>
-        const canvas = document.getElementById('canvas');
-
-        if (canvas) {
-            const ctx = canvas.getContext('2d');
-
-            ctx.fillStyle = 'black';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-            ctx.fillStyle = 'white';
-            ctx.font = 'bold 20px Arial';
-            ctx.textAlign = 'center';
-            ctx.fillText('Loading...', canvas.width / 2, canvas.height / 2);
-        }
-    </script>
-
+    <!-- The program in client.wasm runs the game and the tools below it. -->
     <script type="module">
         import { Client } from './client/client.js?v=<%= cachebust %>';
-
-        (() => {
-            new Client(<%= nodeid %>, <%= lowmem %>, <%= members %>, undefined, <%= profanityFilter %>);
-        })();
-
-        loadSettings();
+        new Client(<%= nodeid %>, <%= lowmem %>, <%= members %>, undefined, <%= profanityFilter %>);
     </script>
 </body>
 

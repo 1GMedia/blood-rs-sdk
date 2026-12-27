@@ -26,14 +26,14 @@ function makeTimer(wake) {
 
 /** Starts the module at `url`. Resolves to `call(name, ...args)`, which reaches `app_call`. */
 export async function start(url, args = '', canvas = document.getElementById('canvas')) {
-    const ctx = canvas?.getContext('2d', { desynchronized: false, alpha: false });
     const sockets = new Map(), buses = [];
-    let e, app, next = 1, pending = new Uint8Array(), answer, busy = false, dead = false, db, sound;
+    let e, app, ctx, next = 1, pending = new Uint8Array(), answer, busy = false, dead = false, db, sound;
 
     const bytes = (p, n) => new Uint8Array(e.memory.buffer, p >>> 0, n);
     const str = (p, n) => text.decode(bytes(p, n));
     const keep = b => (pending = b, b.length);
-    const byId = (p, n) => document.getElementById(str(p, n));
+    const byId = (p, n) => n ? document.getElementById(str(p, n)) : document;
+    const attempt = (run, otherwise) => { try { return run(); } catch (err) { console.warn(err); return otherwise; } };
 
     /** The code of the last trap and where it was. The place is missing for traps that do not record one. */
     function trapText() {
@@ -110,6 +110,15 @@ export async function start(url, args = '', canvas = document.getElementById('ca
         return 1;
     }
 
+    function request(url, options) {
+        const id = next++;
+        fetch(url, options)
+            .then(async r => [r.status, new Uint8Array(await r.arrayBuffer())])
+            .catch(err => (console.warn(err), [0]))
+            .then(([status, body]) => send(FETCHED, id, status, 0, body));
+        return id;
+    }
+
     const key = kind => ev => {
         const bits = ev.ctrlKey | (!ev.code && !ev.isTrusted) << 2;
         if (send(kind, bits, 0, 0, utf8.encode(ev.key))) ev.preventDefault();
@@ -123,12 +132,13 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             if (name === 'zone') return keep(utf8.encode(String(new Date().getTimezoneOffset())));
             if (name === 'memory') return keep(utf8.encode(String(e.memory.buffer.byteLength)));
             const flags = { touch, hidden: document.hidden, fullscreen: document.fullscreenElement };
-            return keep(utf8.encode(name === 'agent' ? navigator.userAgent : name in flags ? flags[name] ? '1' : '' : location[name]));
+            return keep(utf8.encode(name === 'agent' ? navigator.userAgent : name in flags ? flags[name] ? '1' : '' : location[name] ?? window[name]));
         },
         host_take: (p, n) => bytes(p, n).set(pending),
         host_reply: (p, n) => { answer = JSON.parse(str(p, n)); },
-        host_random: () => Math.random(),
+        host_random: () => crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32,
         host_now: () => performance.now(),
+        host_url_replace: (p, n) => attempt(() => history.replaceState({}, '', str(p, n))),
         host_open_url: (p, n) => { window.open(str(p, n), '_blank'); },
         host_copy_text: (p, n) => { navigator.clipboard?.writeText(str(p, n)).catch(console.warn); },
 
@@ -197,14 +207,8 @@ export async function start(url, args = '', canvas = document.getElementById('ca
         host_socket_buffered: id => sockets.get(id)?.bufferedAmount ?? 0,
         host_socket_close: id => { sockets.get(id)?.close(); },
 
-        host_fetch(p, n, ap, an) {
-            const id = next++, accept = str(ap, an);
-            fetch(str(p, n), accept ? { headers: { accept } } : undefined)
-                .then(async r => [r.status, new Uint8Array(await r.arrayBuffer())])
-                .catch(err => (console.warn(err), [0]))
-                .then(([status, body]) => send(FETCHED, id, status, 0, body));
-            return id;
-        },
+        host_fetch: (p, n, ap, an) => request(str(p, n), an ? { headers: { accept: str(ap, an) } } : undefined),
+        host_post: (p, n, tp, tn) => request(str(p, n), { method: 'POST', body: str(tp, tn) }),
         host_db_get(p, n) {
             const id = next++, key = str(p, n);
             store('readonly', s => s.get(key))
@@ -217,10 +221,11 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             store('readwrite', s => s.put(value, key)).catch(console.warn);
         },
         host_local_get(p, n) {
-            const value = localStorage.getItem(str(p, n));
+            const value = attempt(() => localStorage.getItem(str(p, n)), null);
             return value === null ? -1 : keep(utf8.encode(value));
         },
-        host_local_set: (kp, kn, p, n) => localStorage.setItem(str(kp, kn), str(p, n)),
+        host_local_set: (kp, kn, p, n) => attempt(() => localStorage.setItem(str(kp, kn), str(p, n))),
+        host_local_remove: (p, n) => attempt(() => localStorage.removeItem(str(p, n))),
         host_image_decode(mp, mn, p, n) {
             const id = next++, img = new Image();
             img.onload = () => {
@@ -268,17 +273,22 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             buses[i]?.playing.clear();
         },
 
-        host_dom_append: (ip, il, p, n) => (byId(ip, il) ?? document.body).insertAdjacentHTML('beforeend', str(p, n)),
-        host_dom_remove: (p, n) => { byId(p, n)?.remove(); },
+        host_dom_append: (ip, il, p, n) => (il && byId(ip, il) || document.body).insertAdjacentHTML('beforeend', str(p, n)),
+        host_dom_call(ip, il, np, nn) {
+            const el = byId(ip, il), name = str(np, nn);
+            if (typeof el?.[name] !== 'function') return 0;
+            el[name]();
+            return 1;
+        },
         host_dom_text: (ip, il, p, n) => { const el = byId(ip, il); if (el) el.textContent = str(p, n); },
         host_dom_style: (ip, il, np, nn, p, n) => { byId(ip, il)?.style.setProperty(str(np, nn), str(p, n)); },
         host_dom_number: (ip, il, np, nn) => Number(byId(ip, il)?.[str(np, nn)]) || 0,
         host_dom_set: (ip, il, np, nn, p, n) => { const el = byId(ip, il); if (el) el[str(np, nn)] = str(p, n); },
         host_dom_get: (ip, il, np, nn) => keep(utf8.encode(String(byId(ip, il)?.[str(np, nn)] ?? ''))),
-        host_dom_focus: (p, n, on) => { const el = byId(p, n); if (on) el?.focus(); else el?.blur(); },
         host_dom_listen(p, n, np, nn, tag) {
             byId(p, n)?.addEventListener(str(np, nn), ev => {
-                if (send(DOM, tag, ev.clientX, ev.clientY, utf8.encode(ev.target.value ?? ''))) ev.preventDefault();
+                const typed = ev.code && ((ev.ctrlKey || ev.metaKey ? 'Ctrl+' : '') + (ev.altKey ? 'Alt+' : '') + ev.code);
+                if (send(DOM, tag, ev.clientX, ev.clientY, utf8.encode(typed || (ev.target.value ?? '')))) ev.preventDefault();
             });
         },
         host_dom_keys(p, n) {
@@ -291,12 +301,14 @@ export async function start(url, args = '', canvas = document.getElementById('ca
                 if (ev.inputType === 'insertText' && ev.data) for (const kind of [KEY_DOWN, KEY_UP]) send(kind, 0, 0, 0, utf8.encode(ev.data));
             });
         },
-        host_page_call: (p, n, value) => { window[str(p, n)]?.(value); },
+        host_page_call: (np, nn, p, n) => { window[str(np, nn)]?.(str(p, n)); },
     };
 
     const wasm = await fetch(url).then(r => r.arrayBuffer());
     e = (await WebAssembly.instantiate(wasm, { env })).instance.exports;
     e.__wasm_call_ctors?.();
+    // What the page shows behind an empty canvas stays until here.
+    ctx = canvas?.getContext('2d', { desynchronized: false, alpha: false });
     app = enter(() => lend(utf8.encode(args), (p, n) => e.app_start(p, n)));
 
     if (canvas) {
@@ -345,8 +357,9 @@ export async function start(url, args = '', canvas = document.getElementById('ca
 
 /** The class with which a page runs the module at `url`: `new` passes `settings` and what it is given to
  *  `app_start`. Members named in `fields` and `methods` reach `app_call`, and until the module runs they
- *  give the value listed there. Those in `waits` resolve once the program is not `busy`. */
-export const pageClass = (url, settings, fields, methods, waits = []) => class {
+ *  give the value listed there. Those in `waits` resolve once the program is not `busy`. The names in
+ *  `globals` become functions of the page. */
+export const pageClass = (url, settings, fields, methods, waits = [], globals = []) => class {
     constructor(...given) {
         let call = name => fields[name] ?? methods[name];
         const ready = start(url, JSON.stringify({ ...settings, given })).then(running => (call = running));
@@ -357,5 +370,6 @@ export const pageClass = (url, settings, fields, methods, waits = []) => class {
             call(name, ...params);
             while (call('busy')) await new Promise(done => setTimeout(done, 100));
         };
+        for (const name of globals) window[name] = this[name] ?? ((...params) => call(name, ...params));
     }
 };

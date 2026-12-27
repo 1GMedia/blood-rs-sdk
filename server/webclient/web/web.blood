@@ -55,9 +55,13 @@ priv fn given(args: [u8], i: u64) -> f64 fails { std.json.Bad } {
 @export("app_call")
 pub fn app_call(app: u64, name: [u8], args: [u8]) needs { webhost.Browser } {
     std.hot.with_box_mut<client.Client, ()>(app) { mut c =>
-        match c.page_call(std.text.from_utf8_lossy(name), args) {
-            .Some(answer) => webhost.Browser.reply(answer)
-            .None => webhost.warn("unknown call")
+        let what = std.text.from_utf8_lossy(name)
+        if c.tools_call(what, args) is .Some(answer) {
+            webhost.Browser.reply(answer)
+        } else if c.page_call(what, args) is .Some(answer) {
+            webhost.Browser.reply(answer)
+        } else {
+            webhost.warn("unknown call")
         }
     }
 }

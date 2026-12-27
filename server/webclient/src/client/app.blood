@@ -8,6 +8,7 @@ pub fn Client.begin(mut c: Client) needs { webhost.Browser } {
     c.shell.mobile = is_mobile()
     c.keyboard.setup()
     if !c.setup.low_mem { c.sound.start() }
+    c.tools_begin()
 }
 
 /// Runs what is due, and returns how many milliseconds to wait before the next call.
@@ -18,6 +19,7 @@ pub fn Client.run(mut c: Client, now: f64, date: f64) -> f64 needs { webhost.Bro
     c.flames_turn()
     c.sound.music_turn(now)
     c.bot_clock()
+    c.tools_clock()
     if c.is_loaded() { c.mouse_track.record(now, c.shell.mouse_x, c.shell.mouse_y) }
     if now >= c.due { c.due = webhost.Browser.now() + c.step() }
     std.num.clamp(c.due - webhost.Browser.now(), 1.0, IDLE_WAIT)
@@ -65,6 +67,8 @@ priv fn Client.play(mut c: Client) -> f64 needs { webhost.Browser } {
 pub fn Client.on(mut c: Client, kind: webhost.EventKind, id: i32, a: f64, b: f64, data: [u8]) -> bool needs { webhost.Browser } {
     if c.bot_event(kind, id, a, b, data) { return true }
     match kind {
+        .Dom => return c.tools_event(id, std.text.from_utf8_lossy(data))
+        .Resize => c.tools.refit()
         .MouseDown | .MouseUp | .PointerDown | .PointerUp | .PointerEnter | .PointerLeave | .PointerMove => c.pointer(kind, id, a, b, data)
         .KeyDown | .KeyUp => return c.shell.key(c.now, std.text.from_utf8_lossy(data), id, kind == .KeyDown)
         .Focus => c.focus(true)
