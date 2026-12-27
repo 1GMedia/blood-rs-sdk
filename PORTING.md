@@ -155,3 +155,19 @@ reference output. Print reference values from the original code and put them in 
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
+- `lite` reads and drops what only matters for drawing: colours, models, animations and positions of
+  interface parts, scrolling, sounds and projectiles.
+- `lite` answers an action on an unknown loc with `target_not_found` or `invalid_target`, and an unknown
+  action at once. The original left the queue waiting for both. When an action runs out of time, its
+  unanswered number question is forgotten too.
+- `lite` refuses `::` commands over 254 characters, which don't fit their packet, and coordinates outside
+  the world. A damaged interface script counts as -1 instead of running for ever.
+- `lite` gives up a login step after 30 seconds. The original waited for ever.
+- `lite` puts the keys of its JSON in the order of the `sdk` types. The values are the same.
+- `lite` keeps the files of each server once per process, so the first login to a server decides the
+  chat filter for all. A cache that can't be written only causes a warning.
+- `lite.swarm` logs in up to eight bots at a time. `lite.bench` shows no JavaScript heap, and leaves out
+  the check that clients share no interface parts, which can't happen here.
+- `bench-browser.ts` has no replacement. It measures the original client in Chrome.
+- `server/webclient/src/lite` keeps the runner, which `CLAUDE.md` and the SDK's messages name, and the
+  files the bot bridge's tests use.
