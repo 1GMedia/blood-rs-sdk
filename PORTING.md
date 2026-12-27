@@ -15,7 +15,8 @@ same commit that finishes the replacement.
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
 | `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
 | `engine` | `server/engine` | the rest of engine `src` |
-| `packer` | `server/packer` | engine `tools` |
+| `packer` | `server/packer` | engine `tools`, web client `rsa.ts`, the content's Git hook script |
+| `setup` | `server/setup` | engine `src/setup.ts`, `view/setup.ejs` |
 | `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
 | `sdk` | `sdk` | `sdk` |
 | `gateway` | `server/gateway` | `server/gateway` |
@@ -171,3 +172,38 @@ reference output. Print reference values from the original code and put them in 
 - `bench-browser.ts` has no replacement. It measures the original client in Chrome.
 - `server/webclient/src/lite` keeps the runner, which `CLAUDE.md` and the SDK's messages name, and the
   files the bot bridge's tests use.
+- `packer build`:
+  - It keeps no `.stamps` files. Everything is made again when the `packer` program is newer than its
+    output. The original did that per packer when one of its own files changed.
+  - `maps-client` and `maps-server` have a manifest each. The original had one `maps` manifest.
+  - Files in the zip archives carry a fixed date, and gzip bytes differ as above. So `versionlist` differs
+    in its table of checksums, and `main_file_cache.*` and `ondemand.zip` in their compressed bytes.
+  - An image with more than 255 colours is refused. The original merged colours until they fitted.
+  - Errors in a config name the right line. The original's number was one too high.
+  - A `.env` file is read but not turned into `world.json`, and environment variables do not count.
+  - `worldmap.jag` is also made again when a loc, npc or floor changes.
+  - A map line that is not of the expected form is an error. The original skipped or misread some.
+- `packer` commands that unpack:
+  - PNG files are compressed differently. The pixels are the same.
+  - `show worldmap`, `show midi-index` and `show model-index` print names the original left empty.
+    `diff-caches` reports changes the original missed.
+  - Interface scripts without a name are numbered `script1op1`, `script2op1` and so on.
+  - A bad row in a table of spawns is an error with its file and line. Spawns outside every map are
+    listed as they stand in the table.
+  - `sounds render` replaces `Generate.ts`. `sounds rename` says why it does nothing.
+- `packer final-newlines` replaces the content's hook script. It works on the `scripts` folder beside the
+  hook. The original looked for `scripts` at the top of the repository, where this repository has none.
+- `packer.admin.main` replaces `tools/server`, `tools/telemetry` and `tools/bench`:
+  - `relocate`, `grant` and `remove` share one procedure and one wording. Each checks its arguments, makes
+    no change when the save is already as asked, and honours `QUIET_MS` and `VERIFY_MS`.
+  - `census` and `owners` skip a save that ends early. The original counted a part of it.
+  - `census-page` escapes the title and date.
+  - `backup-playtime` copies the ledger with its log, as `bsqlite` has neither `ATTACH` nor `VACUUM INTO`.
+    Stop the server first, as before.
+  - `new-keys` replaces `rsa.ts` in the engine and in the web client. It writes the pair to `data/config`
+    and the public key to `server/webclient/.env`, where it keeps the other lines.
+  - `bench frames` measures the gateway's frames without a socket, at the one compression level it uses.
+  - `bench/socket-memory.ts` has no replacement, as it tests Bun's own socket buffers. Of
+    `bench/network-hotpaths.ts`, the parts on `ClientSocket` and on a player's zones are not ported.
+- `setup` offers no MySQL and so no multi-world preset. Its page is drawn by the server and needs no script.
+  It refuses a form that another site sends, does not show MySQL's password, and keeps whole numbers only.
