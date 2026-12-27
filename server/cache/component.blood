@@ -1,0 +1,262 @@
+namespace rscache.com_type
+
+pub const LAYER: i32 = 0
+pub const UNUSED: i32 = 1
+pub const INVENTORY: i32 = 2
+pub const RECT: i32 = 3
+pub const TEXT: i32 = 4
+pub const SPRITE: i32 = 5
+pub const MODEL: i32 = 6
+pub const INVENTORY_TEXT: i32 = 7
+
+namespace rscache.com_button
+
+pub const NONE: i32 = 0
+pub const NORMAL: i32 = 1
+pub const TARGET: i32 = 2
+pub const CLOSE: i32 = 3
+pub const TOGGLE: i32 = 4
+pub const SELECT: i32 = 5
+pub const PAUSE: i32 = 6
+
+/// What a spell or a used item may be aimed at, as flags in `Component.action_target`.
+namespace rscache.com_target
+
+pub const OBJ: i32 = 1
+pub const NPC: i32 = 2
+pub const LOC: i32 = 4
+pub const PLAYER: i32 = 8
+pub const HELD: i32 = 16
+
+namespace rscache
+
+/// One part of an interface.
+@derive(Show)
+pub struct Component {
+    pub id: i32 = -1
+    pub root_layer: i32 = -1
+    pub name: str = ""
+    pub overlay: bool = false
+    /// One of `rscache.com_type`.
+    pub com_type: i32 = -1
+    /// One of `rscache.com_button`.
+    pub button_type: i32 = -1
+    pub client_code: i32 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub trans: i32 = 0
+    pub over_layer: i32 = -1
+    pub script_comparator: Vec<i32> = []
+    pub script_operand: Vec<i32> = []
+    pub scripts: Vec<Vec<i32>> = []
+    pub scroll: i32 = 0
+    pub hide: bool = false
+    /// Its items can be dragged between slots.
+    pub draggable: bool = false
+    /// Its items have menu options.
+    pub operable: bool = false
+    /// Its items can be used on others.
+    pub usable: bool = false
+    pub swappable: bool = false
+    pub margin_x: i32 = 0
+    pub margin_y: i32 = 0
+    pub slot_graphics: Vec<SlotGraphic> = []
+    pub iop: Vec<str> = []
+    pub fill: bool = false
+    pub center: bool = false
+    pub font: i32 = 0
+    pub shadowed: bool = false
+    pub text: str = ""
+    pub active_text: str = ""
+    pub colour: i32 = 0
+    pub active_colour: i32 = 0
+    pub over_colour: i32 = 0
+    pub active_over_colour: i32 = 0
+    pub graphic: str = ""
+    pub active_graphic: str = ""
+    pub model: i32 = -1
+    pub active_model: i32 = -1
+    pub anim: i32 = -1
+    pub active_anim: i32 = -1
+    pub zoom: i32 = 0
+    pub xan: i32 = 0
+    pub yan: i32 = 0
+    pub action_verb: str = ""
+    pub action: str = ""
+    /// A set of `rscache.com_target` flags, or -1.
+    pub action_target: i32 = -1
+    pub option: str = ""
+    pub children: Vec<ComponentChild> = []
+}
+
+/// What an empty inventory slot shows.
+@derive(Show)
+pub struct SlotGraphic {
+    pub slot: i32
+    pub x: i32
+    pub y: i32
+    pub graphic: str
+}
+
+@derive(Copy, Show)
+pub struct ComponentChild {
+    pub id: i32
+    pub x: i32
+    pub y: i32
+}
+
+/// Every interface component, by id and by script name.
+pub struct Components {
+    /// By id. A gap has id -1.
+    pub all: Vec<Component> = []
+    pub ids: Map<str, i32> = Map.new()
+}
+
+pub fn Components.get(c: Components, id: i32) -> Option<view Component> {
+    if id < 0 { return .None }
+    let .Some(com) = c.all.get_view(id.to_u64()) else { return .None }
+    if com.id == -1 { .None } else { .Some(com) }
+}
+
+/// The id of the component called `name`, or -1.
+pub fn Components.id_of(c: Components, name: str) -> i32 { c.ids.get_cloned(name) ?? -1 }
+
+pub fn Components.by_name(c: Components, name: str) -> Option<view Component> { c.get(c.id_of(name)) }
+
+/// Reads the client's interface archive and the server's names for it. A missing archive gives none.
+pub fn Components.load(dir: str) -> Components needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+    let path = "$dir/client/interface"
+    if !std.sys.Fs.exists(path)? { return Components {} }
+    let jag = rscache.load_jag(path)?
+    if !jag.has("data") { return Components {} }
+    Components.parse(rscache.read_jag(jag, "data")?, rsio.Packet.load("$dir/server/interface.dat")?)?
+}
+
+pub fn Components.parse(move client: rsio.Packet, move server: rsio.Packet) -> Components fails { CacheError } {
+    let out = Components {}
+    // Both files start with a count that nothing needs.
+    let _ = client.g2()
+    let root_layer = -1
+    while client.available() > 0 {
+        let id = client.g2()
+        if id == 65535 {
+            root_layer = client.g2()
+            id = client.g2()
+        }
+        let com = Component { id, root_layer }
+        read_component(mut com, mut client)
+        while out.all.len() <= id.to_u64() { out.all.push(Component {}) }
+        out.all[id.to_u64()] = move com
+    }
+    let _ = server.g2()
+    while server.available() > 0 {
+        let id = server.g2()
+        let name = server.gjstr()
+        let overlay = server.gbool()
+        if id.to_u64() < out.all.len() {
+            out.all[id.to_u64()].name = name.clone()
+            out.all[id.to_u64()].overlay = overlay
+        }
+        out.ids.insert(name, id)
+    }
+    if client.overrun || server.overrun { fail CacheError.Truncated { kind: "interface" } }
+    out
+}
+
+/// An id stored as two bytes, or as a single 0 for none.
+priv fn read_opt_id(mut dat: rsio.Packet, none: i32) -> i32 {
+    let hi = dat.g1()
+    if hi == 0 { none } else { ((hi - 1) << 8) + dat.g1() }
+}
+
+priv fn read_component(mut com: Component, mut dat: rsio.Packet) {
+    com.com_type = dat.g1()
+    com.button_type = dat.g1()
+    com.client_code = dat.g2()
+    com.width = dat.g2()
+    com.height = dat.g2()
+    com.trans = dat.g1()
+    com.over_layer = read_opt_id(mut dat, -1)
+    for _ in 0..dat.g1() {
+        com.script_comparator.push(dat.g1())
+        com.script_operand.push(dat.g2())
+    }
+    com.scripts = [[dat.g2() for _ in 0..dat.g2()] for _ in 0..dat.g1()]
+    match com.com_type {
+        rscache.com_type.LAYER => {
+            com.scroll = dat.g2()
+            com.hide = dat.gbool()
+            com.children = [ComponentChild { id: dat.g2(), x: dat.g2s(), y: dat.g2s() } for _ in 0..dat.g2()]
+        }
+        rscache.com_type.UNUSED => dat.skip(10)
+        rscache.com_type.INVENTORY => {
+            com.draggable = dat.gbool()
+            com.operable = dat.gbool()
+            com.usable = dat.gbool()
+            com.swappable = dat.gbool()
+            com.margin_x = dat.g1()
+            com.margin_y = dat.g1()
+            for slot in 0i32..20 {
+                if dat.gbool() { com.slot_graphics.push(SlotGraphic { slot, x: dat.g2s(), y: dat.g2s(), graphic: dat.gjstr() }) }
+            }
+            com.iop = [dat.gjstr() for _ in 0..5]
+            read_action(mut com, mut dat)
+        }
+        rscache.com_type.RECT => {
+            com.fill = dat.gbool()
+            read_colours(mut com, mut dat)
+        }
+        rscache.com_type.TEXT => {
+            read_font(mut com, mut dat)
+            com.text = dat.gjstr()
+            com.active_text = dat.gjstr()
+            read_colours(mut com, mut dat)
+        }
+        rscache.com_type.SPRITE => {
+            com.graphic = dat.gjstr()
+            com.active_graphic = dat.gjstr()
+        }
+        rscache.com_type.MODEL => {
+            com.model = read_opt_id(mut dat, 0)
+            com.active_model = read_opt_id(mut dat, 0)
+            com.anim = read_opt_id(mut dat, -1)
+            com.active_anim = read_opt_id(mut dat, -1)
+            com.zoom = dat.g2()
+            com.xan = dat.g2()
+            com.yan = dat.g2()
+        }
+        rscache.com_type.INVENTORY_TEXT => {
+            read_font(mut com, mut dat)
+            com.colour = dat.g4s()
+            com.margin_x = dat.g2s()
+            com.margin_y = dat.g2s()
+            com.operable = dat.gbool()
+            com.iop = [dat.gjstr() for _ in 0..5]
+        }
+        _ => {}
+    }
+    match com.button_type {
+        rscache.com_button.TARGET => read_action(mut com, mut dat)
+        rscache.com_button.NORMAL | rscache.com_button.TOGGLE | rscache.com_button.SELECT | rscache.com_button.PAUSE => com.option = dat.gjstr()
+        _ => {}
+    }
+}
+
+priv fn read_action(mut com: Component, mut dat: rsio.Packet) {
+    com.action_verb = dat.gjstr()
+    com.action = dat.gjstr()
+    com.action_target = dat.g2()
+}
+
+priv fn read_font(mut com: Component, mut dat: rsio.Packet) {
+    com.center = dat.gbool()
+    com.font = dat.g1()
+    com.shadowed = dat.gbool()
+}
+
+priv fn read_colours(mut com: Component, mut dat: rsio.Packet) {
+    com.colour = dat.g4s()
+    com.active_colour = dat.g4s()
+    com.over_colour = dat.g4s()
+    com.active_over_colour = dat.g4s()
+}

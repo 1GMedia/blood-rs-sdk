@@ -52,3 +52,8 @@ reference output. Print reference values from the original code and put them in 
 ## Differences
 
 - `rsio.gzip` writes different compressed bytes than zlib. The unpacked bytes are the same.
+- `rscache` refuses a varp, varbit, varn or vars record with an unknown opcode. The original printed
+  a line and read on from the wrong place.
+- `rscache` filters each chat message when asked. The original kept the last answer, because it
+  filtered once per listener; callers now filter once per message.
+- `rscache.unpack_sprites` compresses PNG files differently. The pixels are the same.

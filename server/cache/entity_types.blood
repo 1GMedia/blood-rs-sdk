@@ -1,0 +1,455 @@
+namespace rscache
+
+/// A piece of scenery.
+@derive(Show)
+pub struct LocType {
+    pub id: i32
+    pub debugname: str = ""
+    pub models: Vec<i32> = []
+    /// The shape each model is for. Empty when every model is for the centrepiece shape.
+    pub shapes: Vec<i32> = []
+    pub name: Option<str> = .None
+    pub desc: Option<str> = .None
+    pub recol_s: Vec<i32> = []
+    pub recol_d: Vec<i32> = []
+    pub width: i32 = 1
+    pub length: i32 = 1
+    pub blockwalk: bool = true
+    pub blockrange: bool = true
+    /// Whether the player can use it: 0 or 1 once loaded.
+    pub active: i32 = -1
+    pub hillskew: bool = false
+    pub sharelight: bool = false
+    pub occlude: bool = false
+    pub anim: i32 = -1
+    pub wallwidth: i32 = 16
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+    /// Five menu options, or none at all.
+    pub op: Vec<Option<str>> = []
+    pub mapfunction: i32 = -1
+    pub mapscene: i32 = -1
+    pub mirror: bool = false
+    pub shadow: bool = true
+    pub resizex: i32 = 128
+    pub resizey: i32 = 128
+    pub resizez: i32 = 128
+    pub forceapproach: i32 = 0
+    pub offsetx: i32 = 0
+    pub offsety: i32 = 0
+    pub offsetz: i32 = 0
+    pub forcedecor: bool = false
+    pub breakroutefinding: bool = false
+    pub raiseobject: i32 = -1
+    pub multivarbit: i32 = -1
+    pub multivarp: i32 = -1
+    pub multiloc: Vec<i32> = []
+    pub category: i32 = -1
+    pub params: Map<i32, Value> = Map.new()
+    /// Whether it lists models, even an empty list.
+    priv has_models: bool = false
+}
+
+impl Config for LocType {
+    fn kind(c: Self) -> str { "loc" }
+    fn blank(id: i32) -> Self { LocType { id } }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool {
+        match code {
+            1 => {
+                c.has_models = true
+                c.models.clear()
+                c.shapes.clear()
+                for _ in 0..dat.g1() {
+                    c.models.push(dat.g2())
+                    c.shapes.push(dat.g1())
+                }
+            }
+            2 => c.name = .Some(dat.gjstr())
+            3 => c.desc = .Some(dat.gjstr())
+            5 => {
+                c.has_models = true
+                c.models = read_ids(mut dat)
+                c.shapes.clear()
+            }
+            14 => c.width = dat.g1()
+            15 => c.length = dat.g1()
+            17 => c.blockwalk = false
+            18 => c.blockrange = false
+            19 => c.active = dat.g1()
+            21 => c.hillskew = true
+            22 => c.sharelight = true
+            23 => c.occlude = true
+            24 => c.anim = read_id(mut dat)
+            28 => c.wallwidth = dat.g1()
+            29 => c.ambient = dat.g1b()
+            30 | 31 | 32 | 33 | 34 => read_option(mut c.op, code - 30, mut dat)
+            39 => c.contrast = dat.g1b()
+            40 => read_recolours(mut dat, mut c.recol_s, mut c.recol_d)
+            60 => c.mapfunction = dat.g2()
+            61 => c.category = dat.g2()
+            62 => c.mirror = true
+            64 => c.shadow = false
+            65 => c.resizex = dat.g2()
+            66 => c.resizey = dat.g2()
+            67 => c.resizez = dat.g2()
+            68 => c.mapscene = dat.g2()
+            69 => c.forceapproach = dat.g1()
+            70 => c.offsetx = dat.g2s()
+            71 => c.offsety = dat.g2s()
+            72 => c.offsetz = dat.g2s()
+            73 => c.forcedecor = true
+            74 => c.breakroutefinding = true
+            75 => c.raiseobject = dat.g1()
+            77 => {
+                c.multivarbit = read_id(mut dat)
+                c.multivarp = read_id(mut dat)
+                c.multiloc = [read_id(mut dat) for _ in 0..=dat.g1()]
+            }
+            249 => c.params = rscache.read_params(mut dat)
+            250 => c.debugname = dat.gjstr()
+            _ => return false
+        }
+        true
+    }
+    fn finish(mut c: Self) {
+        if c.active != -1 { return }
+        let centrepiece = c.has_models && (c.shapes.is_empty() || c.shapes[0] == 10)
+        c.active = if centrepiece || !c.op.is_empty() { 1 } else { 0 }
+    }
+    fn script_name(c: Self) -> str { c.debugname.clone() }
+}
+
+/// Reads menu option `i` of five.
+priv fn read_option(mut op: Vec<Option<str>>, i: i32, mut dat: rsio.Packet) {
+    if op.is_empty() { op = [.None, .None, .None, .None, .None] }
+    put(mut op, i, .Some(dat.gjstr()))
+}
+
+/// A non-player character.
+@derive(Show)
+pub struct NpcType {
+    pub id: i32
+    pub debugname: str = ""
+    pub name: Option<str> = .None
+    pub desc: Option<str> = .None
+    pub size: i32 = 1
+    pub models: Vec<i32> = []
+    pub heads: Vec<i32> = []
+    pub readyanim: i32 = -1
+    pub walkanim: i32 = -1
+    pub walkanim_b: i32 = -1
+    pub walkanim_r: i32 = -1
+    pub walkanim_l: i32 = -1
+    pub recol_s: Vec<i32> = []
+    pub recol_d: Vec<i32> = []
+    /// Five menu options, or none at all.
+    pub op: Vec<Option<str>> = []
+    pub resizex: i32 = -1
+    pub resizey: i32 = -1
+    pub resizez: i32 = -1
+    pub minimap: bool = true
+    pub vislevel: i32 = -1
+    pub resizeh: i32 = 128
+    pub resizev: i32 = 128
+    pub alwaysontop: bool = false
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+    pub headicon: i32 = -1
+    pub turnspeed: i32 = 32
+    pub multivarbit: i32 = -1
+    pub multivarp: i32 = -1
+    pub multinpc: Vec<i32> = []
+    pub regenrate: i32 = 100
+    pub category: i32 = -1
+    pub wanderrange: i32 = 5
+    /// How far it follows a target. Two more than `wanderrange` unless set.
+    pub maxrange: i32 = -1
+    pub huntrange: i32 = 0
+    pub timer: i32 = -1
+    pub respawnrate: i32 = 100
+    /// Attack, defence, strength, hitpoints, ranged and magic.
+    pub stats: [i32; 6] = [1; 6]
+    /// One of `rscache.move_restrict`.
+    pub moverestrict: i32 = rscache.move_restrict.NORMAL
+    pub attackrange: i32 = 0
+    pub huntmode: i32 = -1
+    /// One of `rscache.npc_mode`.
+    pub defaultmode: i32 = rscache.npc_mode.WANDER
+    pub members: bool = false
+    /// One of `rscache.block_walk`.
+    pub blockwalk: i32 = rscache.block_walk.NPC
+    pub params: Map<i32, Value> = Map.new()
+    pub patrol: Vec<PatrolStop> = []
+    pub givechase: bool = true
+}
+
+@derive(Copy, Show)
+pub struct PatrolStop {
+    pub coord: i32
+    pub delay: i32
+}
+
+impl Config for NpcType {
+    fn kind(c: Self) -> str { "npc" }
+    fn blank(id: i32) -> Self { NpcType { id } }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool {
+        match code {
+            1 => c.models = read_ids(mut dat)
+            2 => c.name = .Some(dat.gjstr())
+            3 => c.desc = .Some(dat.gjstr())
+            12 => c.size = dat.g1()
+            13 => c.readyanim = dat.g2()
+            14 => c.walkanim = dat.g2()
+            17 => {
+                c.walkanim = dat.g2()
+                c.walkanim_b = dat.g2()
+                c.walkanim_r = dat.g2()
+                c.walkanim_l = dat.g2()
+            }
+            18 => c.category = dat.g2()
+            26 => c.wanderrange = dat.g2()
+            27 => c.maxrange = dat.g2()
+            _ if code >= 30 && code < 40 => read_option(mut c.op, code - 30, mut dat)
+            40 => read_recolours(mut dat, mut c.recol_s, mut c.recol_d)
+            60 => c.heads = read_ids(mut dat)
+            _ if code >= 74 && code < 80 => put(mut c.stats, code - 74, dat.g2())
+            90 => c.resizex = dat.g2()
+            91 => c.resizey = dat.g2()
+            92 => c.resizez = dat.g2()
+            93 => c.minimap = false
+            95 => c.vislevel = dat.g2()
+            97 => c.resizeh = dat.g2()
+            98 => c.resizev = dat.g2()
+            99 => c.alwaysontop = true
+            100 => c.ambient = dat.g1b()
+            101 => c.contrast = dat.g1b()
+            102 => c.headicon = dat.g2()
+            103 => c.turnspeed = dat.g2()
+            106 => {
+                c.multivarbit = read_id(mut dat)
+                c.multivarp = read_id(mut dat)
+                c.multinpc = [read_id(mut dat) for _ in 0..=dat.g1()]
+            }
+            202 => c.huntrange = dat.g1()
+            203 => c.timer = dat.g2()
+            204 => c.respawnrate = dat.g2()
+            206 => c.moverestrict = dat.g1()
+            207 => c.attackrange = dat.g2()
+            208 => c.blockwalk = dat.g1()
+            209 => c.huntmode = dat.g1()
+            210 => c.defaultmode = dat.g1()
+            211 => c.members = true
+            212 => c.patrol = [PatrolStop { coord: dat.g4s(), delay: dat.g1() } for _ in 0..dat.g1()]
+            213 => c.givechase = false
+            214 => c.regenrate = dat.g2()
+            249 => c.params = rscache.read_params(mut dat)
+            250 => c.debugname = dat.gjstr()
+            _ => return false
+        }
+        true
+    }
+    fn finish(mut c: Self) {
+        if c.maxrange == -1 { c.maxrange = c.wanderrange + 2 }
+        if c.maxrange < c.wanderrange { c.maxrange = c.wanderrange }
+    }
+    fn script_name(c: Self) -> str { c.debugname.clone() }
+}
+
+/// An item.
+@derive(Show)
+pub struct ObjType {
+    pub id: i32
+    pub debugname: str = ""
+    pub model: i32 = 0
+    pub name: Option<str> = .None
+    pub desc: Option<str> = .None
+    pub recol_s: Vec<i32> = []
+    pub recol_d: Vec<i32> = []
+    pub zoom2d: i32 = 2000
+    pub xan2d: i32 = 0
+    pub yan2d: i32 = 0
+    pub zan2d: i32 = 0
+    pub xof2d: i32 = 0
+    pub yof2d: i32 = 0
+    pub code10: i32 = -1
+    pub stackable: bool = false
+    pub cost: i32 = 1
+    pub members: bool = false
+    pub op: [Option<str>; 5] = [.None, .None, .Some("Take"), .None, .None]
+    pub iop: [Option<str>; 5] = [.None, .None, .None, .None, .Some("Drop")]
+    pub manwear: i32 = -1
+    pub manwear2: i32 = -1
+    pub manwear_offset: i32 = 0
+    pub womanwear: i32 = -1
+    pub womanwear2: i32 = -1
+    pub womanwear_offset: i32 = 0
+    pub manwear3: i32 = -1
+    pub womanwear3: i32 = -1
+    pub manhead: i32 = -1
+    pub manhead2: i32 = -1
+    pub womanhead: i32 = -1
+    pub womanhead2: i32 = -1
+    /// The object to show for a stack of at least this many, or empty.
+    pub countobj: Vec<i32> = []
+    pub countco: Vec<i32> = []
+    pub certlink: i32 = -1
+    pub certtemplate: i32 = -1
+    pub resizex: i32 = 128
+    pub resizey: i32 = 128
+    pub resizez: i32 = 128
+    pub ambient: i32 = 0
+    pub contrast: i32 = 0
+    pub team: i32 = 0
+    pub wearpos: i32 = -1
+    pub wearpos2: i32 = -1
+    pub wearpos3: i32 = -1
+    /// In grams.
+    pub weight: i32 = 0
+    pub category: i32 = -1
+    pub dummyitem: i32 = 0
+    pub tradeable: bool = true
+    pub respawnrate: i32 = 100
+    pub params: Map<i32, Value> = Map.new()
+}
+
+impl Config for ObjType {
+    fn kind(c: Self) -> str { "obj" }
+    fn blank(id: i32) -> Self { ObjType { id } }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool {
+        match code {
+            1 => c.model = dat.g2()
+            2 => c.name = .Some(dat.gjstr())
+            3 => c.desc = .Some(dat.gjstr())
+            4 => c.zoom2d = dat.g2()
+            5 => c.xan2d = dat.g2()
+            6 => c.yan2d = dat.g2()
+            7 => c.xof2d = dat.g2s()
+            8 => c.yof2d = dat.g2s()
+            10 => c.code10 = dat.g2()
+            11 => c.stackable = true
+            12 => c.cost = dat.g4s()
+            13 => c.wearpos = dat.g1()
+            14 => c.wearpos2 = dat.g1()
+            15 => c.tradeable = false
+            16 => c.members = true
+            23 => {
+                c.manwear = dat.g2()
+                c.manwear_offset = dat.g1b()
+            }
+            24 => c.manwear2 = dat.g2()
+            25 => {
+                c.womanwear = dat.g2()
+                c.womanwear_offset = dat.g1b()
+            }
+            26 => c.womanwear2 = dat.g2()
+            27 => c.wearpos3 = dat.g1()
+            _ if code >= 30 && code < 35 => put(mut c.op, code - 30, .Some(dat.gjstr()))
+            _ if code >= 35 && code < 40 => put(mut c.iop, code - 35, .Some(dat.gjstr()))
+            40 => read_recolours(mut dat, mut c.recol_s, mut c.recol_d)
+            75 => c.weight = dat.g2s()
+            78 => c.manwear3 = dat.g2()
+            79 => c.womanwear3 = dat.g2()
+            90 => c.manhead = dat.g2()
+            91 => c.womanhead = dat.g2()
+            92 => c.manhead2 = dat.g2()
+            93 => c.womanhead2 = dat.g2()
+            94 => c.category = dat.g2()
+            95 => c.zan2d = dat.g2()
+            96 => c.dummyitem = dat.g1()
+            97 => c.certlink = dat.g2()
+            98 => c.certtemplate = dat.g2()
+            _ if code >= 100 && code < 110 => {
+                if c.countobj.is_empty() {
+                    c.countobj = Vec.filled(10, 0)
+                    c.countco = Vec.filled(10, 0)
+                }
+                put(mut c.countobj, code - 100, dat.g2())
+                put(mut c.countco, code - 100, dat.g2())
+            }
+            110 => c.resizex = dat.g2()
+            111 => c.resizey = dat.g2()
+            112 => c.resizez = dat.g2()
+            113 => c.ambient = dat.g1b()
+            114 => c.contrast = dat.g1b()
+            115 => c.team = dat.g1()
+            201 => c.respawnrate = dat.g2()
+            249 => c.params = rscache.read_params(mut dat)
+            250 => c.debugname = dat.gjstr()
+            _ => return false
+        }
+        true
+    }
+    fn script_name(c: Self) -> str { c.debugname.clone() }
+}
+
+/// Finishes a freshly parsed table: notes copy the item they stand for, placeholders cannot be
+/// traded, and a free world strips members' items of their options and most params.
+pub fn finish_objs(mut objs: Configs<ObjType>, params: Configs<ParamType>, members: bool) fails { CacheError } {
+    for i in 0..objs.all.len() {
+        let template = objs.all[i].certtemplate
+        if template != -1 { make_note(mut objs, i, template, objs.all[i].certlink)? }
+        limit(mut objs.all[i], params, members)
+    }
+}
+
+priv fn limit(mut obj: ObjType, params: Configs<ParamType>, members: bool) {
+    if obj.dummyitem != 0 { obj.tradeable = false }
+    if members || !obj.members { return }
+    obj.tradeable = false
+    obj.op = [.None, .None, .Some("Take"), .None, .None]
+    obj.iop = [.None, .None, .None, .None, .Some("Drop")]
+    // Category triggers are skipped on free worlds too.
+    obj.category = -1
+    obj.params.retain { key, _ => !(params.get(key) is .Some(p) && p.autodisable) }
+}
+
+priv fn make_note(mut objs: Configs<ObjType>, i: u64, template_id: i32, link_id: i32) fails { CacheError } {
+    let .Some(t) = objs.get(template_id) else { fail bad_note(i) }
+    let .Some(link) = objs.get(link_id) else { fail bad_note(i) }
+    let name = link.name ?? "null"
+    let article = if name.is_empty() || !"aeiouAEIOU".contains(name[..name.floor_char_boundary(1)]) { "a" } else { "an" }
+    let note = ObjType {
+        model: t.model
+        zoom2d: t.zoom2d
+        xan2d: t.xan2d
+        yan2d: t.yan2d
+        zan2d: t.zan2d
+        xof2d: t.xof2d
+        yof2d: t.yof2d
+        recol_s: t.recol_s.clone()
+        recol_d: t.recol_d.clone()
+        name: link.name.clone()
+        members: link.members
+        cost: link.cost
+        tradeable: link.tradeable
+        desc: .Some("Swap this note at any bank for $article $name.")
+        stackable: true
+        ..objs.all[i].clone()
+    }
+    objs.all[i] = move note
+}
+
+priv fn bad_note(i: u64) -> CacheError { CacheError.BadCode { kind: "obj", id: i.to_i32(), code: 98 } }
+
+priv const WEAR_POSITIONS: [str; 14] = [
+    "hat",
+    "back",
+    "front",
+    "righthand",
+    "torso",
+    "lefthand",
+    "arms",
+    "legs",
+    "head",
+    "hands",
+    "feet",
+    "jaw",
+    "ring",
+    "quiver",
+]
+
+/// The equipment slot called `name`, or -1.
+pub fn wear_position(name: str) -> i32 {
+    for i in 0..WEAR_POSITIONS.len() { if WEAR_POSITIONS[i] == name { return i.to_i32() } }
+    -1
+}
