@@ -1,0 +1,125 @@
+namespace sdk
+
+/// What the fake gateway does when the bot sends something that contains `on`. Each rule works once,
+/// in order.
+///
+/// `$ID` in `say` becomes the request's id. `!close` ends the connection and `!wait 500` lets 500 ms
+/// pass.
+pub struct Rule {
+    pub on: str
+    pub say: Vec<str>
+}
+
+pub struct FakeState {
+    rules: Vec<Rule>
+    queue: Vec<str>
+    sent: Vec<str>
+    logged: Vec<str>
+    now: u64
+    open: bool
+    /// How many of the next connection attempts fail.
+    refuse: u64
+    page: str
+}
+
+pub service FakeCtl {
+    fn sent() -> Vec<str>;
+    fn logged() -> Vec<str>;
+    fn refuse_next(times: u64);
+    /// Queues lines as if the gateway sent them now.
+    fn say(lines: Vec<str>);
+}
+
+/// A gateway that follows a script. Its clock moves only while the bot waits.
+pub layer Link.Fake(rules: Vec<Rule>, page: str): Link, FakeCtl {
+    let slot: std.sync.Mutex<FakeState> = fake_state(rules, page)
+    defer fake_drop(move slot)
+
+    fn open(_url: str, _timeout_ms: u64) fails { LinkError } {
+        let ok = slot.with { mut s =>
+            if s.refuse > 0 { s.refuse -= 1; false } else { s.open = true; s.queue.clear(); true }
+        }
+        if !ok { fail LinkError { why: "refused" } }
+    }
+    fn is_open() -> bool { slot.with { mut s => s.open } }
+    fn send(text: str) fails { LinkError } {
+        if !slot.with({ mut s => fake_send(mut s, text) }) { fail LinkError { why: "not connected" } }
+    }
+    fn receive(deadline: u64) -> LinkEvent { slot.with { mut s => fake_receive(mut s, deadline) } }
+    fn close() { slot.with { mut s => s.open = false } }
+    fn get(_url: str, _timeout_ms: u64) -> Fetched fails { LinkError } {
+        let page = slot.with { mut s => s.page.clone() }
+        if page.is_empty() { fail LinkError { why: "refused" } }
+        Fetched { status: 200, body: page }
+    }
+    fn now() -> u64 { slot.with { mut s => s.now } }
+    fn unix_ms() -> i64 { slot.with { mut s => 1_700_000_000_000 + s.now.to_i64() } }
+    fn sleep(ms: u64) { slot.with { mut s => s.now += ms } }
+    fn env(_name: str) -> Option<str> { .None }
+    fn log(line: str) { slot.with { mut s => s.logged.push(line.clone()) } }
+    fn browse(_url: str) -> bool { false }
+
+    fn sent() -> Vec<str> { slot.with { mut s => s.sent.clone() } }
+    fn logged() -> Vec<str> { slot.with { mut s => s.logged.clone() } }
+    fn refuse_next(times: u64) { slot.with { mut s => s.refuse = times } }
+    fn say(lines: Vec<str>) { slot.with { mut s => s.queue.append_cloned(lines) } }
+}
+
+priv fn fake_state(rules: Vec<Rule>, page: str) -> std.sync.Mutex<FakeState> {
+    std.sync.Mutex.new(FakeState {
+        rules: rules.clone(), queue: [], sent: [], logged: [], now: 1_000, open: false, refuse: 0, page: page.clone(),
+    })
+}
+
+priv fn fake_drop(move slot: std.sync.Mutex<FakeState>) { let _ = std.sync.Mutex.into_inner(move slot) }
+
+priv fn fake_send(mut s: FakeState, text: str) -> bool {
+    if !s.open { return false }
+    s.sent.push(text.clone())
+    let id = try {
+        let m = std.json.decode<SdkMessage>(text)?
+        m.action_id.clone() ?? m.screenshot_id.clone() ?? ""
+    } catch { std.json.Bad { .. } => "" }
+    for i in 0..s.rules.len() {
+        if !text.contains(s.rules[i].on) { continue }
+        for line in s.rules[i].say.clone() { s.queue.push(line.replace("$$ID", id)) }
+        let _ = try s.rules.remove(i)
+        break
+    }
+    true
+}
+
+priv fn fake_receive(mut s: FakeState, deadline: u64) -> LinkEvent {
+    if !s.open { return .Closed { why: "not connected" } }
+    loop {
+        let line = try { s.queue.remove(0)? } catch { std.NotFound { .. } => break }
+        if line == "!close" { s.open = false; return .Closed { why: "gone" } }
+        if line.starts_with("!wait ") {
+            let ms = try { line[6..line.len()].parse_u64()? } catch { _ => 0 }
+            // A pause that outlasts the deadline goes on during the next call.
+            if s.now + ms > deadline {
+                let _ = try s.queue.insert(0, "!wait ${s.now + ms - deadline}")
+                s.now = deadline
+                return .Quiet
+            }
+            s.now += ms
+            continue
+        }
+        return .Text(line)
+    }
+    s.now = std.num.max(s.now, deadline)
+    .Quiet
+}
+
+// --- What a gateway says ---
+
+pub fn says_state(state: str) -> str { "{\"type\":\"sdk_state\",\"state\":$state}" }
+
+pub fn says_ok() -> str { r#"{"type":"sdk_action_result","actionId":"$ID","result":{"success":true,"message":"ok"}}"# }
+
+pub const STANDING: str = r#"{"tick":5,"inGame":true,"player":{"worldX":3200,"worldZ":3201},"nearbyLocs":[{"id":1,"name":"Tree"}]}"#
+
+/// Accepts the login and shows the character standing in the game.
+pub fn rule_login() -> Rule { Rule { on: "sdk_connect", say: [r#"{"type":"sdk_connected","success":true}"#, says_state(STANDING)] } }
+
+pub fn test_config() -> Config { Config { username: "tester", password: "pw", launch_browser: .Never } }
