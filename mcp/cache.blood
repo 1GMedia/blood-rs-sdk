@@ -1,0 +1,54 @@
+/// Keeps the compiler's cache for our workspace small. By itself the compiler trims only what is over
+/// 10 GiB in all, and every new piece of code adds to it.
+namespace rsmcp
+
+/// Above this many bytes the cache is cleared when a server starts.
+pub const CACHE_LIMIT: u64 = 500_000_000
+
+/// What the compiler writes in `origin` about each folder that it keeps results for.
+@derive(std.Json)
+priv struct Origin { physical_path: str }
+
+/// Clears the results of building in `workspace` if they take more than `limit` bytes. Returns how many
+/// bytes are left, 0 if nothing has been built there yet. Only the server that holds the claim on the
+/// workspace may call this.
+pub fn trim_cache(workspace: str, limit: u64) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if workspace.is_empty() { return 0 }
+    let store = find_store(workspace) ?? return 0
+    let size = folder_size(store)
+    if size <= limit { return size }
+    std.sys.Stdio.eprintln("[MCP Server] Clearing the compiler's cache for bots' code (${size / 1_000_000} MB).")
+    let gone: Option<()> = try std.sys.Fs.remove_tree(store)
+    if gone is .None {
+        std.sys.Stdio.eprintln("[MCP Server] Could not clear $store")
+        return size
+    }
+    0
+}
+
+/// The compiler's folder for `workspace`.
+priv fn find_store(workspace: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cache = std.sys.Env.var_non_empty("BLOOD_CACHE_DIR") ?? {
+        let base = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.Env.var_non_empty("HOME")?}/.cache"
+        "$base/blood"
+    }
+    let stores = "$cache/v1/ws"
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(stores)
+    for e in entries? {
+        let text: Option<str> = try std.sys.Fs.read_text("$stores/${e.name}/origin")
+        let origin: Option<Origin> = try std.json.decode<Origin>(text ?? continue)
+        if origin is .Some(o) && o.physical_path == workspace { return .Some("$stores/${e.name}") }
+    }
+    .None
+}
+
+priv fn folder_size(folder: str) -> u64 needs { std.sys.Fs } {
+    let entries: Option<Vec<std.fs_ops.WalkEntry>> = try std.fs_ops.walk_dir(folder)
+    let total: u64 = 0
+    for e in entries ?? [] {
+        if e.is_dir { continue }
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(e.path)
+        if stat is .Some(s) { total += s.len }
+    }
+    total
+}
