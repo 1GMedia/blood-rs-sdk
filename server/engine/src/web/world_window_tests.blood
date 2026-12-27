@@ -6,6 +6,7 @@ test "the world answers what the web server asks" {
     let w = World.new(d)
     w.show_player(d, 5, Coord { level: 1, x: 3210, z: 3211 })
     w.turns[0].push(5)
+    w.log_session(5, .Moderator, "Server check in")
     w.ground.collision.set(3209, 3210, 0, 0x100)
     let board = web.Switchboard.new()
     defer board.release()
@@ -27,6 +28,7 @@ test "the world answers what the web server asks" {
                 assert web.World.positions_json() == "[{\"x\":3210,\"z\":3211,\"level\":1,\"name\":\"Feed5\"}]"
                 let stats = web.World.tick_stats_json()
                 assert stats.starts_with("{\"tick\":0,") && stats.ends_with("},\"rssMB\":0}")
+                assert web.World.metrics().contains("\nlostcity_session_events_published{nodeId=\"10\"} 1\n")
                 assert web.World.metrics().contains("\n${accounts.LoginTimes {}.metrics()}")
                 assert web.World.memory_json(true).contains("\"history\":[")
                 assert !web.World.memory_json(false).contains("\"history\"")
@@ -55,4 +57,11 @@ test "the world answers what the web server asks" {
         window.close()
         assert web.World.metrics() == ""
     }
+}
+
+test "positions are good for a second" {
+    let desk = Desk { positions: "[]", positions_at: .Some(1000) }
+    assert fresh_positions(desk, 1000).is_some() && fresh_positions(desk, 1999).is_some()
+    assert fresh_positions(desk, 2000).is_none() && fresh_positions(desk, 999).is_none()
+    assert fresh_positions(Desk {}, 0).is_none()
 }

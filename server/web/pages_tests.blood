@@ -139,3 +139,16 @@ test "files outside the public directory stay out of reach" {
         assert public_file(c, Ask { path: "/img" }).is_none()
     }
 }
+
+test "the bot page keeps the deployment token only when there is one" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, Market.None, Site.Live(Config {}) } {
+        std.sys.Fs.make_dir_all("/view")?
+        for name in ["bot.ejs", "client.ejs"] { std.sys.Fs.write("/view/$name", std.bytes.of_str("a<% if (per_deployment_token) { %>'per_deployment_token=\"<%= per_deployment_token %>\"'<% } %>b"))? }
+        let c = Config { view_dir: "/view" }
+        assert body_of(client_page(c, Ask { path: "/bot" }) ?? http.Response.empty(0)) == "ab"
+        c.deployment_token = "d444"
+        for at in ["/", "/bot", "/vanilla", "/rs2.cgi"] {
+            assert body_of(client_page(c, Ask { path: at.clone() }) ?? http.Response.empty(0)) == "a'per_deployment_token=\"d444\"'b"
+        }
+    }
+}
