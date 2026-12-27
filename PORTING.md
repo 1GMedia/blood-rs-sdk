@@ -15,6 +15,7 @@ same commit that finishes the replacement.
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), the ledger and search of `src/engine/market`, hiscore queries |
 | `app` | `server/app` | the programs: engine `src/app.ts` (`app.game.main`), `login.ts`, `friend.ts`, `logger.ts`, `hiscores.ts` |
 | `web` | `server/web` | engine `src/web` (except `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
+| `web.painter` | `server/web/painter` | engine `src/web/sprites`: the player and item pictures, drawn with `mapview` |
 | `engine` | `server/engine` | the rest of engine `src` |
 | `engine.config` | `server/engine/config` | engine `src/util/Environment.ts`, `WorldConfig.ts` |
 | `packer` | `server/packer` | engine `tools`, web client `rsa.ts`, the content's Git hook script |
@@ -25,6 +26,7 @@ same commit that finishes the replacement.
 | `rsmcp` | `mcp` | `mcp` |
 | `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
 | `lite` | `server/lite` | web client `src/lite` |
+| `bridge` | `server/bridge` | what web client `src/lite` and `src/bot` share: state, actions, queue, reach, gateway protocol |
 | `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
 | `webhost` | `server/webhost` | the browser half of the web client: page, canvas, input, sockets, storage, audio |
 | `client` | `server/webclient` | the rest of `server/webclient` |
@@ -84,6 +86,12 @@ reference output. Print reference values from the original code and put them in 
 - `engine` stops a script that still points at a player or npc who has left once someone else has the
   place. The original went on with an object that was no longer in the world.
 - `engine` dates logs with the start of the tick.
+- The world feed greets a viewer within one round of the game's loop, about 10 ms, instead of at once. A
+  rectangle that starts more than 2^30 tiles from the origin is moved to there.
+- `engine` answers the web server's questions between ticks, so `/tickstats`, `/metrics`, `/memory` and player
+  positions can take as long as a tick does. Collision data is read from a copy, made when somebody asks and
+  kept for 100 ticks after its last use. `/memory` counts connections, waiting bytes and those closed for
+  pressure; the original also listed limits, skipped states and frames.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
 - `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat`
@@ -127,12 +135,26 @@ reference output. Print reference values from the original code and put them in 
 - The synthesiser stops at 512 notes sounding at once. The original grew without limit.
 - MIDI tracks merge in time order. The original could lose a track whose first message came late; no
   shipped song depends on that.
+- The world map page asks again when the map archive is damaged. The original stopped with a dead page. It
+  also refuses player positions and traces that make no sense, some of which hung the original.
+- The world map keeps time in steps of 14 ms, and one that falls behind skips what it missed. The original
+  guessed its speed from the last ten turns.
+- `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
+  its pictures were never quite the same twice. It always unpacks models on first use.
+- `web.painter` draws on the thread that answers the request. The original kept a worker for it. The first
+  picture still waits for the models to load.
+- The page at `/mapview` starts `/client/mapview.wasm` through `/client/host.js`. A build puts both in
+  `out/standard` of the web client, where `mapview.js` was.
+- `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
+  server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
+- The world map leaves out place names when the archive has no fonts for them. The original drew them in a
+  system font. The shipped archive has the fonts.
 - `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
   `prisma/multiworld` files have no replacement.
-- `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
+- `app.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
   are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
   one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
-- `accounts.migrate.main reset` prints its own text. It was not compared with Prisma's.
+- `app.migrate.main reset` prints its own text. It was not compared with Prisma's.
 - `accounts` opens its ledger and account database with `bsqlite`, which has no `EXPLAIN QUERY PLAN`. The
   tests check that the ranking indexes exist, not that a query uses them.
 - The login, friend and logger servers, and the game's links to them, each run one loop that waits for
@@ -144,9 +166,8 @@ reference output. Print reference values from the original code and put them in 
 - `accounts` logger skips a damaged part of a stored trace, and compacts only days whose file exists.
 - The hiscore pages live in `web`, and `app.services.main hiscores` serves them on their own port:
   - The markup has no indentation; everything a browser shows is the same.
-  - The first request after a ranking is too old waits while it is read again; the others get the old
-    one meanwhile. The original read it in a worker thread and gave everyone the old one. At most 200
-    rankings are kept.
+  - Runite boards and bank searches that are too old are read again in the background, like the rankings.
+    The original let requests for them wait. At most 200 rankings are kept.
   - A database that cannot be read gives a 500 with one line of text. What was read before stays good for
     30 seconds more.
   - `/crc` has the checksum of `wordenc`. The original sent 0, because its pack folder has no such file.
@@ -194,16 +215,6 @@ reference output. Print reference values from the original code and put them in 
   JavaScript engine has. `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
 - `web` packs each WebSocket message by itself with its own encoder. The packed bytes differ from the
   original's; the messages are the same.
-- The world map page asks again when the map archive is damaged. The original stopped with a dead page. It
-  also refuses player positions and traces that make no sense, some of which hung the original.
-- The world map keeps time in steps of 14 ms, and one that falls behind skips what it missed. The original
-  guessed its speed from the last ten turns.
-- `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
-  its pictures were never quite the same twice. It always unpacks models on first use.
-- `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
-  server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
-- The world map leaves out place names when the archive has no fonts for them. The original drew them in a
-  system font. The shipped archive has the fonts.
 - `lite` reads and drops what only matters for drawing: colours, models, animations and positions of
   interface parts, scrolling, sounds and projectiles.
 - `lite` answers an action on an unknown loc with `target_not_found` or `invalid_target`, and an unknown
@@ -255,3 +266,11 @@ reference output. Print reference values from the original code and put them in 
     `bench/network-hotpaths.ts`, the parts on `ClientSocket` and on a player's zones are not ported.
 - `setup` offers no MySQL and so no multi-world preset. Its page is drawn by the server and needs no script.
   It refuses a form that another site sends, does not show MySQL's password, and keeps whole numbers only.
+- `client` draws the cross of a bot's walk or use of an object on the square it means. The original swapped
+  the arguments, so most of these crosses did not show, and an object's place on the screen was wrong
+  for the anti-cheat packet that depends on it.
+- `client` shows the bot panels again at every login, and has no button to shrink them, which nothing used.
+  Its packet panel has the names of the packets and keeps a bounded number of lines.
+- `client` gives the number a count dialog asks for in the next frame. The original looked every 50 ms.
+- `client` answers a malformed action from the gateway as an unknown action, and a message without an
+  action too. The original tried it with missing values, or did not answer.

@@ -1,10 +1,11 @@
-namespace lite
+namespace bridge
 
 /// Special attack energy in tenths of a percent, and whether the next hit uses it.
 priv const VAR_SPECIAL_ENERGY: i32 = 300
 priv const VAR_SPECIAL_ON: i32 = 301
 
-priv const WEAPON_SLOT: i32 = 3
+/// Where a weapon is worn.
+pub const WEAPON_SLOT: i32 = 3
 
 @derive(Copy)
 pub struct SpecialWeapon {
@@ -41,24 +42,25 @@ pub fn special_weapon(item: i32) -> Option<SpecialWeapon> {
 }
 
 /// Special attack energy in percent.
-pub fn Client.special_energy(c: Client) -> i32 { var_at(c.vars, VAR_SPECIAL_ENERGY) / 10 }
+pub fn special_energy<C: Avatar<W>, W>(c: C, _w: W) -> i32 { c.setting(VAR_SPECIAL_ENERGY) / 10 }
 
-pub fn Client.special_on(c: Client) -> bool { var_at(c.vars, VAR_SPECIAL_ON) == 1 }
+pub fn special_on<C: Avatar<W>, W>(c: C, _w: W) -> bool { c.setting(VAR_SPECIAL_ON) == 1 }
 
 /// The special attack bar on a combat tab and whether it shows. The server hides it for weapons
 /// without a special attack.
-pub fn Ui.special_bar(ui: Ui, game: Game, tab: i32) -> Option<(i32, bool)> {
+pub fn special_bar<C: Avatar<W>, W>(c: C, w: W, tab: i32) -> Option<(i32, bool)> {
     let found: Option<(i32, bool)> = .None
     // Whether the component last seen at each depth is hidden, or is inside one that is.
     let hidden: [bool; 5] = [false; 5]
     walk(
-        game
+        c
+        w
         tab
         4
-        { com, depth =>
+        { part, depth =>
             let d = depth.to_u64()
-            hidden[d] = ui.hidden(game, com.id) || (d > 0 && hidden[d - 1])
-            if found is .None && is_special_label(com.option) { found = .Some((com.id, !hidden[d])) }
+            hidden[d] = c.hidden(w, part.id) || (d > 0 && hidden[d - 1])
+            if found is .None && is_special_label(part.label) { found = .Some((part.id, !hidden[d])) }
             found is .None
         }
     )
@@ -100,25 +102,25 @@ priv struct SpecialClick {
 
 /// Switches the special attack on or off. The bar is a toggle, so it is only pressed if that changes
 /// anything.
-pub fn Client.set_special(mut c: Client, game: Game, on: bool) -> sdk.ActionResult {
-    let energy = c.special_energy()
-    let active = c.special_on()
+pub fn set_special<C: Avatar<W>, W>(mut c: C, w: W, on: bool) -> sdk.ActionResult {
+    let energy = special_energy(c, w)
+    let active = special_on(c, w)
     let report = SpecialReport { special_energy: energy, special_active: active }
     if !on && !active { return special_result(true, "Special attack is already off", .Validation, .None, report) }
-    let bar = c.ui.special_bar(game, c.side_tabs[0])
+    let bar = special_bar(c, w, c.screens().combat)
     let button: i32 = if bar is .Some((id, true)) { id } else { -1 }
     if button == -1 { return special_result(false, "The equipped weapon has no special attack", .Validation, .Some("no_special_attack"), report) }
-    let weapon = special_weapon(c.ui.slot(EQUIPMENT, WEAPON_SLOT).item - 1)
-    if on && weapon is .Some(w) && energy < w.cost {
-        report.needed = .Some(w.cost)
-        return special_result(false, "Not enough special attack energy: have $energy%, need ${w.cost}%", .Validation, .Some("insufficient_energy"), report)
+    let weapon = special_weapon(slot_of(c.slots(EQUIPMENT), WEAPON_SLOT).item - 1)
+    if on && weapon is .Some(known) && energy < known.cost {
+        report.needed = .Some(known.cost)
+        return special_result(false, "Not enough special attack energy: have $energy%, need ${known.cost}%", .Validation, .Some("insufficient_energy"), report)
     }
     if on && active { return special_result(true, "Special attack is already on", .Validation, .None, report) }
-    if !c.press(game, button) { return special_result(false, "Failed to click the special attack bar", .Validation, .Some("not_in_game"), report) }
+    if !c.press(w, button) { return special_result(false, "Failed to click the special attack bar", .Validation, .Some("not_in_game"), report) }
     let click = SpecialClick { special_energy: energy, special_active: active, needed: .None, instant: false }
-    if weapon is .Some(w) {
-        click.needed = .Some(w.cost)
-        click.instant = w.instant
+    if weapon is .Some(known) {
+        click.needed = .Some(known.cost)
+        click.instant = known.instant
     }
     let to = if on { "on" } else { "off" }
     let unknown = if on && weapon is .None { ", cost unknown" } else { "" }
@@ -130,8 +132,13 @@ priv fn special_result(success: bool, message: str, phase: sdk.Phase, reason: Op
 }
 
 /// Any value as JSON of unknown shape.
-priv fn to_value<T: std.Json>(x: T) -> Option<std.json.Value> {
+pub fn to_value<T: std.Json>(x: T) -> Option<std.json.Value> {
     let text = std.json.encode(x)
     let value: std.json.Value = std.json.decode(text) catch { std.json.Bad { .. } => return .None }
     .Some(value)
+}
+
+/// A slot of an inventory, or an empty one if there is no such slot.
+pub fn slot_of(slots: [Slot], slot: i32) -> Slot {
+    if slot >= 0 && slot.to_u64() < slots.len() { slots[slot.to_u64()] } else { Slot {} }
 }

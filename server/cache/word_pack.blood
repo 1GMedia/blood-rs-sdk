@@ -31,7 +31,7 @@ pub fn unpack_words(mut p: rsio.Packet, length: u64, max_chars: u64) -> str {
             }
         }
     }
-    rscache.to_sentence_case(rsio.latin1_to_str(out))
+    capitalise(rsio.latin1_to_str(out), true)
 }
 
 /// Writes `text` packed. Characters outside the chat alphabet become spaces.
@@ -62,7 +62,10 @@ priv fn alphabet_index(c: u32) -> u64 {
 }
 
 /// Lower case, with a capital at the start and after each `.` and `!`.
-pub fn to_sentence_case(text: str) -> str {
+pub fn to_sentence_case(text: str) -> str { capitalise(text, false) }
+
+/// Chat that arrives also gets a capital after each `?`, which chat that leaves does not.
+priv fn capitalise(text: str, questions: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     let start = true
     for i in 0..text.len() {
@@ -72,7 +75,7 @@ pub fn to_sentence_case(text: str) -> str {
             c -= 32
             start = false
         }
-        if c == '.' || c == '!' { start = true }
+        if c == '.' || c == '!' || questions && c == '?' { start = true }
         out.push_byte(c)
     }
     std.bytes.Bytes.into_str_lossy(move out)

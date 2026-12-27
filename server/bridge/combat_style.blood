@@ -1,4 +1,4 @@
-namespace lite
+namespace bridge
 
 /// How an attack style trains.
 @derive(Copy)
@@ -79,14 +79,15 @@ priv fn Stance.trains(s: Stance) -> Vec<str> {
 }
 
 /// The styles a tab has buttons for, whatever they do.
-priv fn tab_buttons(game: Game, tab: i32) -> Vec<i32> {
+priv fn tab_buttons<C: Avatar<W>, W>(c: C, w: W, tab: i32) -> Vec<i32> {
     let out: Vec<i32> = []
     walk(
-        game
+        c
+        w
         tab
         3
-        { com, depth =>
-            if depth > 0 && com.button_type == rscache.com_button.SELECT && !com.script_operand.is_empty() && !out.contains(com.script_operand[0]) { out.push(com.script_operand[0]) }
+        { part, depth =>
+            if depth > 0 && part.button == BUTTON_SELECT && part.operand is .Some(style) && !out.contains(style) { out.push(style) }
             true
         }
     )
@@ -94,8 +95,9 @@ priv fn tab_buttons(game: Game, tab: i32) -> Vec<i32> {
     out
 }
 
-pub fn Client.collect_style(c: Client, game: Game) -> sdk.CombatStyleState {
-    let tab = c.side_tabs[0]
+/// How the player can attack with what they hold.
+pub fn combat_style<C: Avatar<W>, W>(c: C, w: W) -> sdk.CombatStyleState {
+    let tab = c.screens().combat
     let known = tab_styles(tab)
     let styles: Vec<sdk.CombatStyleOption> = []
     for i in 0..known.len() {
@@ -103,14 +105,14 @@ pub fn Client.collect_style(c: Client, game: Game) -> sdk.CombatStyleState {
         styles.push(sdk.CombatStyleOption { index: i.to_i32(), name: name.clone(), kind: stance.label(), trains_skills: stance.trains(), damage_type: damage.clone() })
     }
     if known.is_empty() {
-        for index in tab_buttons(game, tab) { styles.push(sdk.CombatStyleOption { index, name: "Style $index", kind: "Unknown", trains_skills: [], damage_type: "Unknown" }) }
+        for index in tab_buttons(c, w, tab) { styles.push(sdk.CombatStyleOption { index, name: "Style $index", kind: "Unknown", trains_skills: [], damage_type: "Unknown" }) }
     }
-    let current = std.num.max(var_at(c.vars, VAR_ATTACK_STYLE), 0)
+    let current = std.num.max(c.setting(VAR_ATTACK_STYLE), 0)
     if !styles.is_empty() { current = std.num.min(current, styles.len().to_i32() - 1) }
-    let weapon = c.ui.slot(EQUIPMENT, WEAPON_SLOT).item
+    let weapon = slot_of(c.slots(EQUIPMENT), WEAPON_SLOT).item
     sdk.CombatStyleState {
         current_style: current
-        weapon_name: if weapon > 0 { game.item_name(weapon - 1) } else { "Unarmed" }
+        weapon_name: if weapon > 0 { item_name(c, w, weapon - 1) } else { "Unarmed" }
         styles
         tab_interface_id: tab
         known: !known.is_empty()

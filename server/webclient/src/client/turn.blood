@@ -1,0 +1,319 @@
+namespace client
+
+/// Milliseconds without a packet after which the connection counts as lost.
+priv const LOST_AFTER: f64 = 15000.0
+/// And without input after which the player is logged out.
+priv const IDLE_AFTER: f64 = 600000.0
+/// Points of the mouse in one packet.
+priv const MOUSE_BATCH: u64 = 40
+/// The tabs at the side as they can be clicked: left, right, top and bottom.
+priv const TAB_BOXES: [(i32, i32, i32, i32); 14] = [
+    (539, 573, 169, 205), (569, 599, 168, 205), (597, 627, 168, 205), (625, 669, 168, 203), (666, 696, 168, 205),
+    (694, 724, 168, 205), (722, 756, 169, 205), (540, 574, 466, 502), (572, 602, 466, 503), (599, 629, 466, 503),
+    (627, 671, 467, 502), (669, 699, 466, 503), (696, 726, 466, 503), (724, 758, 466, 502),
+]
+/// Where the lit stone of each tab goes.
+priv const STONE_AT: [(i32, i32); 14] = [
+    (22, 10), (54, 8), (82, 8), (110, 8), (153, 8), (181, 8), (209, 9),
+    (42, 0), (74, 0), (102, 0), (130, 1), (173, 0), (201, 0), (229, 0),
+]
+/// The icon of each tab, or -1, and where it goes.
+priv const ICON_AT: [(i32, i32, i32); 14] = [
+    (0, 29, 13), (1, 53, 11), (2, 82, 11), (3, 115, 12), (4, 153, 13), (5, 180, 11), (6, 208, 13),
+    (-1, 0, 0), (7, 74, 2), (8, 102, 3), (9, 137, 4), (10, 174, 2), (11, 201, 2), (12, 226, 2),
+]
+
+/// Moves the game on by one step of 20 ms.
+pub fn Client.game_turn(mut c: Client) needs { webhost.Browser } {
+    if c.reboot_timer > 1 { c.reboot_timer -= 1 }
+    if c.logout_timer > 0 { c.logout_timer -= 1 }
+    for _ in 0..5 { if !c.read_packet() { break } }
+    if !c.ingame { return }
+    c.report_input_events()
+    c.scene_turn()
+    c.loc_change_turn()
+    c.sound_turn()
+    if c.now - c.last_read > LOST_AFTER { c.lose_connection() }
+    c.move_people()
+    c.fade_speech()
+    c.world_update += 1
+    if c.cross_mode != 0 {
+        c.cross_cycle += 20
+        if c.cross_cycle >= 400 { c.cross_mode = 0 }
+    }
+    if c.picked_area != 0 {
+        c.picked_cycle += 1
+        if c.picked_cycle >= 15 {
+            if c.picked_area == 2 { c.redraw_side = true }
+            if c.picked_area == 3 { c.redraw_chat = true }
+            c.picked_area = 0
+        }
+    }
+    c.drag_turn()
+    let _ = c.count_cycle(7, 62)
+    if c.world.view.picked_x != -1 {
+        let went = c.walk_to(Goal { x: c.world.view.picked_x, z: c.world.view.picked_z, near: true }, OUT_MOVE_GAMECLICK)
+        c.world.view.picked_x = -1
+        if went { c.put_cross(1) }
+    }
+    if c.shell.click.button == 1 && c.tutorial_message.is_some() {
+        c.tutorial_message = .None
+        c.redraw_chat = true
+        c.shell.click.button = 0
+    }
+    if !c.shell.mobile || !c.keyboard.covers(c.shell.click.x, c.shell.click.y) {
+        c.mouse_turn()
+        c.click_map()
+        c.click_tabs()
+        c.click_modes()
+    }
+    if c.shell.button == 1 || c.shell.click.button == 1 { c.scroll_cycle += 1 }
+    if c.scene_state == 2 {
+        c.follow_camera()
+        if c.cinema { c.cinema_camera() }
+    }
+    for s in mut c.shakes { s.cycle += 1 }
+    let _ = c.typing_turn()
+    if c.now - c.shell.last_input > IDLE_AFTER {
+        c.logout_timer = 250
+        c.shell.last_input += 10000.0
+        c.send(OUT_IDLE_TIMER)
+    }
+    c.drift_turn()
+    if c.now - c.last_write > 1000.0 { c.send(OUT_NO_TIMEOUT) }
+    c.flush()
+}
+
+/// Sends what was written.
+pub fn Client.flush(mut c: Client) needs { webhost.Browser } {
+    if c.out.pos == 0 { return }
+    let bytes = c.out.written().to_vec()
+    c.log_packet(bytes)
+    if !c.stream.write(bytes) {
+        c.lose_connection()
+        return
+    }
+    c.out.reset()
+    c.last_write = c.now
+}
+
+/// Tells the server what the mouse, the camera and the window do.
+priv fn Client.report_input_events(mut c: Client) {
+    if !c.mouse_track.on { c.mouse_track.points.clear() } else if c.shell.click.button != 0 || c.mouse_track.points.len() >= MOUSE_BATCH { c.report_mouse() }
+    if c.shell.click.button != 0 {
+        // The first click after a login counts from 1970, and only its low bits are sent.
+        let delta = min((((c.shell.click.time - c.mouse_track.clicked) / 50.0).to_i64() & 0xffffffff).to_u32().to_i32(), 4095)
+        c.mouse_track.clicked = c.shell.click.time
+        let spot = std.num.clamp(c.shell.click.y, 0, 502) * 765 + std.num.clamp(c.shell.click.x, 0, 764)
+        c.send(OUT_EVENT_MOUSE_CLICK)
+        c.out.p4((delta << 20) + if c.shell.click.button == 2 { 1 << 19 } else { 0 } + spot)
+    }
+    if c.camera_delay > 0 { c.camera_delay -= 1 }
+    for key in 1..5 { if c.shell.held[key] { c.camera_turned = true } }
+    if c.camera_turned && c.camera_delay <= 0 {
+        c.camera_delay = 20
+        c.camera_turned = false
+        c.send(OUT_EVENT_CAMERA_POSITION)
+        c.out.p2(c.orbit.pitch)
+        c.out.p2(c.orbit.yaw)
+    }
+    if c.shell.focus != c.mouse_track.focused {
+        c.mouse_track.focused = c.shell.focus
+        c.send(OUT_EVENT_APPLET_FOCUS)
+        c.out.p1(if c.shell.focus { 1 } else { 0 })
+    }
+}
+
+/// Sends where the mouse went: near steps in two bytes, others as places on the screen.
+@overflow(wrap)
+priv fn Client.report_mouse(mut c: Client) {
+    c.send(OUT_EVENT_MOUSE_MOVE)
+    c.out.p1(0)
+    let start = c.out.pos
+    let count: u64 = 0
+    while count < c.mouse_track.points.len() && c.out.pos - start < 240 {
+        let (to_x, to_y) = c.mouse_track.points[count]
+        count += 1
+        let x = std.num.clamp(to_x, 0, 764)
+        let y = std.num.clamp(to_y, 0, 502)
+        let spot = y * 765 + x
+        if to_x == -1 && to_y == -1 {
+            x = -1
+            y = -1
+            spot = 0x7ffff
+        }
+        let still = c.mouse_track.still
+        if x == c.mouse_track.x && y == c.mouse_track.y {
+            if still < 2047 { c.mouse_track.still += 1 }
+            continue
+        }
+        let dx = x - c.mouse_track.x
+        let dy = y - c.mouse_track.y
+        c.mouse_track.x = x
+        c.mouse_track.y = y
+        c.mouse_track.still = 0
+        if still < 8 && dx >= -32 && dx <= 31 && dy >= -32 && dy <= 31 {
+            c.out.p2((still << 12) + ((dx + 32) << 6) + dy + 32)
+        } else if still < 8 {
+            c.out.p3(0x800000 + (still << 19) + spot)
+        } else {
+            c.out.p4(-0x40000000 + (still << 19) + spot)
+        }
+    }
+    c.out.psize1(c.out.pos - start)
+    c.mouse_track.points = c.mouse_track.points[count..].to_vec()
+}
+
+/// Lets the camera and the minimap drift a little.
+priv fn Client.drift_turn(mut c: Client) {
+    let d = c.drift
+    d.cycle += 1
+    if d.cycle > 500 {
+        d.cycle = 0
+        let which = c.cast.random.below(8)
+        if which & 1 != 0 { d.x += d.x_step }
+        if which & 2 != 0 { d.z += d.z_step }
+        if which & 4 != 0 { d.angle += d.angle_step }
+    }
+    if d.x < -50 { d.x_step = 2 }
+    if d.x > 50 { d.x_step = -2 }
+    if d.z < -55 { d.z_step = 2 }
+    if d.z > 55 { d.z_step = -2 }
+    if d.angle < -40 { d.angle_step = 1 }
+    if d.angle > 40 { d.angle_step = -1 }
+    d.map_cycle += 1
+    if d.map_cycle > 500 {
+        d.map_cycle = 0
+        let which = c.cast.random.below(8)
+        if which & 1 != 0 { d.map_angle += d.map_angle_step }
+        if which & 2 != 0 { d.map_zoom += d.map_zoom_step }
+    }
+    if d.map_angle < -60 { d.map_angle_step = 2 }
+    if d.map_angle > 60 { d.map_angle_step = -2 }
+    if d.map_zoom < -20 { d.map_zoom_step = 1 }
+    if d.map_zoom > 10 { d.map_zoom_step = -1 }
+    c.drift = d
+}
+
+pub fn Client.show_tab(mut c: Client, tab: i32) {
+    c.redraw_side = true
+    c.tab = tab
+    c.redraw_tabs = true
+}
+
+priv fn Client.click_tabs(mut c: Client) {
+    if c.shell.click.button != 1 { return }
+    for i in 0..14 {
+        let (left, right, top, bottom) = TAB_BOXES[i]
+        let k = c.shell.click
+        if k.x >= left && k.x <= right && k.y >= top && k.y < bottom && c.tabs[i] != -1 { c.show_tab(i.to_i32()) }
+    }
+}
+
+/// Handles a click on the buttons under the chat box.
+priv fn Client.click_modes(mut c: Client) needs { webhost.Browser } {
+    let k = c.shell.click
+    if k.button != 1 || k.y < 467 || k.y > 499 { return }
+    let old = (c.public_mode, c.private_mode, c.trade_mode)
+    if k.x >= 6 && k.x <= 106 { c.public_mode = (c.public_mode + 1) % 4 }
+    if k.x >= 135 && k.x <= 235 { c.private_mode = (c.private_mode + 1) % 3 }
+    if k.x >= 273 && k.x <= 373 { c.trade_mode = (c.trade_mode + 1) % 3 }
+    if (c.public_mode, c.private_mode, c.trade_mode) != old {
+        c.redraw_modes = true
+        c.redraw_chat = true
+        c.send_modes()
+    }
+    if k.x < 412 || k.x > 512 { return }
+    let free = c.main_modal == -1
+    c.open_report("")
+    if free && c.shell.mobile { c.keyboard.show(0, 0) }
+}
+
+/// Draws the game.
+pub fn Client.draw_game(mut c: Client) needs { webhost.Browser } {
+    if c.redraw_all {
+        c.redraw_all = false
+        for i in 0..std.num.min(c.areas.frame.len(), 9) { show(c.areas.frame[i], mut c.areas.scratch, FRAME_AT[i].0, FRAME_AT[i].1) }
+        c.redraw_side = true
+        c.redraw_chat = true
+        c.redraw_tabs = true
+        c.redraw_modes = true
+        if c.scene_state != 2 {
+            show(c.areas.game, mut c.areas.scratch, 4, 4)
+            show(c.areas.map, mut c.areas.scratch, 550, 4)
+        }
+    }
+    if c.scene_state == 2 { c.draw_view() }
+    if c.menu.open && c.menu.area == 1 || c.picked_area == 2 || c.drag.area == 2 { c.redraw_side = true }
+    if c.side_modal != -1 && c.animate_interface(c.side_modal) { c.redraw_side = true }
+    if c.redraw_side {
+        c.draw_side()
+        c.redraw_side = false
+    }
+    if c.chat_modal == -1 { c.scroll_chat() } else if c.animate_interface(c.chat_modal) { c.redraw_chat = true }
+    if c.picked_area == 3 || c.drag.area == 3 || c.tutorial_message.is_some() || c.menu.open && c.menu.area == 2 { c.redraw_chat = true }
+    if c.redraw_chat {
+        c.draw_chat()
+        c.redraw_chat = false
+    }
+    if c.scene_state == 2 { c.draw_map_area() }
+    if c.flash_tab != -1 { c.redraw_tabs = true }
+    if c.redraw_tabs { c.draw_tabs() }
+    if c.redraw_modes { c.draw_modes() }
+    c.bot_frame()
+    c.world_update = 0
+}
+
+priv fn Client.scroll_chat(mut c: Client) {
+    let to = c.chat_height - c.chat_scroll - 77
+    let x = c.shell.mouse_x
+    let y = c.shell.mouse_y
+    if x > 448 && x < 560 && y > 332 { to = c.use_scrollbar(x - 17, y - 357, 463, 0, 77, c.chat_height, to) ?? to }
+    let scroll = max(min(c.chat_height - to - 77, c.chat_height - 77), 0)
+    if c.chat_scroll != scroll {
+        c.chat_scroll = scroll
+        c.redraw_chat = true
+    }
+}
+
+/// Draws the tabs over and under the side panel.
+priv fn Client.draw_tabs(mut c: Client) needs { webhost.Browser } {
+    if c.flash_tab != -1 && c.flash_tab == c.tab {
+        c.flash_tab = -1
+        c.send(OUT_TUT_CLICKSIDE)
+        c.out.p1(c.tab)
+    }
+    c.redraw_tabs = false
+    c.art.hmid1.plot(mut c.areas.hmid1, 0, 0)
+    c.art.base2.plot(mut c.areas.base2, 0, 0)
+    if c.side_modal == -1 {
+        if c.tab >= 0 && c.tab < 14 && c.tab_widget() != -1 && c.art.redstones.len() == 14 {
+            let i = c.tab.to_u64()
+            let (x, y) = STONE_AT[i]
+            if i < 7 { c.art.redstones[i].plot(mut c.areas.hmid1, x, y) } else { c.art.redstones[i].plot(mut c.areas.base2, x, y) }
+        }
+        for i in 0..14u64 {
+            let (icon, x, y) = ICON_AT[i]
+            if icon == -1 || icon.to_u64() >= c.art.side_icons.len() || c.tabs[i] == -1 { continue }
+            if c.flash_tab == i.to_i32() && c.cast.cycle % 20 >= 10 { continue }
+            let sprite: view Pix8 = c.art.side_icons[icon.to_u64()]
+            if i < 7 { sprite.plot(mut c.areas.hmid1, x, y) } else { sprite.plot(mut c.areas.base2, x, y) }
+        }
+    }
+    show(c.areas.hmid1, mut c.areas.scratch, 516, 160)
+    show(c.areas.base2, mut c.areas.scratch, 496, 466)
+}
+
+/// Draws the buttons under the chat box.
+priv fn Client.draw_modes(mut c: Client) needs { webhost.Browser } {
+    c.redraw_modes = false
+    c.art.base1.plot(mut c.areas.base1, 0, 0)
+    let f: view Font = c.fonts[P12]
+    for (label, x, mode) in [("Public chat", 55i32, c.public_mode), ("Private chat", 184, c.private_mode), ("Trade/compete", 324, c.trade_mode)] {
+        f.centre_tagged(mut c.areas.base1, label, x, 28, WHITE, true)
+        let (state, rgb) = match mode { 0 => ("On", GREEN), 1 => ("Friends", YELLOW), 2 => ("Off", RED), _ => ("Hide", CYAN) }
+        f.centre_tagged(mut c.areas.base1, state, x, 41, rgb, true)
+    }
+    f.centre_tagged(mut c.areas.base1, "Report abuse", 458, 33, WHITE, true)
+    show(c.areas.base1, mut c.areas.scratch, 0, 453)
+}

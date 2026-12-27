@@ -1,0 +1,68 @@
+namespace client.web
+
+/// What the page passes to `app_start`.
+@derive(std.Json)
+priv struct Args {
+    node: i32 = 10
+    low_mem: bool = false
+    members: bool = true
+    max_message: i32 = 0
+    filter: bool = true
+    bot: bool = false
+    origin: str = ""
+    /// The server's public key, in decimal.
+    rsa_n: str = ""
+    rsa_e: str = ""
+}
+
+@export("app_start")
+pub fn app_start(args: [u8]) -> u64 needs { webhost.Browser } {
+    let a: Args = std.json.decode<Args>(std.text.from_utf8_lossy(args)) catch { _ => { webhost.warn("bad start-up settings"); Args {} } }
+    let key: Option<rsio.RsaKey> = try { .Some(rsio.RsaKey.public(a.rsa_n, a.rsa_e)?) } catch { _ => { webhost.warn("no usable login key"); .None } }
+    let setup = client.Setup {
+        node: a.node
+        members: a.members
+        low_mem: a.low_mem
+        filter: a.filter
+        bot: a.bot
+        origin: a.origin
+        key: move key
+        query: webhost.info("search")
+    }
+    if a.max_message > 0 { setup.max_message = a.max_message.to_u64() }
+    webhost.log("RS2 user client - release #${client.REVISION}")
+    let c = client.Client.new(move setup, (webhost.Browser.random() * 281474976710656.0).to_i64())
+    c.begin()
+    std.hot.box_new(move c)
+}
+
+@export("app_tick")
+pub fn app_tick(app: u64, now: f64, date: f64) -> f64 needs { webhost.Browser } {
+    std.hot.with_box_mut<client.Client, f64>(app) { mut c => c.run(now, date) }
+}
+
+@export("app_event")
+pub fn app_event(app: u64, kind: i32, id: i32, a: f64, b: f64, data: [u8]) -> i32 needs { webhost.Browser } {
+    let .Some(k) = webhost.EventKind.of(kind) else { return 0 }
+    std.hot.with_box_mut<client.Client, i32>(app) { mut c => if c.on(k, id, a, b, data) { 1 } else { 0 } }
+}
+
+priv fn text_at(list: std.json.Cursor, i: u64) -> str { try { list.index(i)?.as_str()? } catch { _ => "" } }
+
+priv fn number_at(list: std.json.Cursor, i: u64) -> i32 { try { list.index(i)?.as_f64()?.to_i32() } catch { _ => 0 } }
+
+/// Answers `client.js`.
+@export("app_call")
+pub fn app_call(app: u64, name: [u8], args: [u8]) needs { webhost.Browser } {
+    let list = std.json.Cursor.new(args)
+    std.hot.with_box_mut<client.Client, ()>(app) { mut c =>
+        match std.text.from_utf8_lossy(name) {
+            "state" => webhost.Browser.reply("{\"percent\":${c.load.percent},\"ingame\":${c.ingame},\"busy\":${c.login.due || c.login.is_busy()}}")
+            "set_fps" => c.shell.target_fps = number_at(list, 0)
+            "login" => c.auto_login(text_at(list, 0), text_at(list, 1))
+            _ => webhost.warn("unknown call")
+        }
+    }
+}
+
+pub fn main() {}
