@@ -32,8 +32,8 @@ priv fn open_cache(dir: str) -> rsio.FileStream needs { std.sys.Fs } fails { Pac
 
 /// Deletes everything a build makes, with the id lists that are the server's own: those can hold
 /// names that the content dropped long ago. `data/symbols` goes too, as it always did, although it is in the
-/// repository and no build makes it anew: nothing reads it.
-pub fn clean(s: Settings) needs { std.sys.Fs } fails { PackError } {
+/// repository and no build makes it anew. Only editors read it.
+pub fn clean(s: Settings) needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
     remove_tree(s.out)?
     for kind in ["category", "enum", "param", "script", "struct", "mesanim", "dbrow", "dbtable", "hunt", "varn", "vars"] {
         remove_tree("${s.src}/pack/$kind.pack")?
@@ -41,6 +41,9 @@ pub fn clean(s: Settings) needs { std.sys.Fs } fails { PackError } {
     remove_tree("data/symbols")?
 }
 
-priv fn remove_tree(path: str) needs { std.sys.Fs } fails { PackError } {
-    if exists(path)? { std.sys.Fs.remove_tree(path) catch { e => fail io_error(e) } }
+/// Deletes the file or folder, if it is there, and says so.
+priv fn remove_tree(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    if !exists(path)? { return }
+    std.sys.Fs.remove_tree(path) catch { e => fail io_error(e) }
+    rslog.say("removed $path")
 }

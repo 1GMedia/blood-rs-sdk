@@ -69,8 +69,11 @@ priv fn folder_name(path: str) -> str {
 pub fn Workshop.open(root: str, workspace: str) -> Workshop needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
     let temp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
     let folder = "$temp/rs-mcp-${std.os.current_pid()}"
-    // An earlier process with the same number may have left it. If it stays, it can't be made anew.
-    let _ = try std.sys.Fs.remove_tree(folder)
+    // Left by a server that had this number before.
+    match try std.sys.Fs.remove_tree(folder) {
+        .Err(err) if !(err.kind is .NotFound) => fail Trouble { kind: .Exception, message: "$folder is in the way: $err" },
+        _ => (),
+    }
     std.sys.Fs.create_dir_mode(folder, 0o700) catch { err => fail Trouble { kind: .Exception, message: "$folder: $err" } }
     let environment: Vec<(str, str)> = []
     for e in std.sys.Env.vars_bytes() {

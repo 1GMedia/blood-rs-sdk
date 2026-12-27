@@ -74,15 +74,20 @@ pub fn Client.game_turn(mut c: Client) needs { webhost.Browser } {
     }
     for s in mut c.shakes { s.cycle += 1 }
     let _ = c.typing_turn()
-    if c.now - c.shell.last_input > IDLE_AFTER {
-        webhost.warn("[LOGOUT DEBUG] AFK timeout triggered (10 min no input) - logging out")
-        c.logout_timer = 250
-        c.shell.last_input += 10000.0
-        c.send(OUT_IDLE_TIMER)
-    }
+    if c.idle_turn() { webhost.warn("[LOGOUT DEBUG] AFK timeout triggered (10 min no input) - logging out") }
     c.drift_turn()
     if c.now - c.last_write > 1000.0 { c.send(OUT_NO_TIMEOUT) }
     c.flush()
+}
+
+/// Asks to be logged out once nobody has touched the mouse or a key for long, again every ten
+/// seconds, and returns whether it did.
+pub fn Client.idle_turn(mut c: Client) -> bool {
+    if c.now - c.shell.last_input <= IDLE_AFTER { return false }
+    c.logout_timer = 250
+    c.shell.last_input += 10000.0
+    c.send(OUT_IDLE_TIMER)
+    true
 }
 
 /// Sends what was written.

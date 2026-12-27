@@ -45,9 +45,9 @@ The server is made of more packages. Each folder with a `package.blood` is one, 
 A browser starts WebAssembly only from JavaScript, so `server/webhost/host.js` is JavaScript. The page scripts
 `client.js` and `mapview.js` in `server/webclient/web/` start the modules through it. Do not add game logic to them.
 
-> `server/{engine,content,webclient}` are vendored copies of upstream LostCity with local
-> modifications. **[server/PATCHES.md](server/PATCHES.md)** is the canonical checklist of every
-> monkeypatch and how to verify it after a vendor sync — read it before touching vendored code.
+> The game began as a copy of [LostCity](https://github.com/LostCityRS), and `server/content` still is one, with changes of
+> ours. **[server/PATCHES.md](server/PATCHES.md)** lists what is meant to differ, why, and which test guards it. Read it
+> before you take in a newer version of theirs.
 
 ### Engine (`server/engine/`)
 
