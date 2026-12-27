@@ -1,0 +1,126 @@
+/// The game world's side of the friend server.
+namespace accounts
+
+pub struct FriendLinkConfig {
+    /// Without a friend server, every order is dropped.
+    pub enabled: bool
+    pub host: str = "localhost"
+    pub port: u16 = 45099
+    pub node_id: i64
+    pub profile: str
+}
+
+/// Players other than the one who acts are named by their base 37 number.
+pub enum FriendOrder {
+    Connect
+    Login { username: str, chat: i32, staff_level: i32 }
+    Logout { username: str }
+    AddFriend { username: str, target: i64 }
+    RemoveFriend { username: str, target: i64 }
+    AddIgnore { username: str, target: i64 }
+    RemoveIgnore { username: str, target: i64 }
+    SetChat { username: str, chat: i32 }
+    PrivateMessage { username: str, staff_level: i32, pm_id: i64, target: i64, chat: str, coord: i32 }
+    /// Only logged.
+    PublicMessage { session: str, coord: i32, chat: str }
+}
+
+pub enum FriendNews {
+    /// Where some friends of `player` are now: a world's number, or 0 for offline.
+    Friends { player: i64, friends: Vec<(i64, i64)> }
+    Ignored { player: i64, names: Vec<i64> }
+    PrivateMessage { from: i64, target: i64, staff_level: i64, pm_id: i64, chat: str }
+    // What moderators ask of this world.
+    Mute { username: str, until: Option<std.time.Timestamp> }
+    Kick { username: str }
+    Shutdown { duration: i64 }
+    Broadcast { message: str }
+    Track { username: str, on: bool }
+    Reload
+    ClearLogins
+    ClearLogouts
+    QueueScript { script: str, username: str }
+}
+
+/// Carries orders to the friend server and its news back, until the channel closes or the task
+/// scope is cancelled.
+pub fn run_friend_link(config: FriendLinkConfig, orders: std.sync.Channel<FriendOrder>, news: std.sync.Channel<FriendNews>)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
+    let link = Link.new(config.host, config.port)?
+    defer Link.close(mut link)
+    while !std.tasks.scope_cancelled() {
+        loop {
+            match orders.try_recv() {
+                .Ok(order) => if config.enabled { link.tell(friend_message(config, order, std.sys.Clock.wall().ns / 1_000_000)) }
+                .Err(.Closed) => return
+                .Err(.Empty) => break
+            }
+        }
+        for event in link.wait(LINK_POLL_MS)? {
+            if event is .News { msg } && friend_news(msg) is .Some(item) { let _ = news.send(item) }
+        }
+    }
+}
+
+priv fn friend_message(c: FriendLinkConfig, order: FriendOrder, now: i64) -> str {
+    match order {
+        .Connect => "\"type\":$FROM_WORLD_CONNECT,\"world\":${c.node_id},\"profile\":${json_quote(c.profile)}"
+        .Login { username, chat, staff_level } => "${by(c, FROM_LOGIN, username)},\"privateChat\":$chat,\"staffLvl\":$staff_level"
+        .Logout { username } => by(c, FROM_LOGOUT, username)
+        .AddFriend { username, target } => "${by(c, FROM_FRIEND_ADD, username)},\"targetUsername37\":\"$target\""
+        .RemoveFriend { username, target } => "${by(c, FROM_FRIEND_DEL, username)},\"targetUsername37\":\"$target\""
+        .AddIgnore { username, target } => "${by(c, FROM_IGNORE_ADD, username)},\"targetUsername37\":\"$target\""
+        .RemoveIgnore { username, target } => "${by(c, FROM_IGNORE_DEL, username)},\"targetUsername37\":\"$target\""
+        .SetChat { username, chat } => "${by(c, FROM_CHAT_MODE, username)},\"privateChat\":$chat"
+        .PrivateMessage { username, staff_level, pm_id, target, chat, coord } =>
+            "${by(c, FROM_PRIVATE_MESSAGE, username)},\"profile\":${json_quote(c.profile)},\"nodeTime\":$now,\"targetUsername37\":\"$target\",\"staffLvl\":$staff_level,\"pmId\":$pm_id,\"chat\":${json_quote(chat)},\"coord\":$coord"
+        .PublicMessage { session, coord, chat } =>
+            "\"type\":$FROM_PUBLIC_CHAT,\"nodeId\":${c.node_id},\"profile\":${json_quote(c.profile)},\"nodeTime\":$now,\"session_uuid\":${json_quote(session)},\"coord\":$coord,\"chat\":${json_quote(chat)}"
+    }
+}
+
+priv fn by(c: FriendLinkConfig, kind: i64, username: str) -> str {
+    "\"type\":$kind,\"world\":${c.node_id},\"username37\":\"${rsio.to_base37(username)}\""
+}
+
+priv fn number_in(v: std.json.Value) -> i64 {
+    if v.as_i64() is .Some(n) { return n }
+    std.num.parse_i64(v.as_str() ?? "") ?? 0
+}
+
+priv fn number_at(msg: std.json.Value, key: str) -> i64 {
+    let v = msg.get_view(key) ?? return 0
+    number_in(v)
+}
+
+priv fn friend_news(msg: std.json.Value) -> Option<FriendNews> {
+    let username = json_text(msg, "username")
+    let kind = json_int(msg, "type")?
+    if kind == TO_FRIENDS {
+        let friends: Vec<(i64, i64)> = []
+        for pair in json_items(msg, "friends") {
+            if pair.at_view(0) is .Some(world) && pair.at_view(1) is .Some(name) { friends.push((number_in(world), number_in(name))) }
+        }
+        return .Some(FriendNews.Friends { player: number_at(msg, "username37"), friends })
+    }
+    if kind == TO_IGNORES { return .Some(FriendNews.Ignored { player: number_at(msg, "username37"), names: [number_in(n) for n in json_items(msg, "ignored")] }) }
+    if kind == TO_PRIVATE_MESSAGE {
+        return .Some(FriendNews.PrivateMessage {
+            from: number_at(msg, "username37"), target: number_at(msg, "targetUsername37"),
+            staff_level: json_int(msg, "staffLvl") ?? 0, pm_id: json_int(msg, "pmId") ?? 0, chat: json_text(msg, "chat"),
+        })
+    }
+    // The server passes a moderator's command on under its own number less the shift.
+    .Some(match kind + RELAY_SHIFT {
+        10 => FriendNews.Mute { username, until: parse_db_date(json_cell(msg, "muted_until")) }
+        11 => FriendNews.Kick { username }
+        12 => FriendNews.Shutdown { duration: json_int(msg, "duration") ?? 0 }
+        13 => FriendNews.Broadcast { message: json_text(msg, "message") }
+        14 => FriendNews.Track { username, on: json_true(msg, "state") }
+        15 => FriendNews.Reload
+        16 => FriendNews.ClearLogins
+        17 => FriendNews.ClearLogouts
+        18 => FriendNews.QueueScript { script: json_text(msg, "scriptName"), username }
+        _ => return .None
+    })
+}

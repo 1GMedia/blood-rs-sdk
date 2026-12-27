@@ -1,0 +1,41 @@
+namespace engine
+
+/// A player variable that holds a number. 0 for one that does not exist.
+pub fn Player.get_var(p: Player, id: i32) -> i32 { if id >= 0 && id.to_u64() < p.vars.len() { p.vars[id.to_u64()] } else { 0 } }
+
+pub fn Player.get_text_var(p: Player, id: i32) -> str { if id >= 0 && id.to_u64() < p.text_vars.len() { p.text_vars[id.to_u64()].clone() } else { "" } }
+
+/// Changes a player variable, and tells the client if it should know.
+pub fn Player.set_var(mut p: Player, cache: rscache.Cache, id: i32, value: i32) {
+    let .Some(kind) = cache.varps.get(id) else { return }
+    if id.to_u64() >= p.vars.len() { return }
+    p.vars[id.to_u64()] = value
+    if kind.transmit { p.write_var(id, value) }
+}
+
+pub fn Player.set_text_var(mut p: Player, cache: rscache.Cache, id: i32, move value: str) {
+    if cache.varps.get(id) is .None || id.to_u64() >= p.text_vars.len() { return }
+    p.text_vars[id.to_u64()] = value
+}
+
+pub fn Player.write_var(mut p: Player, id: i32, value: i32) {
+    p.write(if value >= -128 && value <= 127 { .VarpSmall { varp: id, value } } else { .VarpLarge { varp: id, value } })
+}
+
+/// The bits of a player variable that a varbit names.
+pub fn Player.get_varbit(p: Player, cache: rscache.Cache, id: i32) -> i32 {
+    let .Some(bits) = cache.varbits.get(id) else { return 0 }
+    (p.get_var(bits.basevar) >> bits.startbit) & bit_mask(bits.endbit - bits.startbit + 1)
+}
+
+/// Sets those bits. A value that does not fit counts as 0.
+pub fn Player.set_varbit(mut p: Player, cache: rscache.Cache, id: i32, value: i32) {
+    let .Some(bits) = cache.varbits.get(id) else { return }
+    let mask = bit_mask(bits.endbit - bits.startbit + 1)
+    let fits = if value < 0 || mask >= 0 && value > mask { 0 } else { value }
+    let at = mask << bits.startbit
+    p.set_var(cache, bits.basevar, (at & (fits << bits.startbit)) | (p.get_var(bits.basevar) & (at ^ -1)))
+}
+
+@overflow(wrap)
+priv fn bit_mask(bits: i32) -> i32 { if bits >= 32 { -1 } else if bits <= 0 { 0 } else { (1i32 << bits) - 1 } }

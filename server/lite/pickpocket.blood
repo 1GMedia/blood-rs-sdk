@@ -1,0 +1,244 @@
+namespace lite
+
+/// The men that spawn at x=3216 are inside the castle and can't be reached from the courtyard. This
+/// is the open ground east of it.
+priv const MEN_X: i32 = 3231
+priv const MEN_Z: i32 = 3218
+/// The coins a worker carries before it drops them for the collector.
+priv const DROP_AT: i32 = 120
+/// The coins at which the collector only picks up, because a death would scatter them all.
+priv const SAFE_STACK: i32 = 500
+/// The health at which the collector does the same.
+priv const COLLECTOR_HP_FLOOR: i32 = 6
+/// The health at which a worker drops its coins before it dies.
+priv const HP_CASH_OUT: i32 = 3
+/// How long a pile stays the worker's own, which it does not take back.
+priv const OWN_DROP_TICKS: i32 = 400
+/// How long to leave alone what could not be reached.
+priv const UNREACHABLE_TICKS: i32 = 50
+/// The server ignores further attempts of a stunned player for this long.
+priv const STUN_TICKS: i32 = 8
+priv const COINS: str = "coins"
+
+/// What a thief has done since the program started.
+@derive(Copy, std.Eq, std.Show)
+pub struct ThiefStats {
+    pub picks: i32 = 0
+    pub stuns: i32 = 0
+    pub deaths: i32 = 0
+    pub drops: i32 = 0
+    pub dropped_gp: i64 = 0
+    pub picked_up_gp: i64 = 0
+    pub relogins: i32 = 0
+    /// Attempts the server refused. Many mean that something blocks the player, such as an open
+    /// window or a stun.
+    pub rejected: i32 = 0
+}
+
+/// A bot that pickpockets the men beside Lumbridge castle. The workers of a fleet drop their coins
+/// where they stand, and the one collector picks them up. Bots do die: they come back two tiles from
+/// the men, and the others pick up what they carried.
+pub struct Thief {
+    pub name: str
+    pub collector: bool = false
+    /// How long to wait for the outcome of an attempt. One takes two or more ticks, and the server
+    /// refuses what arrives meanwhile. This only matters when no outcome ever comes.
+    pub retry_ticks: i32 = 6
+    pub stats: ThiefStats = ThiefStats {}
+    pub coins: i32 = 0
+    pub thieving: i32 = 1
+    pub hp: i32 = 10
+    /// Lines for whoever follows this bot, when `watched`.
+    pub notes: Vec<str> = []
+    pub watched: bool = false
+    priv now: ThiefSession = ThiefSession {}
+}
+
+/// What only holds for one login: a server numbers its characters anew for each.
+priv struct ThiefSession {
+    tick: i32 = 0
+    wait: i32 = 0
+    last_hp: i32 = 0
+    /// Skills read 0 on the first tick after a login.
+    seen_hp: bool = false
+    last_coins: i32 = 0
+    last_pick: i32 = -99
+    awaiting: bool = false
+    /// The server's refusals as of the last attempt.
+    refusals: i32 = 0
+    /// Until which tick to leave a man alone, by index.
+    unreachable: Map<i32, i32> = Map.new()
+    /// The same for piles, by tile.
+    unreachable_piles: Map<(i32, i32), i32> = Map.new()
+    own_drops: Map<(i32, i32), i32> = Map.new()
+}
+
+pub fn Thief.new(name: str, collector: bool) -> Thief {
+    Thief { name: name.clone(), collector }
+}
+
+/// Forgets the session before. The counts and the coins last.
+pub fn Thief.enter(mut t: Thief) { t.now = ThiefSession {} }
+
+/// Does one thing at the most. Call it after each game tick.
+pub fn Thief.on_tick(mut t: Thief, mut c: Client, game: Game) {
+    t.now.tick += 1
+    if t.now.wait > 0 {
+        t.now.wait -= 1
+        return
+    }
+    let state = c.collect(game, t.now.tick)
+    let .Some(me) = state.player else { return }
+    // Rising a level opens a dialog, and the server ignores everything else until it is closed.
+    if c.chat_modal != -1 {
+        let _ = t.act(mut c, game, .ClickDialogOption { option_index: 0, reason: "level up" })
+        return
+    }
+    if c.main_modal != -1 {
+        let _ = t.act(mut c, game, .CloseModal { reason: "unblock inventory" })
+        return
+    }
+    if t.score(state) { return }
+
+    let (dx, dz) = (me.world_x - MEN_X, me.world_z - MEN_Z)
+    if dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64() > 144 {
+        let _ = t.act(mut c, game, .WalkTo { x: MEN_X, z: MEN_Z, running: .Some(true), reason: "return to station" })
+        t.now.wait = 4
+        return
+    }
+    if !t.collector && (t.coins >= DROP_AT || (t.coins > 0 && t.hp <= HP_CASH_OUT)) {
+        t.hand_off(mut c, game, state, (me.world_x, me.world_z))
+        return
+    }
+    if t.pick_up(mut c, game, state, (me.world_x, me.world_z)) { return }
+    // Nothing here attacks players, so a collector that only picks up can't die.
+    if t.collector && (t.coins >= SAFE_STACK || t.hp <= COLLECTOR_HP_FLOOR) {
+        t.now.wait = 2
+        return
+    }
+    t.pickpocket(mut c, game, state, (me.world_x, me.world_z))
+}
+
+/// Learns from the changes since the last tick how the last attempt went, as the server never says
+/// so. True when the player is stunned.
+priv fn Thief.score(mut t: Thief, state: sdk.WorldState) -> bool {
+    // A refused attempt gets no other answer.
+    if t.now.awaiting && refusals(state) > t.now.refusals {
+        t.stats.rejected += 1
+        t.now.awaiting = false
+    }
+    let hp = skill_level(state, "hitpoint") ?? 0
+    let coins: i64 = 0
+    for item in state.inventory { if is_coins(item.name) { coins += item.count.to_i64() } }
+    t.hp = hp
+    t.coins = std.num.min(coins, std.i32.MAX.to_i64()).to_i32()
+    t.thieving = skill_level(state, "thieving") ?? 1
+    if t.now.seen_hp {
+        if hp - t.now.last_hp >= 3 {
+            // Health comes back one at a time, so this much at once means a death.
+            t.stats.deaths += 1
+            t.now.awaiting = false
+        } else if hp < t.now.last_hp {
+            t.stats.stuns += 1
+            t.now.last_hp = hp
+            t.now.awaiting = false
+            t.now.wait = STUN_TICKS
+            return true
+        }
+        if t.coins > t.now.last_coins {
+            t.stats.picks += 1
+            t.now.awaiting = false
+        }
+    }
+    t.now.last_hp = hp
+    t.now.last_coins = t.coins
+    if hp > 0 { t.now.seen_hp = true }
+    false
+}
+
+/// Drops the coins on the spot. Everyone works the same few tiles, so the collector gets there.
+priv fn Thief.hand_off(mut t: Thief, mut c: Client, game: Game, state: sdk.WorldState, at: (i32, i32)) {
+    if state.inventory.find({ i => is_coins(i.name) }) is .Some(item) {
+        let _ = t.act(mut c, game, .DropItem { slot: item.slot, reason: "hand off to collector" })
+        t.stats.drops += 1
+        t.stats.dropped_gp += t.coins.to_i64()
+        t.now.own_drops.insert(at, t.now.tick + OWN_DROP_TICKS)
+        t.now.awaiting = false
+    }
+    t.now.wait = 1
+}
+
+/// Goes for the largest pile of coins around. False when there is none.
+priv fn Thief.pick_up(mut t: Thief, mut c: Client, game: Game, state: sdk.WorldState, at: (i32, i32)) -> bool {
+    let best: Option<sdk.GroundItem> = .None
+    for g in state.ground_items {
+        if !is_coins(g.name) || g.reachable == .Some(false) { continue }
+        if (g.x - at.0).abs() > 12 || (g.z - at.1).abs() > 12 { continue }
+        if parked(t.now.unreachable_piles, (g.x, g.z), t.now.tick) { continue }
+        if !t.collector {
+            if parked(t.now.own_drops, (g.x, g.z), t.now.tick) { continue }
+            // A worker that took this much would drop it again at once, and the piles would go
+            // round among the workers.
+            if t.coins.to_i64() + g.count.to_i64() >= DROP_AT.to_i64() { continue }
+        }
+        let better = if best is .Some(b) { g.count > b.count || (g.count == b.count && g.distance < b.distance) } else { true }
+        if better { best = .Some(g.clone()) }
+    }
+    let .Some(pile) = best else { return false }
+    if t.act(mut c, game, .PickupItem { x: pile.x, z: pile.z, item_id: pile.id, reason: "loose gold" }) {
+        t.now.unreachable_piles.insert((pile.x, pile.z), t.now.tick + UNREACHABLE_TICKS)
+        return true
+    }
+    t.stats.picked_up_gp += pile.count.to_i64()
+    t.now.wait = 2
+    true
+}
+
+priv fn Thief.pickpocket(mut t: Thief, mut c: Client, game: Game, state: sdk.WorldState, at: (i32, i32)) {
+    let best: Option<(sdk.NearbyNpc, i32)> = .None
+    for n in state.nearby_npcs {
+        if n.name.lower() != "man" || n.reachable == .Some(false) || parked(t.now.unreachable, n.index, t.now.tick) { continue }
+        let .Some(option) = n.options_with_index.find({ o => o.text.lower().contains("pickpocket") }) else { continue }
+        let nearer = if best is .Some((b, _)) { n.distance < b.distance } else { true }
+        if nearer { best = .Some((n.clone(), option.op_index)) }
+    }
+    let .Some((man, option)) = best else {
+        let _ = t.act(mut c, game, .WalkTo { x: MEN_X, z: MEN_Z, running: .Some(true), reason: "find men" })
+        t.now.wait = 5
+        return
+    }
+    if t.now.awaiting && t.now.tick - t.now.last_pick < t.retry_ticks { return }
+    if t.watched {
+        let lines = [m.text.clone() for m in state.game_messages]
+        let last = std.text.join(lines[std.num.max(lines.len(), 2u64) - 2..].to_vec(), " | ")
+        t.notes.push("  t${t.now.tick} me(${at.0},${at.1}) man#${man.index}(${man.x},${man.z}) d=${man.distance} op=$option :: $last")
+    }
+    if t.act(mut c, game, .InteractNpc { npc_index: man.index, option_index: option, reason: "pickpocket" }) {
+        // Nothing was sent, so another man can be tried on the next tick.
+        t.now.unreachable.insert(man.index, t.now.tick + UNREACHABLE_TICKS)
+        return
+    }
+    t.now.last_pick = t.now.tick
+    t.now.awaiting = true
+    t.now.refusals = refusals(state)
+}
+
+/// Sends an action. True when its target can't be reached.
+priv fn Thief.act(mut t: Thief, mut c: Client, game: Game, action: sdk.Action) -> bool {
+    if t.watched { t.notes.push("  t${t.now.tick} ${std.json.encode(action)} hp=${t.hp} gp=${t.coins}") }
+    let .Done { result } = c.execute(game, action) else { return false }
+    if result.success { return false }
+    let why = result.reason ?? result.message
+    if t.watched { t.notes.push("  t${t.now.tick} FAILED $why") }
+    why == "cant_reach"
+}
+
+priv fn parked<K: std.Eq + std.Hash>(until: Map<K, i32>, key: K, tick: i32) -> bool { (until.get(key) ?? 0) >= tick }
+
+priv fn is_coins(name: str) -> bool { name.lower() == COINS }
+
+priv fn refusals(state: sdk.WorldState) -> i32 { if state.op_feedback is .Some(f) { f.op_rejected_count } else { 0 } }
+
+priv fn skill_level(state: sdk.WorldState, part: str) -> Option<i32> {
+    if state.skills.find({ s => s.name.lower().contains(part) }) is .Some(s) { .Some(s.level) } else { .None }
+}
