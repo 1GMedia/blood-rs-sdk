@@ -1,0 +1,143 @@
+namespace client
+
+pub const RED: i32 = 0xff0000
+pub const GREEN: i32 = 0xff00
+pub const BLUE: i32 = 0xff
+pub const YELLOW: i32 = 0xffff00
+pub const CYAN: i32 = 0xffff
+pub const MAGENTA: i32 = 0xff00ff
+pub const WHITE: i32 = 0xffffff
+pub const BLACK: i32 = 0
+pub const DARKRED: i32 = 0x800000
+
+/// A pixel buffer (0xRRGGBB, top row first) and the window drawing is clipped to.
+///
+/// The window always lies inside the buffer.
+pub struct Canvas {
+    pub px: Vec<i32>
+    pub width: i32
+    pub height: i32
+    pub min_x: i32 = 0
+    pub max_x: i32 = 0
+    pub min_y: i32 = 0
+    pub max_y: i32 = 0
+}
+
+pub fn Canvas.new(width: i32, height: i32) -> Canvas {
+    let w = max(width, 0)
+    let h = max(height, 0)
+    Canvas { px: Vec.filled(w.to_u64() * h.to_u64(), 0), width: w, height: h, max_x: w, max_y: h }
+}
+
+pub fn Canvas.clip(mut c: Canvas, x1: i32, y1: i32, x2: i32, y2: i32) {
+    c.min_x = max(x1, 0)
+    c.min_y = max(y1, 0)
+    c.max_x = min(x2, c.width)
+    c.max_y = min(y2, c.height)
+}
+
+pub fn Canvas.unclip(mut c: Canvas) { c.clip(0, 0, c.width, c.height) }
+
+/// The largest x a scanline may reach. The last column of the window is never filled by triangles.
+pub fn Canvas.last_x(c: Canvas) -> i32 { c.max_x - 1 }
+
+pub fn Canvas.clear(mut c: Canvas) { fill(mut c.px, 0) }
+
+priv fn fill(mut to: [i32], rgb: i32) {
+    for i in 0..to.len() { to[i] = rgb }
+}
+
+/// `rgb` scaled by `by`/256 in each channel.
+@inline
+@overflow(wrap)
+priv fn dim(rgb: i32, by: i32) -> i32 {
+    ((((rgb & 0xff00ff) * by) >> 8) & 0xff00ff) + ((((rgb & 0xff00) * by) >> 8) & 0xff00)
+}
+
+/// `alpha`/256 of `src` over `dst`.
+@inline
+@overflow(wrap)
+priv fn blend(src: i32, dst: i32, alpha: i32) -> i32 {
+    let under = 256 - alpha
+    ((((src & 0xff00ff) * alpha + (dst & 0xff00ff) * under) >> 8) & 0xff00ff)
+        + ((((src & 0xff00) * alpha + (dst & 0xff00) * under) >> 8) & 0xff00)
+}
+
+/// A rectangle clipped to the window: where its rows start in the canvas and in its source.
+@derive(Copy)
+priv struct Blit {
+    to: u64
+    from: u64
+    w: u64
+    h: u64
+}
+
+/// Clips a `w` by `h` image at `x`, `y`. `margin` holds back that many columns and rows at the right
+/// and bottom of the window: 1 for text, 0 for sprites.
+@overflow(wrap)
+priv fn blit(c: Canvas, x: i32, y: i32, w: i32, h: i32, margin: i32) -> Option<Blit> {
+    let left = max(x, c.min_x)
+    let top = max(y, c.min_y)
+    let right = min(x + w, c.max_x - margin)
+    let bottom = min(y + h, c.max_y - margin)
+    if left >= right || top >= bottom { return .None }
+    .Some(Blit {
+        to: (top * c.width + left).to_u64()
+        from: ((top - y) * w + left - x).to_u64()
+        w: (right - left).to_u64()
+        h: (bottom - top).to_u64()
+    })
+}
+
+@overflow(wrap)
+pub fn Canvas.rect(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, rgb: i32) {
+    let .Some(b) = blit(c, x, y, w, h, 0) else { return }
+    let at = b.to
+    for _ in 0..b.h {
+        let row: [i32] = c.px.slice_mut(at, at + b.w)
+        fill(mut row, rgb)
+        at += c.width.to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn Canvas.rect_trans(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, rgb: i32, alpha: i32) {
+    let .Some(b) = blit(c, x, y, w, h, 0) else { return }
+    let at = b.to
+    for _ in 0..b.h {
+        for i in at..at + b.w { c.px[i] = blend(rgb, c.px[i], alpha) }
+        at += c.width.to_u64()
+    }
+}
+
+pub fn Canvas.hline(mut c: Canvas, x: i32, y: i32, w: i32, rgb: i32) { c.rect(x, y, w, 1, rgb) }
+
+pub fn Canvas.vline(mut c: Canvas, x: i32, y: i32, h: i32, rgb: i32) { c.rect(x, y, 1, h, rgb) }
+
+@overflow(wrap)
+pub fn Canvas.outline(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, rgb: i32) {
+    c.hline(x, y, w, rgb)
+    c.hline(x, y + h - 1, w, rgb)
+    c.vline(x, y, h, rgb)
+    c.vline(x + w - 1, y, h, rgb)
+}
+
+@overflow(wrap)
+pub fn Canvas.outline_trans(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, rgb: i32, alpha: i32) {
+    c.rect_trans(x, y, w, 1, rgb, alpha)
+    c.rect_trans(x, y + h - 1, w, 1, rgb, alpha)
+    if h >= 3 {
+        c.rect_trans(x, y + 1, 1, h - 2, rgb, alpha)
+        c.rect_trans(x + w - 1, y + 1, 1, h - 2, rgb, alpha)
+    }
+}
+
+/// The pixels in the page's byte order (RGBA), fully opaque.
+@overflow(wrap)
+pub fn Canvas.to_rgba(c: Canvas, mut out: Vec<u32>) {
+    if out.len() != c.px.len() { out = Vec.filled(c.px.len(), 0) }
+    for i in 0..c.px.len() {
+        let p = c.px[i].to_u32()
+        out[i] = 0xff00_0000 | (p & 0xff) << 16 | (p & 0xff00) | (p >> 16 & 0xff)
+    }
+}
