@@ -97,6 +97,7 @@ priv fn serve() -> u8
     desk.release()
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move jobs)
+    // The process has ended by now. This only settles what the compiler asks of owned values.
     let _ = try watcher.close()
     0
 }
@@ -119,6 +120,7 @@ priv fn read_client(inbox: std.sync.Channel<Inbound>) needs { std.sys.Stdio } {
 }
 
 /// Which run a call started, to stop it when the client cancels the call.
+@derive(Copy)
 priv struct OpenCall { call: mcp.CallId, run: u64 }
 
 /// How often an idle server looks for a signal.
@@ -126,8 +128,11 @@ priv const SIGNAL_LOOK_NS: u64 = 100_000_000
 
 /// Feeds the session until the client leaves or a signal comes.
 priv fn answer_client(office: Office, inbox: std.sync.Channel<Inbound>, jobs: std.sync.Channel<Job>, signals: std.sys.SignalWatcher, mut session: mcp.Session)
-    needs { sdk.Link, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
-    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { _ => return }
+    needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { mcp.Error { message, .. } => {
+        std.sys.Stdio.eprintln("[MCP Server] Fatal error: $message")
+        return
+    } }
     let line = std.bytes.Bytes.new()
     let open: Vec<OpenCall> = []
     loop {

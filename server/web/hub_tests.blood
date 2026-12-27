@@ -20,7 +20,7 @@ priv fn connect_client(terms: Terms) -> (u64, Far) needs { Sockets, std.sys.Net 
     let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     let raw = std.os.into_raw(move far)
     let near = std.os.into_raw(std.sys.Net.accept(listener)?)
-    set_nonblocking(raw)
+    assert set_nonblocking(raw)
     let flight = Sockets.expect(terms)
     if !Sockets.join(flight, near, "127.0.0.1", []) { close_fd(near) }
     (flight, Far { fd: raw })
@@ -92,7 +92,7 @@ priv fn Far.next_text(mut f: Far) -> str needs { std.sys.Net, std.sys.Clock } {
 /// Plays the gateway for the next connection: answers its upgrade.
 priv fn accept_gateway(listener: std.os.Fd) -> (str, Far) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let far = Far { fd: std.os.into_raw(std.sys.Net.accept(listener)?) }
-    set_nonblocking(far.fd)
+    assert set_nonblocking(far.fd)
     while !std.text.from_utf8_lossy(far.rx.view_of()).contains("\r\n\r\n") { if !far.more() { break } }
     let head = std.text.from_utf8_lossy(far.rx.view_of())
     far.rx = std.bytes.Bytes.new()
