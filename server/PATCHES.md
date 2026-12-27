@@ -1,5 +1,9 @@
 # Vendored-Tree Monkeypatch Checklist
 
+> The TypeScript files and `bun` commands below are those of the commit `d2bdcffea`. Blood replaced them
+> since, and [PORTING.md](../PORTING.md) says which package holds what. `server/content` is still vendored. A
+> change to upstream's engine or client is now ported by hand.
+
 `server/{engine,content,webclient}` are vendored copies of upstream LostCity (rev 289, upgraded
 from 274 on 2026-10-09; branches `289` in each upstream repo).
 Every local modification ("monkeypatch") is listed here with a verification step.

@@ -1,8 +1,8 @@
 # Porting to Blood
 
 This fork replaces every TypeScript/JavaScript program in RS-SDK with [Blood](https://github.com/anomalyco/blood)
-0.0.23. The original source stays in place until its replacement passes, and is then deleted in the
-same commit that finishes the replacement.
+0.0.23. The original source is in the commit `d2bdcffea`, the last one before the port. The paths under
+"Replaces" are its paths. An original file is deleted once its replacement is complete.
 
 ## Packages
 
@@ -57,8 +57,8 @@ packer and stays as it is.
 
 ## Checking against the original
 
-Build the original once with `bun run tools/pack/Build.ts` in `server/engine`; its `data/pack` is the
-reference output. Print reference values from the original code and put them in Blood tests.
+Check out `d2bdcffea` in a folder of its own and run `bun run tools/pack/Build.ts` in its `server/engine`;
+its `data/pack` is the reference output. Print reference values from the original code and put them in Blood tests.
 
 ## Differences
 
