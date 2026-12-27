@@ -1,0 +1,120 @@
+namespace mapview
+
+/// One entry of the server's `/playerpositions`.
+@derive(std.Json)
+pub struct Sighting {
+    pub x: f64
+    pub z: f64
+    pub name: str
+}
+
+@derive(Copy)
+priv struct Step { x: i32, z: i32, time: f64 }
+
+priv struct Player {
+    name: str = ""
+    x: i32 = 0
+    z: i32 = 0
+    trail: Vec<Step> = []
+}
+
+/// Everyone online, the way each came, and where people teleported lately.
+pub struct Crowd {
+    priv players: Vec<Player> = []
+    priv jumps: Vec<Jump> = []
+}
+
+@derive(Copy)
+priv struct Jump { x: i32, y: i32, time: f64 }
+
+/// Moving further than this between two looks is a teleport.
+priv const LONGEST_MOVE: i32 = 30
+priv const JUMP_SHOWS_MS: f64 = 8000.0
+priv const TRAIL_STEPS: u64 = 2000
+priv const TRAIL_MS: f64 = 1800000.0
+
+/// Replaces the crowd with the players in `json`, keeping the trails of those still here.
+pub fn Crowd.update(mut crowd: Crowd, json: [u8], a: Atlas, now: f64) fails { std.json.Bad } {
+    let seen: Vec<Sighting> = std.json.decode_bytes(json)?
+    let before: Map<str, u64> = Map.new()
+    for i in 0..crowd.players.len() { before.insert(crowd.players[i].name.clone(), i) }
+    let names: Map<str, bool> = Map.new()
+    let players: Vec<Player> = Vec.with_capacity(seen.len())
+    for s in seen {
+        if names.contains_str(s.name) { continue }
+        names.insert(s.name.clone(), true)
+        let p = Player { name: s.name.clone(), x: tile_of(s.x), z: tile_of(s.z) }
+        if before.lookup_str(s.name) is .Some(i) { p.trail = std.mem.take(mut crowd.players[i].trail) }
+        let here = Step { x: p.x, z: p.z, time: now }
+        if p.trail.len() == 0 {
+            p.trail.push(here)
+        } else {
+            let last = p.trail[p.trail.len() - 1]
+            if last.x != here.x || last.z != here.z {
+                if is_jump(last, here) {
+                    crowd.add_jump(a, last, now)
+                    crowd.add_jump(a, here, now)
+                }
+                p.trail.push(here)
+            }
+        }
+        let stale: u64 = 0
+        if p.trail.len() > TRAIL_STEPS { stale = p.trail.len() - TRAIL_STEPS }
+        while stale < p.trail.len() && now - p.trail[stale].time > TRAIL_MS { stale += 1 }
+        if stale > 0 { p.trail.drop_front(stale) }
+        players.push(move p)
+    }
+    crowd.players = move players
+}
+
+priv fn is_jump(a: Step, b: Step) -> bool {
+    std.i32.abs(b.x - a.x) > LONGEST_MOVE || std.i32.abs(b.z - a.z) > LONGEST_MOVE
+}
+
+priv fn Crowd.add_jump(mut crowd: Crowd, a: Atlas, s: Step, now: f64) {
+    if spot_of(a, s.x, s.z) is .Some(at) { crowd.jumps.push(Jump { x: at.0, y: at.1, time: now }) }
+}
+
+/// The map tile of a world tile, if the map shows it.
+priv fn spot_of(a: Atlas, x: i32, z: i32) -> Option<(i32, i32)> {
+    let .Some(y) = a.row_of(z) else { return .None }
+    let left = x - a.origin_x
+    if left < 0 || left >= a.width || y < 0 || y >= a.height { return .None }
+    .Some((left, y))
+}
+
+pub fn Crowd.expire(mut crowd: Crowd, now: f64) { crowd.jumps.retain { j => now - j.time <= JUMP_SHOWS_MS } }
+
+/// Draws teleports as fading crosses, trails as green lines and players as dots, named when `named`.
+pub fn Crowd.paint(crowd: Crowd, mut c: client.Canvas, a: Atlas, v: Viewport, now: f64, named: bool) {
+    let w = c.width
+    let h = c.height
+    for j in crowd.jumps {
+        let (x, y) = v.place(j.x, j.y, w, h)
+        if x < 4 || x >= w - 4 || y < 4 || y >= h - 4 { continue }
+        let fade = std.num.max(0.0, 1.0 - (now - j.time) / JUMP_SHOWS_MS)
+        let rgb = (fade * 255.0).to_i32() << 16
+        line(mut c, x - 4, y - 4, x + 4, y + 4, rgb, 256)
+        line(mut c, x + 4, y - 4, x - 4, y + 4, rgb, 256)
+    }
+    for p in crowd.players {
+        let .Some(at) = spot_of(a, p.x, p.z) else { continue }
+        for i in 1..p.trail.len() {
+            let from = p.trail[i - 1]
+            let to = p.trail[i]
+            if is_jump(from, to) { continue }
+            let (.Some(from_y), .Some(to_y)) = (a.row_of(from.z), a.row_of(to.z)) else { continue }
+            let (x1, y1) = v.place(from.x - a.origin_x, from_y, w, h)
+            let (x2, y2) = v.place(to.x - a.origin_x, to_y, w, h)
+            let fresh = std.num.max(0.0, 1.0 - (now - to.time) / 15000.0)
+            line(mut c, x1, y1, x2, y2, client.GREEN, (80.0 + fresh * 176.0).to_i32())
+        }
+        let (x, y) = v.place(at.0, at.1, w, h)
+        if x < 0 || x >= w || y < 0 || y >= h { continue }
+        circle(mut c, x, y, 3, client.YELLOW, 256)
+        if named && a.text is .Some(font) {
+            font.centre(mut c, p.name, x + 1, y - 6, client.BLACK)
+            font.centre(mut c, p.name, x, y - 7, client.WHITE)
+        }
+    }
+}

@@ -1,0 +1,280 @@
+namespace mapview
+
+/// Rows of map squares that are drawn. The world keeps its caves and instanced areas far north of the
+/// surface; `shift` stacks those regions right above it, without overlap. Other rows are not drawn.
+@derive(Copy)
+priv struct Band { from: i32, to: i32, shift: i32 }
+
+priv const BANDS: [Band; 3] = [
+    Band { from: 42, to: 62, shift: 0 },
+    Band { from: 142, to: 161, shift: -79 },
+    Band { from: 69, to: 77, shift: 14 },
+]
+
+/// The drawn row of a map-square row, or `.None` for one outside every band.
+pub fn drawn_square(row: i32) -> Option<i32> {
+    for b in BANDS { if row >= b.from && row <= b.to { return .Some(row + b.shift) } }
+    .None
+}
+
+/// The drawn z of a world z.
+pub fn drawn_z(z: i32) -> Option<i32> {
+    match drawn_square(z >> 6) {
+        .Some(row) => .Some(row << 6 | (z & 63))
+        .None => .None
+    }
+}
+
+/// A place name. `size` is 0 to 2, small to large; `/` in the text breaks the line.
+pub struct Label {
+    pub text: str
+    pub x: i32
+    pub z: i32
+    pub size: i32
+}
+
+/// An icon on a tile, as an index into `Atlas.icons`.
+@derive(Copy)
+pub struct Spot {
+    pub icon: i32
+    pub x: i32
+    pub y: i32
+}
+
+/// Bits of `Atlas.marks`.
+pub const MARK_ITEM: u8 = 1
+pub const MARK_NPC: u8 = 2
+pub const MARK_MULTI: u8 = 4
+pub const MARK_FREE: u8 = 8
+
+/// The whole map, one entry per tile, in columns from the west with north at the top of each.
+///
+/// Every tile vector has `width * height` entries.
+pub struct Atlas {
+    pub width: i32
+    pub height: i32
+    /// The world tile at the bottom left corner.
+    pub origin_x: i32 = 0
+    pub origin_z: i32 = 0
+    /// The ground's colour, softened over its neighbours. 0 where the world has nothing.
+    pub ground: Vec<i32>
+    /// The colour of a floor laid over the ground, or 0.
+    pub floor: Vec<i32>
+    /// The floor's shape in the upper six bits, and its quarter turns in the lower two.
+    pub shape: Vec<u8>
+    pub wall: Vec<u8>
+    /// Indexes into `scenes` and `icons`, plus one.
+    pub scene: Vec<u8>
+    pub icon: Vec<u8>
+    pub marks: Vec<u8>
+    pub spots: Vec<Spot> = []
+    pub labels: Vec<Label> = []
+    pub scenes: Vec<client.Pix8> = []
+    pub icons: Vec<client.Pix32> = []
+    pub item_dot: Option<client.Pix32> = .None
+    pub npc_dot: Option<client.Pix32> = .None
+    pub text: Option<client.Font> = .None
+    /// In `FONTS` order. Empty when the archive holds none.
+    pub fonts: Vec<LabelFont> = []
+}
+
+/// The archive lacks a file the map cannot do without, or that file is damaged.
+@derive(Copy, Eq, Show)
+pub enum BadMap { Archive, Missing }
+
+/// Map squares 28 to 57 by 41 to 92: the drawn squares with a blank one on every side.
+priv const WIDTH: i32 = 30 * 64
+priv const HEIGHT: i32 = 52 * 64
+
+pub fn Atlas.empty(width: i32, height: i32) -> Atlas {
+    let n = width.to_u64() * height.to_u64()
+    Atlas {
+        width
+        height
+        ground: Vec.filled(n, 0)
+        floor: Vec.filled(n, 0)
+        shape: Vec.filled(n, 0)
+        wall: Vec.filled(n, 0)
+        scene: Vec.filled(n, 0)
+        icon: Vec.filled(n, 0)
+        marks: Vec.filled(n, 0)
+    }
+}
+
+/// Where tile `x`, `y` is stored, counting `y` from the north.
+@inline
+pub fn Atlas.at(a: Atlas, x: i32, y: i32) -> u64 { x.to_u64() * a.height.to_u64() + y.to_u64() }
+
+/// The row a world z is drawn on, or `.None` when the map leaves it out.
+pub fn Atlas.row_of(a: Atlas, z: i32) -> Option<i32> {
+    match drawn_z(z) {
+        .Some(at) => .Some(a.origin_z + a.height - at)
+        .None => .None
+    }
+}
+
+/// Reads `worldmap.jag`.
+pub fn Atlas.parse(bytes: [u8]) -> Atlas fails { BadMap } {
+    let jag = rsio.Jagfile.parse(bytes) catch { _ => fail BadMap.Archive }
+    let a = Atlas.empty(WIDTH, HEIGHT)
+    a.origin_x = 28 * 64
+    a.origin_z = 41 * 64
+
+    let labels = file(jag, "labels.dat")?
+    for _ in 0..labels.g2() {
+        let label = Label { text: labels.gjstr(), x: labels.g2(), z: labels.g2(), size: labels.g1() }
+        if labels.overrun { break }
+        a.labels.push(move label)
+    }
+
+    let colours = file(jag, "floorcol.dat")?
+    let soft: Vec<i32> = Vec.filled(256, 0)
+    let flat: Vec<i32> = Vec.filled(256, 0)
+    for i in 1..std.num.min(colours.g2().to_u64() + 1, 256) {
+        soft[i] = colours.g4s()
+        flat[i] = colours.g4s()
+    }
+
+    let under = Vec.filled<u8>(a.ground.len(), 0)
+    each_tile(file(jag, "underlay.dat")?) { mut p, tile =>
+        let kind = p.g1().to_u8()
+        if tile is .Some(t) { under[t.at] = kind }
+    }
+    each_tile(file(jag, "overlay.dat")?) { mut p, tile =>
+        let kind = p.g1()
+        let shape = if kind != 0 { p.g1().to_u8() } else { 0 }
+        if tile is .Some(t) && kind != 0 {
+            a.floor[t.at] = flat[kind.to_u64()]
+            a.shape[t.at] = shape
+        }
+    }
+    each_tile(file(jag, "loc.dat")?) { mut p, tile =>
+        let code = p.g1()
+        while code != 0 {
+            if tile is .Some(t) { a.add_place(t, code) }
+            code = p.g1()
+        }
+    }
+
+    let marks: [(str, u8); 4] = [("obj.dat", MARK_ITEM), ("npc.dat", MARK_NPC), ("multi.dat", MARK_MULTI), ("free.dat", MARK_FREE)]
+    for (name, bit) in marks {
+        let read: Option<rsio.Packet> = (try file(jag, name)).ok()
+        let .Some(tiles) = move read else { break }
+        each_tile(move tiles) { mut p, tile =>
+            let set = p.g1() == 1
+            if set && tile is .Some(t) { a.marks[t.at] |= bit }
+        }
+    }
+
+    for i in 0..100 {
+        let read: Option<client.Pix8> = (try client.Pix8.read(jag, "mapscene", i)).ok()
+        let .Some(p) = move read else { break }
+        a.scenes.push(move p)
+    }
+    for i in 0..100 {
+        let read: Option<client.Pix32> = (try client.Pix32.read(jag, "mapfunction", i)).ok()
+        let .Some(p) = move read else { break }
+        a.icons.push(move p)
+    }
+    a.item_dot = (try client.Pix32.read(jag, "mapdots", 0)).ok()
+    a.npc_dot = (try client.Pix32.read(jag, "mapdots", 1)).ok()
+    a.text = (try client.Font.read(jag, "b12_full", false)).ok()
+    for name in FONTS {
+        let read: Option<rsio.Packet> = (try file(jag, "$name.dat")).ok()
+        let .Some(p) = move read else { break }
+        a.fonts.push(LabelFont.of(p.data.view_of()))
+    }
+    a.soften(under, soft)
+    a
+}
+
+priv fn file(jag: rsio.Jagfile, name: str) -> rsio.Packet fails { BadMap } {
+    jag.read(name) catch { _ => fail BadMap.Missing }
+}
+
+/// A tile and where it is stored.
+@derive(Copy)
+priv struct Tile { at: u64, x: i32, y: i32 }
+
+/// Calls `read` for every tile of every square in `p`: columns from the west, each from the south.
+/// The tile is `.None` in a square the map leaves out, whose data `read` must still consume.
+priv fn each_tile(move p: rsio.Packet, read: (mut rsio.Packet, Option<Tile>) -> ()) {
+    while p.available() > 0 && !p.overrun {
+        let left = p.g1() * 64 - 28 * 64
+        let row = drawn_square(p.g1()) ?? 0
+        let bottom = row * 64 - 41 * 64
+        let drawn = left > 0 && bottom > 0 && left + 64 < WIDTH && bottom + 64 < HEIGHT
+        for x in left..left + 64 {
+            for z in bottom..bottom + 64 {
+                let y = HEIGHT - 1 - z
+                let tile: Option<Tile> = .None
+                if drawn { tile = .Some(Tile { at: x.to_u64() * HEIGHT.to_u64() + y.to_u64(), x, y }) }
+                read(mut p, tile)
+            }
+        }
+    }
+}
+
+/// Codes 1 to 28 are walls, up to 159 scenery, and the rest icons.
+priv fn Atlas.add_place(mut a: Atlas, t: Tile, code: i32) {
+    if code < 29 {
+        a.wall[t.at] = code.to_u8()
+    } else if code < 160 {
+        a.scene[t.at] = (code - 28).to_u8()
+    } else {
+        a.icon[t.at] = (code - 159).to_u8()
+        a.spots.push(Spot { icon: code - 160, x: t.x, y: t.y })
+    }
+}
+
+/// Averages the ground's colours, packed as three 10-bit channels, over 11 by 11 tiles.
+@overflow(wrap)
+priv fn Atlas.soften(mut a: Atlas, under: [u8], colours: [i32]) {
+    let h = a.height.to_u64()
+    let columns: Vec<i32> = Vec.filled(h, 0)
+    for x in 5..a.width.to_u64() - 5 {
+        let east = (x + 5) * h
+        let west = (x - 5) * h
+        for z in 0..h { columns[z] += colours[under[east + z].to_u64()] - colours[under[west + z].to_u64()] }
+        if x <= 10 || x >= a.width.to_u64() - 10 { continue }
+        let hue: i32 = 0
+        let saturation: i32 = 0
+        let lightness: i32 = 0
+        for z in 5..h - 5 {
+            let north = columns[z + 5]
+            let south = columns[z - 5]
+            hue += (north >> 20) - (south >> 20)
+            saturation += (north >> 10 & 0x3ff) - (south >> 10 & 0x3ff)
+            lightness += (north & 0x3ff) - (south & 0x3ff)
+            let at = x * h + z
+            if lightness > 0 && (under[at] != 0 || a.floor[at] != 0) {
+                a.ground[at] = rgb_of(hue.to_f64() / 8533.0, saturation.to_f64() / 8533.0, lightness.to_f64() / 8533.0)
+            }
+        }
+    }
+}
+
+/// A colour from its hue, saturation and lightness, each 0 to 1.
+priv fn rgb_of(h: f64, s: f64, l: f64) -> i32 {
+    let q = if l < 0.5 { l * (s + 1.0) } else { l + s - l * s }
+    let p = l * 2.0 - q
+    let above = h + 0.3333333333333333
+    if above > 1.0 { above -= 1.0 }
+    let below = h - 0.3333333333333333
+    if below < 0.0 { below += 1.0 }
+    (byte_of(channel(p, q, above)) << 16) + (byte_of(channel(p, q, h)) << 8) + byte_of(channel(p, q, below))
+}
+
+priv fn byte_of(x: f64) -> i32 { (x * 256.0).to_i32() }
+
+priv fn channel(p: f64, q: f64, at: f64) -> f64 {
+    if at * 6.0 < 1.0 {
+        p + (q - p) * 6.0 * at
+    } else if at * 2.0 < 1.0 {
+        q
+    } else if at * 3.0 < 2.0 {
+        p + (q - p) * (0.6666666666666666 - at) * 6.0
+    } else {
+        p
+    }
+}
