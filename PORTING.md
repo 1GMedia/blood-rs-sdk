@@ -189,6 +189,9 @@ reference output. Print reference values from the original code and put them in 
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
+- `/rs2.cgi?plugin=1`, which a server in debug mode answers with the page of the Java applet, has lost its
+  script. That played the applet's music through Internet Explorer's `bgsound`. No browser of today runs
+  applets, and the repository never had the `loader.jar` that the page names.
 - `client` is one WebAssembly module, `client.wasm`. The build writes a `client.js` of three lines, which makes
   the `Client` class of the pages from `pageClass` in `host.js`. That class has what the pages, the console
   helpers and the SDK's browser tests use (`client.PAGE_METHODS`), and not the original's other members.
@@ -337,7 +340,9 @@ reference output. Print reference values from the original code and put them in 
   - `relocate`, `grant` and `remove` share one procedure and one wording. Each checks its arguments, makes
     no change when the save is already as asked, and honours `QUIET_MS` and `VERIFY_MS`.
   - `census` and `owners` skip a save that ends early. The original counted a part of it.
-  - `census-page` escapes the title and date.
+  - `census-page` escapes the title and date, and the page has no script: Blood draws the chart and every
+    item, and the filters, orders and views are form fields that the style sheet looks at. The page has no
+    search box of its own, as the browser's search finds a name, and "Show more" is gone.
   - `backup-playtime` copies the ledger with its log, as `bsqlite` has neither `ATTACH` nor `VACUUM INTO`.
     Stop the server first, as before.
   - `new-keys` replaces `rsa.ts` in the engine and in the web client. It writes the pair to `data/config`

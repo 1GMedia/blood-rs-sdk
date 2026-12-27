@@ -216,8 +216,16 @@ test "the page of a census is safe to open" {
     c.add(1, 2, "al")
     let page = census_page(c, objs, "Items <b>", "2026-01-02", "/s/")
     assert page.starts_with("<!doctype html>\n<html")
-    assert page.contains("<h1>Items &lt;b></h1>") || page.contains("<h1>Items &lt;b&gt;</h1>")
-    assert page.contains("\"rows\":[[1,\"obj1\",\"\",2,1,0,0,0],[0,\"\\u003c/script>\",\"sword\",5,1,1,1,0]]")
+    assert page.contains("<h1>Items &lt;b&gt;</h1>")
+    assert !page.contains("<script") && !page.contains("</script")
+    // The rarest comes first. The other orders are numbers.
+    assert page.find("title=\"obj 1\"")? < page.find("title=\"obj 0\"")?
+    assert page.contains("<div class=\"item b1\" title=\"obj 1\" style=\"--common:1;--holders:0;--value:1;--name:1\">")
+    assert page.contains("<div class=\"item b3 trade\" title=\"obj 0\" style=\"--common:0;--holders:1;--value:0;--name:0\">")
+    assert page.contains("title=\"1 item with 4–5 copies\"") && page.contains("title=\"0 items with 1,001–10,000 copies\"")
+    assert commas(0) == "0" && commas(999) == "999" && commas(1_002_003) == "1,002,003"
+    assert bar_names(8).0 == "1K–10K" && bar_names(11) == ("1M+", "1,000,001+ copies")
+    assert bar_of(1_000_000) == 10 && bar_of(5_000_000_000) == 11
 }
 
 test "bits of a saved variable" {

@@ -135,8 +135,8 @@ pub fn Hub.respond(mut h: Hub, peer: u64, status: str, kind: str, body: [u8]) {
 /// Waits at most `timeout_ms` for something to happen, moves what bytes it can, and says what came.
 pub fn Hub.wait(mut h: Hub, timeout_ms: i64) -> Vec<HubEvent>
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    for i in 0..h.peers.len() { flush(mut h.peers[i]) }
-    h.sweep()
+    for p in mut h.peers { flush(mut p) }
+    h.sweep()?
     for p in h.peers {
         let interest = std.sys.Interest.of(.Readable)
         let wants = if p.phase is .Connecting || p.sent < p.tx.len() { interest.with(.Writable) } else { interest }
@@ -158,27 +158,26 @@ pub fn Hub.wait(mut h: Hub, timeout_ms: i64) -> Vec<HubEvent>
             h.accept()
             continue
         }
-        for i in 0..h.peers.len() {
-            if h.peers[i].id == e.token.raw { step(mut h.peers[i], mut h.events) }
+        for p in mut h.peers {
+            if p.id == e.token.raw { step(mut p, mut h.events) }
         }
     }
     let now = hub_now_ms()
-    for i in 0..h.peers.len() {
-        flush(mut h.peers[i])
-        if h.peers[i].phase is .Closing && h.peers[i].give_up == 0 { h.peers[i].give_up = now + HANDSHAKE_MS }
-        if h.peers[i].give_up != 0 && now >= h.peers[i].give_up { h.peers[i].broken = true }
+    for p in mut h.peers {
+        flush(mut p)
+        if p.phase is .Closing && p.give_up == 0 { p.give_up = now + HANDSHAKE_MS }
+        if p.give_up != 0 && now >= p.give_up { p.broken = true }
     }
-    h.sweep()
+    h.sweep()?
     std.mem.replace(mut h.events, [])
 }
 
-pub fn Hub.close(mut h: Hub) needs { std.sys.Poll, std.sys.Net } {
+pub fn Hub.close(mut h: Hub) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
     for p in h.peers { close_raw(p.fd) }
     h.peers = []
     if h.listener >= 0 { close_raw(h.listener) }
     h.listener = -1
-    // Everything it watched is closed, so a failure leaves nothing to do.
-    let _ = try std.sys.Poll.close(mut h.poll)
+    try { std.sys.Poll.close(mut h.poll)? } catch { e => std.sys.Stdio.eprintln("Cannot close what watched the connections: $e") }
 }
 
 pub fn hub_now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
@@ -216,19 +215,25 @@ priv fn Hub.adopt(mut h: Hub, raw: i32, phase: Phase, key: Option<str>, host: st
 
 /// Takes every waiting connection. One that fails is left out. When none can be taken, as when the
 /// process has no free descriptor, the listener stays readable and would wake every wait, so it is
-/// left alone for a moment.
+/// left alone for a moment. So it is when one cannot be watched.
 priv fn Hub.accept(mut h: Hub) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     for _ in 0u64..64 {
         let raw = try { accept_raw(h.listener)? } catch {
             std.sys.IoError { path: _, kind } => {
-                if kind is .WouldBlock { return }
-                if (try std.sys.Poll.deregister(mut h.poll, h.listener)) is .Ok(_) { h.accept_at = hub_now_ms() + ACCEPT_PAUSE_MS }
+                if !(kind is .WouldBlock) { h.pause_accepting() }
                 return
             }
         }
-        // One that cannot be watched was closed by `adopt`. Its client dials again.
-        let _ = try h.adopt(raw, .Handshake, .None, "")
+        // The system has no room to watch another one. `adopt` closed it, and its client dials again.
+        if (try h.adopt(raw, .Handshake, .None, "")) is .Err(_) {
+            h.pause_accepting()
+            return
+        }
     }
+}
+
+priv fn Hub.pause_accepting(mut h: Hub) needs { std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Poll.deregister(mut h.poll, h.listener)) is .Ok(_) { h.accept_at = hub_now_ms() + ACCEPT_PAUSE_MS }
 }
 
 priv fn accept_raw(listener: i32) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -239,18 +244,16 @@ priv fn accept_raw(listener: i32) -> i32 needs { std.sys.Net } fails { std.sys.I
 }
 
 /// Drops the connections that ended.
-priv fn Hub.sweep(mut h: Hub) needs { std.sys.Poll, std.sys.Net } {
+priv fn Hub.sweep(mut h: Hub) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
     let i: u64 = 0
     while i < h.peers.len() {
         let p = h.peers[i]
         if p.broken || (p.phase is .Closing && p.sent >= p.tx.len()) {
             let (id, fd) = (p.id, p.fd)
-            // Closing it ends the watch too.
-            let _ = try std.sys.Poll.deregister(mut h.poll, fd)
+            std.sys.Poll.deregister(mut h.poll, fd)?
             close_raw(fd)
             h.events.push(HubEvent.Closed { peer: id })
-            // `i` is in range, so this cannot fail.
-            let _ = try h.peers.remove(i)
+            let _ = h.peers.try_remove(i)
         } else {
             i += 1
         }
@@ -278,7 +281,8 @@ priv fn step(mut p: Peer, mut events: Vec<HubEvent>) needs { std.sys.Net, std.sy
         let fd = std.os.from_raw(p.fd)
         defer { let _ = std.os.into_raw(move fd) }
         try { std.sys.Net.connect_finish(fd)? } catch {
-            _ => {
+            // Whoever dialled hears of it as a closed connection.
+            std.sys.IoError { .. } => {
                 p.broken = true
                 return
             }
@@ -428,7 +432,8 @@ priv fn push_frame(mut p: Peer, opcode: u8, payload: [u8]) needs { std.sys.Rando
     let mask: Option<[u8; 4]> = .None
     if p.key is .Some(_) {
         let four = try { std.sys.Random.bytes(4)? } catch {
-            _ => {
+            // Without randomness no frame can be sent, so the connection ends.
+            std.os.Errno { .. } => {
                 p.broken = true
                 return
             }

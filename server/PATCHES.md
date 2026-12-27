@@ -1,506 +1,254 @@
-# Vendored-Tree Monkeypatch Checklist
+# What differs from LostCity, and what to watch when taking in more of it
 
-`server/{engine,content,webclient}` are vendored copies of upstream LostCity (rev 289, upgraded
-from 274 on 2026-10-09; branches `289` in each upstream repo).
-Every local modification ("monkeypatch") is listed here with a verification step.
-**Walk this checklist after every vendor sync/rebase** — history shows patches don't get
-dropped wholesale, they get subtly severed (see "Cross-boundary invariants" below).
+This game began as a copy of [LostCity](https://github.com/LostCityRS), revision 289:
+[Engine-TS](https://github.com/LostCityRS/Engine-TS), [Content](https://github.com/LostCityRS/Content) and
+[Client-TS](https://github.com/LostCityRS/Client-TS). All credit for the original goes to its authors.
 
-How the vendoring works: upstream clones with remotes live at `../repos/{engine,content,webclient}`;
-each `vendor-289` branch = upstream tip + ONE squashed "rs-sdk local mods" commit (`vendor-274`
-is kept as the previous era's backup). The systematic
-audit (compare the mods commits between old and new vendor branches, file-level + added-line
-survival) is described in the project memory; this file is the human-readable checklist.
+- `server/content` is still a copy of theirs with our changes in it. New versions of it can be merged.
+- The engine, the packer and the clients are written in Blood here. A change to theirs has to be written again by
+  hand, so read their commits instead of merging them.
 
-**Last upstream sync: 2026-12-16**, reviewed up to Engine-TS `c9fa180d`, Content `e2dd10756`,
-Client-TS `55331b2`. Some commits were deliberately skipped (new pack pipeline, compiler 0.9.8,
-client renames that swap `gsmart`/`gsmarts`): see `docs/upstream-sync-2026-12-16.md` before the
-next sync.
+This file lists what is meant to be different, where it lives, and which test notices when it breaks. Names in quotes
+are tests: `blood test <folder> -k "<part of the name>"`. Tests under `server/engine/src/engine/content` need packed
+content (`cd server/engine && blood run packer.main -- build`). "Scene" is a scene of `sdk/live`, which plays on a
+running server ([how](../sdk/README.md)). "No test" means just that: look for yourself.
 
----
+**Last sync: 2026-12-16**, reviewed up to Engine-TS `c9fa180d`, Content `e2dd10756` and Client-TS `55331b2`. Start the
+next one from there, and read [what was skipped and why](../docs/upstream-sync-2026-12-16.md) first.
 
-## Engine (`server/engine/`)
+## Taking in new content of the same revision
 
-### Protocol / custom packets
-- [ ] **Global chat broadcast** — `MessagePublicHandler.ts` broadcasts public chat to all
-      players outside the 14-tile overhead range via custom `MESSAGE_PUBLIC` packet
-      (opcode **255**, variable length; still free after 289 reshuffled every opcode). Pieces: `ServerGameProt.ts` (opcode),
-      `ServerGameProtRepository.ts` (binding), `codec/MessagePublicEncoder.ts` (p8 userhash +
-      WordPack), `model/MessagePublic.ts`.
-      Verify: `grep -n "MESSAGE_PUBLIC = new ServerGameProt(255" src/network/game/server/ServerGameProt.ts`
-      **⚠ MUST pair with the webclient receive branch (see webclient section). An engine-side
-      packet with no client handler causes a T1 LOGOUT on the receiving client.**
+1. Diff their branch `289` from the commit above, and merge `scripts`, `maps`, `pack` and the rest into
+   `server/content`. Go through [Content](#content) below: a block taken over whole brings the old value back without
+   any conflict.
+2. Compare our own ids at the end of `loc.pack` and `npc.pack` with theirs ([Ids](#ids-of-our-own)).
+3. Names change while ids stay: 289 renamed about 3,500 models, and also idks, seqs, npcs and interfaces. Our configs
+   use names. The build stops at a name that is missing; find the new one by its id in the `.pack` file.
+4. Build with `BUILD_VERIFY=false`, since our content does not match the checksums of the original cache. Then run
+   `blood test server/engine server/packer server/web`.
+5. A new script command needs its number in `server/packer/scripts/commands.blood` and in
+   `server/engine/src/engine/script/opcode.blood`, and its handler in one of the `*_ops.blood` beside the latter. Ours
+   begin at 10000. The build stops at a command it does not know.
+6. After map changes, fetch `sdk/collision-data.json` again from a server that runs them
+   ([DEVELOPERS.md](../DEVELOPERS.md#collision-data-sdkcollision-datajson)), and check that the web map shows all of
+   it ([Web map](#clients)).
+7. Play the scenes, above all `grand-exchange`, `banking` and `door-handling`.
 
-- [ ] **Custom opcodes vs upstream renumbering** — every revision bump reshuffles BOTH opcode
-      tables (289 changed nearly every value). After a sync, confirm server opcode 255 and
-      client opcode 243 are still unused in upstream's `ServerGameProt`/`ClientGameProt`
-      (and webclient `ServerProt`/`ClientProt`), and that `ServerProtSizes[255] === -1`.
+## Moving to a new revision
 
-### Config / environment
-- [ ] **`Environment.ts`** — flat back-compat aliases over 274's nested `WorldConfig`, plus
-      `migrateFromLegacyEnv(loadWorldConfig(), process.env)` overlay so deployment env vars win
-      over `world.json`. Also `NODE_WS_ONDEMAND` **defaults true** (274 client streams assets
-      over the game WS; false ⇒ stalls at ~60% "Connecting to update server").
-- [ ] **`WorldConfig.ts`** — default `web.port = 8888` on all platforms; `xpRate = 25`, `slayerXpRate = 10`
-      (Slayer only, applied in `Player.addXp`; env `NODE_SLAYER_XPRATE`).
-- [ ] **400-char chat** — `WorldConfig.ts` default `node.maxMessageLength = 400` (classic 80).
-      Paired pieces, all required: `wordenc/WordPack.ts` caps follow
-      `Environment.node.maxMessageLength` (not hardcoded 80) AND clamps packed output to
-      240 bytes (`truncateToByteBudget` — all chat frames carry a 1-byte length; 2-nibble
-      chars would overflow it and corrupt the stream); `MessagePublicHandler.ts` /
-      `MessagePrivateHandler.ts` use `Packet.alloc(1)` not `alloc(0)` (packed chat can be
-      ~250 bytes; the 100-byte tier throws RangeError mid-cycle and kicks the player).
-      Mirrors in webclient (see below) and SDK chunking (`sdk/index.ts` packedNibbles).
-      Verify: `grep -n "maxMessageLength: 400" src/util/WorldConfig.ts && grep -n "alloc(1)" src/network/game/client/handler/MessagePublicHandler.ts`
-- [ ] **`World.ts`** — connection timeouts relaxed for bot background tabs
-      (`TIMEOUT_NO_CONNECTION` 5m / `TIMEOUT_NO_RESPONSE` 10m, gated by `NODE_DEBUG_SOCKET`).
-- [ ] **`World.ts` tick drift cap** — `cycle()` clamps `nextTick` to at most 2 ticks of
-      backlog before computing `drift`, so the world resumes normal pacing after sustained
-      overload instead of sprinting through the whole backlog at max speed.
-      Verify: `grep -n "start - this.tickRate \* 2" src/engine/World.ts`
+All of the above, and:
 
-### Old-client guidance (rs-sdk)
-- [ ] **Outdated-client record** — `World.ts` login: on a revision mismatch, `noteOutdatedClient()`
-      decodes the rest of the login block (identical across revisions) for the username and keeps
-      `{revision, at}` in `World.outdatedClients` (30 min TTL); a correct-revision login clears it.
-      Management port `/outdated-client?username=` exposes it (port 8898, internal only).
-      Gateway `sdk_connect`: when the bot has no live client, it asks that endpoint and answers
-      `sdk_error` naming the fix — old SDK checkouts print gateway errors, so this is the one hint
-      that reaches people who haven't pulled. Public `/api/version` (`web/pages/api.ts`) returns
-      `{revision}`; the lite runner (`session.ts`) checks it first and throws `OutdatedClientError`
-      (a `LoginError` code 6) — runner/swarm exit **3** so supervisors stop restarting.
-      Verify: `curl localhost:8888/api/version` and `curl 'localhost:8898/outdated-client?username=x'`.
+- **Every opcode changes.** Server opcode 255 and client opcode 243 are ours. Check that the new tables leave them
+  free. Opcodes stand in `server/engine/src/network/{client,server}_message.blood`,
+  `server/webclient/src/io/packets.blood` and `server/lite/{client,server}_prot.blood`. Tests: "every server message
+  has its opcode, size and bytes", "every client packet decodes", "client packet sizes".
+- **Layouts change too,** and they are written down in three places: the engine,
+  `server/webclient/src/client/packets_in.blood` with `src/io`, and `server/lite/{incoming,info,zone,login}.blood`. A
+  client that reads one byte too few logs out or shows nonsense. 289, for one, made the size in `UPDATE_INV_FULL` two
+  bytes wide.
+- **Ids of varps are in every save.** Decide what happens to those that move, as `move_death_mark` in
+  `server/accounts/save_file.blood` does.
+- Set the new revision in the engine and in both clients. Players with an old client are then told so ([Old
+  clients](#accounts-saves-and-hiscores)).
 
-### Database
-- [ ] **Checkpoint hot path** — `Player.save()` writes permanent nonzero varps in
-      one pass and backfills their count without changing save bytes. `MarketStore.checkpoint()`
-      compares save blobs inside SQLite to skip identical updates; keep the comparison
-      transactional (no JS cache) and retain whole-world recovery boundaries and FULL sync.
-      Verify: `bun test test/market.test.ts test/reconnect.test.ts`; benchmark:
-      `bun tools/bench/checkpoints.ts`; recovery: `bun test/market-recovery.ts`.
-- [ ] **Bun sqlite dialect** — `src/db/dialect/BunSqliteDialect*.ts` (3 files) + runtime chooser
-      in `src/db/query.ts` (`typeof Bun !== 'undefined'` → bun:sqlite, else upstream's
-      `node:sqlite`). Upstream is node-primary; **Bun does not implement `node:sqlite`** —
-      without this the engine won't boot under bun.
-- [ ] **SQLite WAL + busy_timeout** — `src/db/query.ts` runs
-      `journal_mode=WAL; synchronous=NORMAL; busy_timeout=10000` on every connection.
-      Each worker thread has its own connection; without WAL a logger write burst
-      (telemetry compaction) blocked login queries and took prod logins down after the
-      2026-08-03 deploy. Paired: LoggerServer first-compaction delay 15min
-      (past the reconnect storm) + 10ms pause between compaction groups, and the
-      gateway auth timeout is 15s (must outlast busy_timeout). WAL adds
-      `db.sqlite-wal/-shm`; file-copy backups must checkpoint first.
+## Rules that have been broken before
 
-### Web layer (mostly rs-sdk-only files, but `src/web.ts` is a 3-line shim — on conflict keep the shim)
-- [ ] **Upstream web server is Fastify since 289** (`src/web.ts`, `@fastify/*` deps). We keep the
-      Bun.serve shim and do NOT carry the fastify deps or `tsx` in `package.json`. Port anything
-      new from upstream's `web.ts` by hand — 289 added `OnDemand.onClientClosed(client)` to the WS
-      close handler, mirrored in `src/web/websocket.ts` (without it OnDemand's client map leaks).
-- [ ] **`WSClientSocket.ts` keeps our API**: `new WSClientSocket()` + `init(socket, addr)` (the
-      socket only exists after Bun's `open`), per-tick output batching (`beginBatch`/`endBatch`,
-      `flush`, `discard`) and the **1s delayed close**. Upstream 289 moved to
-      `constructor(socket, addr)` and immediate close (its 289 client drains buffered bytes after
-      a remote close). `TcpClientSocket.close()` also keeps the 1s delay — reconnect closes the old
-      socket before ownership moves, and `test/fixtures/reconnect-lifecycle.ts` asserts that close
-      can't detach the replacement. On conflict keep ours.
-- [ ] **`src/web/`** modular split: `websocket.ts` (`/gateway` WS proxy → gateway on :7780,
-      `isAgentProxy`), `pages/api.ts` (`/api/exportCollision` — must read the in-engine TS
-      routefinder, NOT the removed WASM; discovers mapsquares from maps **zip ∪ dir**; door
-      scan in `pages/collision-doors.ts` keeps diagonal (shape 9) doors; `/api/screenshot`), `pages/client.ts` (serves `view/bot.ejs` at `/` and `/bot`),
-      `pages/hiscores.ts` + `src/web/hiscoresServer.ts` + `src/hiscores.ts` (custom hiscores;
-      **profile query param XSS-sanitized**), `pages/screenshots.ts`, `pages/static.ts`.
-- [ ] **World feed** (`src/web/worldfeed.ts`, rs-sdk-only): read-only `/worldfeed` WebSocket
-      streaming live players/npcs for external 3D viewers (rs-world). Off unless `WORLD_FEED=true`
-      (`WORLD_FEED_TOKEN`, `WORLD_FEED_MAX_CLIENTS`, `WORLD_FEED_IDLE_TIMEOUT_MS` in `Environment.ts`).
-      Inactive clients expire after the configured timeout. Hooks: `isWorldFeed`
-      branches in `websocket.ts` upgrade/open/message/close, and `cycleWorldFeed()` in
-      `World.cycle()` between `processClientsOut()` and `processCleanup()` — it reads the per-tick
-      info masks, `walkDir`/`runDir`/`tele`/`jump` and `lastTickX/Z`, so it must stay before cleanup.
-      Verify: `grep -n "cycleWorldFeed()" src/engine/World.ts` and `bun test test/worldfeed.test.ts`.
-- [ ] **`view/bot.ejs`** — the entire bot UI page (rs-sdk-only): reads `?bot=`/`?password=`
-      (auto-login), **writes both back to the URL on login/field-change**, cache-busted
-      `client.js?v=<%= cachebust %>` import, quick-login/create/skip-tutorial controls.
-- [ ] **Login server** — `LoginServer.ts`: `sdk_auth` message handler (gateway auth path,
-      username normalized to match engine); `LoginThread.ts`: **no auto-grant of dev
-      staffmodlevel on non-production worlds** (public server safety).
+1. **A packet of our own needs both clients in the same change.** The web client logs out when it gets one it does not
+   know. Global chat once shipped without the client's half, and for a month everyone out of earshot was logged out by
+   each line of chat.
+2. **The curve of experience is written down four times:** `xp_of_level` in `server/accounts/save_file.blood`,
+   `server/engine/src/engine/entity/stats.blood`, `experience_table` in the web client, `xp_for` in `server/lite`.
+   Engine and saves count in tenths of a point, the clients in whole points.
+3. **What a bot can do is defined once,** in `sdk/wire/action.blood`. Both clients answer all of it.
+4. Tests name packets by their constants, never by number.
 
-### Gameplay / safety
-- [ ] **XP curve** — `entity/Player.ts` `getExpByLevel` table: delta uses `level/10.0`
-      (custom curve), table stored in ×10 "fine" units (`Math.floor(acc/4) * 10`), L99 =
-      10,701,400. **Duplicated in webclient — keep in sync (see below).**
-- [ ] **`PlayerLoading.ts`** — clamp loaded levels to base levels.
-- [ ] **Anti-grief removals** — `MessagePrivateHandler.ts` / `ReportAbuseHandler.ts`: upstream's
-      automated 2-day bans REMOVED (bots trip them).
-- [ ] **Random events toggle** — `ScriptOpcode.ts` + `DebugOps.ts`: `MAP_RANDOM_EVENTS` opcode
-      backed by `NODE_RANDOM_EVENTS` env (paired with content `engine.rs2`, see content section).
-- [ ] **`[LOGOUT DEBUG]` instrumentation** — console.warn breadcrumbs in
-      `NetworkPlayer.ts`, `IdleTimerHandler.ts`, `ClientCheatHandler.ts`, `PlayerOps.ts`,
-      `World.ts` (and webclient `Client.ts`). Low-stakes but useful; fine to re-add lazily.
-- [ ] **Lava Maze runite hiscores** — content `mining.rs2` (`get_ore_normal`) calls the
-      `runite_mined(loc_coord)` command (declared in `engine.rs2`) whenever it gives runite
-      ore; `RUNITE_MINED` opcode (10011) in `ScriptOpcode.ts`/`ScriptOpcodePointers.ts`, handler
-      in `DebugOps.ts` counts only the two Lava Maze rocks (0_3059_3885, 0_3060_3884, from
-      `m47_60.jm2`) → `World.notifyRuniteMined` → `runite_mine` relay cases in
-      `LoggerThread.ts`/`LoggerClient.ts`/`LoggerServer.ts`, `runite_mine` table (both prisma
-      schemas + `db/types.ts`), `/hiscores/runite` page in `web/pages/hiscores.ts`
-      (registered in `web/index.ts` + `web/hiscoresServer.ts`). Depends on the logger
-      pipeline (EASY_STARTUP or a standalone `bun run logger`) — events are silently
-      dropped without it. Replaced King of the Hill (migration `20260926000000_runite_mine`
-      drops `koth_capture`).
-      Verify: `grep -n "runite_mined" ../content/scripts/skill_mining/scripts/mining.rs2 && grep -n "RUNITE_MINED" src/engine/script/handlers/DebugOps.ts`
-- [ ] **Implicit Iron Man hiscores** — new accounts start eligible (`Player.ironman = true`); existing saves
-      load ineligible. State is a tagged 14-byte block after the v10 save body (`IRONMAN_SAVE_TAG`), NOT a
-      `SAV_VERSION` bump: older servers reject newer versions, so a bump would lock players out on rollback.
-      Silently cleared (no in-game UI) on completed trades & staked duels (`InvOps.ts` `BOTH_MOVEINV`),
-      Grand Exchange offer commit (`GrandExchange.ts`), picking up another player's drops / PvP loot /
-      Party Room drops (`Obj.ts` `owner64` + `origin` + `ironmanReasonFor`, `World.ts` merge taint,
-      `ObjOps.ts` `OBJ_TAKEITEM`, `InvOps.ts` drop ops), burning another player's logs (`firemaking.rs2` →
-      `IRONMAN_OBJ_USED` 10015), buying anything a shop doesn't stock by default, saving >1,000 gp in total on
-      shop items marked down 10%+ by overstock (`shop.rs2` → `IRONMAN_SHOP_BUY` 10013), or >10,000
-      post-multiplier PvP combat XP (`pvp_combat.rs2`/`pvp_magic.rs2` → `IRONMAN_PVP_XP` 10014). Shield of
-      Arrav / Heroes' Quest hand-over items are exempt from the trade and pickup rules (`isPartnerQuestItem`
-      in `Ironman.ts`).
-      Mirrored into `account_ironman` (migration `20261215000000_account_ironman`) on login/autosave/logout
-      in `LoginServer.ts`; filtered via `?ironman=1` toggle in `web/pages/hiscores.ts` +
-      `RankedHiscoresWorker.ts`, plus programmatic JSON APIs `/api/ironman` and `/api/hiscores`.
-      Verify: `bun test test/ironman.test.ts`
-- [ ] **Equipment hiscores sprites** — `LoginServer.ts` `outfitAppearance()` stores the worn
-      outfit's resolved appearance slots (wearpos2/3 masking needs obj config) in
-      `hiscore_outfit.appearance` (migration `20260926010000_hiscore_outfit_appearance`) on every
-      outfit hiscore write; `/hiscores/outfit` shows a `/sprite/player` image for the top 10 and
-      `/sprite/item` icons (no in-browser viewer bundle). Sprites come from `web/sprites/`
-      (worker hosting webclient `src/viewer/ItemViewer.ts` `renderPlayerSprite`).
-- [ ] **Hiscore playtime tiebreak** — `hiscore.playtime`/`hiscore_large.playtime` (migration
-      `20260208000000_hiscore_playtime_and_outfit`); boards rank level desc, playtime asc.
-      `LoginServer.ts` `updateHiscores()` stamps playtime only when a row's **level** changes
-      (XP-only changes keep it), so it means "playtime when this level was reached" — restamping
-      on every logout pushed maxed players down for continuing to play. Quest points (type 100,
-      `updateQuestHiscore()`) follows the same rule.
-      Verify: `grep -n "existing.level === totalLevel ? existing.playtime" src/server/login/LoginServer.ts`
-- [ ] **Hiscore relog penalty** — relogging wipes action cooldowns and stops the playtime clock, so every
-      board ranks and shows `playtime + relogs * RELOG_PENALTY_TICKS` (6, `src/util/Playtime.ts`).
-      `Player.relogs` counts logins after the first (`World.processLogins`; not takeovers/reconnects), is
-      stamped per level-up like `levelPlaytime`, saved in a second tagged block after the Iron Man one
-      (`RELOG_SAVE_TAG`) and stored raw in `hiscore(_large).relogs` (migration
-      `20261216000000_hiscore_relogs`). Relogs from before 2026-12-16 live in `account_relogs` (migration
-      `20261216010000_account_relogs`), filled once from the session logs along with the existing rows.
-      Verify: `bun test test/level-playtime.test.ts test/ironman.test.ts`
-- [ ] **Worker-thread crash hardening** — `src/server/InternalClient.ts` uses persistent
-      `.on('close'/'error')` handlers instead of `.once()` (a second ws error after a
-      successful open was an unhandled EventEmitter 'error' that killed the worker → every
-      later `postMessage` threw mid-cycle → whole world shut down; this was the "engine
-      dies ~40s into a bot session" local failure). `World.ts` constructor and `app.ts`
-      easyStartup block attach 'error'/'exit' listeners to every Worker so the dying
-      thread is named in the log.
-- [ ] **Choice-dialog resume guard** — `handler/ResumePauseButtonHandler.ts` ignores a bare
-      RESUME_PAUSEBUTTON while `player.resumeButtons` is non-empty (a pending `p_choice`
-      would otherwise resolve from stale `last_com`, silently re-picking the player's last
-      clicked option — bots re-declined the Al Kharid toll forever);
-      `handler/IfButtonHandler.ts` clears `resumeButtons` when a registered option resumes
-      the script. Verify: `blood run sdk.live.main -- alkharid-gate-choice`.
+## Ids of our own
 
+Their ids follow the original cache: they stay as they are within a revision, and grow with each new one. (Some get a
+name later: varps 357 and 358 became `boardgames_varbit3` and `4` in 289.) So ours are either far above any of theirs,
+or at the end, to be given new numbers with each revision. The packer fills gaps with empty entries.
 
-### Grand Exchange (rs-sdk)
-- [ ] **Physical market** — `src/engine/market/{MarketStore,MarketCatalog,GrandExchange}.ts`,
-      `GE_OPEN(coord)` opcode in `ScriptOpcode.ts` / `DebugOps.ts`, native `IfButtonHandler` and
-      `ResumePCountDialogHandler` hooks. Paired content: `engine.rs2` command, dedicated
-      `grand_exchange_booth`/`grand_exchange_teller` configs and triggers, `grand_exchange.if`,
-      append-only interface/loc/npc packs and `interface.order`. Map `m49_53.jm2`
-      reuses the west-wall bank table at 3180,3443 (original model, rotation and
-      collision) and places the teller at 3181,3445. Disabling GE restores the
-      original bank table. Ordinary bank booths remain banking-only.
-      `World.processPlayers` calls `tickExchange` to push changed offers; preserve this
-      with the visual offer form (there is no visible refresh button).
-      Repack with `BUILD_VERIFY=false` after custom content changes.
-- [ ] **Thumbnail search** — shared `ItemSearch.ts` aliases/fuzzy ranking; native search
-      components with client codes 30400–30402, 30410–30421 and 30440–30451.
-      `MARKET_SEARCH` client opcode **243**, length -1, must match engine
-      `ClientGameProt`/repository/decoder/handler and webclient `ClientProt`.
-      Payload: `pjstr(query)` then `p2(item)` (0 filters; positive selects a shown
-      canonical ID). Max query 48 ASCII characters; server requires a physical
-      session and matching current query/page. `Client.ts` keyboard and click hooks
-      use `MarketSearchInput.ts`; lite component clicks resolve displayed IDs too.
-      Rebuild standard and bot clients. No new server-to-client packet.
-      Verify `item-search.test.ts`, `bot/MarketSearchInput.test.ts` and the integration.
-- [ ] **Atomic recovery** — `Player.save()` checkpoints into the market ledger;
-      `PlayerLoading.load()` prefers that snapshot over stale login-service saves.
-      Placement/collection checkpoint all online players in the same SQLite transaction
-      to cover items handed between players since an autosave. Preserve both hooks.
-      `data/market.sqlite` (or `GE_DATABASE`) is authoritative durable data, including
-      player checkpoints; back it up with the world, never independently delete/restore it.
-- [ ] **Market web and SDK** — `web/pages/market.ts` registered in `web/index.ts`,
-      `public/market.html`, `view/bot.ejs` Market link; `sdk/market.ts` and three
-      `BotSDK.getMarket*` methods. API is GET-only and exposes no player identities.
-      Verify: root `bun test server/engine/test/market.test.ts` and `blood test sdk/exchange_tests.blood`,
-      then `bun run test:market:integration` with built content. Full design/operations:
-      `docs/grand-exchange.md`; API: `sdk/MARKET.md`.
+Reserved, never to change (their branch `377-wip` ends at interface 18785 and varp 724):
 
-### Custom content IDs
-Upstream pack ids mirror each revision's cache: they don't grow within a revision (274's maxima were
-unchanged across 77 upstream commits) but jump at every revision bump, and upstream also *names*
-placeholder ids over time (`varp_357/358` became `boardgames_varbit3/4` in 289). Our configs either
-sit in a **reserved range above any upstream revision** (never renumber) or at the pack tail
-(renumber on every revision bump). The packers write gaps as empty entries.
+- **Interfaces 40000 to 40753** are the Grand Exchange: `grand_exchange` is 40000, `grand_exchange_side:inv` 40495,
+  and the slots 6 to 11 are 40496 to 40753. `interface.order` has the slots before `grand_exchange_side`, because each
+  window's parts must stand together. Add new ones after 40753 and stay below 65535, which marks a window in the file.
+  The gap costs nothing.
+- **Varp 1000** is `pvp_death_mark`. It was 358 in revision 274, and `move_death_mark` moves the value of old saves.
+  That is safe because 358 is never saved in 289. Keep it as long as there may be saves from before, also in
+  `market.sqlite`. Every player has room for all varps up to the highest, so don't go much higher.
+- `KEEP_OPEN` in `sdk/screens.blood` has 40000 as a number. The engine finds the exchange's parts by name.
 
-Reserved (fixed since 289; upstream `377-wip` tops out at interface 18785 / varp 724):
-- [ ] **Interfaces 40000+** — GE `grand_exchange` root **40000** … `grand_exchange_side:inv` **40495**,
-      plus offer slots 6–11 (`grand_exchange:slot6` … `slot11_sell`) at **40496–40753**, listed in
-      `interface.order` before `grand_exchange_side` so each root stays contiguous
-      (`interface.pack` + same ids in `interface.order`). Free: the interface format lists
-      component ids explicitly, so the gap costs no bytes. Ids must stay below 65535 (the format's
-      root marker). Add new custom interfaces after 40753.
-- [ ] **Varps 1000+** — `pvp_death_mark` **1000**. Saves store varps by id, so a fixed id means no
-      more save migrations. Cost: per-player `vars`/`varsString` arrays are sized to the max id.
-      `PlayerLoading.load` still moves a value found at **358** (its 274 id) to `pvp_death_mark`;
-      safe because 289's varp 358 is temp-scoped and never saved. Keep that shim until no pre-289
-      saves remain (prod saves + `market.sqlite` checkpoints).
-- [ ] Numeric reserved ids outside content: `sdk/screens.blood` `KEEP_OPEN` (40000) and
-      `sdk/exchange_tests.blood`. Engine code resolves GE components by name (`Component.getId`).
+At the end, to be renumbered with a revision:
 
-Tail-appended (renumber at each revision bump):
-- [ ] `loc.pack` `grand_exchange_booth` **5248** (274: 4671). Not reserved high: the engine allocates a
-      `LocType` per id, so 30000 would mean ~25k empty objects in prod heap.
-- [ ] `npc.pack` `grand_exchange_teller` **1679** (274: 1359). Can't go high: 289's NPC_INFO sends the
-      type in 11 bits (max 2047); 377 widens to 13 bits but has 3851 npcs, so it collides then anyway.
-- [ ] `maps/m49_53.jm2` references both **numerically** (`0 44 51: 5248 10 1`, NPC section
-      `0 45 53: 1679`) — update with the packs. Neither id is persisted anywhere.
+- `loc.pack`: `grand_exchange_booth` is **5248** (4671 in 274). It cannot go far above, since each id takes memory.
+- `npc.pack`: `grand_exchange_teller` is **1679** (1359 in 274). It must stay below 2048: clients are told an npc's
+  kind in 11 bits.
+- `maps/m49_53.jm2` names both by number: `0 44 51: 5248 10 1`, and `0 45 53: 1679` among the npcs. No save has
+  either.
 
-Upgrade hazards:
-- [ ] **Asset debugnames get renamed upstream** (289 renamed ~3.5k models, plus idk/seq/npc/interface
-      names; ids stayed stable). Our configs reference names: `grand_exchange.loc` model
-      `furniture_banktable` (274: `model_loc_590`), `grand_exchange.npc` `man_*`/`chat_male_head_shorthair`
-      (274: `model_NNN_idk`). Map old→new through the id in `pack/model.pack`; the build fails loudly
-      on a missing name.
-- [ ] `Player.save()` also checkpoints into `data/market.sqlite` `accounts`, and `load()` prefers that
-      row — a save-format experiment on a throwaway name leaves a row there; delete it after.
-- [ ] `quest_mortton/.../razmire_keelgan.rs2` building store: our anti-buyback sell price **650**
-      combined with upstream 289's 4% haggle fix → `~openshop(razmirebuildingstore, 650, 1050, 40, ...)`.
+Tests: "exchange" in `server/engine` finds the booth, the teller and every part of the windows in the packed content.
 
-### Assets
-- [ ] **`FileStream.write`** — update `packed[archive][file]` after changed writes, so
-      same-pass version-list CRCs and `ondemand.zip` see the new map/model bytes.
-      Verify `bun test server/engine/test/file-stream.test.ts` from the root.
-- [ ] `public/img/skill/*` (19 files), `public/img/*`, favicons, hiscores images —
-      restored after upstream website migrations deleted them. Verify pages render with images.
-- [ ] `tools/pack/PackAll.ts` `packOnDemandZip()` — regenerates `data/pack/ondemand.zip`
-      (snapshot of cache idx1–4) at the end of `packAll()`. Existed upstream in the 254 era,
-      dropped in 274. Serves the hiscores ItemViewer at `/ondemand.zip`; without it, newly
-      packed item models render as blank hiscores icons. Verify: after `bun run build`,
-      `unzip -l data/pack/ondemand.zip` includes the highest model id in `content/pack/model.pack`.
+## Content
 
----
+- **Items that people give out again are worth 1 coin.** 134 quest items that an npc hands out for free have `cost=1`,
+  so that nobody lives off alchemy: talisman, Wolfbane, god books, cat medal, ghostspeak amulet and so on, in
+  `quests/*/configs/*.obj`. 57 had a price, 77 had none. `liquid_honey` stays at 0. Taking over their `.obj` block
+  brings the price back. Test: "alchemy: quest items that people hand out again are worth one coin".
+- **Miscellania's coffers** neither make nor lose money (`managing_miscellania.rs2`): they count again, after the
+  number is typed, what the player and the coffers hold. Found and first fixed by kadeski in [PR
+  #73](https://github.com/MaxBittker/rs-sdk/pull/73), and reported to LostCity. Drop ours when their branch has a fix.
+  Tests: "rewards: Miscellania's coffers neither make nor lose money", "rewards: the coffers count again what changed
+  while they asked".
+- **Npcs and locs that change with a variable** (for Creature of Fenkenstrain): `multivar=` with `multinpc=` or
+  `multiloc=`, code 106 for npcs and 77 for locs, each with a varbit and then a varp. A click counts for what the
+  player sees, but the script is that of the thing that stands there. Packer `config/{npc,loc}.blood`, engine
+  `handlers/world_click.blood`, web client `config/table.blood`, lite `game.blood`. Clients from before cannot read
+  these configs. Drop ours if LostCity gets the same. Tests: "a click means the look of an npc or a loc that the
+  player's variable picks", "a thing with several looks shows the one that its variable picks" (web client), "an npc
+  with several looks is seen as the one that its variable picks" (lite), "records and interfaces pack to the original
+  bytes".
+- **Npcs that go through walls** (for Werewolf Skullball): those with `moverestrict=passthru` and `blockwalk=none`,
+  which only `waa_skullball` has. `Npc.gait` in `entity/moving.blood`. Test: "only an npc that passes players and
+  blocks nobody goes through walls".
+- **Random events can be off,** and are by default (`NODE_RANDOM_EVENTS`): the command `map_random_events` in
+  `engine.rs2`, asked by `login.rs2` and `macro_events.rs2`. Test: "commands: random events are off unless the
+  configuration asks for them".
+- **The variables of shops go to the client** (`transmit=yes` in `shop.varp`), so that bots see a shop's prices. Scene
+  `shop-inventory-prices`.
+- **Razmire's building store** has our sell price of 650, against buying back, together with their fix for haggling:
+  `~openshop(razmirebuildingstore, 650, 1050, 40, ...)`. No test.
+- **Commands for the hiscores:** `runite_mined` in `mining.rs2`, `ironman_shop_buy` and `ironman_shop_sell` in
+  `shop.rs2`, `ironman_pvp_xp` in `pvp_combat.rs2` and `pvp_magic.rs2`, `ironman_obj_used` in `firemaking.rs2` (see
+  [Hiscores](#accounts-saves-and-hiscores)). Numbers 10011 and 10013 to 10016; `map_random_events` is 10002.
+- **The Grand Exchange:** its interface, booth, teller and triggers ([Grand Exchange](#grand-exchange)).
+- Smaller fixes to smithing arrowheads and nails and to telekinetic grab. No tests of their own.
 
-## Webclient (`server/webclient/`)
+## Game world
 
-### Lite client (wholly added — `src/lite/`, headless bot client; the maintained one is `server/lite`, see its README)
-- [ ] `src/lite/**` is rs-sdk-only and has no upstream counterpart — it should survive
-      a sync untouched. It **consumes** vendored modules though (`config/*Type`,
-      `dash3d/Client{Player,Npc,Obj}`, `dash3d/CollisionMap`, `io/{Packet,Isaac,JagFile,
-      ClientStream,ServerProt,ClientProt}`, `wordfilter/*`), so a decode change upstream
-      lands in both clients — which is the point.
-      Verify: `blood run lite.bench.main -- 2` logs in and reports live sessions.
-- [ ] **Lite protocol decoder duplicates `Client.ts` packet reads** (`src/lite/protocol/incoming.ts`,
-      `entities.ts`, `zone.ts`) and the login handshake (`src/lite/net/GameConnection.ts`
-      `CLIENT_VERSION`). Opcode renumbering flows through the shared `ServerProt`/`ClientProt`
-      enums, but **layout changes don't**: diff upstream's `Client.ts` read paths every upgrade.
-      289 changed `UPDATE_INV_FULL` size `g1`→`g2` and `UPDATE_INV_PARTIAL` slot `g1`→`gsmart`
-      (ported). A mismatch desyncs the stream silently or kicks the bot.
-      Behavior ports too: upstream 1e8d2b8 made `PlayerUpdate.SAY` add to the chat log only
-      for the local player or a `~`-prefixed line (stripped); mirrored in
-      `lite/protocol/entities.ts`. Its new zone packet `SOUND_AREA` (91) is NOT decoded by
-      lite — our engine never sends it; port it if the engine ever does.
-- [ ] **`src/io/ClientStream.ts` `isClosed` getter** — 3 added lines exposing
-      `dummy || remoteClosed`. The browser client learns a socket is dead by reading from
-      it and taking the throw; the lite session loop only reads when `available > 0`,
-      which a remotely-closed stream reports as 0 *forever* — so without this the loop
-      spins on a dead socket and the session never ends. Consumed by
-      `lite/net/GameConnection.isClosed` → `LiteClient.isInGame()`.
-      Keep `dummy || remoteClosed` even though 289's `available` now reports buffered bytes after
-      a remote close: a partial trailing packet would leave `available > 0` forever.
-      Verify: `grep -n "get isClosed" src/io/ClientStream.ts src/lite/net/GameConnection.ts`
-- [ ] **`src/client/LoopCycle.ts` + the `Client.loopCycle` accessor pair** — `loopCycle`
-      moved out of Client into a one-field module, and `Client.ts` now exposes it as
-      `static get/set loopCycle` over that box. Reason: `ClientPlayer.ts` read
-      `Client.loopCycle` for one line in `getSequencedModel()`, and that import drags the
-      whole 14k-line Client (plus Pix3D, MapView, WebAudio, localStorage) into anything
-      touching a ClientPlayer — 212MB of imports for the headless client, vs 21MB after.
-      The box stays browser-only state: the lite client keeps a `cycle` counter per
-      `LiteClient`, since one counter shared by N bots in a process runs N× fast.
-      On conflict: keep the accessor, re-point `ClientPlayer.ts` at `LoopCycle.value`.
-      Verify: `grep -n "LoopCycle" src/dash3d/ClientPlayer.ts src/client/Client.ts`
-      **⚠ `ClientPlayer.ts` must NOT import `#/client/Client.js`.** An upstream sync that
-      restores that import silently re-bloats the lite client; it still runs, so nothing
-      fails loudly. Cheap check:
-      `bun -e 'import("./src/dash3d/ClientPlayer.js")'` must not need a DOM shim.
+- **Speed:** 25 times the experience, 10 times for Slayer (`xp_rate` and `slayer_xp_rate` in
+  `server/engine/config/world_config.blood`). Settings from the environment win over `world.json`. Test: "environment
+  variables win over the file".
+- **Own curve of experience:** what a level takes doubles every 10 levels, not every 7. Level 99 takes 998,458 points
+  (9,984,580 in tenths). The table's last entry, 10,701,400, would be level 100. Tests: "the experience a level needs
+  follows the game's own curve", "levels begin at the experience the server gives them", "levels follow the server's
+  own curve of experience".
+- **Global chat:** players out of earshot get public chat too, as packet 255 with a length of one byte
+  (`World.say_publicly` in `handlers/chat.blood`). Tests: "far players stop hearing one who has said too much, and the
+  player is told once", "public chat adds a line, unless its sender is ignored", "public chat is one line from the
+  player who said it, and the next packet is read".
+- **Chat of 400 characters** instead of 80 (`max_message_length`). A packed line is cut to 240 bytes, because its
+  length is sent in one byte (`server/cache/word_pack.blood`). The web client gets the limit with its page; the lite
+  client has it as `DEFAULT_CHAT_LIMIT`. Tests: "chat packs common letters into half bytes and always fits a frame",
+  "the longest chat still fits its frame", "chunks split between words".
+- **Patience with slow clients:** 5 minutes without a connection, 10 without an answer, or 10 hours for both with
+  `NODE_DEBUG_SOCKET` (`World.process_logouts` in `engine/sessions.blood`). Browsers slow down pages in the
+  background. Test: "sessions: who has no connection for five minutes or does not answer for ten leaves".
+- **A late world** catches up on two ticks at most (`next_due` in `server/app/game.blood`). Test: "a late world
+  catches up on two ticks at most".
+- **No bans by machine.** Theirs bans for two days for some messages and reports; bots trip over that.
+  `World.say_privately` and `World.take_report`. Test: "reports".
+- **Nobody becomes staff by logging in,** whatever the world. `server/accounts/login_link.blood`. No test of its own.
+- **Going on in a dialog that offers a choice** does nothing until something is chosen. Otherwise the last choice was
+  repeated (`press_continue` in `handlers/buttons.blood`). Test: "a choice is made with one of its buttons"; scene
+  `alkharid-gate-choice`.
+- **The server does not find the way** to what is clicked on; clients walk first (`client_routefinder`). A client that
+  forgets gets "I can't reach that!". Scene `attack-out-of-reach`.
+- **Closed connections** of WebSocket clients end a second after the last bytes, so that the reason still arrives
+  (`CLOSE_DELAY_MS` in `server/web/hub.blood`). Tests in `hub_tests.blood`.
+- `[LOGOUT DEBUG]` lines in the log say why a player left.
 
-- [ ] **400-char chat (webclient half)** — `wordfilter/WordPack.ts` internal clamps raised to
-      `MAX_CHARS = 512` (safety bound above the ~509 wire ceiling; the real cap is enforced
-      at call sites from the server-configured value) plus the same 240-byte
-      `truncateToByteBudget` as the engine copy. `lite/LiteClient.ts` default
-      `maxMessageLength` is 400 (lite has no config-injection channel — keep in sync with
-      the engine `WorldConfig` default). `lite/runner.ts` honors a `GATEWAY_URL` override
-      (bot.env or process env) because SERVER doubles as game origin + gateway address and
-      that breaks for `localhost:8888`.
-      Upstream 1e8d2b8 (2026-10-22) added `WordPack.sanitize()` (pack→unpack round-trip of typed
-      chat) with a 100-byte scratch `temp` Packet; ours is **256 bytes** so it holds a full
-      240-byte budget (+carry) — at 100 a long message would silently truncate. Keep our
-      `pos < this.MAX_CHARS` guard in `unpack()` (upstream dropped its `pos < 100`).
-      Verify: `grep -n "MAX_CHARS = 512" src/wordfilter/WordPack.ts && grep -n "?? 400" src/lite/LiteClient.ts && grep -n "Uint8Array(256)" src/wordfilter/WordPack.ts`
+## Grand Exchange
 
-### Bot bridge (wholly added — `src/bot/`, 8 files + `src/client/BotClient.ts`, `src/viewer/ItemViewer.ts`)
-- [ ] `StateCollector.ts`, `BotOverlay.ts`, `ActionExecutor.ts`, `GatewayConnection.ts`,
-      `OverlayUI.ts`, `formatters.ts`, `types.ts`, `index.ts`.
-      Note: **gateway state messages come from `BotOverlay.sendState()`** (includes
-      `allComponents`/`componentId`), not `StateCollector.collectDialogState` (basic fallback).
-      `GatewayConnection` reads `?bot=`/`?password=` **at page load** for gateway registration.
-      `Client.var` is an `Int32Array(2000)` since upstream 1e8d2b8 (lite keeps `number[]`), so
-      bot helpers take `ArrayLike<number>` (`SpecialAttack.ts`) and unset varps read 0, not
-      undefined. Never `JSON.stringify` it raw (serializes as an object).
+Theirs has none. [docs/grand-exchange.md](../docs/grand-exchange.md) describes it, [sdk/MARKET.md](../sdk/MARKET.md)
+its use by programs.
 
-- [ ] **`src/dash3d/LoopCycle.ts`** (rs-sdk-only) — the frame counter split out of Client;
-      `Client.loopCycle` is now a static getter/setter over it and
-      `ClientPlayer.ts` reads `LoopCycle.value` instead of importing Client. Required so
-      the viewer bundle (which imports ClientPlayer for character sprites) doesn't
-      drag the whole game client (and its node-only `open` dep) in and fail to build.
+- **In the game:** `server/engine/src/engine/market` and the command `ge_open`. The booth is the bank table by the
+  west wall of Varrock's west bank (3180, 3443) with its own look, turn and blocked squares, and the teller stands at
+  3181, 3445. With `GE_ENABLED=false` it is a bank table again. Other booths only bank. Each tick sends changed offers
+  to those who look at them. Tests: `market/exchange_tests.blood`; scene `grand-exchange`.
+- **Search:** client opcode 243, a line of text (48 characters at most) and an item, 0 for none. The server accepts it
+  only from a player at the exchange who has that page open. The parts have client codes 30400 to 30403, 30410 to
+  30421 and 30440 to 30451. Ranking is in `server/accounts/item_search.blood`. Tests: "item search ...",
+  `server/webclient/src/client/market_tests.blood`.
+- **The ledger is the truth.** `data/market.sqlite` (or `GE_DATABASE`) holds the offers and also a save of each
+  player, which wins over the file in `data/players`. An offer and the saves of everyone online are written together,
+  with full sync, as items may have changed hands since the last save. Never delete or restore one without the other.
+  After trying out a changed save format, delete that player's row too. Tests: "market: ..." in `server/accounts`,
+  `market/exchange_recovery_tests.blood`.
+- **On the web:** `server/web/market.blood`, only for reading, and without names of players. Tests:
+  `server/web/market_tests.blood`.
 
-### Client.ts bot SDK surface (~1,450 added lines inside upstream's `src/client/Client.ts`)
-- [ ] Bot methods: `autoLogin`, `getDialogOptions`/`getDialogText`/`getChatInterface`/
-      `captureDialogToHistory`/`debugDialogComponents`, `findNpcByName`, `talkToNpc`,
-      `interactNpc/Loc/Player`, `acceptCharacterDesign` (**must send IDK_SAVEDESIGN AND the
-      CC_ACCEPT_DESIGN IF_BUTTON**), `setTargetedFramerate`, etc.
-- [ ] **Walk-before-op**: `interactLoc`, `talkToNpc`, `interactNpc`, `interactPlayer` ALL call
-      `tryMove(..., type=2)` before writing OPLOC/OPNPC/OPPLAYER. 274's
-      `clientRoutefinder=true` means the SERVER DOES NOT PATHFIND to interaction targets —
-      a missing tryMove = "I can't reach that!" from 2+ tiles.
-- [ ] **`MESSAGE_PUBLIC` receive branch** (pairs with engine broadcast): `ptype ===
-      ServerProt.MESSAGE_PUBLIC` → g8 userhash + `WordPack.unpack(psize - 8)` →
-      `addChat(2, ...)`. Plus `src/io/ServerProt.ts`: `MESSAGE_PUBLIC = 255` and size-table
-      entry `-1` at index 255.
-      Verify: `grep -n "ServerProt.MESSAGE_PUBLIC" src/client/Client.ts` (a receive `if`, not
-      just the enum).
-- [ ] **`mapFlagUnsetCount`** — the `UNSET_MAP_FLAG` receive branch increments a counter
-      beside `this.minimapFlagX = 0`. It is the only wire evidence that the server refused
-      an op (every `Op*Handler` refusal answers with this packet and nothing else), and
-      `bot/StateCollector.collectOpFeedback` turns it into `state.opFeedback`. Upstream
-      just clears the flag, so a sync silently reverts it — and nothing fails, the signal
-      merely goes quiet and bots go back to waiting out timeouts.
-      **Pairs with `src/lite/protocol/incoming.ts`**, which must increment the same field.
-      Verify: `grep -n "mapFlagUnsetCount" src/client/Client.ts src/lite/protocol/incoming.ts`
-      (two files, one increment each), plus `bun test src/bot/StateCollector.test.ts`.
-- [ ] **XP table** — `Client.ts` `levelExperience`: same `level/10.0` curve but **NO ×10**
-      (client receives real xp; engine stores fine xp). Verify both formulas side-by-side after
-      any sync touching `Player.ts` or `Client.ts`.
-- [ ] **AFK logout extended** to 10 minutes (upstream 90s logs idle bots out).
-- [ ] **Renamed-field adaptations** (274): `chatModalId`, `redrawChat`, `sideIcon`,
-      `activeIcon`, `redrawSide`, `redrawIcons`, static `Client.loopCycle` — the bot bridge
-      accesses some via `as any`, so **`bunx tsc --noEmit` does NOT catch all of these**;
-      grep-audit `(client as any).X` accesses after a sync.
+## Accounts, saves and hiscores
 
-### Build / shell
-- [ ] **`bundle.ts`** — `BUILD_MODE` standard/bot/both; **terser property mangling OFF**
-      (mangling breaks bot.ejs/Puppeteer accessing client members by name).
-- [ ] **`GameShell.ts`** — `deltime = 14` (≈30% faster client loop).
-- [ ] **`MapView.ts`** — live player-position tracking (`playerPositions`,
-      `shouldDrawPlayers`) for the `/mapview/` page; pairs with engine `/playerpositions`.
-      Also replaces upstream's three-area map (`reloadMain/Dungeon/Extra`) with one unified map:
-      `MAP_BANDS` stacks overworld (raw mapsquare rows 42–62), underground (142–161 → 63–82) and
-      the high-z misc areas (69–77 → 83–91) without overlap; columns 29–56; bounds include one
-      padding square per side because the loaders skip edge squares. On conflict keep ours. After
-      a content sync, list `content/maps/m*_*.jm2` and confirm every square falls in a band and
-      the column range (289 added Ape Atoll at rows 42–43 and its dungeon at 142–143).
-- [ ] `src/3rdparty/tinymidipcm.js` tweak; `package.json` (bun scripts, deps).
-- [ ] **Filename casing**: `src/io/JagFile.ts` (capital F) in webclient vs `src/io/Jagfile.ts`
-      in engine. macOS hides case-only renames from git — after a sync run:
-      `comm -23 <(git ls-files | sort) <(find . -type f -not -path './.git/*' | sed 's|^\./||' | sort)`
-      (the 2 submodule gitlinks are expected hits).
+- **SQLite with WAL** and 10 seconds of patience (`server/accounts/database.blood`), since several programs share the
+  file. The gateway waits 15 seconds for an answer, which must stay longer. Movement is packed in small steps, for the
+  same reason. Whoever copies the file must copy or empty its `-wal` too. Tests: "programs that start together after a
+  crash all get their database", "a full disk costs the statement that met it, not the connection", "logger:
+  compaction keeps every sample and the skills".
+- **Migrations** are the ones that Prisma recorded, with the same checksums. Never edit one. Test: "migration texts
+  are the ones existing databases recorded".
+- **Saves** keep the format of version 10. What is ours stands behind it in blocks of its own, for iron men and for
+  relogs, so that an older server still reads the save. Do not raise the version for more of that. Levels above the
+  base are cut on loading. Tests: "saves: ..." in `server/accounts`.
+- **`sdk_auth`** at the login server lets the gateway check a password. Test: "login: the SDK gateway registers and
+  checks accounts".
+- **Old clients:** the world remembers for half an hour who tried to log in with another revision (`OutdatedClients`
+  in `front_door.blood`), the management port tells the gateway at `/outdated-client`, and the gateway tells the
+  program. `/api/version` has the revision. The lite client looks there first and ends with code 3, so that nothing
+  restarts it. Test: "an outdated client is explained to the program".
+- **Hiscores** are ours: `server/web/hiscore*.blood` and `server/accounts/hiscore_update.blood`.
+  - Equal levels are ranked by the time it took. That time is taken when the level is reached, not later, or those who
+    play on would fall. Test: "boards: a level counts from when it was reached, not from the logout".
+  - Each login after the first costs 6 ticks, as it ends every wait in the game. Tests: "sessions: only a full login
+    after the first counts as another", "hiscores: a time is shown at today's pace, whatever it was at".
+  - Iron men: new players are, until they trade, stake, use the exchange, pick up or burn what others dropped, buy
+    what others sold to a shop, save over 1,000 coins on stock that was marked down, or get over 10,000 experience
+    from fighting players. Quest items for partners in Shield of Arrav and Heroes' Quest do not count.
+    `entity/ironman.blood`; `/api/ironman`, `/api/hiscores`. Tests: "ironman: ...", "hiscores: the iron man boards and
+    the JSON answers".
+  - Runite: only the two rocks in the Lava Maze count (0_3059_3885 and 0_3060_3884, from `m47_60.jm2`). They need the
+    logger. Test: "commands: the logger hears of runite only from the two rocks that players fight over".
+  - Outfits keep how they look, for the pictures (`/sprite/player`, `/sprite/item`). The painter reads models from
+    `ondemand.zip`, which the packer writes last; without it the pictures stay empty. Tests:
+    `server/web/painter/painter_tests.blood`, "sprites are drawn once, a missing one is remembered, and a failure is
+    tried again".
 
----
+## Web server
 
-## Content (`server/content/`)
+Theirs is another one. Only a few places meet what they change:
 
-- [ ] **`scripts/engine.rs2`** — `[command,map_random_events]` declaration (pairs with engine
-      `MAP_RANDOM_EVENTS` opcode — both sides or scripts fail to compile).
-- [ ] **`scripts/login_logout/login.rs2`** — random-event timer gated on `map_random_events`.
-- [ ] **`scripts/macro events/scripts/macro_events.rs2`** — macro events disabled when off.
-- [ ] **`scripts/shop/configs/shop.varp`** — `transmit=yes` on shop varps (bot shop state).
-- [ ] **`scripts/minigames/game_managing_miscellania/scripts/managing_miscellania.rs2`** — coffers
-      deposit clamps to `min(requested, coffer space, current coins held)` after the count dialog;
-      withdraw rejects non-positive counts and checks the current coffer balance and inventory
-      capacity before transferring money. Report and initial fix by kadeski ([PR #73](https://github.com/MaxBittker/rs-sdk/pull/73)).
-      Reported upstream to LostCity; drop this patch once their 289 branch carries a fix.
-      Verify: from the repo root, `bun test server/engine/test/miscellania-coffers.test.ts` (requires built engine content).
-- [ ] **Quest-item alch cap** — `cost=1` (so high/low alch pays 1gp) on the 134 quest objs an NPC
-      re-gives for free (talisman, Wolfbane, HftD god books, cat medal, ghostspeak, …) across
-      `quests/*/configs/*.obj`: 57 existing `cost=` lines lowered, 77 added (`liquid_honey` stays
-      `cost=0`, which already alchs for 1). Shop/sell values for these drop too. Changes client
-      obj.dat, so the pack build needs `BUILD_VERIFY=false` (already set for the GE). A vendor sync
-      that re-takes an upstream `.obj` block silently restores its cost.
-      Verify: `bun test server/engine/test/alch-value.test.ts` (requires built engine content).
-- [x] **README art** — moved out of the vendored tree to `docs/media/` (promo.gif, discord.svg,
-      hiscores.svg, task_length.svg); nothing in `content/title/` is locally modified anymore.
-- [ ] **Npcs and locs that change with a varp or varbit** (branch `slayer-2005`, for Creature of Fenkenstrain). Config keys
-      `multivar=` + `multinpc=` / `multiloc=`; npc code 106, loc code 77 with varbit then varp. Engine: `NpcType`, `LocType`,
-      `OpNpcHandler`, `OpLocHandler`, `tools/pack/config/{Npc,Loc}Config.ts`. Webclient: `config/MultiVar.ts`, `NpcType.getVisible()`
-      and its callers in `Client.ts`, `ClientNpc`, `IfType`, `StateCollector`. Triggers are on the parent type. Clients from before
-      this cannot read the new npc and loc data. Drop it if upstream gains the same.
-      Verify: finish Creature of Fenkenstrain; Fenkenstrain leaves the hall when the quest ends.
-- [ ] **Npcs that walk through walls** (branch `slayer-2005`, for Werewolf Skullball). `PathingEntity.takeStep` skips collision for an npc
-      that is `moverestrict=passthru` and `blockwalk=none`; only `waa_skullball` is.
-      Verify: play a game of Skullball; the ball passes all ten goals.
-- [ ] Smithing arrowheads + telegrab + nails fixes live in content history; they're additive
-      and survive rebases, but re-run a smoke test if smithing/magic behaves oddly.
+- `/gateway` passes programs on to the gateway. The client loads its files over the game's connection
+  (`NODE_WS_ONDEMAND`, on by default; without it loading stops at about 60%), and what it still waits for is dropped
+  when it leaves. Tests: `hub_tests.blood`, `ondemand_tests.blood`.
+- `/api/exportCollision` reads the maps of the packed archive and those beside it, and counts doors that stand
+  diagonally. Tests: `doors_tests.blood`, "the collision export lists tiles, zones and doors".
+- `/worldfeed` shows players and npcs to viewers elsewhere, if `WORLD_FEED=true`. It must run after the clients'
+  updates and before the tick's marks are cleared. Tests: `world_feed_tests.blood`.
+- The packer remembers each file it has just written, so that checksums and `ondemand.zip` in the same run see the new
+  one. Test: "a changed file is read at once, and again after the cache was saved".
+- The pictures in `server/engine/public/img` are ours to keep. Theirs were once deleted with their website.
 
----
+## Clients
 
-## Cross-boundary invariants (how things actually break)
+`server/webclient` follows Client-TS. `server/lite`, `server/bridge` and `server/webclient/src/bot` have no
+counterpart there.
 
-These are the rules derived from every severed-wire bug found so far:
-
-1. **A custom `ServerGameProt` packet MUST ship with its webclient `ptype` receive branch in
-   the same commit.** Unhandled game packets hit the client's T1 path → **logout**. (Global
-   chat shipped engine-only in `47af85ff7` and silently kicked every out-of-range player on
-   chat for a month.) Gateway messages / bot actions / state fields degrade silently;
-   game packets do not.
-2. **XP curve is duplicated** engine `Player.ts` ↔ webclient `Client.ts` (units differ ×10).
-   Change one ⇒ change both.
-3. **`MAP_RANDOM_EVENTS`** is duplicated engine opcode ↔ content rs2 command.
-4. **BotAction unions are duplicated** `sdk/types.ts` ↔ `server/webclient/src/bot/types.ts`,
-   and every action needs an `ActionExecutor` case.
-5. **Tests must not hardcode opcode numbers** — use `ClientProt.*`/`ServerProt.*` (289 broke 11
-   literal-opcode assertions in `bot/ClientInteraction.test.ts`; hand-built packets in
-   `lite/*.test.ts` also encode packet layouts).
-6. **tsc is necessary but not sufficient**: run `bunx tsc --noEmit` in BOTH engine and
-   webclient after every sync (esbuild bundles despite TS errors), but `as any` client-field
-   accesses and bot.ejs `clientInstance.*` references are invisible to it — grep-audit those.
-
-## Post-sync verification (5 minutes)
-
-```bash
-# typecheck both (esbuild hides TS errors)
-(cd server/engine && bunx tsc --noEmit) && (cd server/webclient && bunx tsc --noEmit)
-
-# case-only rename check (macOS hides these from git)
-comm -23 <(git ls-files | sort) <(find . -type f -not -path './.git/*' | sed 's|^\./||' | sort)
-
-# custom packet pairing
-grep -n "MESSAGE_PUBLIC = new ServerGameProt(255" server/engine/src/network/game/server/ServerGameProt.ts
-grep -n "ptype === ServerProt.MESSAGE_PUBLIC" server/webclient/src/client/Client.ts
-
-# XP curve parity (compare by eye: same formula, engine has *10, client doesn't)
-grep -A2 "Math.pow(2.0, level / 10.0)" server/engine/src/engine/entity/Player.ts server/webclient/src/client/Client.ts
-
-# boot + live endpoints after deploy
-curl -so /dev/null -w "%{http_code}\n" https://rs-sdk.maxbittker.com/{playercount,hiscores,mapview/}
-
-# custom IDs: reserved ranges still above upstream, tail-appended ones past upstream's max
-grep -n "^40000=\|^1000=" server/content/pack/{interface,varp}.pack
-grep -n "grand_exchange_booth\|grand_exchange_teller" server/content/pack/{loc,npc}.pack
-tail -1 server/content/pack/{loc,npc}.pack
-
-# end-to-end: login a bot, chop a tree 3+ tiles away (exercises walk-before-op),
-# have a second distant bot chat (exercises MESSAGE_PUBLIC both directions),
-# deposit at a bank + open the GE (exercises inventory packet layouts + custom ids)
-```
-
-If content map files changed: regenerate `sdk/collision-data.json` from the MEMBERS prod server:
-`curl https://rs-sdk.maxbittker.com/api/exportCollision > sdk/collision-data.json`
+- **Logged out for doing nothing** after 10 minutes, not 90 seconds (`IDLE_AFTER` in `src/client/turn.blood`). Test:
+  "a client asks to be logged out ten minutes after the last input".
+- **A turn takes 14 ms,** not 20 (`Shell.turn` in `src/client/shell.blood`). Test: "a turn takes 14 ms, however long
+  the frames are".
+- **A cleared map flag is an answer:** the server sends nothing else when it refuses a click. Both clients count it,
+  and `server/bridge/watch.blood` tells the bot. Test: "a cleared map flag is a refusal only if the player stood
+  still".
+- **What an npc or a player says** goes to the chat log only for one's own player, or if it begins with `~`, which is
+  left out. That follows Client-TS `1e8d2b8`, in both clients.
+- **Accepting a character's looks** sends the design and presses the button. One without the other leaves the player
+  in the window. Scene `tutorial-exit`.
+- `SOUND_AREA` (91) is not read by the lite client, as our engine never sends it.
+- The page `/bot` takes `?bot=` and `?password=` and writes both back. Test: "the bot page keeps the deployment token
+  only when there is one".
+- **Web map** (`server/mapview`): all areas on one map, in three bands of map squares: rows 42 to 62 above ground, 142
+  to 161 below, 69 to 77 for the rest, columns 29 to 56. After taking in maps, compare `server/content/maps/m*_*.jm2`
+  with `BANDS` in `atlas.blood`: a square outside is not shown. 289 added Ape Atoll at rows 42 and 43, and its dungeon
+  at 142 and 143. Tests: "world rows map into three stacked bands", "an archive's squares land on their tiles".

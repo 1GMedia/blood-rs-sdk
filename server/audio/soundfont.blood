@@ -19,7 +19,6 @@ priv struct Stages {
 }
 
 /// One sample of an instrument with everything that shapes it, for a range of keys and velocities.
-@derive(Copy)
 priv struct Region {
     loop_mode: LoopMode = .Off
     sample_rate: u32 = 0
@@ -204,7 +203,7 @@ priv fn Hydra.preset(mut h: Hydra, i: u64, samples: u32) -> Preset fails { Sound
     let shared = Region {}
     let (from, to) = h.span(h.phdr, i, 24)?
     for bag in from..to {
-        let zone = shared
+        let zone = shared.clone()
         let plays = false
         let (first, last) = h.span(h.pbag, bag, 0)?
         for g in first..last {
@@ -217,7 +216,7 @@ priv fn Hydra.preset(mut h: Hydra, i: u64, samples: u32) -> Preset fails { Sound
             }
         }
         // A first zone without an instrument holds defaults for the others.
-        if bag == from && !plays { shared = zone }
+        if bag == from && !plays { shared = move zone }
     }
     Preset { bank: h.word(h.phdr, i, 22)?.to_i32(), program: h.word(h.phdr, i, 20)?.to_i32(), regions: move regions }
 }
@@ -227,7 +226,7 @@ priv fn Hydra.instrument(mut h: Hydra, i: u64, preset: Region, samples: u32, mut
     let shared = default_region()
     let (from, to) = h.span(h.inst, i, 20)?
     for bag in from..to {
-        let zone = shared
+        let zone = shared.clone()
         let plays = false
         let (first, last) = h.span(h.ibag, bag, 0)?
         for g in first..last {
@@ -236,11 +235,11 @@ priv fn Hydra.instrument(mut h: Hydra, i: u64, preset: Region, samples: u32, mut
                 zone.apply(gen)
             } else if zone.overlaps(preset) {
                 zone.finish(preset, h, gen.raw.to_u64(), samples)?
-                out.push(zone)
+                out.push(zone.clone())
                 plays = true
             }
         }
-        if bag == from && !plays { shared = zone }
+        if bag == from && !plays { shared = move zone }
     }
 }
 

@@ -142,7 +142,7 @@ priv fn parse_script(mut p: Parser, mut t: Tree, mut names: Names) -> u32 fails 
         c
         kids: params
         more: returns
-        value: if star { 1 } else { 0 }
+        number: if star { 1 } else { 0 }
         ..node_at(p, start, .Script)
     })
 }
@@ -323,7 +323,7 @@ priv fn parse_variable(mut p: Parser, mut t: Tree, mut names: Names) -> u32 fail
     if kind != DOLLAR && kind != MOD && kind != DOTMOD { fail Unparsable {} }
     p.at += 1
     let a = parse_advanced(mut p, mut t, mut names)?
-    if kind != DOLLAR { return add_node(mut t, Node { a, value: if kind == DOTMOD { 1 } else { 0 }, ..node_at(p, start, .Game) }) }
+    if kind != DOLLAR { return add_node(mut t, Node { a, number: if kind == DOTMOD { 1 } else { 0 }, ..node_at(p, start, .Game) }) }
     let b = if peek(p) == LPAREN { parse_parens(mut p, mut t, mut names)? } else { 0 }
     add_node(mut t, Node { a, b, ..node_at(p, start, .Local) })
 }
@@ -423,7 +423,7 @@ priv fn parse_primary(mut p: Parser, mut t: Tree, mut names: Names, in_calc: boo
             let second = parse_arguments(mut p, mut t, mut names)?
             // An empty first list is not counted, so the second one takes its place.
             let (kids, more) = if first.len == 0 { (second, first) } else { (first, second) }
-            Node { a, kids, more, value: 1, ..node_at(p, start, .Command) }
+            Node { a, kids, more, number: 1, ..node_at(p, start, .Command) }
         }
     }
     add_node(mut t, n)
@@ -434,12 +434,12 @@ priv fn parse_literal(mut p: Parser, mut t: Tree, mut names: Names) -> u32 {
     let start = p.at
     let text: view str = token_text(p, start)
     let n = match peek(p) {
-        INTEGER_LITERAL => Node { text: intern(mut names, text), value: 10, ..node_at(p, start, .Integer) }
-        HEX_LITERAL => Node { text: intern(mut names, text[2..]), value: 16, ..node_at(p, start, .Integer) }
-        BIN_LITERAL => Node { text: intern(mut names, text[2..]), value: 2, ..node_at(p, start, .Integer) }
-        COORD_LITERAL => Node { value: pack_coord(text), ..node_at(p, start, .Coord) }
-        BOOLEAN_LITERAL => Node { value: if text == "true" { 1 } else { 0 }, ..node_at(p, start, .Boolean) }
-        CHAR_LITERAL => Node { value: char_value(text), ..node_at(p, start, .Character) }
+        INTEGER_LITERAL => Node { text: intern(mut names, text), a: 10, ..node_at(p, start, .Integer) }
+        HEX_LITERAL => Node { text: intern(mut names, text[2..]), a: 16, ..node_at(p, start, .Integer) }
+        BIN_LITERAL => Node { text: intern(mut names, text[2..]), a: 2, ..node_at(p, start, .Integer) }
+        COORD_LITERAL => Node { number: pack_coord(text).to_i64(), ..node_at(p, start, .Coord) }
+        BOOLEAN_LITERAL => Node { number: if text == "true" { 1 } else { 0 }, ..node_at(p, start, .Boolean) }
+        CHAR_LITERAL => Node { number: char_value(text).to_i64(), ..node_at(p, start, .Character) }
         NULL_LITERAL => node_at(p, start, .Null)
         _ => Node { text: intern(mut names, text), ..node_at(p, start, .Identifier) }
     }
