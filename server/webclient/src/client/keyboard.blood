@@ -47,7 +47,6 @@ pub struct Keyboard {
     choice: KeyboardChoice = .Either
     drawn: bool = false
     native: bool = false
-    made_native: bool = false
     keys: Keys = .Letters
     x: i32 = 0
     y: i32 = 373
@@ -59,9 +58,15 @@ pub struct Keyboard {
     drag_y: i32 = 0
 }
 
+/// Reads the player's choice of keyboard, and adds the field that the phone's own one types into. The
+/// field takes the focus, so that on any device keys count before the first click.
 pub fn Keyboard.setup(mut k: Keyboard) needs { webhost.Browser } {
     let saved = webhost.local_get("mobileKeyboardMode") ?? ""
     k.choice = match saved { "native" => .Native, "canvas" => .Drawn, _ => .Either }
+    webhost.Browser.dom_append("", """
+        <input id="$NATIVE_INPUT" type="password" autofocus spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" style="position: fixed; top: 0px; left: 0px; width: 1px; height: 1px; opacity: 0;">
+        """)
+    webhost.Browser.dom_keys(NATIVE_INPUT)
 }
 
 pub fn Keyboard.is_shown(k: Keyboard) -> bool { k.drawn || k.native }
@@ -77,13 +82,6 @@ pub fn Keyboard.show(mut k: Keyboard, x: i32, y: i32) needs { webhost.Browser } 
         k.keys = .Letters
         k.drawn = true
         return
-    }
-    if !k.made_native {
-        k.made_native = true
-        webhost.Browser.dom_append("", """
-            <input id="$NATIVE_INPUT" type="password" autofocus spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" style="position: fixed; top: 0px; left: 0px; width: 1px; height: 1px; opacity: 0;">
-            """)
-        webhost.Browser.dom_keys(NATIVE_INPUT)
     }
     if x != 0 && y != 0 {
         webhost.Browser.dom_style(NATIVE_INPUT, "left", "${x}px")

@@ -31,6 +31,9 @@ This automatically creates:
 - `bots/{username}/lab_log.md` - Session notes template
 - `bots/{username}/script.blood` - Ready-to-run starter script, the program `bots.{username}.main`
 
+In program names (`bots.{username}.main`) the name is in lower case, and has `bot_` in front if it starts with a digit or is a
+reserved word such as `create`. `bots.create.main` prints the right command; the script's first line has the name too.
+
 ### Start a Game Client (scripts only)
 
 Scripts (`blood run bots.{username}.main`) and `blood run sdk.cli.main` need a running game
@@ -333,7 +336,11 @@ bots/
 sdk/
 ├── API.md             # Every function and type
 ├── *.blood            # sdk.Bot: actions, state, waiting
-└── programs/          # cli, chat, bug_report
+└── programs/          # cli, chat, bug_report, fetch_map, api_docs
+
+mcp/                   # MCP server: execute_code
+
+server/                # Game server, web client, lite client, gateway, content
 
 learnings/
 ├── banking.md
@@ -342,6 +349,7 @@ learnings/
 wiki/
 ├── npcs/
 ├── items/
+├── quests/
 ├── skills/
 └── shops/
 

@@ -37,10 +37,12 @@ The server is made of more packages. Each folder with a `package.blood` is one, 
 | `server/packer/` | Packs `server/content` into the files that server and clients load, and unpacks them |
 | `server/runescript/` | The compiler for the content's RuneScript |
 | `server/cache/`, `server/io/`, `server/routefinder/`, `server/audio/` | Cache formats, packets and compression, pathfinding, sound |
+| `server/wsdeflate/`, `server/dotenv/`, `server/log/` | WebSocket compression, `.env` files, log lines |
 | `server/bridge/` | What the web client and the lite client share to be played by the SDK |
 | `server/mapview/` | The world map page, and the viewer that draws single objects |
 | `server/webhost/` | The browser side of the web client: canvas, input, sockets, storage, sound |
 | `server/setup/` | The page that edits `world.json` |
+| `server/previews/` | Server and client in one program: tests of the Grand Exchange's screens, and pictures of them |
 
 A browser starts WebAssembly only from JavaScript, so `server/webhost/host.js` is JavaScript. The build
 writes the short page scripts that start the modules through it. Do not add game logic to it.
@@ -62,8 +64,8 @@ engine/
 │   └── util/
 ├── config/        # The settings of a world
 ├── public/        # Static assets (images, soundfont). Built clients are served
-│                  # directly from webclient/out — do NOT copy client.js here,
-│                  # it would shadow fresh builds (see commit 6569364d2)
+│                  # directly from server/webclient/out — do NOT copy client.js here,
+│                  # it would shadow fresh builds
 ├── view/          # Page templates (bot.ejs for bot interface)
 └── data/          # Runtime game data and settings
 ```
@@ -83,7 +85,7 @@ webclient/
 │   ├── config/    # Types of the cache
 │   ├── io/        # Files on demand
 │   └── bot/       # Bot-specific modules: panels, packet log
-├── web/           # The WebAssembly module and its start scripts
+├── web/           # The WebAssembly module
 ├── build/         # The program that builds the bundles
 └── out/           # Built client bundles
     ├── standard/  # Standard client output
@@ -146,7 +148,7 @@ Accounts are kept in SQLite only. Migrations are in `server/accounts/migrations.
 | `blood run client.build.main -- dev` | Build in development mode |
 
 No copy step is needed after building — the engine serves the built bundles
-directly from `webclient/out`.
+directly from `server/webclient/out`.
 
 ### Collision data (`sdk/collision-data.json`)
 
@@ -158,8 +160,8 @@ Regenerate it after map changes, or pull from a different server:
 blood run sdk.fetch_map.main -- --force
 blood run sdk.fetch_map.main -- --force --server=http://localhost:8888
 ```
-The server can also be set with `COLLISION_SERVER`. **Commit the result** — a stale
-tracked copy is how the 442-vs-483 mapsquare drift crept in previously.
+The server can also be set with `COLLISION_SERVER`. **Commit the result**, or bots find
+their way on an old map.
 
 ---
 

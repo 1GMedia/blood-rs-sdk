@@ -65,7 +65,8 @@ Then, in another terminal:
 ```sh
 blood run bots.{username}.main
 ```
-Without a client the script exits with `No game client is attached`.
+Without a client the script exits with `No game client is attached`. The name in this command is in small letters, and
+one that starts with a digit has `bot_` before it: `bots.create.main` prints the command for your bot.
 
 The first start of each program compiles it, which can take some minutes. For a fleet, build the lite
 client once and start the binary for each bot:
@@ -160,14 +161,14 @@ The engine keeps its settings in `server/engine/data/config/world.json`. Environ
 
 ### Connect a bot to the local gateway
 
-The `SERVER` variable in `bot.env` controls where the bot connects. To use your local gateway, **leave `SERVER` blank**. `blood run bots.create.main -- <botname> --local` makes a bot for a local server:
+The `SERVER` variable in `bot.env` controls where the bot connects. `blood run bots.create.main -- <botname> --local` makes a bot for a local server, with these lines in `bots/<botname>/bot.env`:
 
-```bots/<botname>/bot.env
-BOT_USERNAME=mybot
-PASSWORD=test
-SERVER=
-SHOW_CHAT=true
+```sh
+SERVER=localhost:8888
+GATEWAY_URL=ws://localhost:7780
 ```
+
+To turn an existing bot into a local one, put them there yourself or **leave `SERVER` blank**.
 
 When `SERVER` is empty, all connection paths (scripts, CLI) default to `ws://localhost:7780`.
 
