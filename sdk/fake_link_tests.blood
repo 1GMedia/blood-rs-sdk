@@ -8,6 +8,8 @@ namespace sdk
 pub struct Rule {
     pub on: str
     pub say: Vec<str>
+    /// How often it works.
+    pub times: u64 = 1
 }
 
 pub struct FakeState {
@@ -20,6 +22,7 @@ pub struct FakeState {
     /// How many of the next connection attempts fail.
     refuse: u64
     page: str
+    tick: i32 = 100
 }
 
 pub service FakeCtl {
@@ -58,6 +61,7 @@ pub layer Link.Fake(rules: Vec<Rule>, page: str): Link, FakeCtl {
     fn env(_name: str) -> Option<str> { .None }
     fn log(line: str) { slot.with { mut s => s.logged.push(line.clone()) } }
     fn browse(_url: str) -> bool { false }
+    fn map_file() -> str fails { LinkError } { open_ground() }
 
     fn sent() -> Vec<str> { slot.with { mut s => s.sent.clone() } }
     fn logged() -> Vec<str> { slot.with { mut s => s.logged.clone() } }
@@ -83,10 +87,27 @@ priv fn fake_send(mut s: FakeState, text: str) -> bool {
     for i in 0..s.rules.len() {
         if !text.contains(s.rules[i].on) { continue }
         for line in s.rules[i].say.clone() { s.queue.push(line.replace("$$ID", id)) }
-        let _ = try s.rules.remove(i)
-        break
+        s.rules[i].times -= 1
+        if s.rules[i].times == 0 { let _ = try s.rules.remove(i) }
+        return true
     }
+    fake_walk(mut s, text, id)
     true
+}
+
+/// Answers a walk that no rule covers: the character arrives a tick later.
+priv fn fake_walk(mut s: FakeState, text: str, id: str) {
+    let m = try { std.json.decode<SdkMessage>(text)? } catch { std.json.Bad { .. } => return }
+    let to = try { std.json.decode<Action>(m.action)? } catch { std.json.Bad { .. } => return }
+    match to {
+        .WalkTo { x, z, .. } => {
+            s.tick += 1
+            s.queue.push(says_ok().replace("$$ID", id))
+            s.queue.push("!wait 600")
+            s.queue.push(says_state(standing_at(x, z, s.tick)))
+        }
+        _ => (),
+    }
 }
 
 priv fn fake_receive(mut s: FakeState, deadline: u64) -> LinkEvent {
@@ -123,3 +144,25 @@ pub const STANDING: str = r#"{"tick":5,"inGame":true,"player":{"worldX":3200,"wo
 pub fn rule_login() -> Rule { Rule { on: "sdk_connect", say: [r#"{"type":"sdk_connected","success":true}"#, says_state(STANDING)] } }
 
 pub fn test_config() -> Config { Config { username: "tester", password: "pw", launch_browser: .Never } }
+
+/// Open ground without a wall, scenery or door for 24 tiles around where the character stands.
+pub fn open_ground() -> str {
+    let zones: Vec<str> = []
+    for i in 0..6 { for j in 0..6 { zones.push("[0,${3176 + i * 8},${3176 + j * 8}]") } }
+    "{\"zones\":[${std.text.join(zones, ",")}]}"
+}
+
+/// The character on open ground at `x`, `z`, with `more` fields such as `,"nearbyLocs":[]`.
+pub fn standing_at(x: i32, z: i32, tick: i32, more: str = "") -> str {
+    "{\"tick\":$tick,\"inGame\":true,\"player\":{\"worldX\":$x,\"worldZ\":$z}$more}"
+}
+
+/// Logs in and shows `state`.
+pub fn rule_start(state: str) -> Rule { Rule { on: "sdk_connect", say: [r#"{"type":"sdk_connected","success":true}"#, says_state(state)] } }
+
+/// Accepts the action that contains `text` and shows `states`.
+pub fn rule_on(text: str, states: Vec<str>) -> Rule {
+    let say = [says_ok()].to_vec()
+    for s in states { say.push(says_state(s)) }
+    Rule { on: text.clone(), say }
+}

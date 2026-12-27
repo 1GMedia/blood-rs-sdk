@@ -14,17 +14,23 @@ priv fn start() -> u8 needs { std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys
         config.management_port = p.to_u16() + 1
         config.logger_port = p.to_u16() + 2
     }
-    if run(config) { return 0 }
+    if run(config, accounts.market_database_path()) { return 0 }
     std.sys.Stdio.eprintln("[web] could not start")
     1
 }
 
-priv fn run(config: web.Config) -> bool
+priv fn run(config: web.Config, ledger_path: str) -> bool
     needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    // Without packed content the site works, but the exchange trades nothing.
+    let files: Option<rsio.FileStream> = try rsio.FileStream.open(config.pack_dir)
+    let cache: Option<rscache.Cache> = try rscache.Cache.load(config.pack_dir, files ?? rsio.FileStream.new(), config.members)
+    let items: Vec<accounts.MarketItem> = if cache is .Some(c) { web.exchange_items(c.objs) } else { [] }
+    let .Ok(ledger) = (try web.LedgerReader.open(ledger_path, items)) else { return false }
+    defer ledger.release()
     let board = web.Switchboard.new()
     defer board.release()
     provide {
-        web.World.None, web.Market.None, web.Mounts.None, web.SpritePainter.None, web.Sockets.On(board)
+        web.World.None, web.Market.Ledger(ledger), web.Mounts.None, web.SpritePainter.None, web.Sockets.On(board)
         web.Site.Live(config), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {
         scope {

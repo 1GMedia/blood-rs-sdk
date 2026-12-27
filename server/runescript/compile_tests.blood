@@ -1,6 +1,6 @@
 namespace runescript
 
-// Expected code and messages come from the TypeScript compiler this package replaced.
+// The expected code and messages are those of the npm package `@lostcityrs/runescript` 0.9.7.
 
 const TEST_CONFIG: str = r#"{"symbols":{"command":{"map":{"100":"mes","101":"p_delay","102":"npc_say","103":"finduid","104":"npc_param","105":"enum","106":"queue*","107":"db_find","108":"tostring","109":"map_clock","110":"settimer"},"require":{"100":"active_player","101":"p_active_player","102":"active_npc","104":"active_npc"},"require2":{"100":"active_player2","102":"active_npc2"},"set":{"103":"active_player,p_active_player","107":"find_db"},"conditional":{"103":true}},
 "constant":{"map":{"max":"^two","two":"2","sum":"calc(1 + 2)","loop":"^loop","junk":"1 2","greeting":"hello there"}},
@@ -36,14 +36,24 @@ const TEST_COMMANDS: str = r#"[command,mes](string $text)
 "#
 
 /// Compiles one file that starts with the commands above.
-priv fn compile_text(text: str) -> Compiled fails { CompileError, std.json.Bad } {
+priv fn compile_text(text: str) -> Compiled fails { CompileError, std.json.Bad } { compile_with("", text)? }
+
+/// The same, with a file of macros.
+priv fn compile_with(macros: str, text: str) -> Compiled fails { CompileError, std.json.Bad } {
     let (symbols, options) = parse_config(TEST_CONFIG)?
-    compile_sources([Source { path: "test.rs2", text: "$TEST_COMMANDS$text" }], symbols, options)?
+    let files: Vec<Source> = [
+        Source { path: "test.macro", text: macros.clone() }
+        Source { path: "test.rs2", text: "$TEST_COMMANDS$text" }
+    ]
+    compile_sources(files, symbols, options)?
 }
 
 /// What compiling reports: the errors, or the warnings when there are none.
-priv fn log_of(text: str) -> str fails { std.json.Bad } {
-    let done = compile_text(text) catch {
+priv fn log_of(text: str) -> str fails { std.json.Bad } { log_with("", text)? }
+
+/// The same, with a file of macros.
+priv fn log_with(macros: str, text: str) -> str fails { std.json.Bad } {
+    let done = compile_with(macros, text) catch {
         CompileError { log } => return log
         _ => ?
     }
@@ -338,4 +348,231 @@ test.rs2:16:1: HINT: [ 'p_active_player' ] required here.
     > p_delay(1);
     > ^
 "#
+}
+
+test "reports syntax errors" {
+    assert log_of(r#"[proc,main](int $a,)
+def_int = 5;
+$a = calc(1 + );
+if ($a = 1 { mes("x"); }
+~other(1, 2;
+mes("a" "b");
+return(1)
+[proc,other
+while () { }
+switch_int ($a) { case : ; foo }"#)? == r#"test.rs2:13:20: SYNTAX_ERROR: mismatched input ')' expecting {TYPE_ARRAY, IDENTIFIER} []
+    > [proc,main](int $a,)
+    >                    ^
+test.rs2:14:9: SYNTAX_ERROR: no viable alternative at input 'def_int =' []
+    > def_int = 5;
+    >         ^
+test.rs2:15:15: SYNTAX_ERROR: mismatched input ')' expecting {'(', '.%', '%', '$', '^', '~', '@', 'default', 'calc', TYPE_ARRAY, DEF_TYPE, SWITCH_TYPE, INTEGER_LITERAL, HEX_LITERAL, BIN_LITERAL, COORD_LITERAL, MAPZONE_LITERAL, BOOLEAN_LITERAL, CHAR_LITERAL, 'null', QUOTE_OPEN, IDENTIFIER} []
+    > $a = calc(1 + );
+    >               ^
+test.rs2:16:12: SYNTAX_ERROR: missing ')' at '{' []
+    > if ($a = 1 { mes("x"); }
+    >            ^
+test.rs2:17:12: SYNTAX_ERROR: missing ')' at ';' []
+    > ~other(1, 2;
+    >            ^
+test.rs2:18:9: SYNTAX_ERROR: mismatched input '"' expecting ')' []
+    > mes("a" "b");
+    >         ^
+test.rs2:18:12: SYNTAX_ERROR: extraneous input ')' expecting ';' []
+    > mes("a" "b");
+    >            ^
+test.rs2:20:1: SYNTAX_ERROR: missing ';' at '[' []
+    > [proc,other
+    > ^
+test.rs2:21:1: SYNTAX_ERROR: mismatched input 'while' expecting {']', '*'} []
+    > while () { }
+    > ^
+"#
+}
+
+test "reports a file that is no script" {
+    assert log_of(r#"hello world"#)? == r#"test.rs2:13:7: SYNTAX_ERROR: missing ';' at 'world' []
+    > hello world
+    >       ^
+test.rs2:13:12: SYNTAX_ERROR: missing ';' at '<EOF>' []
+    > hello world
+    >            ^
+"#
+}
+
+test "reports text that is no token" {
+    assert log_of(r#"[proc,main]
+def_int $a # = \ 5;
+def_char $c = 'ab';
+mes("<x");
+/* open"#)? == r#"test.rs2:14:12: SYNTAX_ERROR: token recognition error at: '#' []
+    > def_int $a # = \ 5;
+    >            ^
+test.rs2:14:16: SYNTAX_ERROR: token recognition error at: '\' []
+    > def_int $a # = \ 5;
+    >                ^
+test.rs2:15:15: SYNTAX_ERROR: token recognition error at: ''ab' []
+    > def_char $c = 'ab';
+    >               ^
+test.rs2:15:18: SYNTAX_ERROR: token recognition error at: '';
+' []
+    > def_char $c = 'ab';
+    >                  ^
+test.rs2:16:8: SYNTAX_ERROR: mismatched input '"' expecting STRING_EXPR_END []
+    > mes("<x");
+    >        ^
+test.rs2:16:11: SYNTAX_ERROR: token recognition error at: '
+' []
+    > mes("<x");
+    >           ^
+"#
+}
+
+test "expands macros" {
+    let scripts = compile_with(r#"#define greet, who, times
+mes("hi who <$name>"); // who
+def_int $n = times;
+who;
+#enddef
+#define twice, line
+line
+line
+#enddef
+#define wait,
+p_delay(1);
+#enddef
+"#, r#"[timer,tick]
+def_string $name = "x";
+#greet(mes("a, b"), calc(1 + 2));
+#twice(mes("(c)");)
+#wait;
+#wait
+// #wait"#)?
+    assert code_of(scripts, "[timer,tick]") == "ffffffff000005000000000000000e000000020000000f0000000c000000100000001000000011000000120000001200037800002400000000000368692077686f200000230000000000250000000200640000000000000100000000000211f8000022000000000003612c206200006400000328632900006400000328632900006400000000000001006500000000000001006500001500000000150001000100000000000001"
+}
+
+test "reports errors in macros" {
+    assert log_with(r#"#define wrong, value
+mes("ok");
+	def_int $s = value;
+#enddef
+#define outer,
+#wrong("x");
+#enddef
+#define broken,
+if (1 = { }
+#enddef
+"#, r#"[proc,main]
+	#outer;"#)? == r#"test.rs2:14:2: ERROR: Type mismatch: 'string' was given but 'int' was expected.
+    >     #outer;
+    >     ^
+test.macro:5:1: NOTE: expanded from macro 'outer'
+    > #define outer,
+    > ^
+"#
+}
+
+test "reports syntax errors in macros" {
+    assert log_with(r#"#define broken,
+if (1 = { }
+#enddef
+"#, r#"[proc,main]
+#broken;"#)? == r#"test.rs2:14:1: SYNTAX_ERROR: mismatched input '{' expecting {'(', '.%', '%', '$', '^', '~', '@', 'default', 'calc', TYPE_ARRAY, DEF_TYPE, SWITCH_TYPE, INTEGER_LITERAL, HEX_LITERAL, BIN_LITERAL, COORD_LITERAL, MAPZONE_LITERAL, BOOLEAN_LITERAL, CHAR_LITERAL, 'null', QUOTE_OPEN, IDENTIFIER} []
+    > #broken;
+    > ^
+test.macro:2:9: NOTE: expanded from macro 'broken'
+    > if (1 = { }
+    >         ^
+"#
+}
+
+test "reports wrong use of macros" {
+    assert log_with(r#"#enddef
+#define one,
+#enddef
+#define one, a
+#enddef
+#define loop,
+#back;
+#enddef
+#define back,
+#loop;
+#enddef
+#define two, a, b
+mes(a);
+#enddef
+#define open,
+mes("x");"#, r#"[timer,tick]
+#nosuch;
+#one(1);
+#loop;
+#two;
+#two("a");
+#two("a""#)? == r#"test.macro:1:1: ERROR: Encountered #enddef without a matching #define.
+    > #enddef
+    > ^
+test.macro:4:1: ERROR: Macro 'one' is already defined.
+    > #define one, a
+    > ^
+test.macro:15:1: ERROR: Macro 'open' is missing a closing #enddef.
+    > #define open,
+    > ^
+test.rs2:14:1: ERROR: Macro 'nosuch' is not defined.
+    > #nosuch;
+    > ^
+test.rs2:15:1: ERROR: Macro 'one' does not take arguments.
+    > #one(1);
+    > ^
+test.macro:1:1: ERROR: Macro expansion is cyclic: loop -> back -> loop
+    > #enddef
+    > ^
+test.rs2:17:1: ERROR: Macro 'two' requires 2 argument(s).
+    > #two;
+    > ^
+test.rs2:18:1: ERROR: Macro 'two' expects 2 argument(s) but got 1.
+    > #two("a");
+    > ^
+test.macro:13:1: NOTE: expanded from macro 'two'
+    > mes(a);
+    > ^
+test.rs2:19:1: ERROR: Macro 'two' is missing a closing ')'.
+    > #two("a"
+    > ^
+test.rs2:14:1: SYNTAX_ERROR: token recognition error at: '#' []
+    > #nosuch;
+    > ^
+test.rs2:15:1: SYNTAX_ERROR: token recognition error at: '#' []
+    > #one(1);
+    > ^
+test.rs2:16:1: SYNTAX_ERROR: token recognition error at: '#' []
+    > #loop;
+    > ^
+test.macro:7:1: NOTE: expanded from macro 'loop'
+    > #back;
+    > ^
+test.rs2:17:1: SYNTAX_ERROR: token recognition error at: '#' []
+    > #two;
+    > ^
+test.rs2:19:1: SYNTAX_ERROR: token recognition error at: '#' []
+    > #two("a"
+    > ^
+test.rs2:19:9: SYNTAX_ERROR: mismatched input '<EOF>' expecting ')' []
+    > #two("a"
+    >         ^
+"#
+}
+
+test "refuses hostile sources" {
+    let brackets: str = ""
+    let sums: str = ""
+    for _ in 0..50_000 {
+        brackets.push("(")
+        sums.push("1 + ")
+    }
+    assert log_of("[proc,main] def_int $$a = $brackets")?.contains("SYNTAX_ERROR: nested too deeply")
+    assert log_of("[proc,main] def_int $$a = calc(${sums}1);")?.contains("SYNTAX_ERROR: nested too deeply")
+    assert log_of("[proc,main] foo(; $brackets")?.contains("SYNTAX_ERROR: extraneous input ';'")
+    let blow: str = "#define m0,\nmes(\"a\");\n#enddef\n"
+    for i in 1..40 { blow.push("#define m$i,\n#m${i - 1};\n#m${i - 1};\n#enddef\n") }
+    assert log_with(blow, "[proc,main]\n#m39;")?.contains("expands to too much.")
 }

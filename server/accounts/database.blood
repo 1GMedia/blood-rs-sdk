@@ -97,17 +97,20 @@ pub fn db_date(at: std.time.Timestamp) -> str {
     "${text[0..10]} ${text[11..19]}"
 }
 
-/// Reads a stored date back: [[db_date]]'s form, RFC 3339, or milliseconds since 1970.
+/// Reads a stored date back: [[db_date]]'s form, RFC 3339, a date alone, or milliseconds since 1970.
+/// Without a zone it is UTC. A timestamp cannot reach beyond 2262, so a later date, such as the end
+/// of a ban for good, becomes the last one that can.
 pub fn parse_db_date(cell: bsqlite.OwnedVal) -> Option<std.time.Timestamp> {
     match cell {
-        .Int(ms) => {
-            let ns = ms.checked_mul(1_000_000) ?? return .None
-            .Some(std.time.Timestamp { ns })
-        }
+        .Int(ms) => .Some(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) }),
         .Text(data) => {
             let text = std.bytes.to_str(data) ?? return .None
-            let form = if text.len() == 19 && text.byte(10) == ' ' { "${text[0..10]}T${text[11..19]}Z" } else { text }
-            (try std.time.parse_rfc3339(form)).ok()
+            if text.len() < 10 || !text.is_ascii() { return .None }
+            let time = if text.len() == 10 { "00:00:00" } else { text[11..] }
+            let zone = if time.ends_with("Z") || time.contains("+") || time.contains("-") { "" } else { "Z" }
+            if (try std.time.parse_rfc3339("${text[0..10]}T$time$zone")) is .Ok(at) { return .Some(at) }
+            let day = std.time.parse_date(text[0..10]) ?? return .None
+            if day.year >= 2262 { .Some(std.time.Timestamp { ns: i64.MAX }) } else { .None }
         }
         _ => .None,
     }

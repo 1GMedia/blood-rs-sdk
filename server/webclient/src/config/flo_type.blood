@@ -1,0 +1,83 @@
+namespace client
+
+/// A kind of floor, under or over.
+@derive(Copy)
+pub struct FloType {
+    pub colour: i32 = 0
+    /// -1 for a plain colour.
+    pub texture: i32 = -1
+    pub overlay: bool = false
+    pub occlude: bool = true
+    pub hue: i32 = 0
+    pub saturation: i32 = 0
+    pub lightness: i32 = 0
+    pub chroma: i32 = 0
+    pub underlay_hue: i32 = 0
+    /// The colour on the map, a little different each time the client starts.
+    pub overlay_hsl: i32 = 0
+}
+
+pub fn FloType.table(jag: rsio.Jagfile, mut random: JavaRandom) -> Table<FloType> {
+    let p = config_file(jag, "flo.dat")
+    let t = Table { blank: FloType {} }
+    for _ in 0..p.g2() {
+        let f = FloType {}
+        while true {
+            match p.g1() {
+                0 => { break }
+                1 => {
+                    f.colour = p.g3()
+                    f.set_hsl(mut random)
+                }
+                2 => { f.texture = p.g1() }
+                3 => { f.overlay = true }
+                5 => { f.occlude = false }
+                6 => { let _ = p.gjstr() }
+                _ => {}
+            }
+        }
+        t.rows.push(move f)
+    }
+    t
+}
+
+priv fn byte(v: i32) -> i32 { max(min(v, 255), 0) }
+
+pub fn FloType.set_hsl(mut f: FloType, mut random: JavaRandom) {
+    let red = ((f.colour >> 16) & 0xff).to_f64() / 256.0
+    let green = ((f.colour >> 8) & 0xff).to_f64() / 256.0
+    let blue = (f.colour & 0xff).to_f64() / 256.0
+    let low = std.num.min(std.num.min(red, green), blue)
+    let high = std.num.max(std.num.max(red, green), blue)
+    let h = 0.0
+    let s = 0.0
+    let l = (low + high) / 2.0
+    if low != high {
+        s = if l < 0.5 { (high - low) / (high + low) } else { (high - low) / (2.0 - high - low) }
+        h = if red == high {
+            (green - blue) / (high - low)
+        } else if green == high {
+            (blue - red) / (high - low) + 2.0
+        } else {
+            (red - green) / (high - low) + 4.0
+        }
+    }
+    h /= 6.0
+    f.hue = (h * 256.0).to_i32()
+    f.saturation = byte((s * 256.0).to_i32())
+    f.lightness = byte((l * 256.0).to_i32())
+    f.chroma = max(((if l > 0.5 { 1.0 - l } else { l }) * s * 512.0).to_i32(), 1)
+    f.underlay_hue = (h * f.chroma.to_f64()).to_i32()
+
+    let hue = byte(f.hue + random.below(16) - 8)
+    let saturation = byte(f.saturation + random.below(48) - 24)
+    let lightness = byte(f.lightness + random.below(48) - 24)
+    f.overlay_hsl = pack_hsl(hue, saturation, lightness)
+}
+
+/// A colour table entry for a hue, saturation and lightness out of 256. Light colours lose saturation.
+pub fn pack_hsl(hue: i32, saturation: i32, lightness: i32) -> i32 {
+    let s = saturation
+    for limit in [179i32, 192, 217, 243] { if lightness > limit { s = s / 2 } }
+    ((hue / 4) << 10) + ((s / 32) << 7) + lightness / 2
+}

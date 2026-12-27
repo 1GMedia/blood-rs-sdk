@@ -1,0 +1,104 @@
+namespace client
+
+@derive(Copy)
+pub struct Placed {
+    /// Whether scenery found room.
+    pub stands: bool = false
+    /// The radius of the model of scenery that keeps still, or -1.
+    pub radius: i32 = -1
+}
+
+priv const EDGES: [i32; 4] = [1, 2, 4, 8]
+priv const CORNERS: [i32; 4] = [16, 32, 64, 128]
+priv const OUT_X: [i32; 4] = [1, 0, -1, 0]
+priv const OUT_Z: [i32; 4] = [0, -1, 0, 1]
+
+/// The code that finds a loc again: where it is, what it is, and in the top bits that it is a loc and
+/// whether it can be clicked.
+@overflow(wrap)
+priv fn loc_code(x: i32, z: i32, id: i32, active: bool) -> i32 {
+    let code = x + (z << 7) + (id << 14) + 0x40000000
+    if active { code } else { code + (1i32 << 31) }
+}
+
+pub fn World.corners(w: World, level: i32, x: i32, z: i32) -> Corners {
+    Corners { sw: w.height(level, x, z), se: w.height(level, x + 1, z), ne: w.height(level, x + 1, z + 1), nw: w.height(level, x, z + 1) }
+}
+
+/// Stands loc `id` on a square, its heights taken from `true_level`, and blocks the way in `walk` if
+/// it is there.
+pub fn World.place(mut w: World, mut cast: Cast, r: Raster, mut walk: [Collision], walk_level: i32, level: i32, true_level: i32, x: i32, z: i32, id: i32, shape: i32, angle: i32) -> Placed {
+    let y = w.corners(true_level, x, z)
+    let mean = (y.sw + y.se + y.ne + y.nw) >> 2
+    let l = Loc.of(cast.lib.kinds.locs.at(id))
+    let code = loc_code(x, z, id, l.active)
+    let info = (((angle << 6) + shape) << 24) >> 24
+    let side = (angle & 3).to_u64()
+    let walls = walk_level.to_u64() < walk.len() && l.blockwalk
+    let at = walk_level.to_u64()
+    let placed = Placed {}
+
+    if shape == GROUND_DECOR {
+        w.set_ground_decor(cast.loc_shape(r, id, shape, angle, y), level, x, z, mean, code, info)
+        if walls && l.active { walk[at].block_floor(x, z) }
+    } else if shape == CENTREPIECE || shape == CENTREPIECE_DIAGONAL {
+        let model = cast.loc_shape(r, id, CENTREPIECE, angle, y)
+        if model is .Still(m) { placed.radius = m.radius }
+        if !(model is .None) {
+            let sideways = angle == NORTH || angle == SOUTH
+            let width = if sideways { l.length } else { l.width }
+            let length = if sideways { l.width } else { l.length }
+            placed.stands = w.add_scenery(level, x, z, mean, move model, code, info, width, length, if shape == CENTREPIECE { 0 } else { 256 })
+        }
+        if walls { walk[at].scenery(x, z, l.width, l.length, angle, l.blockrange, true) }
+    } else if shape >= WALL_DIAGONAL {
+        let _ = w.add_scenery(level, x, z, mean, cast.loc_shape(r, id, shape, angle, y), code, info, 1, 1, 0)
+        if walls { walk[at].scenery(x, z, l.width, l.length, angle, l.blockrange, true) }
+    } else if shape == WALL_L {
+        let next = angle + 1 & 3
+        let first = cast.loc_shape(r, id, shape, angle + 4, y)
+        let second = cast.loc_shape(r, id, shape, next, y)
+        w.set_wall(level, x, z, mean, EDGES[side], EDGES[next.to_u64()], move first, move second, code, info)
+        if walls { walk[at].wall(x, z, shape, angle, l.blockrange, true) }
+    } else if shape < DECOR {
+        let covers = if shape == WALL_STRAIGHT { EDGES[side] } else { CORNERS[side] }
+        w.set_wall(level, x, z, mean, covers, 0, cast.loc_shape(r, id, shape, angle, y), .None, code, info)
+        if walls { walk[at].wall(x, z, shape, angle, l.blockrange, true) }
+    } else {
+        let off: i32 = 0
+        if shape == DECOR_OFFSET {
+            let wall = w.wall_code(level, x, z)
+            off = if wall > 0 { cast.lib.kinds.locs.at(wall >> 14 & 0x7fff).wallwidth } else { 16 }
+        }
+        let model = cast.loc_shape(r, id, DECOR, 0, if l.hillskew { y.turned(angle) } else { y })
+        if shape <= DECOR_OFFSET {
+            w.set_decor(level, x, z, mean, OUT_X[side] * off, OUT_Z[side] * off, code, move model, info, angle * 512, EDGES[side])
+        } else {
+            w.set_decor(level, x, z, mean, 0, 0, code, move model, info, angle, (shape - DECOR_OFFSET) * 256)
+        }
+    }
+    placed
+}
+
+/// What placing a loc needs to know about it.
+@derive(Copy)
+priv struct Loc { active: bool, blockwalk: bool, blockrange: bool, width: i32, length: i32, hillskew: bool }
+
+priv fn Loc.of(l: LocType) -> Loc {
+    Loc { active: l.active, blockwalk: l.blockwalk, blockrange: l.blockrange, width: l.width, length: l.length, hillskew: l.hillskew }
+}
+
+/// The heights as seen by something turned by `angle` quarters.
+priv fn Corners.turned(c: Corners, angle: i32) -> Corners {
+    match angle {
+        1 => Corners { sw: c.nw, se: c.sw, ne: c.se, nw: c.ne }
+        2 => Corners { sw: c.ne, se: c.nw, ne: c.sw, nw: c.se }
+        3 => Corners { sw: c.se, se: c.ne, ne: c.nw, nw: c.sw }
+        _ => c
+    }
+}
+
+/// The shape whose model a loc of `shape` is drawn with.
+pub fn drawn_as(shape: i32) -> i32 {
+    if shape == CENTREPIECE_DIAGONAL { CENTREPIECE } else if shape >= DECOR && shape <= DECOR_DIAGONAL_BOTH { DECOR } else { shape }
+}

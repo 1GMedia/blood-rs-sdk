@@ -38,6 +38,8 @@ pub struct Bot {
     pub chat: ChatHistory
     /// Doors that didn't open lately, which paths avoid.
     pub shut_doors: Vec<ShutDoor> = []
+    /// The map of the whole world, read when it is first needed.
+    pub map: Option<WorldMap> = .None
     priv chat_read: u64 = 0
     priv authenticated: bool = false
     priv may_reconnect: bool = true
@@ -322,6 +324,13 @@ pub fn Bot.wait_for_change(mut b: Bot, timeout_ms: u64, ready: (WorldState) -> b
         if b.step(end)? is .NewState && ready(b.state) { return true }
         if Link.now() >= end { b.check_time()?; return false }
     }
+}
+
+/// Waits for the next state until `end`, a `Link.now`. For a loop that remembers something between
+/// states.
+pub fn Bot.next_state(mut b: Bot, end: u64) -> bool needs { Link } fails { Halt } {
+    let now = Link.now()
+    now < end && b.wait_for_change(end - now, { _ => true })?
 }
 
 /// Waits for the next state. False if none comes within five seconds.

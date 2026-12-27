@@ -12,8 +12,9 @@ const USAGE: str = """
     These read a client cache in data/unpack:
 
       unpack configs [rev]     write its configs to scripts/_unpack/<rev>, 289 when not given
-      unpack <what>            write its interfaces, maps, midi, models, anims, title, textures or
-                               media (sprites) over the content; fonts converts data/unpack/font
+      unpack <what>            write its interfaces, maps, midi, models, anims, sounds, title,
+                               textures or media (sprites) over the content; fonts converts
+                               data/unpack/font
       compare [type]           compare its configs of a type, npc when not given, with the build's
       show <what>              print its checksums, worldmap, anim-index or midi-index; model-index
                                writes data/unpack/model_index.txt
@@ -22,6 +23,15 @@ const USAGE: str = """
 
       diff-archives <old> <new>
       diff-caches <old> <new>
+
+    These work on the sound effects. data/pack/synths.json says which folder each belongs in:
+
+      sounds match             name them after the same ones in data/pack/osrs-synth
+      sounds rename <id> <name>
+      sounds move              move them into their folders
+      sounds list              write their folders to data/pack/dir.txt, by folder
+      sounds list-order        write their folders to data/pack/dir2.txt, in the client's order
+      sounds render <dir>      write a WAV file beside each effect in a directory
     """
 
 /// Runs one of the content tools.
@@ -53,6 +63,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Pro
         "diff-archives" if args.len() == 3 => diff_archives(name, args[2])?
         "diff-caches" if args.len() == 3 => diff_caches(name, args[2])?
         "unpack" => return unpack(name, args.get_cloned(2) ?? "289")?
+        "sounds" => return sounds(args)?
         "show" => return show(name)?
         _ => return print_usage()
     }
@@ -67,10 +78,25 @@ priv fn unpack(what: str, revision: str) -> u8 needs { std.sys.Fs, std.sys.Stdio
         "midi" => unpack_midi()?
         "models" => unpack_models()?
         "anims" => unpack_anims()?
+        "sounds" => unpack_sounds()?
         "title" => unpack_title()?
         "textures" => unpack_textures()?
         "media" => unpack_media()?
         "fonts" => unpack_fonts()?
+        _ => return print_usage()
+    }
+    0
+}
+
+priv fn sounds(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { PackError } {
+    let command = args.get_cloned(1) ?? ""
+    match command {
+        "match" => match_sounds()?
+        "rename" if args.len() == 4 => rename_sound(args[2], args[3])?
+        "move" => move_sounds()?
+        "list" => list_sound_folders()?
+        "list-order" => list_sounds_in_order()?
+        "render" if args.len() == 3 => render_sounds(args[2])?
         _ => return print_usage()
     }
     0

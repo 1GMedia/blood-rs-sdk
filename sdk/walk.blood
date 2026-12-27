@@ -1,0 +1,410 @@
+namespace sdk
+
+/// A way to a place, from `Bot.route`.
+@derive(std.Eq, std.Show)
+pub struct Route {
+    /// The corners to walk to, in order.
+    pub corners: Vec<Waypoint> = []
+    /// Whether it ends at the place asked for, rather than as near as one gets.
+    pub arrives: bool = false
+    /// Why there are no corners.
+    pub problem: str = ""
+}
+
+/// How far apart, in steps along the axes, the end of a route and its goal may be. More means that the
+/// goal is on another floor or underground: caves lie 6400 tiles north of the land above them.
+priv const FARTHEST_SHORTFALL: i64 = 100
+
+/// Reads the world map if that hasn't happened yet. Returns what went wrong, or nothing.
+priv fn Bot.need_map(mut b: Bot) -> str needs { Link } {
+    if b.map is .Some { .. } { return "" }
+    let text = try { Link.map_file()? } catch { LinkError { why } => return "The world map is missing: $why" }
+    b.map = .Some(try { WorldMap.parse(text)? } catch { BadMap { why } => return "The world map is broken: $why" })
+    ""
+}
+
+/// Finds the way from the character to a tile on the same floor. It goes through closed doors, but
+/// not through those in `shut_doors`.
+pub fn Bot.route(mut b: Bot, x: i32, z: i32, max_corners: u64 = 500) -> Route needs { Link } {
+    let player = match b.state.player {
+        .Some(p) => p.clone(),
+        .None => return Route { problem: "No player state available" },
+    }
+    let trouble = b.need_map()
+    if !trouble.is_empty() { return Route { problem: trouble } }
+    let map = std.mem.replace(mut b.map, .None) ?? return Route { problem: "The world map is missing" }
+    b.drop_old_doors()
+    let shut: Vec<Door> = []
+    for d in b.shut_doors {
+        match map.door_at(d.level, d.x, d.z) { .Some(door) => shut.push(door), .None => () }
+    }
+    let from = Waypoint { x: player.world_x, z: player.world_z, level: player.level }
+    let found = route_on(mut map, from, x, z, shut, max_corners)
+    b.map = .Some(map)
+    found
+}
+
+priv fn route_on(mut map: WorldMap, from: Waypoint, x: i32, z: i32, shut: [Door], max_corners: u64) -> Route {
+    if !map.is_known(from.level, from.x, from.z) {
+        return Route { problem: "Source zone not allocated (no collision data for current position)" }
+    }
+    let corners = map.path(from, x, z, shut, max_corners)
+    if corners.is_empty() {
+        // The goal may lie past a gate that hasn't opened yet.
+        let problem = if !map.is_known(from.level, x, z) { "Destination zone not allocated - try walking toward it" }
+            else if map.is_walkable(from.level, x, z) { "no waypoints" }
+            else { "destination tile is blocked" }
+        return Route { problem }
+    }
+    let end = corners[corners.len() - 1]
+    let arrives = end.x == x && end.z == z
+    let short = axis_steps(end.x, end.z, x, z)
+    if !arrives && short > FARTHEST_SHORTFALL {
+        return Route { problem: "Destination ($x, $z) is unreachable - path ends $short tiles away at (${end.x}, ${end.z}). The target may be underground or on a different plane that requires a ladder/stairs to access." }
+    }
+    Route { corners, arrives }
+}
+
+priv fn axis_steps(x1: i32, z1: i32, x2: i32, z2: i32) -> i64 {
+    let dx = x1.to_i64() - x2.to_i64()
+    let dz = z1.to_i64() - z2.to_i64()
+    std.num.max(dx, -dx) + std.num.max(dz, -dz)
+}
+
+// --- Doors ---
+
+/// Makes routes avoid a door for a while. False if the map has no door there.
+pub fn Bot.avoid_door(mut b: Bot, level: i32, x: i32, z: i32, ms: u64 = 30_000) -> bool needs { Link } {
+    let known = match b.map { .Some(m) => m.door_at(level, x, z) is .Some { .. }, .None => false }
+    if !known { return false }
+    b.shut_doors.retain({ d => !(d.level == level && d.x == x && d.z == z) })
+    b.shut_doors.push(ShutDoor { level, x, z, until: Link.now().saturating_add(ms) })
+    true
+}
+
+pub fn Bot.is_avoiding(mut b: Bot, level: i32, x: i32, z: i32) -> bool needs { Link } {
+    b.drop_old_doors()
+    for d in b.shut_doors { if d.level == level && d.x == x && d.z == z { return true } }
+    false
+}
+
+priv fn Bot.drop_old_doors(mut b: Bot) needs { Link } {
+    let now = Link.now()
+    b.shut_doors.retain({ d => d.until > now })
+}
+
+/// What `open_door_at` found.
+@derive(std.Eq, Copy, std.Show)
+pub enum DoorResult {
+    Opened
+    AlreadyOpen
+    Locked
+    CannotReach
+    /// Nothing is there. The map knows doors that the game has since removed.
+    NotFound
+}
+
+/// Whether nothing at `x`, `z` can still be opened as `id`.
+priv fn is_open_now(s: WorldState, x: i32, z: i32, id: i32) -> bool {
+    for l in s.nearby_locs {
+        if l.x == x && l.z == z && l.id == id { return option_named(l.options_with_index, "open") is .None }
+    }
+    true
+}
+
+/// Opens whatever stands at `x`, `z`.
+pub fn Bot.open_door_at(mut b: Bot, x: i32, z: i32) -> DoorResult needs { Link } fails { Halt } {
+    let door = b.state.nearby_locs.find({ l => l.x == x && l.z == z }) ?? return .NotFound
+    let open = option_named(door.options_with_index, "open") ?? return .AlreadyOpen
+    // The server walks up to it by itself, unless the way there leads through this very door.
+    for attempt in 0..2 {
+        if attempt == 1 && !b.walk_beside(x, z)? { return .CannotReach }
+        let mark = b.message_mark()
+        let _ = b.send_interact_loc(x, z, door.id, open.op_index)?
+        let _ = b.wait_until(8_000, { s =>
+            server_said(s, mark, ["locked", "can't reach", "cannot reach"]) is .Some { .. } || is_open_now(s, x, z, door.id)
+        })?
+        if server_said(b.state, mark, ["locked"]) is .Some { .. } { return .Locked }
+        if !b.cannot_reach(mark) && is_open_now(b.state, x, z, door.id) { return .Opened }
+    }
+    .CannotReach
+}
+
+/// Prepares another try after "I can't reach that": walks to another side of `at`, or else opens a door
+/// close by. False if neither helped.
+pub fn Bot.try_another_way(mut b: Bot, at: Option<(i32, i32)>) -> bool needs { Link } fails { Halt } {
+    let moved = match at { .Some((x, z)) => b.walk_beside(x, z)?, .None => false }
+    if !moved && !b.open_nearest_door(5)? { return false }
+    let _ = b.wait_ticks(1)?
+    true
+}
+
+/// The nearest thing within `tiles` that can be opened.
+priv fn Bot.nearest_door(b: Bot, tiles: i32) -> Option<NearbyLoc> {
+    let best: Option<NearbyLoc> = .None
+    for l in b.state.nearby_locs {
+        if l.distance > tiles || option_named(l.options_with_index, "open") is .None { continue }
+        let nearer = match best { .Some(n) => l.distance < n.distance, .None => true }
+        if nearer { best = .Some(l.clone()) }
+    }
+    best
+}
+
+/// Opens the nearest door, gate or fence within `tiles`. False if there is none or it stays shut.
+pub fn Bot.open_nearest_door(mut b: Bot, tiles: i32 = 15) -> bool needs { Link } fails { Halt } {
+    let door = b.nearest_door(tiles) ?? return false
+    let how = b.open_door_at(door.x, door.z)?
+    how is .Opened || how is .AlreadyOpen
+}
+
+// --- Single steps ---
+
+priv fn is_beside(x1: i32, z1: i32, x2: i32, z2: i32) -> bool { tiles_between(x1, z1, x2, z2) == 1 }
+
+/// Walks to a tile next to `x`, `z`, trying the nearest side first. Doesn't open doors.
+pub fn Bot.walk_beside(mut b: Bot, x: i32, z: i32) -> bool needs { Link } fails { Halt } {
+    if !b.has_state || b.state.player is .None { return false }
+    let from_x = b.x()
+    let from_z = b.z()
+    if is_beside(from_x, from_z, x, z) { return true }
+    let sides = [(x, z - 1), (x, z + 1), (x - 1, z), (x + 1, z)].to_vec()
+    sides.sort_by_key({ side => axis_steps(side.0, side.1, from_x, from_z) })
+    for (side_x, side_z) in sides {
+        let _ = b.send_walk(side_x, side_z)?
+        if b.wait_for_walk(side_x, side_z, 1)?.arrived || is_beside(b.x(), b.z(), x, z) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct WalkEnd {
+    pub arrived: bool
+    /// Whether the character stood still before it arrived.
+    pub stopped: bool
+}
+
+/// Waits while the character walks to `x`, `z`, until it is within `tolerance` or stands still for
+/// two ticks.
+pub fn Bot.wait_for_walk(mut b: Bot, x: i32, z: i32, tolerance: i32) -> WalkEnd needs { Link } fails { Halt } {
+    if b.state.player is .None { return WalkEnd { arrived: false, stopped: true } }
+    let start_tick = b.state.tick
+    // Running covers two tiles a tick. Allow half as much again.
+    let most_ticks = std.num.max(3, (b.distance_to(x, z).to_i64() * 3 + 3) / 4)
+    let last_x = b.x()
+    let last_z = b.z()
+    let last_moved = start_tick
+    // In case states stop arriving at all.
+    let end = Link.now().saturating_add(15_000)
+    loop {
+        let now = Link.now()
+        if now >= end || !b.wait_for_change(end - now, { s => s.player is .Some { .. } })? {
+            return WalkEnd { arrived: b.distance_to(x, z) <= tolerance, stopped: true }
+        }
+        let tick = b.state.tick
+        if b.distance_to(x, z) <= tolerance { return WalkEnd { arrived: true, stopped: false } }
+        if b.x() != last_x || b.z() != last_z {
+            last_x = b.x()
+            last_z = b.z()
+            last_moved = tick
+        }
+        if tick.to_i64() - last_moved.to_i64() >= 2 || tick.to_i64() - start_tick.to_i64() >= most_ticks {
+            return WalkEnd { arrived: false, stopped: true }
+        }
+    }
+}
+
+@derive(std.Eq, Copy)
+priv enum Stride {
+    Arrived
+    Closer
+    Stuck
+}
+
+priv fn Bot.stride(mut b: Bot, x: i32, z: i32, tolerance: i32) -> Stride needs { Link } fails { Halt } {
+    let old_x = b.x()
+    let old_z = b.z()
+    if !b.send_walk(x, z)?.success { return .Stuck }
+    let how = b.wait_for_walk(x, z, tolerance)?
+    if b.distance_to(x, z) <= tolerance { return .Arrived }
+    let dx = b.x().to_i64() - old_x.to_i64()
+    let dz = b.z().to_i64() - old_z.to_i64()
+    if how.stopped && dx * dx + dz * dz < 4 { .Stuck } else { .Closer }
+}
+
+// --- Walking ---
+
+/// Walks to a place, opening doors on the way. It ends within `tolerance` tiles of it.
+///
+/// It gives up when the character dies, when the game stops sending states, and after `timeout_ms`.
+pub fn Bot.walk_to(mut b: Bot, x: i32, z: i32, tolerance: i32 = 3, timeout_ms: u64 = 120_000) -> Outcome
+    needs { Link } fails { Halt } {
+    if timeout_ms == 0 || tolerance < 0 {
+        return did_not("invalid_amount", "walk_to needs a timeout above zero and a tolerance of zero or more")
+    }
+    let outer = b.limit_time(timeout_ms)
+    let how = try { b.walk_route(x, z, tolerance)? } catch {
+        Halt.OutOfTime => did_not("timeout", "Walk timed out after ${timeout_ms}ms: at (${b.x()}, ${b.z()}), destination ($x, $z)"),
+        Halt.NotConnected { why } => { b.restore_limit(outer); fail .NotConnected { why } }
+    }
+    b.restore_limit(outer)
+    // The time of the whole script may be what ran out.
+    b.check_time()?
+    how
+}
+
+/// What a walk remembers between its routes.
+priv struct Walk {
+    x: i32
+    z: i32
+    tolerance: i32
+    life: i32
+    doors_opened: u64 = 0
+    /// How often each door failed to open, by its place.
+    door_failures: std.Map<i64, i32>
+}
+
+priv const WALK_ROUTES: u64 = 50
+priv const WALK_DOORS: u64 = 3
+
+priv fn Bot.walk_route(mut b: Bot, x: i32, z: i32, tolerance: i32) -> Outcome needs { Link } fails { Halt } {
+    match b.walk_trouble(x, z, .None)? { .Some(o) => return o, .None => () }
+    b.dismiss_blocking_ui()?
+    let life = match b.state.player {
+        .Some(p) if b.state.in_game => p.life_id,
+        _ => return did_not("", "No in-game player state"),
+    }
+    if b.distance_to(x, z) <= tolerance { return did("Already at destination") }
+    let w = Walk { x, z, tolerance, life, door_failures: std.Map.new() }
+    // Where the last route that couldn't arrive ended. The same end twice means it never will.
+    let dead_end: Option<Waypoint> = .None
+    let nearest = b.distance_to(x, z)
+    let no_gain: u64 = 0
+
+    for _ in 0..WALK_ROUTES {
+        match b.walk_trouble(x, z, .Some(life))? { .Some(o) => return o, .None => () }
+        let route = b.route(x, z)
+        if route.corners.is_empty() {
+            let _ = b.wait_ticks(1)?
+            route = b.route(x, z)
+            if route.corners.is_empty() {
+                Link.log("[walk_to] No path: ${route.problem} - from (${b.x()}, ${b.z()}) to ($x, $z)")
+                return did_not("", "No path to ($x, $z) from (${b.x()}, ${b.z()}): ${route.problem}")
+            }
+        }
+        // A route that ends short is worth one walk, since doors open and more of the map may show.
+        let end = route.corners[route.corners.len() - 1]
+        let short = tiles_between(end.x, end.z, x, z)
+        if !route.arrives && short > tolerance {
+            if dead_end == .Some(end) {
+                if !b.clear_way(mut w)? {
+                    return did_not("", "Path to ($x, $z) stops $short tiles short at (${end.x}, ${end.z}) - the rest is unroutable from here (locked door or separate room?)")
+                }
+                dead_end = .None
+                continue
+            }
+            dead_end = .Some(end)
+        } else {
+            dead_end = .None
+        }
+        match b.walk_corners(mut w, route.corners)? { .Some(o) => return o, .None => () }
+
+        // Only getting nearer counts. Walking to and fro would otherwise look like progress for ever.
+        let left = b.distance_to(x, z)
+        if left < nearest {
+            nearest = left
+            no_gain = 0
+            continue
+        }
+        no_gain += 1
+        if no_gain >= 3 {
+            if !b.clear_way(mut w)? { return did_not("", "Stuck at (${b.x()}, ${b.z()})") }
+            no_gain = 0
+        }
+    }
+    did_not("", "Could not reach ($x, $z) - stopped at (${b.x()}, ${b.z()})")
+}
+
+/// Why the walk can't go on: no fresh state, or a death since `life`. Walking on after coming back to
+/// life would lead back into what killed the character.
+priv fn Bot.walk_trouble(mut b: Bot, x: i32, z: i32, life: Option<i32>) -> Option<Outcome> needs { Link } fails { Halt } {
+    if b.state_age() > 10_000 && !b.wait_for_update()? {
+        return .Some(did_not("stale_state", "Cannot walk to ($x, $z): no fresh world state"))
+    }
+    match (b.state.player, life) {
+        (.Some(p), .Some(old)) if p.is_dead || p.life_id != old => {
+            let how = if p.is_dead { "" } else { " (respawned)" }
+            .Some(did_not("", "Walk aborted: player died en route to ($x, $z)$how"))
+        }
+        _ => .None,
+    }
+}
+
+/// Opens the nearest door for a walk that is stuck. If it won't open three times, routes avoid it.
+priv fn Bot.clear_way(mut b: Bot, mut w: Walk) -> bool needs { Link } fails { Halt } {
+    if w.doors_opened >= WALK_DOORS { return false }
+    if b.open_nearest_door()? {
+        w.doors_opened += 1
+        let _ = b.wait_ticks(1)?
+        return true
+    }
+    match b.nearest_door(15) { .Some(door) => b.note_failure(mut w, b.floor(), door.x, door.z), .None => () }
+    false
+}
+
+priv fn Bot.note_failure(mut b: Bot, mut w: Walk, level: i32, x: i32, z: i32) needs { Link } {
+    let key = place(level, x, z)
+    let failures = (w.door_failures.get_cloned(key) ?? 0) + 1
+    w.door_failures.insert(key, failures)
+    if failures >= 3 && !b.is_avoiding(level, x, z) && b.avoid_door(level, x, z) {
+        Link.log("[walk_to] Avoiding the door at ($x, $z) for a while: it does not open")
+    }
+}
+
+/// Follows a route until the walk is over, which it returns, or until a new route is needed.
+priv fn Bot.walk_corners(mut b: Bot, mut w: Walk, corners: [Waypoint]) -> Option<Outcome> needs { Link } fails { Halt } {
+    let doors = match b.map { .Some(m) => m.doors_along(corners), .None => [] }
+    let stuck: u64 = 0
+    for i in 0..corners.len() {
+        let c = corners[i]
+        match b.walk_trouble(w.x, w.z, .Some(w.life))? { .Some(o) => return .Some(o), .None => () }
+        // Doors out of sight aren't in the state yet.
+        if b.distance_to(c.x, c.z) <= 15 { b.open_doors_at(mut w, mut doors, c)? }
+
+        // Corners only have to be passed closely. At the end the caller's tolerance counts.
+        let near = if i + 1 == corners.len() { std.num.min(2, w.tolerance) } else { 2 }
+        let how = b.stride(c.x, c.z, near)?
+        match b.walk_trouble(w.x, w.z, .Some(w.life))? { .Some(o) => return .Some(o), .None => () }
+        if b.distance_to(w.x, w.z) <= w.tolerance { return .Some(did("Arrived")) }
+        if !(how is .Stuck) {
+            stuck = 0
+            continue
+        }
+        stuck += 1
+        if stuck >= 3 {
+            let _ = b.clear_way(mut w)?
+            return .None
+        }
+    }
+    .None
+}
+
+/// Opens the first door of `doors` at the corner or right beside it.
+priv fn Bot.open_doors_at(mut b: Bot, mut w: Walk, mut doors: Vec<Door>, c: Waypoint) needs { Link } fails { Halt } {
+    let i: u64 = 0
+    while i < doors.len() {
+        let d = doors[i]
+        if axis_steps(d.x, d.z, c.x, c.z) > 1 { i += 1; continue }
+        if b.is_avoiding(d.level, d.x, d.z) { return }
+        let how = b.open_door_at(d.x, d.z)?
+        if !(how is .CannotReach) { doors.retain({ x => x != d }) }
+        match how {
+            .NotFound => continue,
+            .Opened | .AlreadyOpen => { let _ = b.wait_ticks(1)? }
+            .Locked => {
+                if b.avoid_door(d.level, d.x, d.z) { Link.log("[walk_to] Avoiding the locked door at (${d.x}, ${d.z}) for a while") }
+            }
+            .CannotReach => b.note_failure(mut w, d.level, d.x, d.z),
+        }
+        return
+    }
+}
