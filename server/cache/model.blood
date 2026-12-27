@@ -1,0 +1,126 @@
+namespace rscache
+
+/// A 3D model. The per-face and per-vertex lists that a model may lack are empty when it does.
+pub struct Model {
+    pub vertex_x: Vec<i32> = []
+    pub vertex_y: Vec<i32> = []
+    pub vertex_z: Vec<i32> = []
+    pub vertex_label: Vec<i32> = []
+    pub face_a: Vec<i32> = []
+    pub face_b: Vec<i32> = []
+    pub face_c: Vec<i32> = []
+    /// A palette colour, or a texture id when `face_info` says so.
+    pub face_colour: Vec<i32> = []
+    pub face_info: Vec<i32> = []
+    pub face_priority: Vec<i32> = []
+    /// The priority of every face when `face_priority` is empty.
+    pub priority: i32 = 0
+    pub face_alpha: Vec<i32> = []
+    pub face_label: Vec<i32> = []
+    pub texture_a: Vec<i32> = []
+    pub texture_b: Vec<i32> = []
+    pub texture_c: Vec<i32> = []
+}
+
+priv const FOOTER: u64 = 18
+
+pub fn Model.parse(src: [u8]) -> Model fails { CacheError } {
+    if src.len() < FOOTER { fail CacheError.Truncated { kind: "model" } }
+    let p = rsio.Packet.of(src)
+    p.pos = src.len() - FOOTER
+    let vertices = p.g2()
+    let faces = p.g2()
+    let textured = p.g1()
+    let has_info = p.g1() == 1
+    let priority = p.g1()
+    let has_alpha = p.g1() == 1
+    let has_face_labels = p.g1() == 1
+    let has_vertex_labels = p.g1() == 1
+    let size_x = p.g2().to_u64()
+    let size_y = p.g2().to_u64()
+    let _size_z = p.g2()
+    let size_vertices = p.g2().to_u64()
+
+    // The sections follow each other from the start of the file.
+    p.pos = 0
+    let m = Model {}
+    let flags = read_bytes(mut p, vertices)
+    let orders = read_bytes(mut p, faces)
+    if priority == 255 { m.face_priority = read_bytes(mut p, faces) } else { m.priority = priority }
+    if has_face_labels { m.face_label = read_bytes(mut p, faces) }
+    if has_info { m.face_info = read_bytes(mut p, faces) }
+    if has_vertex_labels { m.vertex_label = read_bytes(mut p, vertices) }
+    if has_alpha { m.face_alpha = read_bytes(mut p, faces) }
+    let vertices_at = p.pos
+    p.skip(size_vertices)
+    m.face_colour = [p.g2() for _ in 0..faces]
+    for _ in 0..textured {
+        m.texture_a.push(p.g2())
+        m.texture_b.push(p.g2())
+        m.texture_c.push(p.g2())
+    }
+    let axes_at = p.pos
+    m.vertex_x = read_axis(mut p, flags, 1)
+    p.pos = axes_at + size_x
+    m.vertex_y = read_axis(mut p, flags, 2)
+    p.pos = axes_at + size_x + size_y
+    m.vertex_z = read_axis(mut p, flags, 4)
+    p.pos = vertices_at
+    read_faces(mut p, orders, mut m)
+    if p.overrun { fail CacheError.Truncated { kind: "model" } }
+    m
+}
+
+priv fn read_bytes(mut p: rsio.Packet, n: i32) -> Vec<i32> { [p.g1() for _ in 0..n] }
+
+/// One coordinate of every vertex, each stored as a step from the last when `flags` has `bit`.
+@overflow(wrap)
+priv fn read_axis(mut p: rsio.Packet, flags: Vec<i32>, bit: i32) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(flags.len())
+    let at: i32 = 0
+    for f in flags {
+        if f & bit != 0 { at += p.gsmart_signed() }
+        out.push(at)
+    }
+    out
+}
+
+/// The corners of every face. `orders` says which corners each face shares with the one before.
+@overflow(wrap)
+priv fn read_faces(mut p: rsio.Packet, orders: Vec<i32>, mut m: Model) {
+    let a: i32 = 0
+    let b: i32 = 0
+    let c: i32 = 0
+    for order in orders {
+        match order {
+            1 => {
+                a = p.gsmart_signed() + c
+                b = p.gsmart_signed() + a
+                c = p.gsmart_signed() + b
+            }
+            2 => {
+                b = c
+                c += p.gsmart_signed()
+            }
+            3 => {
+                a = c
+                c += p.gsmart_signed()
+            }
+            4 => {
+                std.mem.swap(mut a, mut b)
+                c += p.gsmart_signed()
+            }
+            _ => {}
+        }
+        m.face_a.push(a)
+        m.face_b.push(b)
+        m.face_c.push(c)
+    }
+}
+
+/// Whether any face is drawn with the texture `id`.
+pub fn Model.has_texture(m: Model, id: i32) -> bool {
+    if m.texture_a.is_empty() || m.face_info.is_empty() { return false }
+    for i in 0..m.face_info.len() { if m.face_info[i] & 3 > 1 && m.face_colour[i] == id { return true } }
+    false
+}

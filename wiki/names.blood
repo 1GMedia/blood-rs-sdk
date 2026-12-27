@@ -1,0 +1,71 @@
+namespace wiki
+
+/// Display names of every item that has one, by config name.
+pub fn item_names() -> Map<str, str> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let out: Map<str, str> = Map.new()
+    parse_names(wiki.read_text("$CONTENT_DIR/$UNPACKED_OBJ")?, mut out)
+    for file in wiki.files_under("$CONTENT_DIR/scripts", ".obj")? {
+        if file.contains("_unpack") { continue }
+        let more: Map<str, str> = Map.new()
+        parse_names(wiki.read_text(file)?, mut more)
+        for (config, name) in move more.into_entries() {
+            if !out.contains(config) { out.insert(config, name) }
+        }
+    }
+    out
+}
+
+priv fn parse_names(content: str, mut out: Map<str, str>) {
+    let config = ""
+    let name = ""
+    for line in wiki.config_lines(content) {
+        match line {
+            .Section(next) => {
+                if !config.is_empty() && !name.is_empty() { out.insert(config, name) }
+                config = next.clone()
+                name = ""
+            }
+            .Entry { key, value } => if key == "name" { name = value.clone() }
+        }
+    }
+    if !config.is_empty() && !name.is_empty() { out.insert(config, name) }
+}
+
+/// The name a page shows for an item config, or for a shared drop table written `~name`.
+pub fn item_name(config: str, names: Map<str, str>) -> str {
+    match config {
+        "~randomherb" => "Herbs (varies)"
+        "~randomjewel" => "Gems (varies)"
+        "~ultrarare_getitem" => "Rare drop table"
+        "~megararetable" => "Mega-rare drop table"
+        "~randomjunk" => "Junk items (varies)"
+        _ if config.starts_with("~") => wiki.pretty_item(config[1..])
+        _ => names.get_cloned(config) ?? wiki.pretty_item(config)
+    }
+}
+
+/// `prettify`, with a banknote's `cert` spelled out.
+pub fn pretty_item(config: str) -> str {
+    let words = wiki.prettify(config).split(" ")
+    for word in mut words {
+        if word == "Cert" {
+            word = "Certificate"
+            break
+        }
+    }
+    std.text.join(words, " ")
+}
+
+/// `(3222, 3218)`, with the floor when it is not the ground.
+pub fn coordinates(x: i64, z: i64, level: i64) -> str {
+    if level > 0 { "($x, $z) L$level" } else { "($x, $z)" }
+}
+
+/// The first `limit` of `all` in order, and how many were left out.
+pub fn samples(all: Set<str>, limit: u64) -> str {
+    let sorted = all.items()
+    sorted.sort()
+    let more = if sorted.len() > limit { ", +${sorted.len() - limit} more" } else { "" }
+    sorted.truncate(limit)
+    "${std.text.join(sorted, ", ")}$more"
+}

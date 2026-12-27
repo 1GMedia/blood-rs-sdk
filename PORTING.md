@@ -13,8 +13,10 @@ same commit that finishes the replacement.
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
+| `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
 | `engine` | `server/engine` | the rest of engine `src` |
 | `packer` | `server/packer` | engine `tools` |
+| `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
 | `sdk` | `sdk` | `sdk` |
 | `gateway` | `server/gateway` | `server/gateway` |
 | `rsmcp` | `mcp` | `mcp` |
@@ -57,3 +59,8 @@ reference output. Print reference values from the original code and put them in 
   JavaScript and gives it no access to the page, so this file lends it canvas, input, sockets, storage and
   audio. It holds no game logic. It replaces two workers of the original: files now download on the page's
   own thread, and one worker only keeps time.
+- `rscache` refuses a varp, varbit, varn or vars record with an unknown opcode. The original printed
+  a line and read on from the wrong place.
+- `rscache` filters each chat message when asked. The original kept the last answer, because it
+  filtered once per listener; callers now filter once per message.
+- `rscache.unpack_sprites` compresses PNG files differently. The pixels are the same.
