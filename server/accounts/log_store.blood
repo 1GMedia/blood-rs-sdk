@@ -1,0 +1,197 @@
+/// The append-only log tables, one SQLite file per UTC day: `logs/logs-2026-11-15.sqlite` beside the
+/// account database. They grow by gigabytes a day, while the account database stays small enough to
+/// copy continuously. Each finished day is archived and deleted by `server/deploy/ovh/archive-logs.sh`.
+///
+/// Ids stay unique across files: a new day starts [[ID_GAP]] past the highest id of the newest
+/// earlier file and of the account database. The gap leaves room for rows still landing in the old
+/// file. The account database keeps the new floor, so it outlives the archived files.
+namespace accounts
+
+priv const ID_GAP: i64 = 1_000_000
+
+priv const LOG_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS "session_log" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "session_uuid" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "coord" INTEGER NOT NULL,
+    "event" TEXT NOT NULL,
+    "event_type" INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS "session_wealth" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "session_uuid" TEXT NOT NULL,
+    "timestamp" DATETIME NOT NULL,
+    "coord" INTEGER NOT NULL,
+    "event_type" INTEGER NOT NULL DEFAULT -1,
+    "account_items" TEXT NOT NULL,
+    "account_value" INTEGER NOT NULL,
+    "recipient_session" TEXT,
+    "recipient_items" TEXT,
+    "recipient_value" INTEGER
+);
+CREATE TABLE IF NOT EXISTS "player_telemetry" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "timestamp" DATETIME NOT NULL,
+    "username" TEXT NOT NULL,
+    "session_uuid" TEXT,
+    "x" INTEGER NOT NULL,
+    "z" INTEGER NOT NULL,
+    "level" INTEGER NOT NULL,
+    "ip" TEXT,
+    "total_xp" INTEGER NOT NULL DEFAULT 0,
+    "skills" TEXT
+);
+CREATE INDEX IF NOT EXISTS "player_telemetry_username_timestamp_idx" ON "player_telemetry"("username", "timestamp");
+CREATE INDEX IF NOT EXISTS "player_telemetry_timestamp_idx" ON "player_telemetry"("timestamp");
+CREATE TABLE IF NOT EXISTS "player_telemetry_segment" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "username" TEXT NOT NULL,
+    "session_uuid" TEXT,
+    "ip" TEXT,
+    "start_time" DATETIME NOT NULL,
+    "end_time" DATETIME NOT NULL,
+    "sample_count" INTEGER NOT NULL,
+    "data" BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "player_telemetry_segment_username_start_time_idx" ON "player_telemetry_segment"("username", "start_time");
+CREATE INDEX IF NOT EXISTS "player_telemetry_segment_start_time_idx" ON "player_telemetry_segment"("start_time");
+CREATE TABLE IF NOT EXISTS "player_skills_log" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "timestamp" DATETIME NOT NULL,
+    "username" TEXT NOT NULL,
+    "total_xp" INTEGER NOT NULL,
+    "skills" TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "player_skills_log_username_timestamp_idx" ON "player_skills_log"("username", "timestamp");
+"""
+
+priv const LOG_TABLES: [str; 5] = ["session_log", "session_wealth", "player_telemetry", "player_telemetry_segment", "player_skills_log"]
+
+/// Where the log files go: `wanted` when set, else `logs/` beside the real account database, which
+/// may be a link onto another disk.
+pub fn log_directory(database: str, wanted: str) -> str needs { std.sys.Fs } {
+    if !wanted.is_empty() { return wanted.clone() }
+    let real = std.sys.Fs.resolve(database) ?? database
+    std.path.join(std.path.parent(real) ?? ".", "logs")
+}
+
+/// The UTC day of `at`, such as `2026-11-15`.
+pub fn log_day(at: std.time.Timestamp) -> str { db_date(at).split(" ")[0].clone() }
+
+pub fn log_file(dir: str, day: str) -> str { std.path.join(dir, "logs-$day.sqlite") }
+
+/// The days with a file in `dir`, oldest first.
+pub fn log_days(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let days: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? return days {
+        let day = day_of_file(entry.name) ?? continue
+        days.push(day)
+    }
+    days.sort()
+    days
+}
+
+priv fn day_of_file(name: str) -> Option<str> {
+    if name.len() != 22 || !name.starts_with("logs-") || !name.ends_with(".sqlite") { return .None }
+    for i in 5u64..15 {
+        let c = name.byte(i)
+        let dash = i == 9 || i == 12
+        if (dash && c != '-') || (!dash && (c < '0' || c > '9')) { return .None }
+    }
+    .Some(name[5..15].clone())
+}
+
+/// Today's log file and the account database that carries the id floor.
+pub linear struct LogStore {
+    pub main: bsqlite.Database,
+    pub current: bsqlite.Database,
+    pub dir: str,
+    priv day: str,
+}
+
+/// Opens the account database at `database` and today's file in `dir`.
+pub fn LogStore.open(database: str, dir: str) -> LogStore
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let main = open_account_db(database)?
+    errdefer bsqlite.Database.close(move main)
+    let day = log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+    let current = open_new_day(mut main, dir, day)?
+    LogStore { main, current, dir: dir.clone(), day }
+}
+
+/// Moves on to a new file when the UTC day has changed since the last call.
+pub fn LogStore.roll(mut s: LogStore) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let day = log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+    if day == s.day { return }
+    let next = open_new_day(mut s.main, s.dir, day)?
+    let old = std.mem.replace(mut s.current, move next)
+    s.day = day
+    bsqlite.Database.close(move old)
+}
+
+pub fn LogStore.close(move s: LogStore) needs { std.sys.Fs } {
+    let LogStore { main, current, dir: _, day: _ } = move s
+    bsqlite.Database.close(move current)
+    bsqlite.Database.close(move main)
+}
+
+priv fn is_log_table(name: str) -> bool {
+    for table in LOG_TABLES { if table == name { return true } }
+    false
+}
+
+/// The highest id each log table of `db` has given out.
+priv fn log_sequences(mut db: bsqlite.Database, mut floors: std.OrderedMap<str, i64>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let tables = db_query(mut db, "SELECT name FROM sqlite_master WHERE name = 'sqlite_sequence'", [])?
+    if tables.len() == 0 { return }
+    let rows = db_query(mut db, "SELECT name, seq FROM sqlite_sequence", [])?
+    for i in 0..rows.len() {
+        let name = cell_text(rows, i, 0)
+        if !is_log_table(name) { continue }
+        floors.insert(name.clone(), std.num.max(floors.get(name) ?? 0, cell_int(rows, i, 1)))
+    }
+}
+
+priv fn open_new_day(mut main: bsqlite.Database, dir: str, day: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let path = log_file(dir, day)
+    let exists = std.sys.Fs.exists(path) ?? fail bsqlite.Error.Io
+    std.sys.Fs.make_dir_all(dir) ?? fail bsqlite.Error.Io
+    let floors: std.OrderedMap<str, i64> = std.OrderedMap.new()
+    if !exists {
+        log_sequences(mut main, mut floors)?
+        let earlier: Vec<str> = [d.clone() for d in log_days(dir) if d < day]
+        if earlier.len() > 0 {
+            let last = open_db(log_file(dir, earlier[earlier.len() - 1]), 10_000)?
+            defer bsqlite.Database.close(move last)
+            log_sequences(mut last, mut floors)?
+        }
+    }
+    let db = open_account_db(path)?
+    errdefer bsqlite.Database.close(move db)
+    let ran = try { create_day(mut db, floors)? }
+    if ran is .Err(e) {
+        db_rollback(mut db)
+        fail e
+    }
+    for name in floors.keys() {
+        let floor = floors.get(name) ?? 0
+        if floor <= 0 { continue }
+        let seq = floor + ID_GAP
+        if db_run(mut main, "UPDATE sqlite_sequence SET seq = ? WHERE name = ? AND seq < ?", [.Int(seq), sql_text(name), .Int(seq)])? == 0 {
+            let _ = db_run(mut main, "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)", [sql_text(name), .Int(seq), sql_text(name)])?
+        }
+    }
+    db
+}
+
+priv fn create_day(mut db: bsqlite.Database, floors: std.OrderedMap<str, i64>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db_script(mut db, "BEGIN IMMEDIATE")?
+    db_script(mut db, LOG_SCHEMA)?
+    for name in floors.keys() {
+        let floor = floors.get(name) ?? 0
+        if floor > 0 { let _ = db_run(mut db, "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", [sql_text(name), .Int(floor + ID_GAP)])? }
+    }
+    db_script(mut db, "COMMIT")?
+}
