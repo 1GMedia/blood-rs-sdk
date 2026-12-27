@@ -1,0 +1,135 @@
+namespace engine
+
+priv const MEMBERS_ITEM: str = "To use this item please login to a members' server."
+priv const NOTHING_HAPPENS: str = "Nothing interesting happens."
+
+/// What a client says lies in a slot, against what does.
+@derive(Copy, Eq)
+pub enum InSlot {
+    /// The client is not shown the inventory, or it has no such slot.
+    NoSlot
+    Other
+    Same
+}
+
+/// Compares an item a client names with the inventory it is shown there.
+pub fn World.shown_at(w: World, p: u64, item: HeldItem) -> InSlot {
+    let .Some(inv) = w.listened_inv(p, item.com) else { return .NoSlot }
+    if !inv.is_slot(item.slot) { return .NoSlot }
+    if inv.has_at(item.slot, item.obj) { .Same } else { .Other }
+}
+
+pub fn World.is_members_only(w: World, d: GameData, obj: i32) -> bool {
+    if d.config.node.members { return false }
+    if d.cache.objs.get(obj) is .Some(kind) { kind.members } else { true }
+}
+
+pub fn World.say_no_trigger(mut w: World, d: GameData, p: u64, what: str) {
+    if d.config.node.debug { w.players[p].message_game("No trigger for [$what]") }
+}
+
+/// Runs a script for a player, with protected access if `protect`.
+pub fn World.start_script(mut w: World, d: GameData, p: u64, script: ScriptRef, protect: bool) needs { ScriptServices } {
+    let state = w.new_script(d, script, .Player(w.player_ref(p)), .None, [])
+    let _ = w.run_player_script(d, p, move state, protect, false)
+}
+
+/// Does option `op` of an item in the player's hands.
+pub fn World.use_held(mut w: World, d: GameData, p: u64, op: i32, item: HeldItem) -> bool needs { ScriptServices } {
+    if w.players[p].mob.delayed { return false }
+    let .Some(com) = d.cache.components.get(item.com) else { return false }
+    if !com.operable || !w.players[p].sees_component(d.cache, item.com) || w.shown_at(p, item) != .Same { return false }
+    let .Some(kind) = d.cache.objs.get(item.obj) else { return false }
+    if op < 1 || op > 5 { return false }
+    let .Some(option) = kind.iop[op.to_u64() - 1] else { return false }
+
+    w.players[p].last_item = item.obj
+    w.players[p].last_slot = item.slot
+    if com.root_layer != w.players[p].modal_main { w.clear_pending_action(d, p) }
+    // Otherwise a teleport worn or rubbed while something waits in the queue lets the player walk
+    // although they are busy.
+    w.players[p].move_click_request = false
+    // The scripts log what drops are worth.
+    if op != 5 { w.log_session(p, .Moderator, "$option ${kind.debugname}") }
+
+    let trigger = engine.trigger.OPHELD1 + op - 1
+    if d.scripts.by_trigger(trigger, kind.id, kind.category) is .Some(script) {
+        w.start_script(d, p, script, true)
+    } else {
+        w.say_no_trigger(d, p, "${engine.trigger.name(trigger)},${kind.debugname}")
+    }
+    true
+}
+
+/// Casts a spell on an item in the player's hands.
+pub fn World.cast_on_held(mut w: World, d: GameData, p: u64, item: HeldItem, spell_com: i32) -> bool needs { ScriptServices } {
+    if w.players[p].mob.delayed || !w.players[p].can_cast(d.cache, spell_com, rscache.com_target.HELD) || !w.can_use(d, p, item) { return false }
+    let .Some(kind) = d.cache.objs.get(item.obj) else { return false }
+    let spell = if d.cache.components.get(spell_com) is .Some(com) { com.name.clone() } else { "" }
+    w.players[p].last_item = item.obj
+    w.players[p].last_slot = item.slot
+    w.clear_pending_action(d, p)
+    w.log_session(p, .Moderator, "Cast $spell on ${kind.debugname}")
+    if d.scripts.by_trigger(engine.trigger.OPHELDT, spell_com, -1) is .Some(script) {
+        w.start_script(d, p, script, true)
+    } else {
+        w.say_no_trigger(d, p, "opheldt,$spell")
+        w.players[p].message_game(NOTHING_HAPPENS.clone())
+    }
+    true
+}
+
+/// Uses one item on another in the same inventory.
+pub fn World.combine_held(mut w: World, d: GameData, p: u64, item: HeldItem, used: HeldItem) -> bool needs { ScriptServices } {
+    if w.players[p].mob.delayed || item.com != used.com { return false }
+    let .Some(com) = d.cache.components.get(item.com) else { return false }
+    if !com.usable || !w.players[p].sees_component(d.cache, item.com) { return false }
+    for held in [item, used] {
+        match w.shown_at(p, held) {
+            .NoSlot => return false
+            .Other => {
+                w.players[p].move_click_request = false
+                w.clear_pending_action(d, p)
+                return false
+            }
+            .Same => {}
+        }
+    }
+    w.players[p].set_last_items(item, used)
+    w.clear_pending_action(d, p)
+    if w.is_members_only(d, item.obj) || w.is_members_only(d, used.obj) {
+        w.players[p].message_game(MEMBERS_ITEM.clone())
+        return false
+    }
+    let .Some(kind) = d.cache.objs.get(item.obj) else { return false }
+    let .Some(used_kind) = d.cache.objs.get(used.obj) else { return false }
+
+    // A script may be written for either item, or for the category of either. It finds the one it is
+    // for as the item clicked last. The one exception is a script for the category of the item clicked
+    // last: it finds the two the other way round.
+    let on_use = engine.trigger.OPHELDU
+    let script = d.scripts.by_trigger_only(on_use, kind.id, -1)
+    if script.is_none() {
+        script = d.scripts.by_trigger_only(on_use, used_kind.id, -1)
+        w.players[p].set_last_items(used, item)
+    }
+    if script.is_none() && d.cache.categories.get(kind.category).is_some() { script = d.scripts.by_trigger_only(on_use, -1, kind.category) }
+    if script.is_none() && d.cache.categories.get(used_kind.category).is_some() {
+        script = d.scripts.by_trigger_only(on_use, -1, used_kind.category)
+        w.players[p].set_last_items(item, used)
+    }
+    if script is .Some(found) {
+        w.start_script(d, p, found, true)
+    } else {
+        w.say_no_trigger(d, p, "opheldu,${kind.debugname}")
+        w.players[p].message_game(NOTHING_HAPPENS.clone())
+    }
+    true
+}
+
+priv fn Player.set_last_items(mut me: Player, item: HeldItem, used: HeldItem) {
+    me.last_item = item.obj
+    me.last_slot = item.slot
+    me.last_use_item = used.obj
+    me.last_use_slot = used.slot
+}

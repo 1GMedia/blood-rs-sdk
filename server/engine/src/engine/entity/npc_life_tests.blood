@@ -1,0 +1,185 @@
+namespace engine
+
+/// Twelve types of npc, which wander, patrol, hunt and flee, and the hunts they do.
+priv fn wild_cache() -> rscache.Cache {
+    // Mode, hunt, attack range, max range, gives chase, way to walk, size, combat level.
+    let kinds: [[i32; 8]; 12] = [
+        [1, -1, 0, 7, 1, 0, 1, 1], [2, -1, 0, 7, 1, 0, 1, 1], [1, 0, 0, 8, 1, 0, 1, 1], [0, 1, 4, 9, 1, 3, 2, 1]
+        [1, 2, 0, 9, 1, 0, 1, 1], [1, 3, 0, 6, 1, 0, 1, 1], [1, 4, 0, 6, 1, 0, 1, 4], [1, 5, 0, 9, 0, 6, 1, 1]
+        [0, 6, 0, 9, 1, 0, 3, 1], [1, 7, 3, 9, 1, 4, 1, 1], [1, 8, 0, 7, 1, 5, 1, 1], [1, 9, 2, 12, 1, 0, 1, 1]
+    ]
+    let cache = small_cache()
+    cache.locs.all[1].category = 3
+    cache.npcs = rscache.Configs.new()
+    for i in 0i32..12 {
+        let k = kinds[i.to_u64()]
+        let kind = rscache.NpcType.blank(i)
+        kind.defaultmode = k[0]
+        kind.huntmode = k[1]
+        kind.attackrange = k[2]
+        kind.maxrange = k[3]
+        kind.givechase = k[4] == 1
+        kind.moverestrict = k[5]
+        kind.size = k[6]
+        kind.vislevel = k[7]
+        kind.blockwalk = [1i32, 0, 2, 1][(i % 4).to_u64()]
+        kind.stats = [1 + i, 2, 3, 10 + i, 1, 1]
+        kind.huntrange = 4 + (i % 3) * 3
+        kind.category = i % 3
+        kind.regenrate = 5 + i
+        kind.wanderrange = 2 + i % 4
+        if i == 1 {
+            for (x, z, delay) in [(3210i32, 3210i32, 0i32), (3216, 3210, 3), (3216, 3218, 0), (3204, 3220, 1)] {
+                kind.patrol.push(rscache.PatrolStop { coord: Coord { level: 0, x, z }.pack(), delay })
+            }
+        }
+        cache.npcs.push(kind)
+    }
+    // Target, sight, keeps hunting, new mode, rate, spares the strong, category, type, pauses alone.
+    let hunts: [[i32; 9]; 10] = [
+        [1, 0, 0, 8, 1, 0, -1, -1, 1], [1, 1, 0, 13, 3, 0, -1, -1, 1], [1, 2, 1, 4, 1, 0, -1, -1, 1], [1, 0, 0, 3, 2, 0, -1, -1, 1]
+        [1, 0, 0, 6, 1, 1, -1, -1, 1], [2, 0, 0, 37, 4, 0, -1, 0, 0], [3, 1, 0, 27, 1, 0, -1, 1, 1], [4, 2, 0, 17, 5, 0, 3, -1, 0]
+        [2, 1, 0, 42, 1, 0, 2, -1, 1], [1, 0, 1, 5, 6, 0, -1, -1, 0]
+    ]
+    for i in 0i32..10 {
+        let k = hunts[i.to_u64()]
+        let hunt = rscache.HuntType.blank(i)
+        hunt.target = k[0]
+        hunt.check_vis = k[1]
+        hunt.find_keep_hunting = k[2] == 1
+        hunt.find_new_mode = k[3]
+        hunt.rate = k[4]
+        hunt.check_not_too_strong = k[5]
+        hunt.check_category = k[6]
+        if k[0] == 2 { hunt.check_npc = k[7] }
+        if k[0] == 3 { hunt.check_obj = k[7] }
+        if k[0] == 4 { hunt.check_loc = k[7] }
+        hunt.nobody_near = k[8]
+        cache.hunts.push(hunt)
+    }
+    cache
+}
+
+/// Dice that will throw known numbers.
+@overflow(wrap)
+priv fn loaded_dice(start: i32, throws: u64) -> Dice {
+    let seed = start
+    let bytes: Vec<u8> = []
+    for _ in 0..throws {
+        seed = seed * 1664525 + 1013904223
+        for shift in [24i32, 16, 8, 0] { bytes.push(((seed >> shift) & 0xff).to_u8()) }
+        for _ in 0..4 { bytes.push(0) }
+    }
+    // It takes from the end.
+    for i in 0..bytes.len() / 2 { bytes.swap(i, bytes.len() - 1 - i) }
+    Dice { pool: bytes }
+}
+
+/// A target as a number that says what and where it is.
+priv fn World.sketch(w: World, cache: rscache.Cache, t: Target) -> i32 {
+    let base: i32 = match t { .None => return 0, .Player(_) => 10000, .Npc(_) => 20000, .Loc(_) => 30000, .Obj(_) => 40000 }
+    if w.spot(cache, t) is .Some(s) { base + s.area.x } else { -1 }
+}
+
+priv fn World.breed(mut w: World, d: GameData, mut seed: i32, kind: i32, life: LifeCycle, ticks: i32) {
+    let x = 3203 + toss(mut seed, 26)
+    let at = Coord { level: 0, x, z: 3203 + toss(mut seed, 26) }
+    let .Some(which) = d.cache.npcs.get(kind) else { return }
+    let _ = w.add_npc(d, Npc.new(d.cache, at, which, life), ticks)
+}
+
+/// Two dozen npcs and three players in a field of random walls. Npcs die, come back, change type, get
+/// hurt, are held up and are set on players. The original has all of them in the same place, mode and
+/// mood after every hundred ticks.
+test "npcs live as they always did" {
+    let d = GameData { cache: wild_cache(), scripts: Scripts.new(), config: WorldConfig {}, words: rscache.WordEnc.new() }
+    let w = World.new(d)
+    w.dice = loaded_dice(99, 40_000)
+    w.ground.population = 3
+    let seed = 7i32
+    for x in 0i32..6 { for z in 0i32..6 { w.ground.collision.allocate(3192 + x * 8, 3192 + z * 8, 0) } }
+    let flags: [u32; 7] = [0x100, 0x20100, 0x200000, 0x8000_0000, 0x8000_0000, 0x80, 0x10082]
+    for _ in 0..140 {
+        let x = 3200 + toss(mut seed, 32)
+        let z = 3200 + toss(mut seed, 32)
+        w.ground.collision.set(x, z, 0, flags[toss(mut seed, 7).to_u64()])
+    }
+    for _ in 0..6 {
+        let x = 3203 + toss(mut seed, 26)
+        let _ = w.ground.place_loc(Loc.new(Coord { level: 0, x, z: 3203 + toss(mut seed, 26) }, 1, 1, .Respawn, 1, 10, 0))
+    }
+    for _ in 0..6 {
+        let x = 3203 + toss(mut seed, 26)
+        let _ = w.ground.place_obj(Obj.new(Coord { level: 0, x, z: 3203 + toss(mut seed, 26) }, .Respawn, 1, 1))
+    }
+    for p in 1u64..4 {
+        w.players[p] = Player.new(d.cache, "p$p", .Smart)
+        let x = 3205 + toss(mut seed, 20)
+        w.players[p].mob.at = Coord { level: 0, x, z: 3205 + toss(mut seed, 20) }
+        w.players[p].slot = p.to_i32()
+        w.players[p].serial = p
+        w.players[p].mob.active = true
+        w.players[p].combat_level = p.to_i32() * 4 - 1
+        w.ground.enter_player(w.players[p].mob.at, p.to_i32())
+    }
+    provide { ExchangeLedger.Closed, std.sys.Random.Live, std.sys.Clock.Live, std.sys.MemFs(), std.sys.Stdio.Capture } {
+        for i in 0i32..24 { w.breed(d, mut seed, i % 12, .Respawn, -1) }
+        let h = 0i32
+        let seen: Vec<i32> = []
+        for t in 0i32..600 {
+            w.tick = t
+            w.ground.tick = t
+            for p in 1u64..4 {
+                let dx = toss(mut seed, 3) - 1
+                let dz = toss(mut seed, 3) - 1
+                let from = w.players[p].mob.at
+                let to = Coord { level: 0, x: std.num.clamp(from.x + dx, 3202, 3230), z: std.num.clamp(from.z + dz, 3202, 3230) }
+                w.ground.leave_player(from, p.to_i32())
+                w.players[p].mob.at = to
+                w.ground.enter_player(to, p.to_i32())
+                if toss(mut seed, 60) == 0 { w.players[p].logging_out = !w.players[p].logging_out }
+            }
+            let event = toss(mut seed, 10)
+            let nid = 1 + toss(mut seed, 24)
+            let a = toss(mut seed, 12)
+            let b = toss(mut seed, 20)
+            let c = toss(mut seed, 2)
+            let who = 1 + toss(mut seed, 3).to_u64()
+            if event == 2 { w.breed(d, mut seed, a, .Despawn, 10 + b * 2) }
+            if w.npc_at(nid) is .Some(n) {
+                match event {
+                    0 => w.remove_npc(d, n, 5 + b)
+                    1 => w.change_npc(d, n, a, 5 + b, c == 0)
+                    3 => w.npcs[n].damage(1 + b % 3, 0)
+                    4 => {
+                        w.npcs[n].mob.delayed = true
+                        w.npcs[n].mob.delayed_until = t + 1 + b % 4
+                    }
+                    5 => { let _ = w.set_npc_target(d, n, .Player(w.player_ref(who)), [3i32, 4, 5, 6, 8, 13][(a % 6).to_u64()], -1) }
+                    _ => {}
+                }
+            }
+            // Every fourth npc has nobody watching it.
+            for n in 0u64..100 { w.infos.observers[n] = if n % 4 == 3 { 0 } else { 1 } }
+            w.hunt_players(d)
+            w.run_npcs(d)
+            for i in 0u64..80 {
+                if !w.npcs[i].listed {
+                    stir(mut h, 7)
+                    continue
+                }
+                let n = w.npcs[i]
+                let m = n.mob
+                let state: Vec<i32> = [
+                    m.at.x, m.at.z, m.at.level, m.walk_dir, m.waypoint, m.target_op, w.sketch(d.cache, m.target), n.hunt_mode, n.hunt_clock
+                    w.sketch(d.cache, n.hunt_target), std.num.max(n.timer, 0), if m.active { 1 } else { 0 }, m.masks.to_i32(), m.facing_x, m.facing_z
+                    n.levels[3], n.stuck, n.patrol_point.to_i32(), n.patrol_delay, n.kind, m.face_entity, if m.jump { 1 } else { 0 }
+                ]
+                for v in state { stir(mut h, v) }
+            }
+            for npc in 0u64..80 { if w.npcs[npc].listed { w.npcs[npc].mob.end_tick(.Walk) } }
+            if t % 100 == 99 { seen.push(h) }
+        }
+        assert seen == [-532505324, 2129167934, -2085216174, -96508729, 1550051112, 1241121918]
+    }
+}

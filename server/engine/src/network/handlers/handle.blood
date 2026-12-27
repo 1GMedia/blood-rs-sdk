@@ -1,0 +1,66 @@
+namespace engine
+
+/// Does what a player's client asks for, if it may, and returns whether it did. A client that lags
+/// asks for things that are gone, and a bad one for things that never were: both are refused.
+pub fn World.handle(mut w: World, d: GameData, p: u64, message: ClientMessage) -> bool needs { ScriptServices } {
+    match message {
+        .AppletFocus { .. } | .CameraPosition { .. } | .MouseClick { .. } | .MouseMove { .. } => w.players[p].input.record(message)
+        .IdleTimer => if !d.config.node.debug {
+            std.sys.Stdio.eprintln("[LOGOUT DEBUG] IdleTimerHandler: Client sent IDLE_TIMER packet for ${w.players[p].username} (client-side AFK timeout)")
+            w.players[p].request_idle_logout = true
+        }
+        // It closes at the end of the player's turn. Someone who trades with the player before that
+        // is told they are busy, and an interface opened this tick closes as well.
+        .CloseModal => w.players[p].request_modal_close = true
+
+        .ChatSetMode { public_chat, private_chat, trade_duel } => {
+            w.players[p].public_chat = public_chat
+            w.players[p].private_chat = private_chat
+            w.players[p].trade_duel = trade_duel
+            w.send_chat_mode(p)
+        }
+        .FriendAdd { name } => {
+            if !w.may_change_list(p, name) { return false }
+            w.add_friend(p, name)
+        }
+        .FriendDel { name } => {
+            if !w.may_change_list(p, name) { return false }
+            w.remove_friend(p, name)
+        }
+        .IgnoreAdd { name } => {
+            if !w.may_change_list(p, name) { return false }
+            w.add_ignore(p, name)
+        }
+        .IgnoreDel { name } => {
+            if !w.may_change_list(p, name) { return false }
+            w.remove_ignore(p, name)
+        }
+        .MessagePrivate { name, input } => return w.say_privately(d, p, name, input)
+        .MessagePublic { input, colour, effect } => return w.say_publicly(d, p, input, colour, effect)
+        .ReportAbuse { offender, reason, moderator_mute } => return w.take_report(d, p, offender, reason, moderator_mute)
+        .Cheat { input } => return w.run_command(d, p, input)
+
+        .SaveDesign { gender, idkit, colour } => return w.save_design(d, p, gender, idkit, colour)
+        .IfButton { com } => return w.press_button(d, p, com)
+        .InvButton { op, item } => return w.press_item(d, p, op, item)
+        .InvButtonD { com, slot, target_slot, .. } => return w.drag_item(d, p, com, slot, target_slot)
+        .MarketSearch { query, item } => return w.exchange_search(d, p, query, item)
+        .ResumeCountDialog { input } => return w.give_number(d, p, input)
+        .ResumePauseButton => return w.press_continue(d, p)
+        .TutClickSide { tab } => return w.press_tab(d, p, tab)
+
+        .MoveClick { path, ctrl_held, op_click } => return w.walk_click(d, p, path, ctrl_held, op_click)
+        .OpHeld { op, item } => return w.use_held(d, p, op, item)
+        .OpHeldT { item, spell_com } => return w.cast_on_held(d, p, item, spell_com)
+        .OpHeldU { item, used } => return w.combine_held(d, p, item, used)
+        _ => return w.set_out(d, p, message)
+    }
+    true
+}
+
+/// One change to the friend or ignore list a tick, for a name that can exist.
+priv fn World.may_change_list(mut w: World, p: u64, name: i64) -> bool {
+    if w.players[p].social_protect || rsio.from_base37(name) == "invalid_name" { return false }
+    w.players[p].social_protect = true
+    true
+}

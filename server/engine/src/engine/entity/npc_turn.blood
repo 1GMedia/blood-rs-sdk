@@ -1,0 +1,126 @@
+namespace engine
+
+/// Gives every npc its turn. One that does something impossible is taken out of the world.
+pub fn World.run_npcs(mut w: World, d: GameData) needs { ScriptServices } {
+    for n in 0..w.npcs.len() {
+        if !w.npcs[n].listed || w.npc_turn(d, n) { continue }
+        std.sys.Stdio.eprintln("[World] NPC type:${w.npcs[n].kind} ID:${w.npcs[n].nid} has a target its mode ${w.npcs[n].mob.target_op} is not for")
+        w.remove_npc(d, n, 0)
+    }
+}
+
+/// Runs the scripts for npcs that came or went. Those of delayed npcs wait.
+pub fn World.run_npc_events(mut w: World, d: GameData) needs { ScriptServices } {
+    let i: u64 = 0
+    while i < w.npc_events.len() {
+        // What the last script adds is for the next tick.
+        let last = i + 1 == w.npc_events.len()
+        let event = w.npc_events[i]
+        let npc = w.npc(event.npc)
+        if npc is .Some(n) && w.npcs[n].mob.delayed {
+            i += 1
+        } else {
+            let _ = try w.npc_events.remove(i)
+            if npc is .Some(n) { w.run_npc_script(d, n, w.new_script(d, event.script, .Npc(event.npc), .None, [])) }
+        }
+        if last { break }
+    }
+}
+
+/// One npc's turn. False when it cannot go on.
+priv fn World.npc_turn(mut w: World, d: GameData, n: u64) -> bool needs { ScriptServices } {
+    if w.npcs[n].mob.active {
+        if w.npcs[n].mob.delayed && w.tick >= w.npcs[n].mob.delayed_until { w.npcs[n].mob.delayed = false }
+        if !w.npcs[n].mob.delayed && w.npcs[n].is_suspended() {
+            let waiting = std.mem.take(mut w.npcs[n].active_script)
+            if move waiting is .Some(state) { w.run_npc_script(d, n, move state) }
+        }
+    }
+    if !w.npcs[n].mob.delayed && w.npcs[n].timer > 0 {
+        w.npcs[n].timer -= 1
+        if w.npcs[n].timer == 0 { w.end_npc_life(d, n) }
+    }
+    if !w.npcs[n].is_valid() { return true }
+
+    w.npc_hunt(d, n)
+    w.take_hunt_target(d, n)
+    w.npcs[n].regenerate(d.cache)
+    w.run_npc_timer(d, n)
+    w.run_npc_queue(d, n)
+    if !w.npcs[n].mob.delayed && w.npcs[n].mob.active && !w.run_npc_mode(d, n) { return false }
+    // Only in its own turn: until its first, an npc looks where it was put to look.
+    w.npcs[n].mob.face_moving(w.spot(d.cache, w.npcs[n].mob.target))
+    w.npcs[n].mob.face_still()
+    w.npcs[n].mob.set_face_entity()
+    w.npcs[n].mob.jump_if_far()
+    true
+}
+
+priv fn Npc.is_suspended(n: Npc) -> bool { if n.active_script is .Some(s) { s.execution == .NpcSuspended } else { false } }
+
+/// Runs a script for an npc. If the script waits, it is left with whomever it waits for.
+pub fn World.run_npc_script(mut w: World, d: GameData, n: u64, move state: ScriptState) needs { ScriptServices } {
+    let s = move state
+    w.execute(d, mut s)
+    for (i, bit) in [(0u64, engine.pointer.PROTECTED_PLAYER), (1u64, engine.pointer.PROTECTED_PLAYER2)] {
+        if s.pointers & bit == 0 { continue }
+        let .Some(held) = s.players[i] else { continue }
+        if w.player(held) is .Some(p) { w.players[p].protect = false }
+        s.pointers &= ~bit
+    }
+    if s.execution == .Finished || s.execution == .Aborted {
+        if w.npcs[n].active_script_id == s.id {
+            w.npcs[n].active_script = .None
+            w.npcs[n].active_script_id = 0
+        }
+        return
+    }
+    let _ = w.keep_waiting(move s)
+}
+
+/// Moves its levels one step towards their base, every so many ticks. A new type's rate counts from
+/// the next time.
+priv fn Npc.regenerate(mut n: Npc, cache: rscache.Cache) {
+    n.regen_clock += 1
+    if n.regen_clock < n.regen_interval { return }
+    if cache.npcs.get(n.kind) is .Some(kind) { n.regen_interval = kind.regenrate }
+    n.regen_clock = 0
+    for i in 0..6u64 {
+        if n.levels[i] < n.base_levels[i] { n.levels[i] += 1 } else if n.levels[i] > n.base_levels[i] { n.levels[i] -= 1 }
+    }
+}
+
+priv fn World.run_npc_timer(mut w: World, d: GameData, n: u64) needs { ScriptServices } {
+    if w.npcs[n].script_interval <= 0 { return }
+    w.npcs[n].script_clock += 1
+    if w.npcs[n].script_clock < w.npcs[n].script_interval { return }
+    if w.npc_script(d, n, engine.trigger.AI_TIMER) is .Some(script) {
+        w.run_npc_script(d, n, w.new_script(d, script, .Npc(w.npc_ref(n)), .None, []))
+        w.npcs[n].script_clock = 0
+    }
+}
+
+/// Runs the queued scripts that are due. The time of an npc's queue stands still while it is delayed.
+priv fn World.run_npc_queue(mut w: World, d: GameData, n: u64) needs { ScriptServices } {
+    if !w.npcs[n].mob.active || w.npcs[n].queue.is_empty() { return }
+    let ticket = w.npcs[n].queue[0].ticket
+    loop {
+        // A script may have emptied the queue.
+        let .Some(i) = w.npcs[n].queue.find_index({ q => q.ticket == ticket }) else { return }
+        let next: Option<u64> = if i + 1 < w.npcs[n].queue.len() { .Some(w.npcs[n].queue[i + 1].ticket) } else { .None }
+        if !w.npcs[n].mob.delayed {
+            w.npcs[n].queue[i].delay -= 1
+            if w.npcs[n].queue[i].delay <= 0 {
+                let .Some(due) = (try w.npcs[n].queue.remove(i)).ok() else { return }
+                if w.npc_script(d, n, due.trigger) is .Some(script) {
+                    let last_int = due.last_int
+                    let state = w.new_script(d, script, .Npc(w.npc_ref(n)), .None, due.args.clone())
+                    state.last_int = last_int
+                    w.run_npc_script(d, n, move state)
+                }
+            }
+        }
+        let .Some(t) = next else { return }
+        ticket = t
+    }
+}
