@@ -1,0 +1,327 @@
+namespace engine
+
+priv const FLETCHING: u64 = 9
+
+/// Lets a player's queued scripts run, and closes what they open.
+priv fn Play.run_queue(mut g: Play, p: u64) needs { ScriptServices } {
+    for _ in 0..40 {
+        g.w.players[p].mob.delayed = false
+        g.w.players[p].protect = false
+        g.close(p)
+        g.w.process_queues(g.d, p)
+    }
+}
+
+/// Beats Lucien for Armadyl as a new player, that many times before the queue gets to run. Returns how far the
+/// quest has got, and the experience in ranged and fletching.
+priv fn Play.beat_lucien(mut g: Play, name: str, times: i32) -> (i32, i32, i32) needs { ScriptServices } {
+    let p = g.join(name, 3122, 3484)
+    g.set_var(p, "ikov", 70)
+    let lucien = g.npc("ikov_lucien2", 3123, 3484)
+    g.w.npcs[lucien.slot].hero_points.add(g.w.players[p].name37, 100)
+    let kind = g.w.npcs[lucien.slot].kind
+    let category = if g.d.cache.npcs.get(kind) is .Some(k) { k.category } else { -1 }
+    let death = g.trigger(engine.trigger.AI_QUEUE1 + 2, kind, category)
+    for _ in 0..times {
+        let s = g.w.new_script(g.d, death, .Npc(lucien), .None, [])
+        g.w.run_npc_script(g.d, lucien.slot, move s)
+    }
+    g.run_queue(p)
+    (g.var(p, "ikov"), g.w.players[p].stats[engine.stat.RANGED], g.w.players[p].stats[FLETCHING])
+}
+
+test "rewards: the Temple of Ikov pays once on either side" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let (stage, ranged, fletching) = g.beat_lucien("ikovonce", 1)
+        assert complaints() == ""
+        assert stage == 80
+        assert ranged > 0 && fletching > 0
+        let (stage_again, ranged_again, fletching_again) = g.beat_lucien("ikovarmadyl", 5)
+        assert stage_again == 80
+        assert ranged_again == ranged
+        assert fletching_again == fletching
+
+        let p = g.join("ikovlucien", 3122, 3484)
+        g.set_var(p, "ikov", 60)
+        for _ in 0..2 { g.queue(p, "[queue,ikov_lucien_quest_complete]", .Normal, 0, [.Int(0)]) }
+        g.run_queue(p)
+        assert g.var(p, "ikov") == 90
+        assert g.w.players[p].stats[engine.stat.RANGED] == ranged
+        assert g.w.players[p].stats[FLETCHING] == fletching
+        assert complaints() == ""
+    }
+}
+
+priv const CLUE: str = "trail_clue_medium_anagram006"
+priv const CHALLENGE: str = "trail_clue_medium_anagram006_challenge"
+
+/// Someone who carries a clue and its challenge, and was asked for the answer.
+priv fn Play.challenged(mut g: Play) -> u64 needs { ScriptServices } {
+    let p = g.join("trailtest", 3274, 3180)
+    g.show_bag(p)
+    g.give(p, CLUE, 1)
+    g.give(p, CHALLENGE, 1)
+    let seller = g.npc("kebab_seller", 3273, 3180)
+    g.run(p, "[opnpc1,kebab_seller]", .Npc(seller), [])
+    assert g.until_asked(p)
+    p
+}
+
+priv fn Play.challenge_answer(g: Play) -> i32 {
+    let param = id_in(g.d.cache.params, "trail_challenge_answer")
+    if g.d.cache.objs.by_name(CHALLENGE) is .Some(kind) && kind.params.get_cloned(param) is .Some(.Int(n)) { n } else { -1 }
+}
+
+test "rewards: the answer to a challenge pays only those who still hold both scrolls" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let answer = g.challenge_answer()
+        assert answer != -1
+        // The next clue is any of its kind, this same one too.
+        let honest = g.challenged()
+        g.enter(honest, answer)
+        let _ = g.finish(honest, 50)
+        assert !g.is_waiting(honest)
+        assert g.count(honest, CHALLENGE) == 0
+        assert g.carried(honest).len() == 1
+        assert g.var(honest, "trail_status") == 1
+
+        for (dropped, kept) in [(CLUE, CHALLENGE), (CHALLENGE, CLUE)] {
+            let p = g.challenged()
+            g.take(p, dropped, 1)
+            g.enter(p, answer)
+            let _ = g.finish(p, 50)
+            assert !g.is_waiting(p)
+            assert g.carried(p) == [g.obj(kept)]
+            assert g.var(p, "trail_status") == 0
+        }
+        assert complaints() == ""
+    }
+}
+
+test "rewards: doing something else takes back the question for a number" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let answer = g.challenge_answer()
+        // The window that asks is the client's own, so none is open here.
+        let first = g.challenged()
+        assert g.w.players[first].modals == engine.modal.NONE
+        g.w.players[first].mob.delayed = false
+        assert g.w.handle(g.d, first, .ResumeCountDialog { input: answer })
+        assert !g.is_asked_for_number(first)
+        // The answer arrived: the scrolls are gone.
+        let _ = g.finish(first, 50)
+        assert g.count(first, CHALLENGE) == 0
+
+        let p = g.challenged()
+        g.w.players[p].mob.delayed = false
+        let clue = g.obj(CLUE)
+        let slot: i32 = if g.item_in(p, "inv", 0) == clue { 0 } else { 1 }
+        assert g.item_in(p, "inv", slot) == clue
+        assert g.w.handle(g.d, p, .OpHeld { op: 5, item: HeldItem { obj: clue, slot, com: g.com("inventory:inv") } })
+        assert !g.is_asked_for_number(p)
+        assert !g.w.handle(g.d, p, .ResumeCountDialog { input: answer })
+        assert g.count(p, CHALLENGE) == 1
+        assert complaints() == ""
+    }
+}
+
+/// Presses a button of the kingdom's coffers. True when it asks how much.
+priv fn Play.press_coffers(mut g: Play, p: u64, button: i32) -> bool needs { ScriptServices } {
+    g.run(p, "[if_button,misc_both_manage:com_$button]", .None, [])
+    g.until_asked(p)
+}
+
+/// Puts money in with 88 or takes it out with 89.
+priv fn Play.move_money(mut g: Play, p: u64, button: i32, amount: i32) needs { ScriptServices } {
+    if g.press_coffers(p, button) { g.enter(p, amount) }
+    g.end_money(p)
+}
+
+priv fn Play.end_money(mut g: Play, p: u64) needs { ScriptServices } {
+    // It asks once.
+    assert !g.until_asked(p)
+    assert !g.is_waiting(p)
+}
+
+/// Someone with money in the coffers and in the bag.
+priv fn Play.regent(mut g: Play, coffers: i32, cash: i32) -> u64 {
+    let p = g.join("coffertest", 3200, 3200)
+    g.set_varbit(p, "misc_coffers", coffers)
+    if cash > 0 { g.give(p, "coins", cash) }
+    p
+}
+
+/// What is in the coffers and in the bag.
+priv fn Play.money(mut g: Play, p: u64) -> (i32, i32) { (g.varbit(p, "misc_coffers"), g.count(p, "coins")) }
+
+test "rewards: Miscellania's coffers neither make nor lose money" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        for (balance, cash, input, moved) in [
+            (0i32, 1i32, 2_000_000_000i32, 1i32), (0, 100, 2_147_483_647, 100), (4_999_000, 100, 2000, 100), (4_999_000, 2000, 2_147_483_647, 1000),
+            (0, 100, 50, 50), (0, 100, 100, 100), (0, 100, 101, 100), (0, 100, 0, 0), (0, 100, -1, 0), (0, 100, std.i32.MIN, 0),
+            (5_000_000, 100, 1, 0), (5_000_001, 100, 1, 0), (0, 0, 100, 0)
+        ] {
+            let p = g.regent(balance, cash)
+            g.move_money(p, 88, input)
+            assert g.money(p) == (balance + moved, cash - moved)
+            g.leave(p)
+        }
+        for input in [std.i32.MIN, -1, 0, 1, 100, 101, std.i32.MAX] {
+            let p = g.regent(100, 25)
+            let moved = std.num.max(0, std.num.min(input, 100))
+            g.move_money(p, 89, input)
+            assert g.money(p) == (100 - moved, 25 + moved)
+            g.leave(p)
+        }
+        let negative = g.regent(1, 0)
+        g.move_money(negative, 89, -134_217_726)
+        assert g.money(negative) == (1, 0)
+
+        // More than fits, from before: it can be taken out, but nothing can be added.
+        let inflated = g.regent(134_217_727, 1)
+        g.move_money(inflated, 88, 2_000_000_000)
+        assert g.money(inflated) == (134_217_727, 1)
+        g.move_money(inflated, 89, 134_217_727)
+        assert g.money(inflated) == (0, 134_217_728)
+
+        let repeated = g.regent(0, 100)
+        for _ in 0..10 {
+            g.move_money(repeated, 88, std.i32.MAX)
+            g.move_money(repeated, 89, std.i32.MAX)
+            assert g.money(repeated) == (0, 100)
+        }
+        let nearly_full = g.regent(100, 2_147_483_640)
+        g.move_money(nearly_full, 89, 7)
+        assert g.money(nearly_full) == (93, std.i32.MAX)
+        assert complaints() == ""
+    }
+}
+
+test "rewards: the coffers count again what changed while they asked" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let poorer = g.regent(0, 1000)
+        assert g.press_coffers(poorer, 88)
+        g.take(poorer, "coins", 900)
+        g.enter(poorer, 1000)
+        g.end_money(poorer)
+        assert g.money(poorer) == (100, 0)
+
+        let filled = g.regent(4_999_000, 1000)
+        assert g.press_coffers(filled, 88)
+        g.set_varbit(filled, "misc_coffers", 5_000_000)
+        g.enter(filled, 1000)
+        g.end_money(filled)
+        assert g.money(filled) == (5_000_000, 1000)
+
+        for (left, after) in [(10i32, (0i32, 35i32)), (0, (0, 25))] {
+            let spent = g.regent(100, 25)
+            assert g.press_coffers(spent, 89)
+            g.set_varbit(spent, "misc_coffers", left)
+            g.enter(spent, 100)
+            g.end_money(spent)
+            assert g.money(spent) == after
+        }
+
+        let full = g.regent(100, 0)
+        assert g.press_coffers(full, 89)
+        for slot in 0i32..28 { g.put(full, "inv", slot, "tinderbox", 1) }
+        g.enter(full, 100)
+        g.end_money(full)
+        assert g.money(full) == (100, 0)
+
+        let rich = g.regent(100, 25)
+        assert g.press_coffers(rich, 89)
+        g.put(rich, "inv", 0, "coins", std.i32.MAX)
+        g.enter(rich, 100)
+        g.end_money(rich)
+        assert g.money(rich) == (100, std.i32.MAX)
+        assert complaints() == ""
+    }
+}
+
+test "rewards: Miscellania's workers are paid once, also when a share comes to nothing" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        // Two logs and two fish, of which one is a tuna and none a swordfish.
+        let p = g.regent(0, 0)
+        g.set_varbit(p, "misc_restotal", 41)
+        g.set_varbit(p, "misc_points_wood", 1)
+        g.set_varbit(p, "misc_points_fish", 1)
+        for _ in 0..2 {
+            g.run(p, "[proc,manage_misc_resource_generation]", .None, [])
+            assert !g.is_waiting(p)
+            assert g.varbit(p, "misc_restotal") == 0
+            assert g.count(p, "cert_maple_logs") == 2
+            assert g.count(p, "cert_raw_tuna") == 1
+            assert g.count(p, "cert_raw_swordfish") == 0
+        }
+        assert complaints() == ""
+    }
+}
+
+/// Someone beside the Fountain of Heroes with an uncharged amulet, who has clicked to charge it.
+priv fn Play.at_fountain(mut g: Play) -> u64 needs { ScriptServices } {
+    let p = g.join("glorytest", 3199, 3200)
+    g.show_bag(p)
+    g.put(p, "inv", 0, "amulet_of_glory_3", 1)
+    p
+}
+
+priv fn Play.charge(mut g: Play, p: u64) needs { ScriptServices } {
+    let used = HeldItem { obj: g.obj("amulet_of_glory_3"), slot: 0, com: g.com("inventory:inv") }
+    let loc = id_in(g.d.cache.locs, "fountain_of_heroes")
+    assert g.w.handle(g.d, p, .OpLocU { x: 3200, z: 3200, loc, used })
+}
+
+priv fn Play.drag(mut g: Play, p: u64, slot: i32, target_slot: i32) needs { ScriptServices } {
+    let com = g.com("inventory:inv")
+    assert g.w.handle(g.d, p, .InvButtonD { com, slot, target_slot, mode: 0 })
+}
+
+test "rewards: moving an amulet of glory while it is charged makes no second one" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.clear_ground(3200, 3200, 0)
+        let fountain = g.loc("fountain_of_heroes", 3200, 3200)
+        let (three, four, box) = (g.obj("amulet_of_glory_3"), g.obj("amulet_of_glory_4"), g.obj("tinderbox"))
+
+        let honest = g.at_fountain()
+        g.charge(honest)
+        g.w.process_interaction(g.d, honest)
+        assert g.item_in(honest, "inv", 0) == four
+        assert g.carried(honest) == [four]
+
+        let dragged = g.at_fountain()
+        g.charge(dragged)
+        g.drag(dragged, 0, 1)
+        g.w.process_interaction(g.d, dragged)
+        assert g.item_in(dragged, "inv", 0) == -1
+        assert g.item_in(dragged, "inv", 1) == three
+        assert g.carried(dragged) == [three]
+
+        let swapped = g.at_fountain()
+        g.put(swapped, "inv", 1, "tinderbox", 1)
+        g.charge(swapped)
+        g.drag(swapped, 0, 1)
+        g.w.process_interaction(g.d, swapped)
+        assert g.item_in(swapped, "inv", 0) == box
+        assert g.item_in(swapped, "inv", 1) == three
+        assert g.carried(swapped) == [box, three]
+
+        // The slot is empty by the time the player gets there.
+        let late = g.join("glorylate", 3199, 3200)
+        g.put(late, "inv", 1, "amulet_of_glory_3", 1)
+        g.w.players[late].last_use_item = three
+        g.w.players[late].last_use_slot = 0
+        assert g.w.set_interaction(g.d, late, .Loc(fountain), engine.trigger.APLOCU, three)
+        g.w.process_interaction(g.d, late)
+        assert g.w.players[late].mob.target == .None
+        assert g.item_in(late, "inv", 0) == -1
+        assert g.carried(late) == [three]
+        assert complaints() == ""
+    }
+}

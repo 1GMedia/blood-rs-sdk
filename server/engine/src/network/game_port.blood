@@ -46,13 +46,16 @@ pub fn GamePort.serve(move p: GamePort, is_over: () -> bool, on_client: (i32, st
 
 /// What the C library knows about a socket. The standard library has it only for the main thread.
 pub shareable extern service SocketNames {
-    fn getpeername(fd: i32, mut address: [u8], mut size: [u32]) -> i32 = "getpeername";
+    fn getpeername(fd: i32, mut address: std.os.SockAddrIn, mut size: std.os.SockLen) -> i32 = "getpeername";
 }
 
 /// The IPv4 address at the other end of a connection.
 priv fn peer_address(fd: i32) -> str needs { SocketNames } {
-    let address = [0u8; 128]
-    let size = [address.len().to_u32()]
+    let address = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+    let size = std.os.SockLen { len: 128 }
     if SocketNames.getpeername(fd, mut address, mut size) != 0 { return "unknown" }
-    "${address[4]}.${address[5]}.${address[6]}.${address[7]}"
+    match try std.os.sockaddr_decode(address, size.len) {
+        .Ok(.V4 { ip, .. }) => "$ip"
+        _ => "unknown"
+    }
 }

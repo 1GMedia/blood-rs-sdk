@@ -22,8 +22,10 @@ same commit that finishes the replacement.
 | `setup` | `server/setup` | engine `src/setup.ts`, `view/setup.ejs` |
 | `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
 | `sdk` | `sdk` | `sdk` |
+| `sdk.live` | `sdk/live` | the scripts in `sdk/test` that drive a live server |
 | `gateway` | `server/gateway` | `server/gateway` |
 | `rsmcp` | `mcp` | `mcp` |
+| `launcher` | `server/launcher` | `server/start.ts` |
 | `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
 | `lite` | `server/lite` | web client `src/lite` |
 | `bridge` | `server/bridge` | what web client `src/lite` and `src/bot` share: state, actions, queue, reach, gateway protocol |
@@ -93,6 +95,8 @@ reference output. Print reference values from the original code and put them in 
   positions can take as long as a tick does. Collision data is read from a copy, made when somebody asks and
   kept for 100 ticks after its last use. `/memory` counts connections, waiting bytes and those closed for
   pressure; the original also listed limits, skipped states and frames.
+- `/prometheus` has the numbers of the world and the process, and the login times that the original counted but
+  never showed. The `nodejs_` numbers are gone, and `/tickstats` has no `heapMB`.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
 - `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat`
@@ -109,6 +113,7 @@ reference output. Print reference values from the original code and put them in 
   - `map_boot` is the second a script first asked for it, not the second the server program started.
   - A search ends at the edge of the map, and `map_findsquare` looks no further than the map is wide.
     With a very large range the original stood still.
+  - Experience stops at 200 million. The original's sum could pass 2^31 and turn negative, as with `::maxme`.
   - `setidkcolour` refuses the slot after the last. The original took it and wrote a save it could not read.
   - Colour tags of text in other scripts than ASCII are found by bytes, and half a surrogate pair becomes
     U+FFFD.
@@ -208,6 +213,30 @@ reference output. Print reference values from the original code and put them in 
   looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
 - `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always
   has `fromSelf`.
+- Bot programs (`sdk.Run`) end at once on Ctrl+C or a signal, without the line "[Runner] Received". The end of
+  the time limit and every other end still report and disconnect. `sdk.Run` always makes its own connection;
+  the original could take one that was open.
+- `sdk` programs find `bots/NAME/bot.env` from any folder of the repository, not only from its root.
+- `sdk.bug_report` shows the HTTP status of a refused report without its reason phrase. `--version` names the
+  commit of the repository around the current folder.
+- `sdk.chat` sends a message once. The original sent it again after a timeout, so it could appear twice. An empty
+  `SERVER` means this machine, as for the other programs.
+- `bots.create` refuses a name that differs from an existing bot's only by case, since the game treats them as one
+  player. It exits with 1 after an error and has `--help`. A bot's program is `bots/NAME/script.blood`, in the
+  namespace `bots.NAME`.
+- `rsmcp` runs Blood instead of TypeScript, so what `execute_code` accepts is different:
+  - Each call is compiled first and runs as a process of its own that connects to the gateway. `list_bots` therefore
+    lists the bots used so far, and `connected` says whether the last run reached the game.
+  - The result is what the code gives to `output(value)`, not what it returns. `error.kind` can be `compile_error`,
+    and never `unserializable_result`, which the compiler rules out.
+  - `script` is a program with a `main`, which can use the SDK and the other files in its folder.
+  - `error.activeActions` says only whether the run was connecting or in its own code.
+  - The world after a run comes from the gateway, so it is there even when the program was stopped.
+- `launcher` shows numbered menus and reads a number, instead of a menu for the arrow keys. It runs this
+  repository's server, so it doesn't clone the original projects or ask for a game version. Only the Java client
+  is cloned, on first use. "engine dev" starts the server again after a change of any `.blood` file in `server`.
+- `server/Dockerfile` builds with Blood and copies only the programs, the packed content and the web client's files
+  into the final image.
 - `runescript` (replaces the npm package `@lostcityrs/runescript` 0.9.7):
   - Sources are read in the order of their paths. The original takes the order of the file system,
     which decides the order of its messages when several files have errors.
@@ -287,6 +316,35 @@ reference output. Print reference values from the original code and put them in 
     `bench/network-hotpaths.ts`, the parts on `ClientSocket` and on a player's zones are not ported.
 - `setup` offers no MySQL and so no multi-world preset. Its page is drawn by the server and needs no script.
   It refuses a form that another site sends, does not show MySQL's password, and keeps whole numbers only.
+- `sdk`:
+  - One type `sdk.Bot` replaces `BotSDK` and `BotActions`. Actions that see a task through return an
+    `Outcome` with the original's reasons. `Halt` ends a program when the connection is gone, the time is
+    over, or the script says so (`Halt.Stopped`).
+  - Name patterns are strings: regular expressions without regard to case. A target is always given, and
+    `""` means any where the original took none.
+  - `interact_loc`, `interact_npc` and `smith_at_anvil` take no option numbers or component ids. The
+    `send_` calls do.
+  - Waits return `false` or `.None` when their time is up, where the original threw an error. Without a
+    connection they fail at once if none can come back.
+  - The world map is read when a bot first looks for a way, from `RS_MAP_FILE` or
+    `sdk/collision-data.json` in this folder or one above it.
+  - `trade_if` and `serve_trades_until` take the rule for accepting as an argument. `Served.trades` replaces
+    the callback `onTrade`. A trade that opens with another player than the one asked for is turned down.
+  - Crafting finds what was made by comparing the inventory before and after, not by the item's name. An
+    unknown product of the anvil has the reason `unknown_product`, not `level_too_low`.
+  - `unequip_item` waits until the item is in the inventory, and `wait_for_idle` until the character stood
+    still for a whole tick. `navigate_dialog` names the choice it didn't find.
+  - A bot does one thing at a time, so the exchange has no reason `busy`. A connection that is lost in the
+    middle of an exchange command gives `is_unknown`.
+  - When the client refuses an action, its own reason is passed on.
+- `sdk.live` replaces the 52 scripts of `sdk/test` that drive a live server:
+  - One program plays scenes from a table. The characters run in the lite client, not in Puppeteer.
+  - `pathfinding` includes `long-distance-navigation`, and `sdk/real_map_tests.blood` replaces
+    `pathfinding-local`. The scenes `trade` and `grand-exchange` are new.
+  - Some scenes expect what this game does, not what the old scripts said. The Zanaris market is left out, as
+    its door opens to nobody without a diamond. An attack out of the chicken coop may succeed.
+    The mace has four styles. The haggle of a shop is not judged. The agility course is tried at its nets,
+    because clients don't list the log over the water.
 - `client` draws the cross of a bot's walk or use of an object on the square it means. The original swapped
   the arguments, so most of these crosses did not show, and an object's place on the screen was wrong
   for the anti-cheat packet that depends on it.

@@ -89,6 +89,25 @@ test "a closed exchange opens again from here, but nothing travels for it" {
     }
 }
 
+test "opening the exchange walks there and tells what stopped it" {
+    let away = standing_at(3190, 3443, 1, ",\"nearbyLocs\":[$FAR_TREE]")
+    // The character doesn't move, whatever it is told.
+    provide { Link.Fake([ge_status(true), rule_start(away), Rule { on: "walkTo", say: [says_ok()], times: 99 }], "") } {
+        FakeCtl.use_map("{\"zones\":[[0,3176,3440],[0,3184,3440]]}")
+        let b = connect(test_config())?
+        let how = b.open_ge()?
+        assert how.reason == "cant_reach" && how.message.starts_with("Could not walk to the Grand Exchange: ")
+    }
+    // The walk stops short, but the table can be used from where the walk ended.
+    let stopped = standing_at(3185, 3443, 9, ",\"nearbyLocs\":[${GE_TABLE.replace("3180", "3184")}]")
+    let rules = [ge_status(true), rule_start(away), Rule { on: "walkTo", say: [says_ok(), says_state(stopped)], times: 99 }, rule_on("interactLoc", [exchange(10, GE_HOME)])].to_vec()
+    provide { Link.Fake(rules, "") } {
+        FakeCtl.use_map("{\"zones\":[[0,3176,3440],[0,3184,3440]]}")
+        let b = connect(test_config())?
+        assert b.open_ge()?.success
+    }
+}
+
 test "without an exchange on the server nothing is sent" {
     let rules = [ge_status(false), rule_start(ge_closed(1, GE_TABLE))].to_vec()
     provide { Link.Fake(rules, "") } {

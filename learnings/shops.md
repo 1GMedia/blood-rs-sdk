@@ -35,68 +35,39 @@ Cow hides are worth ~100 GP each normally, but the Lumbridge general store pays 
 
 ## Opening a Shop
 
-```typescript
-// Find shopkeeper
-const shopkeeper = sdk.getState()?.nearbyNpcs.find(n => /shopkeeper/i.test(n.name));
-if (!shopkeeper) return;
-
-// Find Trade option
-const tradeOpt = shopkeeper.optionsWithIndex.find(o => /trade/i.test(o.text));
-if (tradeOpt) {
-    await sdk.sendInteractNpc(shopkeeper.index, tradeOpt.opIndex);
-}
-
-// Wait for shop interface
-for (let i = 0; i < 15; i++) {
-    await new Promise(r => setTimeout(r, 500));
-    if (sdk.getState()?.shop?.isOpen) {
-        console.log('Shop opened!');
-        break;
-    }
-}
+```blood
+// Trades with the nearest shopkeeper and waits for the shop
+let r = bot.open_shop("shopkeeper")?
+if r.success { log("Shop opened!") } else { log(r.message) }
 ```
 
 ## Selling Items
 
-```typescript
-// Shop must be open first
-if (!sdk.getState()?.shop?.isOpen) {
-    console.log('Shop not open!');
-    return;
-}
-
-// Find item to sell in inventory
-const item = sdk.getState()?.inventory.find(i => /^cow hide$/i.test(i.name));
-if (item) {
-    // Sell item (slot, quantity)
-    await sdk.sendShopSell(item.slot, item.count);
-    await new Promise(r => setTimeout(r, 200));
-}
+```blood
+// The shop must be open first
+if bot.state.shop.is_open {
+    let r = bot.sell_to_shop("^cow hide$$", -1)?
+    log(r.message)
+} else { log("Shop not open!") }
 ```
 
 ## Buying Items
 
-```typescript
-// Find item in shop stock
-const shopItem = sdk.getState()?.shop?.shopItems?.find(i => /sword/i.test(i.name));
-if (shopItem && shopItem.count > 0) {
-    await sdk.sendShopBuy(shopItem.slot, 1);
-    await new Promise(r => setTimeout(r, 200));
-}
+```blood
+for i in bot.state.shop.shop_items { log("${i.name}: ${i.count} for ${i.buy_price}") }
+let r = bot.buy_from_shop("sword")?
 ```
 
 ## Partial Fills
 
-`bot.buyFromShop` / `bot.sellToShop` report `success: true` only when the whole
+`bot.buy_from_shop` / `bot.sell_to_shop` report `success: true` only when the whole
 requested amount went through. Running out of stock, coins, or inventory space
-gives `success: false` with `partial: true` — read the amount rather than
+gives `success: false` with an `amount` above 0 — read it rather than
 assuming the request was filled:
 
-```typescript
-const bought = await bot.buyFromShop(/bronze pickaxe/i, 5);
-if (!bought.success) {
-    console.log(`Got ${bought.amountBought} of ${bought.requestedAmount} (${bought.reason})`);
-}
+```blood
+let bought = bot.buy_from_shop("bronze pickaxe", 5)?
+if !bought.success { log("Got ${bought.amount} of ${bought.requested} (${bought.reason})") }
 ```
 
 Quantities above 1000 are rejected up front rather than expanded into thousands

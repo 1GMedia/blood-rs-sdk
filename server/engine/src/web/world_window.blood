@@ -209,8 +209,11 @@ pub fn World.serve_web(w: World, d: GameData, x: WorldWindow, logins: std.sync.S
                 }
                 .Text(text)
             }
-            .TickStats => .Text(w.tick_stats())
-            .Metrics => .Text("${w.figures.metrics.text()}\n${logins.with { s => Mutex.with(s) { t => t.metrics() } }}")
+            .TickStats => {
+                let stats = w.tick_stats()
+                .Text("${stats[..stats.len() - 1]},\"rssMB\":${proc_bytes(read_proc("/proc/self/status"), "VmRSS") >> 20}}")
+            }
+            .Metrics => .Text("${w.figures.metrics.text(d.config.node.id)}${process_metrics(d.config.node.id)}\n${logins.with { s => Mutex.with(s) { t => t.metrics() } }}")
             .Memory { history } => {
                 let context = w.memory_context()
                 .Text(x.inner.with { s => Mutex.with(s.memory) { log => log.json(context, history) } })

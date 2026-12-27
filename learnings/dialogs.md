@@ -6,81 +6,60 @@ Successful patterns for handling game dialogs and interfaces.
 
 Level-up dialogs block all actions. Dismiss them immediately:
 
-```typescript
-if (sdk.getState()?.dialog.isOpen) {
-  await sdk.sendClickDialog(0);
-  continue; // Skip rest of loop iteration
-}
+```blood
+if bot.state.dialog.is_open { let _ = bot.send_click_dialog(0)? }
 ```
 
 ## Dismiss at Arc Start
 
-All BotActions methods automatically dismiss blocking UI before executing. Manual dismissal is only needed when using low-level sdk methods directly:
+All whole-task methods of `bot` automatically dismiss blocking UI before executing. Manual dismissal is only needed when using the `bot.send_...` methods directly:
 
-```typescript
-await bot.dismissBlockingUI();
+```blood
+bot.dismiss_blocking_ui()?
 ```
 
 ## Checking Dialog State
 
-```typescript
-const dialog = sdk.getState()?.dialog;
+```blood
+let dialog = bot.state.dialog
 
-// Is any dialog open?
-if (dialog.isOpen) { ... }
-
-// Is dialog waiting for input?
-if (dialog.isOpen && !dialog.isWaiting) { ... }
-
-// Get available options
-for (const opt of dialog.options) {
-    console.log(`${opt.index}: ${opt.text}`);
-}
+if dialog.is_open && !dialog.is_waiting { log("The dialog waits for a choice") }
+for o in dialog.options { log("${o.index}: ${o.text}") }
 ```
 
 ## Navigating Multi-Step Dialogs
 
 For NPC conversations with choices:
 
-```typescript
-// Click through until specific option appears
-for (let i = 0; i < 20; i++) {
-  const s = sdk.getState();
-  if (!s?.dialog.isOpen) {
-    await new Promise((r) => setTimeout(r, 150));
-    continue;
-  }
+```blood
+// One entry per page. An empty one clicks "continue", another picks the option that matches.
+let r = bot.navigate_dialog(["", "", "yes"])?
+if !r.success { log(r.message) }
 
-  // Look for target option
-  const targetOpt = s.dialog.options.find((o) => /yes/i.test(o.text));
-  if (targetOpt) {
-    await sdk.sendClickDialog(targetOpt.index);
-    break;
-  }
-
-  // Otherwise click to continue
-  await sdk.sendClickDialog(0);
-  await new Promise((r) => setTimeout(r, 200));
+// When the number of pages isn't known:
+for _ in 0..20 {
+    if bot.state.dialog.options.any({ o => o.text.lower().contains("yes") }) {
+        let _ = bot.click_dialog("yes")?
+        break
+    }
+    if bot.state.dialog.is_open { let _ = bot.send_click_dialog(0)? }
+    let _ = bot.wait_ticks(1)?
 }
 ```
 
 ## Shop Interfaces
 
-```typescript
-const state = sdk.getState();
-if (!state) throw new Error('No world state');
+```blood
+if bot.state.shop.is_open { log(bot.state.shop.title) }
 
-// Check if shop is open
-if (state.shop.isOpen) { ... }
-
-// Check if any interface is open (bank, shop, etc.)
-if (state.interface?.isOpen) { ... }
+// Any other interface
+if bot.state.interface.is_open { log(bot.state.interface.interface_id) }
 ```
 
-## sendClickDialog Index Behavior
+## Indexes of send_click_dialog
 
-- `sendClickDialog(0)` = special "continue" action (RESUME_PAUSEBUTTON)
-- `sendClickDialog(1-5)` = click actual option buttons (1-based indices)
+- `bot.send_click_dialog(0)` = special "continue" action (RESUME_PAUSEBUTTON)
+- `bot.send_click_dialog(1)` to `(5)` = click actual option buttons (1-based indices)
 
 Always use `0` as fallback for "Click here to continue" screens.
 
@@ -88,56 +67,39 @@ Always use `0` as fallback for "Click here to continue" screens.
 
 Requires 10gp. Position west of gate: (3267, 3228).
 
-```typescript
-const gate = sdk.getState()?.nearbyLocs.find((l) => /gate/i.test(l.name));
-if (!gate) throw new Error('No gate nearby');
-await sdk.sendInteractLoc(gate.x, gate.z, gate.id, 1);
-await sdk.waitForTicks(2);
+```blood
+let gate = bot.loc("gate") ?? fail .Stopped { why: "No gate nearby" }
+let _ = bot.send_interact_loc(gate.x, gate.z, gate.id, 1)?
+let _ = bot.wait_ticks(2)?
 
-// Click through dialog: 0 = continue, or pick "Yes" when available
-for (let i = 0; i < 10; i++) {
-  const yesOpt = sdk
-    .getState()
-    ?.dialog?.options.find((o) => /yes/i.test(o.text));
-  await sdk.sendClickDialog(yesOpt?.index ?? 0);
-  await sdk.waitForTicks(1);
+// Click through the dialog: "Yes" when available, or else continue
+for _ in 0..10 {
+    let may_pay = bot.state.dialog.options.any({ o => o.text.lower().contains("yes") })
+    if may_pay { let _ = bot.click_dialog("yes")? } else { let _ = bot.send_click_dialog(0)? }
+    let _ = bot.wait_ticks(1)?
 }
 
-await bot.walkTo(3277, 3227); // Walk through to Al Kharid
+let _ = bot.walk_to(3277, 3227)? // Walk through to Al Kharid
 ```
 
 ## Buying Kebabs from the Kebab Seller (Al Kharid)
 
 Sells kebabs via dialog (not a shop interface). Location: (3273, 3180), spawns at (3272, 3182).
 
-```typescript
-// Walk to kebab seller
-await bot.walkTo(3273, 3180);
+```blood
+let _ = bot.walk_to(3273, 3180)?
 
-// Find the kebab seller
-const seller = sdk
-  .getState()
-  ?.nearbyNpcs.find((n) => /kebab/i.test(n.name));
-if (!seller) throw new Error('No kebab seller nearby');
-const talkOpt = seller.optionsWithIndex.find((o) => /talk/i.test(o.text));
-if (!talkOpt) throw new Error('Kebab seller has no Talk-to option');
-await sdk.sendInteractNpc(seller.index, talkOpt.opIndex);
-await new Promise((r) => setTimeout(r, 1000));
+let met = bot.talk_to("kebab")?
+if !met.success { fail .Stopped { why: met.message } }
 
-// Handle dialog to buy kebab (1gp each)
-for (let i = 0; i < 15; i++) {
-  const s = sdk.getState();
-  if (!s?.dialog.isOpen) {
-    await new Promise((r) => setTimeout(r, 200));
-    continue;
-  }
-  const buyOpt = s.dialog.options.find((o) => /yes/i.test(o.text));
-  if (buyOpt) {
-    await sdk.sendClickDialog(buyOpt.index);
-    break;
-  }
-  await sdk.sendClickDialog(0);
-  await new Promise((r) => setTimeout(r, 300));
+// Handle the dialog to buy a kebab (1gp each)
+for _ in 0..15 {
+    if bot.state.dialog.options.any({ o => o.text.lower().contains("yes") }) {
+        let _ = bot.click_dialog("yes")?
+        break
+    }
+    if bot.state.dialog.is_open { let _ = bot.send_click_dialog(0)? }
+    let _ = bot.wait_ticks(1)?
 }
 ```
 
@@ -147,11 +109,10 @@ Kebabs cost 1gp and heal 1-19 HP (random). Good cheap food for training.
 
 If your script makes no progress, check for stuck dialogs:
 
-```typescript
+```blood
 // In your main loop
-if (sdk.getState()?.dialog.isOpen) {
-  console.log("Dialog open, dismissing...");
-  await sdk.sendClickDialog(0);
-  continue;
+if bot.state.dialog.is_open {
+    log("Dialog open, dismissing...")
+    let _ = bot.send_click_dialog(0)?
 }
 ```

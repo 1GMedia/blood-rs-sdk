@@ -1,0 +1,104 @@
+/// What a run prints, in bounded memory: the first and the last lines, and a count of the rest.
+/// A program that prints in an endless loop must not fill the memory of the server.
+namespace rsmcp
+
+pub struct Console {
+    pub first_most: u64 = 300
+    pub last_most: u64 = 300
+    /// The longest line shown, in characters.
+    pub line_most: u64 = 2000
+    priv first: Vec<str> = []
+    priv last: Vec<str> = []
+    /// Where the oldest of `last` is, once that is full.
+    priv oldest: u64 = 0
+    priv omitted: u64 = 0
+    /// The line that has no end yet, and how much of it was dropped.
+    priv open: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv open_lost: u64 = 0
+}
+
+/// How many bytes of an unfinished line are kept. It leaves room for `line_most` long characters.
+priv const OPEN_MOST: u64 = 16_384
+
+/// Takes output as it comes, in pieces that may end inside a line or a character.
+pub fn Console.feed(mut c: Console, bytes: [u8]) {
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        let room = OPEN_MOST - std.num.min(OPEN_MOST, c.open.len())
+        let kept = std.num.min(end - from, room)
+        c.open.push_bytes(bytes[from..from + kept])
+        c.open_lost += end - from - kept
+        if end == bytes.len() { return }
+        c.end_line()
+        from = end + 1
+    }
+}
+
+/// Ends the last line if the output stopped inside it.
+pub fn Console.close(mut c: Console) { if !c.open.is_empty() { c.end_line() } }
+
+pub fn Console.end_line(mut c: Console) {
+    let line = std.text.from_utf8_lossy(c.open.view_of())
+    let lost = c.open_lost
+    c.open.clear()
+    c.open_lost = 0
+    c.push(line, lost)
+}
+
+/// Adds a line. `lost` counts what was cut from its end already.
+pub fn Console.push(mut c: Console, text: str, lost: u64 = 0) {
+    let line = sdk.redact_credentials(text)
+    let shown = sdk.cut_text(line, c.line_most)
+    let more = count_chars(line) - count_chars(shown) + lost
+    let entry = if more > 0 { "$shown … [$more more chars]" } else { line }
+    if c.first.len() < c.first_most { c.first.push(entry) }
+    else if c.last.len() < c.last_most { c.last.push(entry) }
+    else {
+        c.omitted += 1
+        if c.last_most > 0 {
+            c.last[c.oldest] = entry
+            c.oldest = (c.oldest + 1) % c.last_most
+        }
+    }
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.is_char_boundary(i) { n += 1 } }
+    n
+}
+
+pub fn Console.lines(c: Console) -> Vec<str> {
+    let out = c.first.clone()
+    if c.omitted > 0 {
+        out.push("… ${c.omitted} line(s) omitted - console output keeps the first ${c.first_most} and last ${c.last_most} lines …")
+    }
+    for i in 0..c.last.len() { out.push(c.last[(c.oldest + i) % c.last.len()].clone()) }
+    out
+}
+
+/// Hides credentials in every text of a JSON value, and all of a member with a telling name.
+pub fn redact_value(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => .Str { value: sdk.redact_credentials(value) },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(redact_value(items.get(i))) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                o.push(key, if is_secret_key(key) { .Str { value: "[REDACTED]" } } else { redact_value(values.get(i)) })
+            }
+            o.finish()
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn is_secret_key(key: str) -> bool {
+    match key.lower() { "password" | "token" | "secret" | "apikey" | "api_key" | "api-key" => true, _ => false }
+}

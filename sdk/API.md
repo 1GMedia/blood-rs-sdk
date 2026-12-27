@@ -1765,8 +1765,8 @@ A dialog that was shown earlier.
 struct DialogEntry {
     text: Vec<str> = []
     tick: i32 = 0
-    observation_id: Option<i64> = .None
     interface_id: i32 = 0
+    observation_id: Option<i64> = .None
 }
 ```
 
@@ -2004,7 +2004,6 @@ enum CombatParty {
 ```blood
 struct CombatEvent {
     tick: i32 = 0
-    observation_id: Option<i64> = .None
     kind: CombatEventKind
     damage: i32 = 0
     source_type: CombatParty
@@ -2012,6 +2011,7 @@ struct CombatEvent {
     source_index: i32 = -1
     target_type: CombatParty
     target_index: i32 = -1
+    observation_id: Option<i64> = .None
 }
 ```
 
@@ -2071,7 +2071,6 @@ struct GeOffer {
     id: i64 = 0
     slot: i32 = 0
     item: i32 = 0
-    name: str = ""
     side: GeSide = .Buy
     quantity: i64 = 0
     price: i64 = 0
@@ -2083,6 +2082,7 @@ struct GeOffer {
     coins: i64 = 0
     gross: i64 = 0
     tax: i64 = 0
+    name: str = ""
 }
 ```
 
@@ -2316,9 +2316,9 @@ struct ActionResult {
     message: str = ""
     /// Extra values, such as what a scan found.
     data: Option<std.json.Value> = .None
+    phase: Option<Phase> = .None
     /// Why it failed, in one word: `cant_reach`, `no_match`, `timeout`.
     reason: Option<str> = .None
-    phase: Option<Phase> = .None
 }
 ```
 

@@ -490,3 +490,20 @@ test "the board keeps to its terms" {
         assert bring(id, [8]).orders[0].1 is .Files(_)
     }
 }
+
+/// The status a viewer is refused with, or 0.
+priv fn feed_status(feed: FeedConfig, at: str) -> i32 needs { Sockets } { if refuse_viewer(feed, fetch(at)) is .Some(r) { r.status.to_i32() } else { 0 } }
+
+test "the world feed is for those with its token, while there is room" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide { Sockets.On(board) } {
+        assert feed_status(FeedConfig {}, "/worldfeed") == 404
+        let open = FeedConfig { enabled: true, max_clients: 1 }
+        assert feed_status(open, "/worldfeed") == 0
+        let closed = FeedConfig { enabled: true, max_clients: 1, token: "secret" }
+        assert feed_status(closed, "/worldfeed") == 403 && feed_status(closed, "/worldfeed?token=wrong") == 403 && feed_status(closed, "/worldfeed?token=secret") == 0
+        assert Sockets.join(Sockets.expect(Terms { kind: .Feed, max_viewers: 1 }), 3, "127.0.0.1", [])
+        assert Sockets.viewers() == 1 && feed_status(open, "/worldfeed") == 503
+    }
+}

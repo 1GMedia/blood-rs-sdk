@@ -13,7 +13,7 @@ but if you want to develop deeper changes to the stack or host your own server, 
 | Directory | Description |
 |-----------|-------------|
 | `sdk/` | BotSDK library for writing automation scripts |
-| `sdk/test/` | Test scripts for bot automation and shop interactions |
+| `sdk/live/` | Scenes that test the SDK on a local game server |
 | `server/engine/` | Game server - handles world state, players, NPCs, game logic |
 | `server/content/` | Game assets - maps, models, scripts, sprites, music |
 | `server/webclient/` | TypeScript web client with BotSDK for automation |

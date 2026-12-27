@@ -1,0 +1,118 @@
+namespace sdk
+
+// Windows that get in the way, the tutorial and the special attack.
+
+/// A page of a dialog with these option numbers.
+priv fn page_with(numbers: [i32]) -> str {
+    let options = std.text.join(["{\"index\":$n,\"text\":\"Option $n\"}" for n in numbers], ",")
+    ",\"dialog\":{\"isOpen\":true,\"options\":[$options]}"
+}
+
+priv const NEAR_TREE: str = r#","nearbyLocs":[{"id":1,"name":"Tree","distance":9}]"#
+
+priv fn seen(tick: i32, more: str = "") -> str { standing_at(3200, 3201, tick, "$NEAR_TREE$more") }
+
+test "pages that only inform are clicked away, and a question is left alone" {
+    let next = page_with([1])
+    let question = page_with([1, 2, 3])
+    let cases: Vec<(Vec<str>, Vec<i32>)> = [
+        ([""], []), ([next.clone(), ""], [1]), ([next.clone(), page_with([2]), ""], [1, 2]),
+        // Between two pages a dialog has no options.
+        ([page_with([]), ""], [0]),
+        ([question.clone()], []), ([next.clone(), question.clone()], [1]),
+    ]
+    for (pages, clicks) in cases {
+        let rules = [rule_start(seen(1, pages[0]))].to_vec()
+        for i in 1..pages.len() { rules.push(rule_on("clickDialogOption", [seen(i.to_i32() + 1, pages[i])])) }
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            b.dismiss_blocking_ui()?
+            assert numbers_sent("optionIndex") == clicks
+        }
+    }
+}
+
+priv const GUIDE: str = r#","nearbyNpcs":[{"index":1,"name":"RuneScape Guide","x":3201,"z":3201,"distance":1,"optionsWithIndex":[{"text":"Talk-to","opIndex":1}]}]"#
+priv const DESIGN: str = r#","modalOpen":true,"modalInterface":3559"#
+priv const NO_REACH: str = r#","gameMessages":[{"type":0,"tick":2,"text":"I can't reach that!"}]"#
+
+/// What the tutorial made the bot do, in order.
+priv fn steps_sent() -> Vec<str> needs { FakeCtl } {
+    let steps: Vec<str> = []
+    for m in FakeCtl.sent() {
+        for (kind, step) in [("acceptCharacterDesign", "accept"), ("interactNpc", "talk"), ("clickDialogOption", "click")] {
+            if m.contains(kind) { steps.push(step.clone()) }
+        }
+    }
+    steps
+}
+
+test "the look that is asked for late is accepted before the talk" {
+    let rules = [
+        rule_start(seen(1, GUIDE)),
+        rule_on("acceptCharacterDesign", [seen(3, GUIDE)]),
+        rule_on("interactNpc", [seen(4, "$GUIDE${page_with([1])}")]),
+        rule_on("clickDialogOption", [seen(6, GUIDE)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        FakeCtl.say(["!wait 600", says_state(seen(2, "$GUIDE$DESIGN"))])
+        assert b.skip_tutorial(false)?.success
+        assert steps_sent() == ["accept", "talk", "click"]
+    }
+}
+
+test "the guide is asked three times before giving up" {
+    let refused = rule_on("interactNpc", [seen(2, "$GUIDE$NO_REACH")])
+    let rules = [
+        rule_start(seen(1, GUIDE)), refused, rule_on("interactNpc", [seen(4, "$GUIDE${page_with([1])}")]),
+        rule_on("clickDialogOption", [seen(6, GUIDE)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.skip_tutorial(false)?.success
+        assert steps_sent() == ["talk", "talk", "click"]
+    }
+    let never = Rule { on: "interactNpc", say: [says_ok(), says_state(seen(2, "$GUIDE$NO_REACH"))], times: 9 }
+    provide { Link.Fake([rule_start(seen(1, GUIDE)), never], "") } {
+        let b = connect(test_config())?
+        let how = b.skip_tutorial(false)?
+        assert !how.success && how.message.contains("I can't reach that!")
+        assert steps_sent() == ["talk", "talk", "talk"]
+    }
+}
+
+test "a special attack counts once the game shows it" {
+    let ready = r#","specialActive":false,"specialEnergy":100"#
+    let on = r#","specialActive":true,"specialEnergy":100"#
+    let spent = r#","specialActive":false,"specialEnergy":0"#
+    let cases = [
+        // What the client answers, the state after it, and how the call ends.
+        (r#""success":true,"data":{"clicked":true,"instant":false}"#, on, "", 0u64),
+        (r#""success":true,"data":{"clicked":true,"instant":true}"#, spent, "", 0),
+        (r#""success":true,"data":{"clicked":true,"instant":true}"#, ready.clone(), "not_confirmed", 3_000),
+        (r#""success":true,"data":{"clicked":true,"instant":false}"#, ready.clone(), "not_confirmed", 3_000),
+        (r#""success":true,"data":{"clicked":false}"#, ready.clone(), "", 0),
+        (r#""success":false,"reason":"no_special_attack""#, ready.clone(), "no_special_attack", 0),
+    ]
+    for (answer, after, reason, waited) in cases {
+        let say = ["{\"type\":\"sdk_action_result\",\"actionId\":\"$$ID\",\"result\":{$answer}}", says_state(seen(2, after))].to_vec()
+        provide { Link.Fake([rule_start(seen(1, ready)), Rule { on: "setSpecialAttack", say }], "") } {
+            let b = connect(test_config())?
+            let start = Link.now()
+            let r = b.send_special_attack()?
+            assert (r.success, r.reason ?? "", Link.now() - start) == (reason.is_empty(), reason.clone(), waited)
+        }
+    }
+}
+
+test "scenery is found by what it offers" {
+    // An inert furnace stands nearer than the one that smelts, as in Lumbridge.
+    let furnaces = r#","nearbyLocs":[{"id":1,"name":"Furnace","distance":1},{"id":2,"name":"Furnace","distance":2,"optionsWithIndex":[{"text":"Smelt","opIndex":2}]}]"#
+    provide { Link.Fake([rule_start(standing_at(3200, 3201, 1, furnaces))], "") } {
+        let b = connect(test_config())?
+        for (option, id) in [("", 1i32), ("smelt", 2), ("SMELT", 2), ("cook", -1)] {
+            assert b.loc("furnace", option).map_or(-1, { move l => l.id }) == id
+        }
+    }
+}

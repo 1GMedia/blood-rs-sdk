@@ -7,26 +7,22 @@ Successful patterns for mining automation.
 Rocks are **locations** (not NPCs). Filter for rocks with a "Mine" option:
 
 The client names live rocks `Rocks copper ore`, `Rocks tin ore`, and so on.
-Use `/copper ore/i` to find a rock; `/^copper ore$/i` matches the inventory item only.
+Use `"copper ore"` to find a rock; `"^copper ore$$"` matches the inventory item only.
 Depleted rocks can appear as plain `Rocks`; select a live ore-specific rock again.
 
-```typescript
-const state = sdk.getState();
-const rock = state?.nearbyLocs
-  .filter((loc) => /rocks?/i.test(loc.name))
-  .filter((loc) => loc.optionsWithIndex.some((o) => /^mine$/i.test(o.text)))
-  .sort((a, b) => a.distance - b.distance)[0];
+```blood
+// The nearest rock that can be mined
+let rock = bot.loc("rocks?", "^mine$$")
 ```
 
 ## Mining Action
 
-```typescript
-if (!rock) throw new Error("No mineable rock nearby");
-const result = await bot.mineRock(rock);
-if (!result.success) console.warn(result.reason, result.message);
+```blood
+let r = bot.mine_rock("rocks?")?
+if !r.success { log("${r.reason} ${r.message}") }
 ```
 
-For lower-level control, `sendInteractLoc()` only confirms client dispatch. Take
+For lower-level control, `send_interact_loc` only confirms client dispatch. Take
 an XP/inventory baseline and wait for the intended change rather than sleeping
 for an arbitrary duration.
 
@@ -34,10 +30,10 @@ for an arbitrary duration.
 
 Animation ID 625 indicates active mining:
 
-```typescript
-const animation = sdk.getState()?.player?.animId ?? -1;
-const isMining = animation === 625;
-const isIdle = animation === -1;
+```blood
+let animation = match bot.state.player { .Some(p) => p.anim_id, .None => -1 }
+let is_mining = animation == 625
+let is_idle = animation == -1
 ```
 
 **Note:** Al Kharid mine is full of Lvl 14 scorpions. Combat 27+ with defensive style is enough to survive while mining. The scorpion fights actually train Defence passively.
@@ -54,26 +50,12 @@ const isIdle = animation === -1;
 
 ## Counting Ore
 
-```typescript
-function countOre() {
-  const state = sdk.getState();
-  if (!state) return 0;
-  return state.inventory
-    .filter((i) => /ore$/i.test(i.name))
-    .reduce((sum, i) => sum + i.count, 0);
-}
+```blood
+let ore = bot.count("ore$$")
 ```
 
 ## Drop When Full
 
-```typescript
-const state = sdk.getState();
-if (!state) throw new Error("No world state");
-if (state.inventory.length >= 28) {
-  const ores = state.inventory.filter((i) => /ore$/i.test(i.name));
-  for (const ore of ores) {
-    await sdk.sendDropItem(ore.slot);
-    await new Promise((r) => setTimeout(r, 100));
-  }
-}
+```blood
+if bot.is_full() { let _ = bot.drop_item("ore$$")? }
 ```

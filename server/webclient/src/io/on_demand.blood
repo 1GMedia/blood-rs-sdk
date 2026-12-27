@@ -148,7 +148,7 @@ pub fn OnDemand.request(mut d: OnDemand, archive: i32, file: i32) {
     d.asked.push(id)
     let at = 0u64
     while at < d.lookups.len() && (d.lookups[at].priority == 0 || d.lookups[at].call != -1) { at += 1 }
-    d.lookups.insert(at, Lookup { id, priority: 0 }) catch { _ => {} }
+    d.lookups.insert(at, Lookup { id, priority: 0 }) ?? return
 }
 
 /// How many files asked for have not come yet.
@@ -189,7 +189,7 @@ priv fn store_key(id: FileId) -> str { "${id.archive + 1}.${id.file}" }
 /// Takes the next file that has come.
 pub fn OnDemand.next(mut d: OnDemand) -> Option<Delivery> {
     if d.done.is_empty() { return .None }
-    let got = d.done.remove(0) catch { _ => return .None }
+    let got = d.done.remove(0) ?? return .None
     let archive = if got.archive == MAP_AHEAD { MAPS } else { got.archive }
     d.asked.retain { id => id.archive != archive || id.file != got.file }
     .Some(move got)
@@ -248,7 +248,7 @@ pub fn OnDemand.found(mut d: OnDemand, call: i32, data: [u8]) -> bool {
     while at < d.lookups.len() && d.lookups[at].call != call { at += 1 }
     if at == d.lookups.len() { return false }
     let l = d.lookups[at]
-    let _ = d.lookups.remove(at) catch { _ => l }
+    let _ = d.lookups.remove(at) ?? l
     let good = d.is_current(l.id, data)
     if l.priority == 0 {
         if good { d.deliver(l.id, true, .Some(data.to_vec())) } else { d.missing.push(l.id) }
@@ -296,7 +296,7 @@ priv fn OnDemand.order_missing(mut d: OnDemand, now: f64) needs { webhost.Browse
     for o in d.pending { if o.urgent { d.urgent += 1 } else { d.extra += 1 } }
     while d.urgent < AT_ONCE && !d.missing.is_empty() {
         let id = d.missing[0]
-        let _ = d.missing.remove(0) catch { _ => id }
+        let _ = d.missing.remove(0) ?? id
         if d.priority(id) != 0 { d.loaded += 1 }
         d.order(id, true, now)
         d.urgent += 1
@@ -308,7 +308,7 @@ priv fn OnDemand.order_extra(mut d: OnDemand, now: f64) needs { webhost.Browser 
         if d.extra >= AT_ONCE || d.top_priority == 0 { return }
         while !d.ahead.is_empty() {
             let id = d.ahead[0]
-            let _ = d.ahead.remove(0) catch { _ => id }
+            let _ = d.ahead.remove(0) ?? id
             if d.priority(id) != 0 && d.order_one_extra(id, now) { return }
         }
         for archive in 0..4 {
@@ -336,7 +336,7 @@ priv fn OnDemand.send(mut d: OnDemand, i: u64, now: f64) needs { webhost.Browser
         d.opened = now
         d.link = Stream.open()
         d.stage = .Opening
-        for j in 0..d.pending.len() { d.pending[j].sent = false }
+        for o in mut d.pending { o.sent = false }
     }
     if d.stage != .Ready { return }
     let id = d.pending[i].id
@@ -442,7 +442,7 @@ priv fn OnDemand.complete(mut d: OnDemand, id: FileId, exists: bool) needs { web
     let at = 0u64
     while at < d.pending.len() && d.pending[at].id != id { at += 1 }
     if at == d.pending.len() { return }
-    let o = d.pending.remove(at) catch { _ => return }
+    let o = d.pending.remove(at) ?? return
     if exists && d.stores { webhost.Browser.db_put(store_key(id), o.data) }
     let urgent = o.urgent
     d.deliver(id, urgent, if exists { .Some(move o.data) } else { .None })

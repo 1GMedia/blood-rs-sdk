@@ -1,0 +1,595 @@
+/// Scenes that follow a course of their own.
+namespace sdk.live
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Story {
+    Tutorial, Teleport, Anvil, AnvilAllBars, Bank, BankUnstackable, BankPartly, BankShown, Fletch, FletchOak, FletchChoice,
+    CraftGloves, Gate, GateChoice, Prayers, ShopAmounts, ShopSellFive, ShopPrices, ShopClose, ShopRefuses, Wear, Shear,
+    CookInside, OutOfReach, Styles, FightShown, CombatLevels, Hurt, Doors, Ferry, Travel, Stairs, Ring, Zanaris,
+    Amulet, WoodAndFire, Exchange, Trade
+}
+
+pub fn play(mut b: sdk.Bot, story: Story) needs { sdk.Link } fails { sdk.Halt } {
+    match story {
+        .Tutorial => check(b.x() >= 3200, "still at ${b.x()},${b.z()}")?,
+        .Teleport => teleport(mut b)?,
+        .Anvil => need(b.smith_at_anvil("dagger", "bronze bar")?)?,
+        .AnvilAllBars => all_bars(mut b)?,
+        .Bank => bank(mut b)?,
+        .BankUnstackable => bank_unstackable(mut b)?,
+        .BankPartly => bank_partly(mut b)?,
+        .BankShown => bank_shown(mut b)?,
+        .Fletch => fletch(mut b, "arrow shaft", "")?,
+        .FletchOak => {
+            fletch(mut b, "oak short", "oak.*shortbow")?
+            fletch(mut b, "oak long", "oak.*longbow")?
+        }
+        .FletchChoice => fletch(mut b, "short bow", "shortbow|longbow")?,
+        .CraftGloves => need(b.craft_leather("gloves")?)?,
+        .Gate => gate(mut b)?,
+        .GateChoice => gate_choice(mut b)?,
+        .Prayers => pray(mut b)?,
+        .ShopAmounts => shop_amounts(mut b)?,
+        .ShopSellFive => shop_sell_five(mut b)?,
+        .ShopPrices => shop_prices(mut b)?,
+        .ShopClose => shop_close(mut b)?,
+        .ShopRefuses => shop_refuses(mut b)?,
+        .Wear => wear(mut b)?,
+        .Shear => shear(mut b)?,
+        .CookInside => cook_inside(mut b)?,
+        .OutOfReach => out_of_reach(mut b)?,
+        .Styles => styles(mut b)?,
+        .FightShown => fight_shown(mut b)?,
+        .CombatLevels => combat_levels(mut b)?,
+        .Hurt => hurt(mut b)?,
+        .Doors => doors(mut b)?,
+        .Ferry => ferry(mut b)?,
+        .Travel => travel(mut b)?,
+        .Stairs => stairs(mut b)?,
+        .Ring => ring(mut b)?,
+        .Zanaris => zanaris(mut b)?,
+        .Amulet => amulet(mut b)?,
+        .WoodAndFire => wood_and_fire(mut b)?,
+        .Exchange => exchange(mut b)?,
+        .Trade => buy_sword(mut b)?,
+    }
+}
+
+pub fn gave_up(why: str) -> sdk.Halt { .Stopped { why: why.clone() } }
+
+// --- Making things ---
+
+/// Fletches a product, and checks the experience and what it left in the inventory.
+priv fn fletch(mut b: sdk.Bot, product: str, made: str) needs { sdk.Link } fails { sdk.Halt } {
+    let before = b.state.xp("Fletching")
+    need(b.fletch_logs(product)?)?
+    check(b.state.xp("Fletching") > before, "no Fletching experience for $product")?
+    check(made.is_empty() || b.item(made) is .Some(_), "no $made in the inventory after $product")?
+}
+
+/// Scimitars, full helms and arrowheads of every metal, with the bars from the bank.
+priv fn all_bars(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    for metal in ["bronze", "iron", "steel", "mithril", "adamantite", "runite"] {
+        need(b.walk_to(3185, 3436, 2)?)?
+        need(b.open_bank()?)?
+        for item in b.state.inventory.clone() {
+            if item.name.lower() == "hammer" { continue }
+            // Two of a kind go together, so a later one may be gone already.
+            if b.state.inventory.any({ i => i.id == item.id }) { need(b.deposit_item(item)?)? }
+        }
+        need(b.withdraw_item("$metal bar", 5)?)?
+        need(b.close_bank()?)?
+        need(b.walk_to(3188, 3426, 2)?)?
+        for product in ["scimitar", "full helm", "arrowheads"] {
+            let made = b.smith_at_anvil(product, "$metal bar", 15_000)?
+            check(made.success, "$metal $product: ${made.message}")?
+            let _ = b.wait_ticks(2)?
+        }
+    }
+}
+
+/// From a gold bar and a ruby to a strength amulet.
+priv fn amulet(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let crafting = b.state.xp("Crafting")
+    let magic = b.state.xp("Magic")
+    need(b.craft_jewelry("amulet", "ruby")?)?
+    need(b.string_amulet("ruby amulet")?)?
+    need(b.enchant_item("ruby amulet", 3)?)?
+    check(b.item("strength amulet|amulet of strength") is .Some(_), "no strength amulet in the inventory")?
+    check(b.state.xp("Crafting") > crafting && b.state.xp("Magic") > magic, "a skill gained no experience")?
+}
+
+priv fn wood_and_fire(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let wood = b.state.xp("Woodcutting")
+    let fire = b.state.xp("Firemaking")
+    for _ in 0..10 {
+        if b.state.xp("Woodcutting") > wood && b.state.xp("Firemaking") > fire { return }
+        if b.count("logs") == 0 {
+            // Someone else can fell the tree first.
+            if !b.chop_tree("^tree$$")?.success { let _ = b.wait_ticks(3)? }
+        } else if !b.burn_logs("logs")?.success {
+            let _ = b.walk_to(b.x() - 2, b.z(), 0)?
+        }
+    }
+    check(false, "Woodcutting +${b.state.xp("Woodcutting") - wood}, Firemaking +${b.state.xp("Firemaking") - fire}")?
+}
+
+/// The range is behind a door.
+priv fn cook_inside(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let before = b.state.xp("Cooking")
+    need(b.use_item_on_loc("raw", "range|stove")?)?
+    for _ in 0..10 {
+        if !answer(mut b, "cook")? { let _ = b.wait_until(5_000, { s => s.xp("Cooking") > before || s.dialog.is_open })? }
+        if b.state.xp("Cooking") > before { return }
+    }
+    check(false, "no Cooking experience")?
+}
+
+priv fn shear(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let last = ""
+    // A sheep can get away.
+    for _ in 0..8 {
+        last = b.use_item_on_npc("shears", "^sheep$$")?.message
+        if b.wait_until(2_000, { s => s.inventory.any({ i => sdk.contains_text(i.name, "wool") }) })? { return }
+    }
+    check(false, "no wool: $last")?
+}
+
+// --- The bank ---
+
+priv fn bank(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.open_bank()?)?
+    check(b.state.interface.is_open, "the bank's window isn't open")?
+    need(b.deposit_item("bronze sword")?)?
+    check(b.count("bronze sword") == 0, "the sword is still held")?
+    need(b.deposit_item("coins", -1)?)?
+    check(b.count("coins") == 0, "coins are left")?
+    need(b.withdraw_item("bronze sword")?)?
+    check(b.count("bronze sword") == 1, "the sword didn't come back")?
+    need(b.close_bank()?)?
+    check(!b.state.interface.is_open, "the bank's window is still open")?
+}
+
+/// A deposit of all covers things that take a slot each.
+priv fn bank_unstackable(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    check(b.count("bones") == 2, "the save should give two bones")?
+    need(b.open_bank()?)?
+    need(b.deposit_item("bones", -1)?)?
+    check(b.count("bones") == 0, "${b.count("bones")} bones are left")?
+    need(b.close_bank()?)?
+}
+
+/// Takes out an amount no button of the bank has.
+priv fn bank_partly(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.open_bank()?)?
+    need(b.deposit_item("coins", -1)?)?
+    need(b.withdraw_item("coins", 25)?)?
+    let _ = b.wait_until(3_000, { s => s.bank.items.any({ i => i.count == 75 }) })?
+    let left = b.banked("coins").map({ move i => i.count }) ?? 0
+    check(b.count("coins") == 25 && left == 75, "${b.count("coins")} coins held and $left in the bank")?
+    need(b.close_bank()?)?
+}
+
+priv fn bank_shown(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    check(!b.state.bank.is_open && b.state.bank.items.is_empty(), "the bank shows before it is open")?
+    need(b.open_bank()?)?
+    check(b.state.bank.is_open, "the state says the bank is closed")?
+    need(b.deposit_item("bronze sword", 1)?)?
+    need(b.deposit_item("^logs$$", -1)?)?
+    check(b.banked("bronze sword") is .Some(_) && b.banked("^logs$$") is .Some(_), "the state doesn't list what went in")?
+    need(b.close_bank()?)?
+    check(!b.state.bank.is_open, "the state says the bank is still open")?
+}
+
+// --- Shops ---
+
+priv const KEEPER: str = r"shop\s*keeper"
+
+priv fn shop_amounts(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.open_shop(KEEPER)?)?
+    // The shop sells in ones, fives and tens, so some of these take several clicks.
+    for (name, amount) in [("^pot$$", 1i32), ("^hammer$$", 5), ("^chisel$$", 2), ("^pot$$", 2)] {
+        let before = b.count(name)
+        need(b.buy_from_shop(name, amount)?)?
+        check(b.count(name) == before + amount, "wanted $amount of $name, got ${b.count(name) - before}")?
+    }
+    need(b.close_shop()?)?
+}
+
+priv fn shop_sell_five(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.open_shop(KEEPER)?)?
+    check(b.state.shop.player_items.any({ i => i.name.lower() == "shortbow" }), "the shop's window shows no shortbows of ours")?
+    for left in [4i32, 3, 2, 1, 0] {
+        need(b.sell_to_shop("shortbow", 1)?)?
+        check(b.count("shortbow") == left, "${b.count("shortbow")} bows held, not $left")?
+    }
+    check(b.count("coins") > 0, "no coins for five bows")?
+    need(b.close_shop()?)?
+}
+
+priv fn shop_prices(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.open_shop(KEEPER)?)?
+    let shop = b.state.shop.clone()
+    let config = shop.shop_config ?? fail gave_up("no prices in the state")
+    check(config.sell_multiplier == 1300 && config.buy_multiplier == 400,
+        "multipliers ${config.sell_multiplier} and ${config.buy_multiplier}")?
+    for i in shop.shop_items {
+        check(i.buy_price >= i.base_cost && i.sell_price <= i.base_cost && (i.buy_price > i.sell_price || i.base_cost == 0),
+            "${i.name} costs ${i.buy_price}, sells for ${i.sell_price} and is worth ${i.base_cost}")?
+    }
+    let hammer = shop.shop_items.find({ i => i.name.lower() == "hammer" }) ?? fail gave_up("no hammer for sale")
+    check(hammer.base_cost == 1, "a hammer is worth ${hammer.base_cost}")?
+    check(shop.player_items.any({ i => sdk.contains_text(i.name, "dagger") }), "our dagger isn't in the shop's window")?
+    need(b.close_shop()?)?
+}
+
+/// Whether the shop really closes: walking only works then.
+priv fn shop_close(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.open_shop(KEEPER)?)?
+    need(b.sell_to_shop("dagger")?)?
+    need(b.sell_to_shop("^pot$$")?)?
+    need(b.close_shop()?)?
+    check(!b.state.shop.is_open && !b.state.interface.is_open, "the window is still open")?
+    let x = b.x()
+    let z = b.z()
+    let _ = b.send_walk(x + 2, z)?
+    check(b.wait_until(5_000, { s => match s.player { .Some(p) => p.world_x != x || p.world_z != z, .None => false } })?,
+        "can't walk after closing the shop")?
+}
+
+/// Bob buys axes and nothing else.
+priv fn shop_refuses(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.open_shop("^bob$$")?)?
+    let sold = b.sell_to_shop("bronze dagger")?
+    check(!sold.success, "Bob bought a dagger")?
+    check(sold.reason == "rejected", "the reason is '${sold.reason}': ${sold.message}")?
+    need(b.close_shop()?)?
+}
+
+// --- Other players ---
+
+priv fn ge_need(o: sdk.GeOutcome) fails { sdk.Halt } { check(o.success, "${o.reason}: ${o.message}")? }
+
+/// Offers logs for more than anyone pays and takes them back, then the same with coins.
+priv fn exchange(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let opened = b.open_ge()?
+    if opened.reason == "ge_unavailable" { sdk.Link.log("  this server has no exchange: ${opened.message}"); return }
+    ge_need(opened)?
+    ge_need(b.search_ge("logs")?)?
+    check(b.ge().and_then({ move g => g.search }).map_or(0, { move q => q.total }) > 0, "no logs in the catalogue")?
+    let logs = b.item("^logs$$").map({ move i => i.id }) ?? fail gave_up("the save should give logs")
+    for (side, quantity, price) in [(sdk.GeSide.Sell, 2i64, 100_000i64), (.Buy, 3, 1)] {
+        let coins = b.count("^coins$$")
+        let placed = b.place_offer(sdk.GeRequest { item: logs, side, quantity, price })?
+        ge_need(placed)?
+        let offer = placed.offer ?? fail gave_up("no offer came back")
+        let logs_left: i32 = if side is .Sell { 0 } else { 2 }
+        let coins_left = if side is .Sell { coins } else { coins - 3 }
+        check(b.wait_until(3_000, { w => holds(w, logs_left, coins_left) })?, "offering left ${b.count("^logs$$")} logs and ${b.count("^coins$$")} coins")?
+        ge_need(b.cancel_offer(offer.id)?)?
+        ge_need(b.collect_all()?)?
+        check(b.wait_until(3_000, { w => holds(w, 2, coins) })?, "${b.count("^logs$$")} logs and ${b.count("^coins$$")} coins came back")?
+    }
+    need(b.close_interface()?)?
+}
+
+priv fn holds(w: sdk.WorldState, logs: i32, coins: i32) -> bool {
+    sdk.count_matching(w.inventory, sdk.Pattern.new("^logs$$")) == logs && sdk.count_matching(w.inventory, sdk.Pattern.new("^coins$$")) == coins
+}
+
+priv const PRICE: i32 = 30
+
+/// Buys the partner's sword.
+priv fn buy_sword(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let seller = "${b.config.username}$PARTNER"
+    check(b.wait_until(60_000, { s => s.nearby_players.any({ p => sdk.matches_player_name(p.name, seller) }) })?, "the partner never came")?
+    let done = b.trade(seller, sdk.TradePlan { give: [sdk.TradeSpec { item: "coins", amount: PRICE }], want: [sdk.TradeSpec { item: "bronze sword", amount: 1 }] })?
+    check(done.success, "${done.reason}: ${done.message}")?
+    check(b.wait_until(3_000, { s => s.inventory.any({ i => i.name.lower() == "bronze sword" }) })?, "no sword after the trade")?
+    check(b.count("^coins$$") == 100 - PRICE, "${b.count("^coins$$")} coins are left")?
+}
+
+/// What the name of a partner ends with.
+pub const PARTNER: str = "p"
+
+/// The other side of `buy_sword`.
+pub fn sell_sword(mut b: sdk.Bot, buyer: str) needs { sdk.Link } fails { sdk.Halt } {
+    check(b.wait_until(60_000, { s => s.nearby_players.any({ p => sdk.matches_player_name(p.name, buyer) }) })?, "the buyer never came")?
+    let done = b.trade(buyer, sdk.TradePlan { give: [sdk.TradeSpec { item: "bronze sword", amount: 1 }], want: [sdk.TradeSpec { item: "coins", amount: PRICE }] })?
+    check(done.success, "the partner's side: ${done.reason}: ${done.message}")?
+    check(b.wait_until(3_000, { s => sdk.count_matching(s.inventory, sdk.Pattern.new("^coins$$")) == PRICE })?, "the partner got no coins")?
+}
+
+// --- Dialogs on the way ---
+
+/// The toll gate between Lumbridge and Al Kharid.
+priv fn gate(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.interact_loc("gate", "open")?)?
+    for _ in 0..25 {
+        if b.x() >= 3268 { break }
+        if !answer(mut b, "yes")? { let _ = b.wait_ticks(1)? }
+    }
+    check(b.x() >= 3268, "the gate stayed shut. ${scenery(b)}")?
+    need(b.walk_to(3272, 3227, 1)?)?
+}
+
+priv const AGREE: str = "yes, ok"
+
+priv fn asks_toll(s: sdk.WorldState) -> bool { s.dialog.options.any({ o => sdk.contains_text(o.text, AGREE) }) }
+
+/// Talks to a border guard until the choice to pay is on the screen.
+priv fn ask_guard(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    for _ in 0..30 {
+        if asks_toll(b.state) { return }
+        if b.state.dialog.is_open {
+            let _ = b.send_click_dialog(0)?
+        } else if b.npc("border guard") is .Some(guard) {
+            let _ = b.send_interact_npc(guard.index, 1)?
+            let _ = b.wait_until(5_000, { s => s.dialog.is_open })?
+        }
+        let _ = b.wait_ticks(1)?
+    }
+    check(false, "the guard never asked for the toll")?
+}
+
+priv fn hear_out(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    for _ in 0..10 {
+        if !b.state.dialog.is_open { return }
+        let _ = b.send_click_dialog(0)?
+        let _ = b.wait_ticks(2)?
+    }
+}
+
+/// "Continue" on a page that has a choice must not choose for the player.
+priv fn gate_choice(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    ask_guard(mut b)?
+    let no = b.click_dialog("no thank you")?
+    check(no.success, "could not say no: ${no.message}")?
+    let _ = b.wait_ticks(1)?
+    hear_out(mut b)?
+
+    ask_guard(mut b)?
+    let _ = b.send_click_dialog(0)?
+    let _ = b.wait_ticks(2)?
+    check(asks_toll(b.state), "the choice was gone after a click to continue")?
+
+    let coins = b.count("^coins$$")
+    let yes = b.click_dialog(AGREE)?
+    check(yes.success, "could not say yes: ${yes.message}")?
+    let _ = b.wait_ticks(2)?
+    hear_out(mut b)?
+    let _ = b.wait_until(5_000, { s => match s.player { .Some(p) => p.world_x >= 3268, .None => false } })?
+    check(b.count("^coins$$") == coins - 10, "paid ${coins - b.count("^coins$$")} coins, not 10")?
+    check(b.x() >= 3268, "paid, but still at ${b.x()},${b.z()}")?
+}
+
+priv fn ferry(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    for _ in 0..60 {
+        if b.x() > 0 && b.x() < 3000 { return }
+        if answer(mut b, "yes|pay|karamja|travel|please")? { continue }
+        if !b.talk_to("sailor|seaman|ferryman|captain")?.success { let _ = b.wait_ticks(2)? }
+    }
+    check(false, "still at ${b.x()},${b.z()}")?
+}
+
+priv fn ring(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let x = b.x()
+    let z = b.z()
+    for _ in 0..10 {
+        let held = b.item("dueling") ?? fail gave_up("no ring of dueling")
+        let rub = sdk.find_option(held.options_with_index, sdk.Pattern.new("rub|operate|teleport")) ?? fail gave_up("the ring can't be rubbed")
+        let _ = b.send_use_item(held.slot, rub.op_index)?
+        if !b.wait_until(5_000, { s => s.dialog.is_open })? { continue }
+        let _ = b.send_click_dialog(1)?
+        if moved_far(mut b, x, z)? { return }
+    }
+    check(false, "the ring didn't teleport")?
+}
+
+/// Waits for a teleport away from a place.
+priv fn moved_far(mut b: sdk.Bot, x: i32, z: i32) -> bool needs { sdk.Link } fails { sdk.Halt } {
+    b.wait_until(8_000, { s => match s.player { .Some(p) => sdk.tiles_between(p.world_x, p.world_z, x, z) > 50, .None => false } })?
+}
+
+priv fn teleport(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let x = b.x()
+    let z = b.z()
+    let _ = b.send_set_tab(6)?
+    let cast = b.send_click_component(sdk.spell.VARROCK_TELEPORT)?
+    check(cast.success, cast.message)?
+    check(moved_far(mut b, x, z)?, "still at ${b.x()},${b.z()}")?
+}
+
+// --- Fighting ---
+
+priv fn pray(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let points = b.state.prayers.prayer_points
+    need(b.activate_prayer(.ProtectFromMelee)?)?
+    check(b.is_praying(.ProtectFromMelee), "the prayer isn't on")?
+    check(b.wait_until(30_000, { s => s.prayers.prayer_points < points })?, "no prayer points were used in 30 seconds")?
+    need(b.deactivate_prayer(.ProtectFromMelee)?)?
+    check(!b.is_praying(.ProtectFromMelee), "the prayer is still on")?
+    for p in [sdk.Prayer.ThickSkin, .BurstOfStrength, .ClarityOfThought] { need(b.activate_prayer(p)?)? }
+    need(b.deactivate_all_prayers()?)?
+    check(!b.is_praying(.ThickSkin) && !b.is_praying(.BurstOfStrength) && !b.is_praying(.ClarityOfThought), "a prayer is still on")?
+}
+
+priv fn wear(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.equip_item("bronze sword")?)?
+    need(b.equip_item("wooden shield")?)?
+    need(b.equip_item("bronze dagger")?)?
+    check(b.count("bronze sword") == 1, "the sword didn't come back when the dagger took its place")?
+    need(b.equip_item("shortbow")?)?
+    check(b.count("wooden shield") == 1, "a bow takes both hands, but the shield is still worn")?
+    need(b.equip_item("bronze arrow")?)?
+    check(b.worn("shortbow") is .Some(_) && b.worn("bronze arrow") is .Some(_), "the state doesn't list what is worn")?
+    need(b.unequip_item("shortbow")?)?
+    check(b.worn("shortbow") is .None && b.count("shortbow") == 1, "the bow is still worn")?
+}
+
+/// Inside the chicken coop, everything but the chickens is behind a fence. The gate may stand open, so
+/// an attack either gets there or says that it can't. Waiting without an end is what must not happen.
+priv fn out_of_reach(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let chicken = sdk.Pattern.new("chicken")
+    let target = b.state.nearby_npcs.find({ n => n.combat_level > 0 && n.distance > 1 && !chicken.matches(n.name) })
+    let npc = target ?? fail gave_up("nothing to attack outside the coop")
+    let hit = b.attack(npc, 20_000)?
+    check(hit.success || hit.reason == "out_of_reach", "${npc.name}: ${hit.reason}: ${hit.message}")?
+}
+
+priv fn style_texts(b: sdk.Bot) -> Vec<str> {
+    match b.state.combat_style {
+        .Some(c) => [std.text.join([s.name, s.kind, std.text.join(s.trains_skills, "+"), s.damage_type], "/") for s in c.styles],
+        .None => [],
+    }
+}
+
+/// What the combat tab offers for each weapon, by the tab's own labels.
+priv fn styles(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    for (weapon, tab, expected) in [
+        ("bronze sword", 2276i32, "Stab/Accurate/Attack/Stab, Lunge/Aggressive/Strength/Stab, Slash/Aggressive/Strength/Slash, Block/Defensive/Defence/Stab"),
+        ("bronze scimitar", 2423, "Chop/Accurate/Attack/Slash, Slash/Aggressive/Strength/Slash, Lunge/Controlled/Attack+Strength+Defence/Stab, Block/Defensive/Defence/Slash"),
+        ("bronze mace", 3796, "Pound/Accurate/Attack/Crush, Pummel/Aggressive/Strength/Crush, Spike/Controlled/Attack+Strength+Defence/Stab, Block/Defensive/Defence/Crush"),
+        ("bronze axe", 1698, "Chop/Accurate/Attack/Slash, Hack/Aggressive/Strength/Slash, Smash/Aggressive/Strength/Crush, Block/Defensive/Defence/Slash"),
+        ("bronze 2h sword", 4705, "Chop/Accurate/Attack/Slash, Slash/Aggressive/Strength/Slash, Smash/Aggressive/Strength/Crush, Block/Defensive/Defence/Slash"),
+        ("shortbow", 1764, "Accurate/Accurate/Ranged/Ranged, Rapid/Rapid/Ranged/Ranged, Longrange/Longrange/Ranged+Defence/Ranged"),
+    ] {
+        need(b.equip_item(weapon)?)?
+        check_tab(mut b, weapon, tab, expected)?
+        let last = style_texts(b).len().to_i32() - 1
+        let _ = b.send_set_combat_style(last)?
+        check(b.wait_until(3_000, { s => match s.combat_style { .Some(c) => c.current_style == last, .None => false } })?,
+            "$weapon: style $last wasn't taken")?
+        need(b.unequip_item(weapon)?)?
+    }
+    check_tab(mut b, "no weapon", 5855, "Punch/Accurate/Attack/Crush, Kick/Aggressive/Strength/Crush, Block/Defensive/Defence/Crush")?
+}
+
+/// The new tab comes a tick or two after the weapon.
+priv fn check_tab(mut b: sdk.Bot, weapon: str, tab: i32, expected: str) needs { sdk.Link } fails { sdk.Halt } {
+    let _ = b.wait_until(3_000, { s => match s.combat_style { .Some(c) => c.known && c.tab_interface_id == tab, .None => false } })?
+    let c = b.state.combat_style.clone() ?? fail gave_up("$weapon: no combat tab")
+    check(c.known && c.tab_interface_id == tab, "$weapon: the tab is ${c.tab_interface_id}, not $tab")?
+    let got = std.text.join(style_texts(b), ", ")
+    check(got == expected, "$weapon: $got")?
+}
+
+/// Attacks something, and checks that the state tells of the fight.
+priv fn fight_shown(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let target = b.state.nearby_npcs.find({ n => n.combat_level > 0 && sdk.option_named(n.options_with_index, "attack") is .Some(_) })
+    let npc = target ?? fail gave_up("nothing to attack")
+    need(b.attack(npc, 15_000)?)?
+    check(b.wait_until(15_000, { s => !s.combat_events.is_empty() })?, "no combat events in 15 seconds")?
+    let p = b.state.player.clone() ?? fail gave_up("no player in the state")
+    check(p.combat.in_combat, "the state says the player isn't fighting")?
+    for n in b.state.nearby_npcs {
+        let health = n.health_percent ?? 100
+        check(health >= 0 && health <= 100, "${n.name} has $health% health")?
+    }
+}
+
+priv const WEAK: [str; 6] = ["goblin", "spider", "^man$$", "^woman$$", "^rat$$", "chicken"]
+
+priv fn base_level(s: sdk.WorldState, skill: str) -> i32 { s.skill(skill).map({ move k => k.base_level }) ?? 1 }
+
+/// Trains Strength, Attack and Defence by a level each, with the style that trains each alone.
+priv fn combat_levels(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    need(b.equip_item("bronze sword")?)?
+    for skill in ["Strength", "Attack", "Defence"] {
+        let before = base_level(b.state, skill)
+        let choice = lone_style(b, skill) ?? fail gave_up("no style trains $skill")
+        let _ = b.send_set_combat_style(choice)?
+        for _ in 0..60 {
+            if base_level(b.state, skill) > before { break }
+            fight_on(mut b, skill, before)?
+        }
+        check(base_level(b.state, skill) > before, "$skill is still $before")?
+    }
+}
+
+priv fn lone_style(b: sdk.Bot, skill: str) -> Option<i32> {
+    let tab = b.state.combat_style.clone() ?? return .None
+    for s in tab.styles { if s.trains_skills.len() == 1 && s.trains_skills[0] == skill { return .Some(s.index) } }
+    .None
+}
+
+/// One fight, or a wait for something to fight.
+priv fn fight_on(mut b: sdk.Bot, skill: str, level: i32) needs { sdk.Link } fails { sdk.Halt } {
+    if answer(mut b, "")? { return }
+    let hp = b.state.skill("Hitpoints").map({ move s => s.level }) ?? 10
+    if hp < 5 && b.count("bread") > 0 { let _ = b.eat_food("bread")? }
+    for name in WEAK {
+        let npc = b.npc(name) ?? continue
+        if !b.attack(npc)?.success { continue }
+        let index = npc.index
+        let _ = b.wait_until(20_000, { s =>
+            base_level(s, skill) > level || s.dialog.is_open || !s.nearby_npcs.any({ n => n.index == index && n.hp != .Some(0) })
+        })?
+        return
+    }
+    let _ = b.wait_ticks(5)?
+}
+
+/// Lets the dark wizards hit the character, then eats.
+priv fn hurt(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let most = base_level(b.state, "Hitpoints")
+    check(most >= 50, "the save should give 99 hitpoints, not $most")?
+    check(b.wait_until(120_000, { s => match s.skill("Hitpoints") { .Some(k) => k.level < most - 10, .None => false } })?,
+        "not hurt in two minutes")?
+    let ate = b.eat_food("bread")?
+    need(ate)?
+    check(ate.hp_gained > 0, "bread healed nothing")?
+}
+
+// --- Getting around ---
+
+priv fn travel_to(mut b: sdk.Bot, stops: [(str, i32, i32, i32)]) needs { sdk.Link } fails { sdk.Halt } {
+    for (name, x, z, near) in stops {
+        let walk = b.walk_to(x, z, near)?
+        sdk.Link.log("  $name: ${walk.message}")
+        check(b.distance_to(x, z) <= near + 5, "$name: stopped at ${b.x()},${b.z()}: ${walk.message}")?
+    }
+}
+
+priv fn travel(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    travel_to(mut b, [
+        ("the general store", 3212, 3246, 5),
+        ("Lumbridge castle, through its doors", 3205, 3210, 5),
+        ("out of the castle", 3222, 3240, 5),
+        ("Draynor", 3092, 3243, 15),
+        ("Falador", 2964, 3378, 20),
+        ("west Falador", 2946, 3368, 10),
+        ("Barbarian Village", 3082, 3420, 15),
+        ("Varrock", 3213, 3428, 15),
+        ("Varrock's east gate", 3270, 3400, 10),
+        ("back to Varrock", 3213, 3428, 10),
+        ("Lumbridge, around the water", 3222, 3218, 15),
+    ])?
+}
+
+/// The market is left out: its doors only open to a diamond.
+priv fn zanaris(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    travel_to(mut b, [
+        ("west of the start", 3215, 9577, 5),
+        ("the market's east door", 3238, 9558, 5),
+        ("the portal", 3220, 9592, 5),
+    ])?
+}
+
+priv fn stairs(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    for (option, floor) in [("climb.up|go.up", 1i32), ("climb.up|go.up", 2), ("climb.down|go.down", 1), ("climb.down|go.down", 0)] {
+        need(b.interact_loc("stair|ladder", option)?)?
+        check(b.wait_until(10_000, { s => match s.player { .Some(p) => p.level == floor, .None => false } })?,
+            "on floor ${b.floor()}, not $floor")?
+        let _ = b.wait_ticks(1)?
+    }
+}
+
+/// Opens a door, then asks for it again.
+priv fn doors(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    let shut = b.loc("door|gate", "^open$$") ?? fail gave_up("no closed door nearby")
+    need(b.open_door(shut)?)?
+    let open = b.loc("door|gate", "^close$$") ?? fail gave_up("no open door nearby")
+    let again = b.open_door(open)?
+    check(again.success && again.reason == "already_open", "${again.reason}: ${again.message}")?
+}

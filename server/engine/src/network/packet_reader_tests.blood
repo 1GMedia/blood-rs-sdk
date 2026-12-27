@@ -97,12 +97,15 @@ test "the game port hands out connections" {
             .Err(_) => {}
         }
         let taken: std.sync.Atomic<i32> = std.sync.Atomic.new(0)
+        let known: std.sync.Atomic<i32> = std.sync.Atomic.new(0)
         // Without a client there is nothing to wait for.
         port.serve({ => client < 0 || taken.load(.SeqCst) > 0 }) { raw, address =>
-            if address == "127.0.0.1" { let _ = taken.fetch_add(1, .SeqCst) }
+            if address == "127.0.0.1" { let _ = known.fetch_add(1, .SeqCst) }
+            let _ = taken.fetch_add(1, .SeqCst)
             std.sys.Net.close_quiet(std.os.from_raw(raw))
         }?
         if client >= 0 { std.sys.Net.close_quiet(std.os.from_raw(client)) }
         assert taken.load(.SeqCst) == 1
+        assert known.load(.SeqCst) == 1
     }
 }

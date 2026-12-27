@@ -53,6 +53,7 @@ test "damaged cache files give things that are safe to draw" {
     let dice = JavaRandom.new(5)
     let r = Raster.new(Canvas.new(512, 334))
     let s = Stage.new()
+    let drawn: i32 = 0
     for _ in 0..12 {
         let jag = dice.archive(30)
         let lib = Library { kinds: Kinds.read(jag, dice.below(2) == 0, mut dice), files: ModelFiles.new(3200) }
@@ -62,13 +63,19 @@ test "damaged cache files give things that are safe to draw" {
         for id in 0..32i32 {
             let frame = dice.below(40) - 1
             let y = Corners { sw: dice.below(900), se: dice.below(900), ne: dice.below(900), nw: dice.below(900) }
-            for shape in 0..23i32 { if lib.loc_model(r, id, shape, dice.below(8), y, frame) is .Some(m) { m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400) } }
+            for shape in 0..23i32 { if lib.loc_model(r, id, shape, dice.below(8), y, frame) is .Some(m) {
+                let l: view LocType = lib.kinds.locs.at(id)
+                assert m.obj_raise == if l.raiseobject && !l.hillskew && !l.sharelight { m.height } else { 0 }
+                m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400)
+                drawn += 1
+            } }
             if lib.npc_model(r, id, frame, dice.below(40) - 1, [1, 2, 9999999]) is .Some(m) { m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400) }
             if lib.spot_model(id) is .Some(m) { m.draw(mut r, mut s, 0, 0, 0, 0, 0, 0, 300) }
             let _ = lib.icon(mut r, mut s, id, dice.below(9), 0)
             let _ = lib.kinds.locs.at(id).multi.choose(lib.kinds.bits, vars)
         }
     }
+    assert drawn > 50
 }
 
 test "damaged interfaces are read to their end" {

@@ -1,0 +1,174 @@
+namespace engine
+
+priv const PARTS: [str; 4] = ["twpart1", "twpart2", "twpart3", "twpart4"]
+priv const STAGES: [str; 4] = ["multicannon_base", "multicannon_stand", "multicannon_barrels", "dwarf_multicannon1"]
+/// Where the cannon's owner stands to set it up. The cannon comes to stand south-west of there.
+priv const GUNNER: Coord = Coord { level: 0, x: 3200, z: 3200 }
+
+/// Someone who may own a cannon.
+priv fn Play.gunner(mut g: Play, name: str, x: i32, z: i32) -> u64 {
+    let p = g.join(name, x, z)
+    g.show_bag(p)
+    g.set_var(p, "mcannon", 11)
+    p
+}
+
+/// How far the cannon beside the gunners is built, from 0, and none without one.
+priv fn Play.cannon(g: Play) -> Option<(i32, LocKey)> {
+    for i in 0..STAGES.len {
+        let kind = id_in(g.d.cache.locs, STAGES[i])
+        if g.w.ground.find_loc(Coord { level: 0, x: GUNNER.x - 1, z: GUNNER.z - 1 }, kind) is .Some(id) { return .Some((i.to_i32(), id)) }
+    }
+    .None
+}
+
+priv fn Play.cannon_stage(g: Play) -> i32 { if g.cannon() is .Some((stage, _)) { stage } else { -1 } }
+
+priv fn Play.set_up_cannon(mut g: Play, p: u64) needs { ScriptServices } {
+    let base = g.obj("twpart1")
+    let category = if g.d.cache.objs.get(base) is .Some(kind) { kind.category } else { -1 }
+    let script = g.trigger(engine.trigger.OPHELD1, base, category)
+    g.run_ref(p, script, .None, [])
+    let _ = g.finish(p, 40)
+    assert !g.is_waiting(p)
+}
+
+/// Clicks the cannon, or uses an item on it.
+priv fn Play.touch_cannon(mut g: Play, p: u64, item: str) needs { ScriptServices } {
+    let .Some((stage, id)) = g.cannon() else {
+        must(false, "there is no cannon")
+        return
+    }
+    if !item.is_empty() { g.use_item(p, item) }
+    let kind = id_in(g.d.cache.locs, STAGES[stage.to_u64()])
+    let category = if g.d.cache.locs.get(kind) is .Some(l) { l.category } else { -1 }
+    let script = g.trigger(if item.is_empty() { engine.trigger.OPLOC1 } else { engine.trigger.OPLOCU }, kind, category)
+    g.run_ref(p, script, .Loc(id), [])
+    let _ = g.finish(p, 40)
+    assert !g.is_waiting(p)
+}
+
+priv fn Play.ask_for_cannon(mut g: Play, p: u64, dwarf: NpcRef) needs { ScriptServices } {
+    g.run(p, "[label,lost_my_cannon]", .Npc(dwarf), [])
+    let _ = g.finish(p, 40)
+    assert !g.is_waiting(p)
+}
+
+priv fn Play.parts(mut g: Play, p: u64) -> i32 {
+    let n = 0i32
+    for part in PARTS { n += g.count(p, part) }
+    n
+}
+
+/// Lets the ground's timers run for a tick.
+priv fn Play.pass_time(mut g: Play) needs { std.sys.Stdio } {
+    g.w.ground.run_timers(g.d.cache)
+    g.pass_tick()
+}
+
+test "cannon: one that decayed gives its owner no claim on the next one there" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.clear_ground(GUNNER.x, GUNNER.z, 0)
+        g.set_tick(1000)
+        let dwarf = g.npc("nulodion", GUNNER.x, GUNNER.z + 3)
+        let a = g.gunner("cannona", GUNNER.x, GUNNER.z)
+        let b = g.gunner("cannonb", GUNNER.x, GUNNER.z)
+        for part in PARTS {
+            g.give(a, part, 1)
+            g.give(b, part, 1)
+        }
+
+        // Its owner can build it up and take it back, however long ago the first part was put down.
+        g.set_up_cannon(a)
+        assert g.cannon_stage() == 0
+        g.touch_cannon(a, "twpart2")
+        assert g.cannon_stage() == 1
+        g.set_tick(g.w.tick + 2000)
+        g.touch_cannon(a, "")
+        assert g.cannon_stage() == -1
+        assert g.parts(a) == 4
+        assert g.var(a, "ownedmcannon") == -1
+
+        // The next decays. Its owner lost a part, and still remembers the tile.
+        g.set_up_cannon(a)
+        let ticks = 0i32
+        while g.cannon_stage() != -1 && ticks <= 2500 {
+            g.pass_time()
+            ticks += 1
+        }
+        assert ticks == 2500
+        assert g.parts(a) == 3
+        assert g.var(a, "ownedmcannon") != -1
+
+        // Someone else's stands there now: nothing to build on, nothing to take.
+        g.set_up_cannon(b)
+        assert g.cannon_stage() == 0
+        assert g.parts(b) == 3
+        g.touch_cannon(a, "twpart2")
+        assert g.cannon_stage() == 0
+        g.touch_cannon(a, "")
+        assert g.cannon_stage() == 0
+        assert g.parts(a) == 3
+        g.touch_cannon(b, "twpart2")
+        g.touch_cannon(b, "twpart3")
+        assert g.cannon_stage() == 2
+        g.touch_cannon(a, "twpart4")
+        assert g.cannon_stage() == 2
+        g.touch_cannon(a, "")
+        assert g.cannon_stage() == 2
+        assert g.parts(a) == 3
+
+        // The dwarf replaces what was lost, once.
+        g.ask_for_cannon(a, dwarf)
+        assert g.parts(a) == 4
+        assert g.var(a, "ownedmcannon") == -1
+        g.ask_for_cannon(a, dwarf)
+        assert g.parts(a) == 4
+
+        // He gives nothing for one that stands.
+        g.ask_for_cannon(b, dwarf)
+        assert g.parts(b) == 1
+        g.touch_cannon(b, "")
+        assert g.cannon_stage() == -1
+        assert g.parts(b) == 4
+        g.ask_for_cannon(b, dwarf)
+        assert g.parts(a) + g.parts(b) == 8
+
+        // A claim from an earlier run of the server is not one on what stands there now.
+        g.set_up_cannon(b)
+        g.set_var(a, "ownedmcannon", g.var(b, "ownedmcannon"))
+        g.set_var(a, "dropcannon", 4)
+        g.set_var(a, "cannon_boot", g.var(b, "cannon_boot") - 60)
+        g.set_var(a, "cannon_expiry", g.w.tick + 100_000)
+        g.touch_cannon(a, "")
+        assert g.cannon_stage() == 0
+        assert g.parts(a) == 4
+    }
+}
+
+test "cannon: the Slayer Tower refuses them on every floor, but not the ground outside" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.gunner("towercannon", 3392, 3520)
+        g.give(p, "twpart1", 1)
+        let refusal: ServerMessage = .MessageGame { text: "A strange magical force won't let you set up a cannon here." }
+        // Among the hands and the banshees, and upstairs.
+        for (x, z, level) in [(30i32, 30i32, 0i32), (15, 12, 0), (58, 58, 0), (36, 16, 0), (30, 40, 1), (45, 30, 2)] {
+            g.connect(p)
+            g.w.players[p].mob.at = Coord { level, x: 3392 + x, z: 3520 + z }
+            g.set_up_cannon(p)
+            must(g.was_sent(p, [refusal.clone()]), "allowed at $x, $z, floor $level")
+            assert g.count(p, "twpart1") == 1
+            let base = id_in(g.d.cache.locs, "multicannon_base")
+            assert g.w.ground.find_loc(Coord { level, x: 3391 + x, z: 3519 + z }, base).is_none()
+        }
+        // The porch by the gargoyles, the path south of the doors and beside the walls.
+        for (x, z) in [(36i32, 14i32), (36, 8), (30, 12), (8, 30), (36, 62)] {
+            g.connect(p)
+            g.w.players[p].mob.at = Coord { level: 0, x: 3392 + x, z: 3520 + z }
+            g.set_up_cannon(p)
+            must(!g.was_told(p, "A strange magical force won't let you set up a cannon here."), "refused at $x, $z")
+        }
+    }
+}
