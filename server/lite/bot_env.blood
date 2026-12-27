@@ -1,0 +1,68 @@
+namespace lite
+
+/// A bot's `bot.env`: its account and its server.
+pub struct BotEnv {
+    pub values: Map<str, str> = Map.new()
+    /// The directory that holds `bots`.
+    pub root: str = "."
+}
+
+pub fn BotEnv.parse(text: str) -> BotEnv {
+    let env = BotEnv {}
+    for line in text.split("\n") {
+        if line.starts_with("#") { continue }
+        let .Ok(pair) = try line.split_once("=") else { continue }
+        env.values.insert(pair.before.trim().clone(), pair.after.trim().clone())
+    }
+    env
+}
+
+pub fn BotEnv.get(e: BotEnv, key: str) -> Option<str> { e.values.get_cloned(key) }
+
+/// A value that is there and not empty.
+pub fn BotEnv.non_empty(e: BotEnv, key: str) -> Option<str> {
+    if e.get(key) is .Some(v) && !v.is_empty() { .Some(v) } else { .None }
+}
+
+/// How many directories above the current one to look in.
+priv const SEARCH_LEVELS: i32 = 8
+
+/// Reads `bots/NAME/bot.env` in the current directory or the nearest one above that has it.
+pub fn BotEnv.find(name: str) -> BotEnv needs { std.sys.Fs } fails { SessionError } {
+    let root = "."
+    for _ in 0..SEARCH_LEVELS {
+        if read_text("$root/bots/$name/bot.env") is .Some(text) {
+            let env = BotEnv.parse(text)
+            env.root = root
+            return env
+        }
+        root = "$root/.."
+    }
+    fail .Failed { message: "no bots/$name/bot.env here or in a directory above" }
+}
+
+pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// The login a bot's file describes.
+pub fn BotEnv.session(e: BotEnv) -> SessionOptions fails { SessionError } {
+    let .Some(username) = e.non_empty("BOT_USERNAME") else { fail .Failed { message: "bot.env has no BOT_USERNAME" } }
+    let .Some(password) = e.non_empty("PASSWORD") else { fail .Failed { message: "bot.env has no PASSWORD" } }
+    SessionOptions { host: e.non_empty("SERVER") ?? "localhost", username, password, quiet: true }
+}
+
+/// Whether a setting such as `PROFANITY_FILTER` switches something off.
+pub fn says_no(value: str) -> bool {
+    let v = value.lower()
+    v == "false" || v == "0" || v == "off" || v == "no"
+}
+
+/// The gateway that serves a game server's bots.
+pub fn gateway_url(server: str) -> str {
+    if server.is_empty() { return "ws://localhost:7780" }
+    if server.starts_with("ws://") || server.starts_with("wss://") { return server.clone() }
+    if !is_local(server) { return "wss://$server/gateway" }
+    if server.contains(":") { "ws://$server" } else { "ws://$server:7780" }
+}

@@ -1,0 +1,153 @@
+namespace rsio
+
+/// A key pair with everything a private key file lists.
+pub struct RsaPair {
+    pub n: std.bigint.BigInt
+    pub e: std.bigint.BigInt
+    pub d: std.bigint.BigInt
+    pub p: std.bigint.BigInt
+    pub q: std.bigint.BigInt
+}
+
+priv const RSA_EXPONENT: u64 = 65537
+
+/// The odd primes to 53, whose product fits in 64 bits.
+priv const SMALL_PRIMES: [u64; 15] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
+
+/// How often a number is tested for being prime. Each round misses a composite once in four times
+/// at worst.
+priv const PRIME_ROUNDS: u64 = 40
+
+/// Makes a key whose modulus has exactly `bits` bits. `random` gives as many secret random bytes as
+/// it is asked for.
+pub fn RsaPair.generate(bits: u64, random: |u64| -> Vec<u8> fails E) -> RsaPair fails { std.DivByZero, E } requires bits % 16 == 0 && bits >= 64 {
+    let one = std.bigint.BigInt.one()
+    loop {
+        let p = new_prime(bits / 16, random)?
+        let q = new_prime(bits / 16, random)?
+        let gap = p.sub(q)
+        if gap.is_zero() { continue }
+        if gap.is_neg() {
+            let bigger = q.clone()
+            q = p
+            p = bigger
+        }
+        let n = p.mul(q)
+        let phi = p.sub(one).mul(q.sub(one))
+        // The primes were chosen so that `phi` and the exponent share no factor.
+        let part = phi.rem(std.bigint.BigInt.from_u64(RSA_EXPONENT))?.to_u64_wrapping()
+        let k: u64 = 1
+        while (k * part + 1) % RSA_EXPONENT != 0 { k += 1 }
+        let e = std.bigint.BigInt.from_u64(RSA_EXPONENT)
+        let d = phi.mul(std.bigint.BigInt.from_u64(k)).add(one).div(e)?
+        return RsaPair { n, e, d, p, q }
+    }
+}
+
+/// A random prime of `size` bytes with its two highest bits set, so that the product of two has
+/// exactly twice as many bits.
+priv fn new_prime(size: u64, random: |u64| -> Vec<u8> fails E) -> std.bigint.BigInt fails { std.DivByZero, E } {
+    let primorial: u64 = 1
+    for prime in SMALL_PRIMES { primorial *= prime }
+    let limit = std.bigint.BigInt.from_u64(primorial)
+    let exponent = std.bigint.BigInt.from_u64(RSA_EXPONENT)
+    loop {
+        let bytes = random(size)?
+        bytes[0] = bytes[0] | 0xc0
+        bytes[size - 1] = bytes[size - 1] | 1
+        let x = from_bytes(bytes)
+        let small = x.rem(limit)?.to_u64_wrapping()
+        let divides = false
+        for prime in SMALL_PRIMES { divides = divides || small % prime == 0 }
+        if divides || x.rem(exponent)?.to_u64_wrapping() == 1 { continue }
+        if is_probable_prime(x, random)? { return x }
+    }
+}
+
+/// The Miller-Rabin test of the odd number `x`.
+priv fn is_probable_prime(x: std.bigint.BigInt, random: |u64| -> Vec<u8> fails E) -> bool fails { std.DivByZero, E } {
+    let one = std.bigint.BigInt.one()
+    let last = x.sub(one)
+    let halvings: u64 = 0
+    let odd = last.clone()
+    while odd.to_u64_wrapping() % 2 == 0 {
+        odd = odd.shr(1)
+        halvings += 1
+    }
+    for _ in 0..PRIME_ROUNDS {
+        let base = from_bytes(random(x.bit_len() / 8)?).rem(last)?
+        if base.bit_len() < 2 { continue }
+        let power = mod_pow(base, odd, x)?
+        if power == one || power == last { continue }
+        let passed = for _ in 1..halvings {
+            power = power.mul(power).rem(x)?
+            if power == last { break true }
+        } else {
+            false
+        }
+        if !passed { return false }
+    }
+    true
+}
+
+pub fn RsaPair.key(pair: RsaPair) -> RsaKey {
+    RsaKey { n: pair.n.clone(), e: pair.e.clone(), d: .Some(pair.d.clone()) }
+}
+
+/// The private key as a PKCS#1 PEM file.
+pub fn RsaPair.private_pem(pair: RsaPair) -> str fails { std.DivByZero } {
+    let one = std.bigint.BigInt.one()
+    let body: Vec<u8> = []
+    der_int(mut body, std.bigint.BigInt.zero())
+    for x in [pair.n.clone(), pair.e.clone(), pair.d.clone(), pair.p.clone(), pair.q.clone()] { der_int(mut body, x) }
+    der_int(mut body, pair.d.rem(pair.p.sub(one))?)
+    der_int(mut body, pair.d.rem(pair.q.sub(one))?)
+    // The inverse of q modulo the prime p, by Fermat's little theorem.
+    der_int(mut body, mod_pow(pair.q, pair.p.sub(std.bigint.BigInt.from_u64(2)), pair.p)?)
+    pem("RSA PRIVATE KEY", der(0x30, body))
+}
+
+/// The public key as a SubjectPublicKeyInfo PEM file.
+pub fn RsaPair.public_pem(pair: RsaPair) -> str {
+    let numbers: Vec<u8> = []
+    der_int(mut numbers, pair.n)
+    der_int(mut numbers, pair.e)
+    let bits: Vec<u8> = [0]
+    bits.push_bytes(der(0x30, numbers))
+    // The identifier of RSA encryption, 1.2.840.113549.1.1.1, and its empty parameters.
+    let body = der(0x30, [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00])
+    body.push_bytes(der(0x03, bits))
+    pem("PUBLIC KEY", der(0x30, body))
+}
+
+priv fn der_int(mut out: Vec<u8>, x: std.bigint.BigInt) {
+    let bytes = to_bytes(x)
+    if bytes.is_empty() { bytes.push(0) }
+    out.push_bytes(der(0x02, bytes))
+}
+
+priv fn der(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag]
+    if body.len < 0x80 {
+        out.push(body.len.to_u8())
+    } else if body.len < 0x100 {
+        out.push_bytes([0x81, body.len.to_u8()])
+    } else {
+        out.push_bytes([0x82, (body.len >> 8).to_u8(), (body.len & 0xff).to_u8()])
+    }
+    out.push_bytes(body)
+    out
+}
+
+priv fn pem(name: str, body: [u8]) -> str {
+    let text = std.enc.base64_str(body, .Standard)
+    let out = "-----BEGIN $name-----\r\n"
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 64, text.len())
+        out.push("${text[at..end]}\r\n")
+        at = end
+    }
+    out.push("-----END $name-----\r\n")
+    out
+}

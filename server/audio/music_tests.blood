@@ -1,0 +1,154 @@
+namespace rsaudio
+
+// Expected digests come from the original WebAssembly synthesiser with the same SoundFont.
+
+priv fn font() -> SoundFont needs { std.sys.Fs } fails { std.sys.IoError, SoundFontError } {
+    SoundFont.parse(std.sys.Fs.read("server/engine/public/client/SCC1_Florestan.sf2")?)?
+}
+
+/// The next `frames` frames, as a digest of their bytes.
+priv fn pcm_digest(mut r: Renderer, frames: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in r.render(frames) { b.push_u32_le(x.to_bits()) }
+    std.enc.hex_str(std.crypto.sha256(b))
+}
+
+priv fn song(name: str) -> Song needs { std.sys.Fs } fails { std.sys.IoError } { Song.parse(std.sys.Fs.read("server/content/songs/$name.mid")?) }
+
+test "songs give the original samples, and the notes of one ring into the next" {
+    let r = Renderer.new(provide { std.sys.SystemFs } { font()? })
+    r.start(provide { std.sys.SystemFs } { song("7th realm")? })
+    assert pcm_digest(mut r, 51200) == "ebfc1e122e548d00a791dbec9f0e0a9d276ff6793f4902f54a98ca21bb9131fd"
+    r.start(provide { std.sys.SystemFs } { song("shine")? })
+    assert pcm_digest(mut r, 51200) == "a8f47ecc79ea7fd22cbe1dbb93065a672c4a0cc5844e839bd1364d0556e76255"
+    r.start(provide { std.sys.SystemFs } { song("harmony")? })
+    assert pcm_digest(mut r, 51200) == "e72424e66d5bdc77d2a291d2b58ffab605ace413fced4b1148c2b176e707835c"
+    r.start(provide { std.sys.SystemFs } { song("far away")? })
+    assert pcm_digest(mut r, 51200) == "c4242e457a51a4cedaf1bec60bc65979be7f14d967e1ee87bf48c412bd63b945"
+}
+
+/// A MIDI file of format 1 at 96 ticks a beat.
+priv fn midi(tracks: [Vec<u8>]) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.pdata(b"MThd")
+    p.p4(6)
+    p.p2(1)
+    p.p2(tracks.len().to_i32())
+    p.p2(96)
+    for t in tracks {
+        p.pdata(b"MTrk")
+        p.p4(t.len().to_i32())
+        p.pdata(t)
+    }
+    p.written().to_vec()
+}
+
+test "tracks merge by time, and a tempo change counts from the next message" {
+    // Tempo to 1,000,000 us a beat at tick 96; notes on another track at 0, 96 and 192, the last two
+    // by running status.
+    let events = Song.parse(midi([
+        [0x60, 0xff, 0x51, 3, 0x0f, 0x42, 0x40, 0x60, 0xff, 0x2f, 0],
+        [0, 0x90, 60, 100, 0x60, 62, 100, 0x60, 64, 0, 0, 0xe0, 0, 0x40, 0, 0xff, 0x2f, 0],
+    ])).events
+    let times: Vec<u32> = []
+    for e in events { times.push(e.ms) }
+    assert times == [0, 500, 500, 1500, 1500, 1500]
+    assert events[0] == MidiEvent { ms: 0, kind: .NoteOn, channel: 0, a: 60, b: 100 }
+    assert events[5] == MidiEvent { ms: 1500, kind: .PitchBend, channel: 0, a: 8192, b: 64 }
+}
+
+test "damaged songs and fonts are empty or refused" {
+    let whole = midi([[0, 0x90, 60, 100, 0x60, 60, 0, 0, 0xff, 0x2f, 0]])
+    assert Song.parse(whole).events.len() == 2
+    for size in 0..whole.len() { assert Song.parse(whole[..size]).events.is_empty() }
+    assert Song.parse(midi([[0x81, 0x82, 0x83, 0x84, 0x85]])).events.is_empty()
+    assert Song.parse(midi([[0, 0xf0, 0x7f, 1, 2]])).events.is_empty()
+    let sf = provide { std.sys.SystemFs } { std.sys.Fs.read("server/engine/public/client/SCC1_Florestan.sf2")? }
+    for size in [0u64, 11, 12, 40, 3_000_000, sf.len() - 100] {
+        let cut = try SoundFont.parse(sf[..size])
+        assert cut.is_err()
+    }
+}
+
+test "music stays two seconds ahead of the clock and ends" {
+    let m = Music.new(provide { std.sys.SystemFs } { font()? })
+    let idle = m.tick(0.0, 0.0)
+    assert !idle.stop && idle.samples.is_empty()
+    m.play(midi([[0, 0x90, 60, 100, 0x60, 60, 0, 0x60, 0xff, 0x2f, 0]]), -20.0, false)
+    let first = m.tick(0.0, 5.0)
+    assert first.stop
+    assert first.gain == Option.Some(0.1)
+    assert first.at == 5.0
+    assert first.samples.len() == 5120
+    let frames = first.samples.len() / 2
+    for i in 1..100 {
+        let t = m.tick(i.to_f64() * 20.0, 5.0)
+        assert !t.stop
+        frames += t.samples.len() / 2
+    }
+    // The song ends after one second, which rounds up to two units of 12800 frames.
+    assert frames == 25600
+    m.stop()
+    assert m.tick(3000.0, 8.0).stop
+}
+
+test "a fade steps down 36 dB, then the next song starts at its own volume" {
+    let notes = midi([[0, 0x90, 60, 100, 0x60, 60, 0]])
+    let m = Music.new(provide { std.sys.SystemFs } { font()? })
+    // Nothing plays yet, so nothing has to fade.
+    m.play(notes, 0.0, true)
+    let turn = m.tick(0.0, 0.0)
+    assert turn.stop
+    assert turn.gain == Option.Some(1.0)
+    m.play(notes, 0.0, true)
+    m.set_volume(-20.0)
+    let started: Option<f64> = .None
+    for i in 0..200 {
+        let now = 1000.0 + i.to_f64() * 50.0
+        let t = m.tick(now, 0.0)
+        if i == 79 { assert t.gain == Option.Some(gain_of(-20.0)) }
+        if t.stop {
+            assert t.gain == Option.Some(0.1)
+            started = .Some(now)
+            break
+        }
+    }
+    assert started == Option.Some(1000.0 + 143.0 * 50.0)
+}
+
+/// Overwrites `count` of the bytes from `from` on.
+priv fn damage(mut bytes: Vec<u8>, from: u64, count: u32, mut state: u32) {
+    for _ in 0..count {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        let at = from + (state >> 4).to_u64() % (bytes.len() - from)
+        bytes[at] = state.to_u8()
+    }
+}
+
+test "a song or font with damage anywhere plays or is refused, never a trap" {
+    let notes = provide { std.sys.SystemFs } { std.sys.Fs.read("server/content/songs/shine.mid")? }
+    let sf = provide { std.sys.SystemFs } { std.sys.Fs.read("server/engine/public/client/SCC1_Florestan.sf2")? }
+    let state: u32 = 99
+    let r = Renderer.new(provide { std.sys.SystemFs } { font()? })
+    for _ in 0..20 {
+        let bytes = notes.clone()
+        damage(mut bytes, 22, 40, mut state)
+        r.start(Song.parse(bytes))
+        assert r.render(12800).len() == 25600
+    }
+    // The tables that describe the instruments are the last 80 kB.
+    let played: u32 = 0
+    for _ in 0..40 {
+        let bytes = sf.clone()
+        damage(mut bytes, sf.len() - 80_000, 12, mut state)
+        let parsed: Option<SoundFont> = (try SoundFont.parse(bytes)).ok()
+        if parsed is .None { continue }
+        let odd = Renderer.new(SoundFont.parse(bytes)?)
+        odd.start(Song.parse(notes))
+        assert odd.render(25600).len() == 51200
+        played += 1
+    }
+    assert played > 0
+}

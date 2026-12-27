@@ -1,0 +1,318 @@
+namespace client
+
+/// How near the camera a point may come, and how far away a model may be.
+priv const NEAR: i32 = 50
+priv const FAR: i32 = 3500
+
+/// Marks a point nearer than `NEAR`, in place of its screen x.
+priv const BEHIND: i32 = -5000
+
+/// Points and faces at one depth, and faces at one priority, that the client will sort.
+priv const DEPTHS: u64 = 1500
+priv const SAME_DEPTH: u32 = 512
+priv const PRIORITIES: u64 = 12
+
+@derive(Copy)
+priv struct Seen { face: u16, depth: u16, near: bool, crosses: bool }
+
+/// What drawing a model needs besides the canvas: room to work in, and the mouse.
+pub struct Stage {
+    /// Screen x and y, and depth relative to the model's origin.
+    screen: Vec<Point> = []
+    /// Positions as the camera sees them.
+    eye: Vec<Point> = []
+    seen: Vec<Seen> = []
+    sorted: Vec<Seen> = []
+    at_depth: Vec<u32> = []
+    /// Whether to look for models under the mouse.
+    pub picking: bool = false
+    pub mouse_x: i32 = 0
+    pub mouse_y: i32 = 0
+    /// The codes of the models under the mouse, in drawing order.
+    pub picked: Vec<i32> = []
+}
+
+pub fn Stage.new() -> Stage { Stage { at_depth: Vec.filled(DEPTHS, 0) } }
+
+priv fn Stage.make_room(mut s: Stage, points: u64) {
+    if s.screen.len() < points {
+        s.screen = Vec.filled(points, Point { x: 0, y: 0, z: 0 })
+        s.eye = Vec.filled(points, Point { x: 0, y: 0, z: 0 })
+    }
+}
+
+/// Which way the camera looks.
+@derive(Copy)
+pub struct Camera {
+    pub sin_pitch: i32
+    pub cos_pitch: i32
+    pub sin_yaw: i32
+    pub cos_yaw: i32
+}
+
+/// Draws the model by itself: turned by `pitch`, `yaw` and `roll`, moved to (`x`, `y`, `z`), and
+/// seen from `eye_pitch` above.
+@overflow(wrap)
+pub fn Model.draw(m: Model, mut r: Raster, mut s: Stage, pitch: i32, yaw: i32, roll: i32, eye_pitch: i32, x: i32, y: i32, z: i32) {
+    let turn = Rotation.new(r, pitch, yaw, roll)
+    let sin = cell(r.sin, eye_pitch)
+    let cos = cell(r.cos, eye_pitch)
+    let mid = (y * sin + z * cos) >> 16
+    s.make_room(m.points.len())
+    for i in 0..m.points.len() {
+        let p = turn.apply(m.points[i])
+        let px = p.x + x
+        let py = p.y + y
+        let pz = p.z + z
+        let ey = (py * cos - pz * sin) >> 16
+        let ez = (py * sin + pz * cos) >> 16
+        s.screen[i] = Point { x: r.origin_x + div(px << 9, ez), y: r.origin_y + div(ey << 9, ez), z: ez - mid }
+        s.eye[i] = Point { x: px, y: ey, z: ez }
+    }
+    m.paint(mut r, mut s, false, .None)
+}
+
+/// Draws the model in the world: turned by `yaw`, at (`x`, `y`, `z`) from the camera. If the mouse is
+/// on it, `code` goes into `Stage.picked`; codes of 0 and below are not looked for.
+@overflow(wrap)
+pub fn Model.draw_at(m: Model, mut r: Raster, mut s: Stage, cam: Camera, yaw: i32, x: i32, y: i32, z: i32, code: i32) {
+    let ground_z = (z * cam.cos_yaw - x * cam.sin_yaw) >> 16
+    let mid_z = (y * cam.sin_pitch + ground_z * cam.cos_pitch) >> 16
+    let reach_z = (m.radius * cam.cos_pitch) >> 16
+    let far = mid_z + reach_z
+    if far <= NEAR || mid_z >= FAR { return }
+    let mid_x = (z * cam.sin_yaw + x * cam.cos_yaw) >> 16
+    // From the middle of the screen to its edges.
+    let half_w = r.to.max_x / 2
+    let half_h = r.to.max_y / 2
+    let left = (mid_x - m.radius) << 9
+    if left / far >= half_w { return }
+    let right = (mid_x + m.radius) << 9
+    if right / far <= -half_w { return }
+    let mid_y = (y * cam.cos_pitch - ground_z * cam.sin_pitch) >> 16
+    let reach_y = (m.radius * cam.sin_pitch) >> 16
+    let bottom = (mid_y + reach_y) << 9
+    if bottom / far <= -half_h { return }
+    let top = (mid_y - reach_y - ((m.height * cam.cos_pitch) >> 16)) << 9
+    if top / far >= half_h { return }
+
+    let clipped = mid_z - reach_z - ((m.height * cam.sin_pitch) >> 16) <= NEAR
+    let pick: Option<i32> = .None
+    if code > 0 && s.picking {
+        let near = max(mid_z - reach_z, NEAR)
+        let mx = s.mouse_x - r.origin_x
+        let my = s.mouse_y - r.origin_y
+        if mx > left / (if mid_x > 0 { far } else { near }) && mx < right / (if mid_x > 0 { near } else { far })
+            && my > top / (if mid_y > 0 { far } else { near }) && my < bottom / (if mid_y > 0 { near } else { far }) {
+            if m.pick_box { s.picked.push(code) } else { pick = .Some(code) }
+        }
+    }
+
+    let sin = if yaw != 0 { cell(r.sin, yaw) } else { 0 }
+    let cos = if yaw != 0 { cell(r.cos, yaw) } else { 65536 }
+    s.make_room(m.points.len())
+    for i in 0..m.points.len() {
+        let p = m.points[i]
+        let px = p.x
+        let pz = p.z
+        if yaw != 0 {
+            px = (p.z * sin + p.x * cos) >> 16
+            pz = (p.z * cos - p.x * sin) >> 16
+        }
+        px += x
+        pz += z
+        let py = p.y + y
+        let ex = (pz * cam.sin_yaw + px * cam.cos_yaw) >> 16
+        pz = (pz * cam.cos_yaw - px * cam.sin_yaw) >> 16
+        let ey = (py * cam.cos_pitch - pz * cam.sin_pitch) >> 16
+        let ez = (py * cam.sin_pitch + pz * cam.cos_pitch) >> 16
+        if ez >= NEAR {
+            s.screen[i] = Point { x: r.origin_x + (ex << 9) / ez, y: r.origin_y + (ey << 9) / ez, z: ez - mid_z }
+        } else {
+            s.screen[i] = Point { x: BEHIND, y: 0, z: ez - mid_z }
+            clipped = true
+        }
+        s.eye[i] = Point { x: ex, y: ey, z: ez }
+    }
+    m.paint(mut r, mut s, clipped, pick)
+}
+
+/// Draws the faces that `Stage` holds positions for, farthest first.
+@overflow(wrap)
+priv fn Model.paint(m: Model, mut r: Raster, mut s: Stage, clipped: bool, move pick: Option<i32>) {
+    let last = r.to.last_x()
+    let depths = std.num.min(max(m.max_depth, 0).to_u64(), DEPTHS)
+    for d in 0..depths { s.at_depth[d] = 0 }
+    s.seen.clear()
+    for i in 0..m.faces.len() {
+        let f = m.faces[i]
+        if f.kind == HIDDEN { continue }
+        let a = s.screen[f.a.to_u64()]
+        let b = s.screen[f.b.to_u64()]
+        let c = s.screen[f.c.to_u64()]
+        let near = clipped && (a.x == BEHIND || b.x == BEHIND || c.x == BEHIND)
+        if !near {
+            if pick is .Some(code) {
+                if roughly_inside(s.mouse_x, s.mouse_y, a, b, c) {
+                    s.picked.push(code)
+                    pick = .None
+                }
+            }
+            if (a.x - b.x) * (c.y - b.y) - (a.y - b.y) * (c.x - b.x) <= 0 { continue }
+        }
+        let depth = ((a.z + b.z + c.z) / 3 + m.min_depth).to_u64()
+        // The sums went wrong, and so would the picture.
+        if depth >= DEPTHS { return }
+        if depth >= depths || s.at_depth[depth] >= SAME_DEPTH { continue }
+        s.at_depth[depth] += 1
+        let crosses = a.x < 0 || b.x < 0 || c.x < 0 || a.x > last || b.x > last || c.x > last
+        s.seen.push(Seen { face: i.to_u16(), depth: depth.to_u16(), near, crosses })
+    }
+    s.sort(depths)
+    if m.layered { m.paint_layers(mut r, mut s) } else { for i in 0..s.sorted.len() { m.paint_face(mut r, s, s.sorted[i]) } }
+}
+
+priv fn make_seats(mut v: Vec<Seen>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(Seen { face: 0, depth: 0, near: false, crosses: false }) }
+}
+
+/// Puts `seen` into `sorted`, farthest first and otherwise in order.
+priv fn Stage.sort(mut s: Stage, depths: u64) {
+    let start: u32 = 0
+    for i in 0..depths {
+        let d = depths - 1 - i
+        let count = s.at_depth[d]
+        s.at_depth[d] = start
+        start += count
+    }
+    make_seats(mut s.sorted, s.seen.len())
+    for e in s.seen {
+        let d = e.depth.to_u64()
+        s.sorted[s.at_depth[d].to_u64()] = e
+        s.at_depth[d] += 1
+    }
+}
+
+/// Draws by priority, 0 to 9. Faces of 10 and 11 go in between, where they are farther than the
+/// average of the ones that follow.
+@overflow(wrap)
+priv fn Model.paint_layers(m: Model, mut r: Raster, mut s: Stage) {
+    let count: [i32; 12] = [0; 12]
+    let depth: [i32; 12] = [0; 12]
+    for e in s.sorted {
+        let p = m.faces[e.face.to_u64()].priority.to_u64()
+        if p >= PRIORITIES { return }
+        count[p] += 1
+        depth[p] += e.depth.to_i32()
+    }
+    let start: [u64; 12] = [0; 12]
+    for p in 1..PRIORITIES { start[p] = start[p - 1] + count[p - 1].to_u64() }
+    let next = start
+    make_seats(mut s.seen, s.sorted.len())
+    for e in s.sorted {
+        let p = m.faces[e.face.to_u64()].priority.to_u64()
+        s.seen[next[p]] = e
+        next[p] += 1
+    }
+    let loose = start[10]
+    for p in 0..10 {
+        let than: i32 = match p {
+            0 => div(depth[1] + depth[2], count[1] + count[2])
+            3 => div(depth[3] + depth[4], count[3] + count[4])
+            5 => div(depth[6] + depth[8], count[6] + count[8])
+            _ => std.i32.MAX
+        }
+        while loose < s.seen.len() && s.seen[loose].depth.to_i32() > than {
+            m.paint_face(mut r, s, s.seen[loose])
+            loose += 1
+        }
+        for i in start[p]..next[p] { m.paint_face(mut r, s, s.seen[i]) }
+    }
+    for i in loose..s.seen.len() { m.paint_face(mut r, s, s.seen[i]) }
+}
+
+@inline
+@overflow(wrap)
+priv fn Model.paint_face(m: Model, mut r: Raster, s: Stage, e: Seen) {
+    let f = m.faces[e.face.to_u64()]
+    if e.near {
+        m.paint_near(mut r, s, f)
+        return
+    }
+    let a = s.screen[f.a.to_u64()]
+    let b = s.screen[f.b.to_u64()]
+    let c = s.screen[f.c.to_u64()]
+    r.crosses = e.crosses
+    r.trans = f.alpha.to_i32()
+    m.paint_triangle(mut r, s, f, Tri { xa: a.x, xb: b.x, xc: c.x, ya: a.y, yb: b.y, yc: c.y, a: f.lit_a.to_i32(), b: f.lit_b.to_i32(), c: f.lit_c.to_i32() })
+}
+
+@inline
+priv fn Model.paint_triangle(m: Model, mut r: Raster, s: Stage, f: Face, t: Tri) {
+    let kind = f.kind & 3
+    if kind == 0 {
+        r.gouraud(t)
+    } else if kind == FLAT {
+        r.flat(t, r.colours[f.lit_a.to_u64()])
+    } else {
+        let at = (f.kind >> 2).to_u64()
+        if at >= m.planes.len() { return }
+        let axes = m.planes[at]
+        let p = s.eye[axes.p.to_u64()]
+        let q = s.eye[axes.m.to_u64()]
+        let o = s.eye[axes.n.to_u64()]
+        let plane = Plane { x: p.x, y: p.y, z: p.z, xb: q.x, yb: q.y, zb: q.z, xc: o.x, yc: o.y, zc: o.z }
+        let lit = f.lit_a.to_i32()
+        r.textured(if kind == TEXTURED { t } else { Tri { a: lit, b: lit, c: lit, ..t } }, plane, f.colour.to_i32())
+    }
+}
+
+@derive(Copy)
+priv struct Corner { x: i32, y: i32, shade: i32 }
+
+/// Draws the part of a face that is beyond `NEAR`. It keeps the transparency of the face before it.
+@overflow(wrap)
+priv fn Model.paint_near(m: Model, mut r: Raster, s: Stage, f: Face) {
+    let points: [u64; 3] = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+    let shades: [i32; 3] = [f.lit_a.to_i32(), f.lit_b.to_i32(), f.lit_c.to_i32()]
+    let out: [Corner; 6] = [Corner { x: 0, y: 0, shade: 0 }; 6]
+    let n: u64 = 0
+    for i in 0..3 {
+        let p = s.eye[points[i]]
+        if p.z >= NEAR {
+            let at = s.screen[points[i]]
+            out[n] = Corner { x: at.x, y: at.y, shade: shades[i] }
+            n += 1
+            continue
+        }
+        for j in [(i + 2) % 3, (i + 1) % 3] {
+            let q = s.eye[points[j]]
+            if q.z < NEAR { continue }
+            let span = q.z - p.z
+            let part = (NEAR - p.z) * (if span < 2048 { 65536 / span } else { 0 })
+            out[n] = Corner {
+                x: r.origin_x + ((p.x + ((q.x - p.x) * part >> 16)) << 9) / NEAR
+                y: r.origin_y + ((p.y + ((q.y - p.y) * part >> 16)) << 9) / NEAR
+                shade: shades[i] + ((shades[j] - shades[i]) * part >> 16)
+            }
+            n += 1
+        }
+    }
+    if n < 3 { return }
+    let (a, b, c, d) = (out[0], out[1], out[2], out[3])
+    if (a.x - b.x) * (c.y - b.y) - (a.y - b.y) * (c.x - b.x) <= 0 { return }
+    let last = r.to.last_x()
+    r.crosses = a.x < 0 || b.x < 0 || c.x < 0 || a.x > last || b.x > last || c.x > last || (n == 4 && (d.x < 0 || d.x > last))
+    m.paint_triangle(mut r, s, f, Tri { xa: a.x, xb: b.x, xc: c.x, ya: a.y, yb: b.y, yc: c.y, a: a.shade, b: b.shade, c: c.shade })
+    if n == 4 {
+        m.paint_triangle(mut r, s, f, Tri { xa: a.x, xb: c.x, xc: d.x, ya: a.y, yb: c.y, yc: d.y, a: a.shade, b: c.shade, c: d.shade })
+    }
+}
+
+/// Whether (`x`, `y`) lies in the box around a triangle.
+@inline
+priv fn roughly_inside(x: i32, y: i32, a: Point, b: Point, c: Point) -> bool {
+    !(y < a.y && y < b.y && y < c.y) && !(y > a.y && y > b.y && y > c.y)
+        && !(x < a.x && x < b.x && x < c.x) && !(x > a.x && x > b.x && x > c.x)
+}

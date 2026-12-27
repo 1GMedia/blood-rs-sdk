@@ -1,0 +1,150 @@
+namespace accounts
+
+priv const LOGGER_MAIN: str = """
+CREATE TABLE runite_mine (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp DATETIME NOT NULL, profile TEXT NOT NULL, username TEXT NOT NULL);
+CREATE TABLE report (id INTEGER PRIMARY KEY AUTOINCREMENT, session_uuid TEXT NOT NULL, timestamp DATETIME NOT NULL, coord INTEGER NOT NULL, offender TEXT NOT NULL, reason INTEGER NOT NULL);
+CREATE TABLE input_report (id INTEGER PRIMARY KEY AUTOINCREMENT, session_uuid TEXT NOT NULL, timestamp DATETIME NOT NULL, data BLOB NOT NULL);
+"""
+
+priv fn logger_database(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let path = std.path.join(dir, "db.sqlite")
+    let db = open_account_db(path)?
+    defer bsqlite.Database.close(move db)
+    db_script(mut db, LOGGER_MAIN)?
+    path
+}
+
+priv fn gunzip(data: [u8]) -> Vec<u8> fails { std.compress.gzip.Error } { std.compress.gzip.decompress(data, 1_000_000)? }
+
+test "logger: every kind of message lands in its table" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("logger")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = logger_database(temp.path())?
+        let s = LogStore.open(path, log_directory(path, ""))?
+        defer LogStore.close(move s)
+        store_log_message(mut s, r#"{"type":"session_log","world":10,"logs":[{"session_uuid":"a","timestamp":1798362669123,"coord":5,"event":"hi \"you\"","event_type":2},{"session_uuid":"b","timestamp":1798362670000,"coord":6,"event":"é","event_type":0}]}"#)?
+        store_log_message(mut s, r#"{"type":"wealth_event","events":[{"session_uuid":"a","timestamp":1798362669123,"coord":5,"event_type":1,"account_items":[{"id":995,"count":3}],"account_value":3}]}"#)?
+        store_log_message(mut s, r#"{"type":"runite_mine","event":{"timestamp":1798362669123,"profile":"main","username":"bob"}}"#)?
+        store_log_message(mut s, r#"{"type":"report","session_uuid":"a","timestamp":1798362669123,"coord":7,"offender":"eve","reason":4}"#)?
+        store_log_message(mut s, r#"{"type":"input_track","session_uuid":"a","timestamp":1798362669123,"buf":"AAH/"}"#)?
+        store_log_message(mut s, r#"{"type":"something_else"}"#)?
+
+        let logs = db_query(mut s.current, "SELECT session_uuid, timestamp, coord, event, event_type FROM session_log ORDER BY id", [])?
+        assert logs.len() == 2
+        assert cell_text(logs, 0, 1) == "2026-12-27 09:11:09"
+        assert cell_text(logs, 0, 3) == "hi \"you\""
+        let wealth = db_query(mut s.current, "SELECT account_items, recipient_items FROM session_wealth", [])?
+        assert cell_text(wealth, 0, 0) == r#"[{"id":995,"count":3}]"#
+        assert cell_text_opt(wealth, 0, 1) is .None
+        assert cell_text(db_query(mut s.main, "SELECT username FROM runite_mine", [])?, 0, 0) == "bob"
+        assert cell_int(db_query(mut s.main, "SELECT reason FROM report", [])?, 0, 0) == 4
+        assert cell_blob(db_query(mut s.main, "SELECT data FROM input_report", [])?, 0, 0) == .Some([0, 1, 255])
+
+        // One bad row refuses its whole message, and the next message still goes in.
+        for bad in [
+            r#"{"type":"session_log","logs":[{"session_uuid":"c","timestamp":1,"coord":5,"event":"x","event_type":2},{"session_uuid":"d"}]}"#,
+            r#"{"type":"report"}"#,
+            "[1",
+        ] {
+            assert (try store_log_message(mut s, bad)) is .Err(_)
+        }
+        store_log_message(mut s, "[]")?
+        assert cell_int(db_query(mut s.current, "SELECT count(*) FROM session_log", [])?, 0, 0) == 2
+    }
+}
+
+test "logger: compaction keeps every sample and the skills" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("logger")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = logger_database(temp.path())?
+        let s = LogStore.open(path, log_directory(path, ""))?
+        defer LogStore.close(move s)
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let hour = now - 2 * 3_600_000 - (now % 3_600_000)
+        for i in 0i64..3 {
+            store_log_message(mut s, "{\"type\":\"player_telemetry\",\"events\":[{\"timestamp\":${hour + i * 10_000},\"username\":\"bob\",\"session_uuid\":\"u\",\"x\":${3200 + i},\"z\":3200,\"level\":0,\"ip\":\"::1\",\"total_xp\":${1154 + i}${if i == 1 { ",\"skills\":\"[1]\"" } else { "" }}},{\"timestamp\":${hour + i * 10_000},\"username\":\"amy\",\"session_uuid\":null,\"x\":3000,\"z\":${3000 + i},\"level\":0,\"ip\":null,\"total_xp\":0}]}")?
+        }
+        store_log_message(mut s, "{\"type\":\"player_telemetry\",\"events\":[{\"timestamp\":$now,\"username\":\"bob\",\"x\":1,\"z\":2,\"level\":0,\"total_xp\":9}]}")?
+
+        let traces = gunzip(build_traces(s.dir, 6)?)?
+        assert compact_telemetry(s.dir, 1.0)? == (6, 2)
+        assert compact_telemetry(s.dir, 1.0)? == (0, 0)
+        let rows = db_query(mut s.current, "SELECT username, session_uuid, sample_count, data, start_time, end_time FROM player_telemetry_segment ORDER BY id", [])?
+        assert rows.len() == 2
+        assert cell_text(rows, 0, 0) == "bob"
+        assert cell_text_opt(rows, 1, 1) is .None
+        let samples = decode_segment(cell_blob(rows, 0, 3) ?? [])?
+        assert [x.x for x in samples] == [3200, 3201, 3202]
+        assert samples[2].xp == 1156
+        assert samples[2].epoch == samples[0].epoch + 20
+        assert cell_int(db_query(mut s.current, "SELECT count(*) FROM player_telemetry", [])?, 0, 0) == 1
+        let skills = db_query(mut s.current, "SELECT username, total_xp, skills FROM player_skills_log", [])?
+        assert skills.len() == 1 && cell_int(skills, 0, 1) == 1155 && cell_text(skills, 0, 2) == "[1]"
+
+        let after = std.bytes.to_str(gunzip(build_traces(s.dir, 6)?)?)?
+        assert std.bytes.to_str(traces)? == r#"{"hours":6,"lines":[[3200,3200,3202,3200],[3000,3000,3000,3002],[1,2]]}"#
+        for line in ["[3200,3200,3202,3200]", "[3000,3000,3000,3002]", "[1,2]"] { assert after.contains(line) }
+    }
+}
+
+priv fn at(epoch: i64, x: i64, z: i64) -> TelemetrySample { TelemetrySample { epoch, x, z, level: 0, xp: 0 } }
+
+test "traces: only steps a player could have walked are joined" {
+    let e = LINE_FIRST_EPOCH
+    let walk: Vec<TelemetrySample> = [at(e, 0, 0), at(e + 1, 8, 0), at(e + 2, 8, 0), at(e + 3, 8, 24), at(e + 4, 100, 24), at(e + 20, 101, 24), at(e + 21, 102, 25)]
+    assert split_into_traces(walk) == [[0, 0, 8, 0], [8, 24], [100, 24], [101, 24, 102, 25]]
+    let early: Vec<TelemetrySample> = [at(e - 1, 0, 0), at(e, 1, 0)]
+    assert split_into_traces(early) == [[0, 0], [1, 0]]
+}
+
+test "traces: lines lose straight points and keep corners" {
+    assert thin_line([0, 0, 1, 0, 1, 0, 5, 0, 5, 5, 5, 3]) == [0, 0, 5, 0, 5, 5, 5, 3]
+    assert simplify_line([0, 0, 5, 1, 10, 0, 10, 10], 2.0) == [0, 0, 10, 0, 10, 10]
+}
+
+test "traces: requests snap to a window" {
+    for (target, hours) in [("/traces", 24i64), ("/traces?hours=0", 24), ("/traces?hours=2", 6), ("/traces?x=1&hours=1.5", 6), ("/traces?hours=junk", 24), ("/traces?hours=-3", 1), ("/traces?hours=9e99", 168)] {
+        assert trace_target(target) == .Some(hours)
+    }
+    assert trace_target("/other") is .None
+}
+
+test "logger: the running server stores messages and answers for traces" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("logger")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = logger_database(temp.path())?
+        let probe = Hub.listen(0)?
+        let port = probe.port()?
+        probe.close()
+        let answer = std.bytes.Bytes.new()
+        scope {
+            let server = fork { try { run_logger(LoggerConfig { port, database: path.clone() })? } catch { _ => {} } }
+            defer server.cancel()
+            let world = Hub.new()?
+            defer Hub.close(mut world)
+            let to: u64 = 0
+            for _ in 0u64..100 {
+                if world.is_open(to) { break }
+                to = world.dial(std.sys.SocketAddr.localhost(port))?
+                let _ = world.wait(100)?
+                let _ = world.wait(100)?
+            }
+            assert world.is_open(to)
+            let now = std.sys.Clock.wall().ns / 1_000_000
+            world.send(to, "{\"type\":\"player_telemetry\",\"events\":[{\"timestamp\":$now,\"username\":\"bob\",\"x\":3200,\"z\":3201,\"level\":0,\"total_xp\":9}]}")
+            let _ = world.wait(0)?
+            std.time.sleep(std.time.millis(300))
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port + 1), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, "GET /traces?hours=1 HTTP/1.1\r\nHost: x\r\n\r\n")?
+            while std.sys.Net.recv(fd, mut answer)? > 0 {}
+        }
+        let bytes = answer.view_of()
+        let head = std.bytes.find(bytes, 0, bytes.len(), "\r\n\r\n") + 4
+        let body = gunzip(bytes[head..])?
+        assert std.bytes.to_str(body)? == r#"{"hours":1,"lines":[[3200,3201]]}"#
+    }
+}

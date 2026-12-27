@@ -1,0 +1,302 @@
+namespace rsaudio
+
+/// Samples per second of every sound this package makes.
+pub const SAMPLE_RATE: i32 = 22050
+
+/// The longest a single tone, and a finished effect, may be. Anything past it is cut off.
+priv const MAX_TONE: u64 = 220_500
+
+priv const MAX_EFFECT: u64 = 440_956
+
+priv const HARMONICS: u64 = 5
+
+/// One of an effect's up to ten layers: an oscillator with five harmonics and their modulation.
+priv struct Tone {
+    frequency: Envelope
+    amplitude: Envelope
+    vibrato: Pair
+    tremolo: Pair
+    gate: Pair
+    volumes: [i32; 5] = [0, 0, 0, 0, 0]
+    semitones: [i32; 5] = [0, 0, 0, 0, 0]
+    delays: [i32; 5] = [0, 0, 0, 0, 0]
+    reverb_delay: i32 = 0
+    reverb_volume: i32 = 0
+    length: i32 = 0
+    start: i32 = 0
+    filter: Filter
+    sweep: Envelope
+}
+
+/// Two optional envelopes that work together: rate and depth of an oscillator that bends the tone, or
+/// the closed and open times of a gate.
+priv struct Pair {
+    on: bool = false
+    first: Envelope = Envelope {}
+    second: Envelope = Envelope {}
+    turn: i32 = 0
+    base: i32 = 0
+    phase: i32 = 0
+}
+
+priv fn Pair.parse(mut p: rsio.Packet) -> Pair {
+    if p.peek() == 0 {
+        p.skip(1)
+        return Pair {}
+    }
+    let first = Envelope.parse(mut p)
+    Pair { on: true, first: move first, second: Envelope.parse(mut p) }
+}
+
+priv fn Pair.rewind(mut m: Pair, per_ms: f64) {
+    m.first.rewind()
+    m.second.rewind()
+    m.turn = phase_step(m.first.span().to_f64(), per_ms)
+    m.base = phase_step(m.first.start.to_f64(), per_ms)
+    m.phase = 0
+}
+
+/// The next value of the pair as an oscillator.
+@overflow(wrap)
+priv fn Pair.bend(mut m: Pair, waves: Waves, length: i32) -> i32 {
+    let rate = m.first.next(length)
+    let depth = m.second.next(length)
+    let value = waves.at(m.first.form, m.phase, depth) >> 1
+    m.phase += ((rate * m.turn) >> 16) + m.base
+    value
+}
+
+/// How far a wave of `hz` thousandths moves in one sample. A full turn is 32768.
+priv fn phase_step(hz: f64, per_ms: f64) -> i32 { trunc32(hz * 32.768 / per_ms) }
+
+priv fn Tone.parse(mut p: rsio.Packet) -> Tone {
+    let frequency = Envelope.parse(mut p)
+    let amplitude = Envelope.parse(mut p)
+    let vibrato = Pair.parse(mut p)
+    let tremolo = Pair.parse(mut p)
+    let gate = Pair.parse(mut p)
+    let volumes: [i32; 5] = [0, 0, 0, 0, 0]
+    let semitones: [i32; 5] = [0, 0, 0, 0, 0]
+    let delays: [i32; 5] = [0, 0, 0, 0, 0]
+    for i in 0..10 {
+        let volume = p.gsmart_unsigned()
+        if volume == 0 { break }
+        let semitone = p.gsmart_signed()
+        let delay = p.gsmart_unsigned()
+        if i < HARMONICS {
+            volumes[i] = volume
+            semitones[i] = semitone
+            delays[i] = delay
+        }
+    }
+    let reverb_delay = p.gsmart_unsigned()
+    let reverb_volume = p.gsmart_unsigned()
+    let length = p.g2()
+    let start = p.g2()
+    let sweep = Envelope {}
+    let filter = Filter.parse(mut p, mut sweep)
+    Tone {
+        frequency: move frequency
+        amplitude: move amplitude
+        vibrato: move vibrato
+        tremolo: move tremolo
+        gate: move gate
+        volumes
+        semitones
+        delays
+        reverb_delay
+        reverb_volume
+        length
+        start
+        filter: move filter
+        sweep: move sweep
+    }
+}
+
+/// The lookup tables behind the sine and noise waveforms.
+priv struct Waves {
+    sine: Vec<i32>
+    noise: Vec<i32>
+}
+
+/// `seed` decides the noise: each entry is a coin flip from a xorshift generator.
+priv fn make_waves(seed: u32) -> Waves {
+    let state = if seed == 0 { 1 } else { seed }
+    Waves {
+        sine: Vec.from_fn(32768) { i => trunc32(std.f64.sin(i.to_f64() / 5215.1903) * 16384.0) }
+        noise: Vec.from_fn(32768) { _ =>
+            state = state ^ (state << 13)
+            state = state ^ (state >> 17)
+            state = state ^ (state << 5)
+            if state > 0x8000_0000 { 1 } else { -1 }
+        }
+    }
+}
+
+/// The oscillator: 1 square, 2 sine, 3 saw, 4 noise. A full turn of `phase` is 32768.
+@overflow(wrap)
+priv fn Waves.at(w: Waves, form: i32, phase: i32, amplitude: i32) -> i32 {
+    let turn = phase & 0x7fff
+    match form {
+        1 => if turn < 16384 { amplitude } else { -amplitude }
+        2 => (w.sine[turn.to_u64()] * amplitude) >> 14
+        3 => ((turn * amplitude) >> 14) - amplitude
+        4 => w.noise[(phase / 2607 & 0x7fff).to_u64()] * amplitude
+        _ => 0
+    }
+}
+
+/// Renders `count` samples, clamped to 16 bits, into `buf`.
+@overflow(wrap)
+priv fn Tone.render(mut t: Tone, waves: Waves, mut buf: Vec<i32>, count: i32) {
+    let kept = std.num.min(count.to_u64(), MAX_TONE)
+    buf = Vec.filled(kept, 0)
+    if t.length < 10 { return }
+    let per_ms = count.to_f64() / t.length.to_f64()
+    t.oscillate(waves, mut buf, count, per_ms)
+    if t.gate.on { t.gate.mute(mut buf, count) }
+    if t.reverb_delay > 0 && t.reverb_volume > 0 {
+        let delay = trunc32(t.reverb_delay.to_f64() * per_ms).to_u64()
+        for i in delay..kept { buf[i] = buf[i] + buf[i - delay] * t.reverb_volume / 100 }
+    }
+    if t.filter.is_active() { t.filter.run(mut t.sweep, mut buf, count.to_u64()) }
+    for i in 0..kept { buf[i] = std.num.clamp(buf[i], -32768, 32767) }
+}
+
+@overflow(wrap)
+priv fn Tone.oscillate(mut t: Tone, waves: Waves, mut buf: Vec<i32>, count: i32, per_ms: f64) {
+    t.frequency.rewind()
+    t.amplitude.rewind()
+    t.vibrato.rewind(per_ms)
+    t.tremolo.rewind(per_ms)
+    let phases: [i32; 5] = [0, 0, 0, 0, 0]
+    let offsets: [i64; 5] = [0, 0, 0, 0, 0]
+    let gains: [i32; 5] = [0, 0, 0, 0, 0]
+    let turns: [i32; 5] = [0, 0, 0, 0, 0]
+    let base = phase_step(t.frequency.start.to_f64(), per_ms)
+    for h in 0..HARMONICS {
+        offsets[h] = trunc32(t.delays[h].to_f64() * per_ms).to_i64()
+        gains[h] = (t.volumes[h] << 14) / 100
+        let pitch = std.f64.pow(1.0057929410678534, t.semitones[h].to_f64())
+        turns[h] = trunc32(t.frequency.span().to_f64() * 32.768 * pitch / per_ms)
+    }
+    let kept = buf.len().to_i64()
+    for sample in 0i64..count.to_i64() {
+        let frequency = t.frequency.next(count).to_i64()
+        let amplitude = t.amplitude.next(count)
+        if t.vibrato.on { frequency += t.vibrato.bend(waves, count).to_i64() }
+        if t.tremolo.on { amplitude = (amplitude * (t.tremolo.bend(waves, count) + 32768)) >> 15 }
+        for h in 0..HARMONICS {
+            if t.volumes[h] == 0 { continue }
+            let at = sample + offsets[h]
+            if at >= count.to_i64() { continue }
+            let level = (amplitude.to_i64() * gains[h].to_i64()).to_i32() >> 15
+            if at < kept { buf[at.to_u64()] = buf[at.to_u64()] + waves.at(t.frequency.form, phases[h], level) }
+            phases[h] = phases[h] + ((frequency * turns[h].to_i64()).to_i32() >> 16) + base
+        }
+    }
+}
+
+/// Silences the stretches where the gate is closed. It starts closed.
+priv fn Pair.mute(mut g: Pair, mut buf: Vec<i32>, count: i32) {
+    g.rewind(1.0)
+    let clock: i64 = 0
+    let muted = true
+    for i in 0..buf.len() {
+        let closed = g.first.next(count)
+        let open = g.second.next(count)
+        let along = if muted { closed } else { open }
+        let limit = g.first.start.to_i64() + ((g.first.span() * along.to_i64()).to_i32() >> 8).to_i64()
+        clock += 256
+        if clock >= limit {
+            clock = 0
+            muted = !muted
+        }
+        if muted { buf[i] = 0 }
+    }
+}
+
+/// One sound effect: up to ten tones, and the part that repeats when it is played in a loop.
+pub struct Effect {
+    /// 20 ms ticks to wait before playing. The silence every tone starts with is moved here.
+    pub delay: i32 = 0
+    priv tones: Vec<Tone> = []
+    priv loop_begin: i32 = 0
+    priv loop_end: i32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Truncated {}
+
+/// Reads one effect, as stored in a `.synth` file.
+pub fn Effect.parse(mut p: rsio.Packet) -> Effect fails { Truncated } {
+    let e = Effect {}
+    for _ in 0..10 {
+        if p.peek() == 0 {
+            p.skip(1)
+            continue
+        }
+        e.tones.push(Tone.parse(mut p))
+    }
+    e.loop_begin = p.g2()
+    e.loop_end = p.g2()
+    if p.overrun { fail Truncated {} }
+    e.trim_start()
+    e
+}
+
+priv fn Effect.trim_start(mut e: Effect) {
+    let start: i32 = std.i32.MAX
+    for t in e.tones { start = std.num.min(start, t.start / 20) }
+    let loops = e.loop_begin < e.loop_end
+    if loops { start = std.num.min(start, e.loop_begin / 20) }
+    if start == std.i32.MAX || start == 0 { return }
+    for t in mut e.tones { t.start -= start * 20 }
+    if loops {
+        e.loop_begin -= start * 20
+        e.loop_end -= start * 20
+    }
+    e.delay = start
+}
+
+priv fn samples_in(ms: i32) -> i32 { (ms.to_i64() * SAMPLE_RATE.to_i64() / 1000).to_i32() }
+
+/// Renders to unsigned 8-bit mono samples, with the looped part played `loops` times.
+@overflow(wrap)
+priv fn render_effect(move e: Effect, waves: Waves, loops: i32) -> Vec<u8> {
+    let duration: i32 = 0
+    for t in e.tones { duration = std.num.max(duration, t.length + t.start) }
+    if duration == 0 { return [] }
+    let count = samples_in(duration)
+    let from = samples_in(e.loop_begin)
+    let to = samples_in(e.loop_end)
+    let times = if from >= to || to > count { 0 } else { loops }
+    let total = count.to_i64() + (to - from).to_i64() * (times.to_i64() - 1)
+    let kept = std.num.clamp(total, 0, MAX_EFFECT.to_i64()).to_u64()
+    let longest = std.num.max(kept, std.num.min(count.to_u64(), MAX_EFFECT))
+    let out = Vec.filled<u8>(longest, 128)
+    let buf: Vec<i32> = []
+    for t in mut e.tones {
+        t.render(waves, mut buf, samples_in(t.length))
+        let start = samples_in(t.start).to_u64()
+        for i in 0..buf.len() {
+            if start + i >= longest { break }
+            out[start + i] = out[start + i] + (buf[i] >> 8).to_u8()
+        }
+    }
+    if times > 1 { repeat_loop(mut out, count.to_u64(), from.to_u64(), to.to_u64(), times.to_u64()) }
+    out.truncate(kept)
+    out
+}
+
+/// Moves what follows the loop out to the end, then copies the loop into the gap.
+priv fn repeat_loop(mut out: Vec<u8>, count: u64, from: u64, to: u64, times: u64) {
+    let size = to - from
+    let shift = size * (times - 1)
+    let i = count
+    while i > to {
+        i -= 1
+        if i + shift < out.len() && i < out.len() { out[i + shift] = out[i] }
+    }
+    for at in to..std.num.min(to + shift, out.len()) { out[at] = out[at - size] }
+}

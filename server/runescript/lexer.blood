@@ -1,0 +1,403 @@
+namespace runescript
+
+// Token types, numbered as in the grammar.
+const EOF: u8 = 255
+const LPAREN: u8 = 1
+const RPAREN: u8 = 2
+const COLON: u8 = 3
+const SEMICOLON: u8 = 4
+const COMMA: u8 = 5
+const LBRACK: u8 = 6
+const RBRACK: u8 = 7
+const LBRACE: u8 = 8
+const RBRACE: u8 = 9
+const PLUS: u8 = 10
+const MINUS: u8 = 11
+const MUL: u8 = 12
+const DIV: u8 = 13
+const DOTMOD: u8 = 14
+const MOD: u8 = 15
+const AND: u8 = 16
+const OR: u8 = 17
+const EQ: u8 = 18
+const EXCL: u8 = 19
+const DOLLAR: u8 = 20
+const CARET: u8 = 21
+const TILDE: u8 = 22
+const AT: u8 = 23
+const GT: u8 = 24
+const GTE: u8 = 25
+const LT: u8 = 26
+const LTE: u8 = 27
+const IF: u8 = 28
+const ELSE: u8 = 29
+const WHILE: u8 = 30
+const CASE: u8 = 31
+const DEFAULT: u8 = 32
+const RETURN: u8 = 33
+const CALC: u8 = 34
+const TYPE_ARRAY: u8 = 35
+const DEF_TYPE: u8 = 36
+const SWITCH_TYPE: u8 = 37
+const INTEGER_LITERAL: u8 = 38
+const HEX_LITERAL: u8 = 39
+const BIN_LITERAL: u8 = 40
+const COORD_LITERAL: u8 = 41
+const MAPZONE_LITERAL: u8 = 42
+const BOOLEAN_LITERAL: u8 = 43
+const CHAR_LITERAL: u8 = 44
+const NULL_LITERAL: u8 = 45
+const LINE_COMMENT: u8 = 46
+const BLOCK_COMMENT: u8 = 47
+const QUOTE_OPEN: u8 = 48
+const IDENTIFIER: u8 = 49
+const WHITESPACE: u8 = 50
+const QUOTE_CLOSE: u8 = 51
+const STRING_TEXT: u8 = 52
+const STRING_TAG: u8 = 53
+const STRING_CLOSE_TAG: u8 = 54
+const STRING_PARTIAL_TAG: u8 = 55
+const STRING_P_TAG: u8 = 56
+const STRING_EXPR_START: u8 = 57
+const STRING_EXPR_END: u8 = 58
+
+/// A token covers the bytes `start..end`. `line` is 1-based; `col` is 0-based, in code points.
+@derive(Copy)
+priv struct Token {
+    kind: u8
+    start: u32
+    end: u32
+    line: i32
+    col: i32
+}
+
+/// Text no token matches: the bytes `start..end`, found after `before` tokens were read.
+@derive(Copy)
+priv struct LexError {
+    start: u32
+    end: u32
+    line: i32
+    col: i32
+    before: u32
+}
+
+priv struct Lexed {
+    /// Always ends with one EOF token.
+    tokens: Vec<Token>
+    errors: Vec<LexError>
+}
+
+@derive(Copy)
+priv struct Lexer {
+    at: u64 = 0
+    line: i32 = 1
+    /// Where the current line starts, plus the continuation bytes seen on it, so that
+    /// `at - base` is a column in code points.
+    base: u64 = 0
+    /// Strings entered and not yet left, counting those inside `<..>`.
+    depth: u64 = 0
+    in_string: bool = false
+    /// No `*/` follows this offset, so a `/*` past it is not a comment.
+    no_close_from: u64 = std.u64.MAX
+}
+
+/// Splits `src` into tokens, without the comments and white space.
+priv fn lex(src: str) -> Lexed {
+    let b: [u8] = src
+    let out = Lexed { tokens: Vec.with_capacity(b.len() / 4 + 1), errors: [] }
+    let l = Lexer {}
+    while l.at < b.len() {
+        let start = l.at
+        let line = l.line
+        let col = (start - l.base).to_i32()
+        let (kind, len) = if l.in_string { scan_string(b, start) } else { scan_default(mut l, b, start) }
+        if kind == 0 {
+            out.errors.push(LexError {
+                start: start.to_u32()
+                end: (start + len).to_u32()
+                line
+                col
+                before: out.tokens.len().to_u32()
+            })
+            advance(mut l, b, start + len)
+            continue
+        }
+        let end = start + len
+        advance(mut l, b, end)
+        let shown = kind
+        match kind {
+            QUOTE_OPEN => {
+                l.depth += 1
+                l.in_string = true
+            }
+            QUOTE_CLOSE => {
+                l.depth -= 1
+                l.in_string = false
+            }
+            STRING_EXPR_START => { l.in_string = false }
+            GT => {
+                if l.depth > 0 {
+                    shown = STRING_EXPR_END
+                    l.in_string = true
+                }
+            }
+            _ => {}
+        }
+        if !is_hidden(kind) {
+            out.tokens.push(Token { kind: shown, start: start.to_u32(), end: end.to_u32(), line, col })
+        }
+    }
+    let end = b.len()
+    out.tokens.push(Token { kind: EOF, start: end.to_u32(), end: end.to_u32(), line: l.line, col: (end - l.base).to_i32() })
+    out
+}
+
+priv fn is_hidden(kind: u8) -> bool { kind == LINE_COMMENT || kind == BLOCK_COMMENT || kind == WHITESPACE }
+
+/// Moves to `to`, counting lines and columns on the way.
+priv fn advance(mut l: Lexer, b: [u8], to: u64) {
+    for i in l.at..to {
+        let c = b[i]
+        if c == '\n' {
+            l.line += 1
+            l.base = i + 1
+        } else if c >= 0x80 && c < 0xC0 {
+            l.base += 1
+        }
+    }
+    l.at = to
+}
+
+priv fn byte_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// The bytes the code point at `i` takes, or 0 at the end.
+priv fn char_len(b: [u8], i: u64) -> u64 {
+    if i >= b.len() { return 0 }
+    let c = b[i]
+    let n: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    std.num.min(n, b.len() - i)
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' || c == '+' || c == '.' || c == ':'
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The token at `i` outside a string, as its type and length. Type 0 is text that starts no token.
+priv fn scan_default(mut l: Lexer, b: [u8], i: u64) -> (u8, u64) {
+    let c = b[i]
+    let next = byte_at(b, i + 1)
+    match c {
+        ' ' | '\t' | '\n' | '\r' => {
+            let end = i + 1
+            while end < b.len() && (b[end] == ' ' || b[end] == '\t' || b[end] == '\n' || b[end] == '\r') { end += 1 }
+            (WHITESPACE, end - i)
+        }
+        '(' => (LPAREN, 1)
+        ')' => (RPAREN, 1)
+        ';' => (SEMICOLON, 1)
+        ',' => (COMMA, 1)
+        '[' => (LBRACK, 1)
+        ']' => (RBRACK, 1)
+        '{' => (LBRACE, 1)
+        '}' => (RBRACE, 1)
+        '*' => (MUL, 1)
+        '%' => (MOD, 1)
+        '&' => (AND, 1)
+        '|' => (OR, 1)
+        '=' => (EQ, 1)
+        '!' => (EXCL, 1)
+        '$' => (DOLLAR, 1)
+        '^' => (CARET, 1)
+        '~' => (TILDE, 1)
+        '@' => (AT, 1)
+        '"' => (QUOTE_OPEN, 1)
+        '>' => if next == '=' { (GTE, 2) } else { (GT, 1) }
+        '<' => if next == '=' { (LTE, 2) } else { (LT, 1) }
+        '-' => {
+            if !is_digit(next) { return (MINUS, 1) }
+            let end = i + 2
+            while end < b.len() && is_digit(b[end]) { end += 1 }
+            (INTEGER_LITERAL, end - i)
+        }
+        '/' => {
+            if next == '/' {
+                let end = i + 2
+                while end < b.len() && b[end] != '\n' { end += 1 }
+                return (LINE_COMMENT, std.num.min(end + 1, b.len()) - i)
+            }
+            if next == '*' && i < l.no_close_from {
+                let end = i + 2
+                while end + 1 < b.len() {
+                    if b[end] == '*' && b[end + 1] == '/' { return (BLOCK_COMMENT, end + 2 - i) }
+                    end += 1
+                }
+                l.no_close_from = i
+            }
+            (DIV, 1)
+        }
+        '\'' => scan_char(b, i)
+        _ => if is_word(c) { scan_word(b, i) } else { (0, char_len(b, i)) }
+    }
+}
+
+priv fn scan_char(b: [u8], i: u64) -> (u8, u64) {
+    let c = byte_at(b, i + 1)
+    let at = i + 1
+    if c == '\\' {
+        at += 1
+        let e = byte_at(b, at)
+        if e != '\\' && e != '\'' { return (0, at + char_len(b, at) - i) }
+        at += 1
+    } else if c == '\n' || c == '\r' || c == '\'' || at >= b.len() {
+        return (0, at + char_len(b, at) - i)
+    } else {
+        at += char_len(b, at)
+    }
+    if byte_at(b, at) == '\'' { (CHAR_LITERAL, at + 1 - i) } else { (0, at + char_len(b, at) - i) }
+}
+
+priv fn scan_word(b: [u8], i: u64) -> (u8, u64) {
+    let end = i + 1
+    while end < b.len() && is_word(b[end]) { end += 1 }
+    let len = end - i
+    if len == 1 {
+        let c = b[i]
+        if c == '+' { return (PLUS, 1) }
+        if c == ':' { return (COLON, 1) }
+        if c == '.' && byte_at(b, end) == '%' { return (DOTMOD, 2) }
+    }
+    (word_kind(b[i..end]), len)
+}
+
+/// Which token a whole word is. Where several fit, the grammar's first one wins.
+priv fn word_kind(w: [u8]) -> u8 {
+    let c = w[0]
+    if is_digit(c) { return number_kind(w) }
+    match w.len() {
+        2 => if w == b"if" { return IF }
+        4 => {
+            if w == b"else" { return ELSE }
+            if w == b"case" { return CASE }
+            if w == b"calc" { return CALC }
+            if w == b"true" { return BOOLEAN_LITERAL }
+            if w == b"null" { return NULL_LITERAL }
+        }
+        5 => {
+            if w == b"while" { return WHILE }
+            if w == b"false" { return BOOLEAN_LITERAL }
+        }
+        6 => if w == b"return" { return RETURN }
+        7 => if w == b"default" { return DEFAULT }
+        _ => {}
+    }
+    if ends_with_array(w) { return TYPE_ARRAY }
+    if w.len() > 4 && w[0..4] == b"def_" { return DEF_TYPE }
+    if w.len() > 7 && w[0..7] == b"switch_" { return SWITCH_TYPE }
+    IDENTIFIER
+}
+
+priv fn ends_with_array(w: [u8]) -> bool { w.len() > 5 && w[w.len() - 5..] == b"array" }
+
+/// A word that starts with a digit: a literal, or an ordinary identifier.
+priv fn number_kind(w: [u8]) -> u8 {
+    if ends_with_array(w) { return TYPE_ARRAY }
+    if w.len() > 2 && w[0] == '0' {
+        let digits = w[2..]
+        if w[1] == 'x' || w[1] == 'X' {
+            for c in digits {
+                if !(is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return IDENTIFIER }
+            }
+            return HEX_LITERAL
+        }
+        if w[1] == 'b' || w[1] == 'B' {
+            for c in digits {
+                if c != '0' && c != '1' { return IDENTIFIER }
+            }
+            return BIN_LITERAL
+        }
+    }
+    let groups: u64 = 1
+    let after_digit = false
+    for c in w {
+        if is_digit(c) {
+            after_digit = true
+        } else if c == '_' && after_digit {
+            groups += 1
+            after_digit = false
+        } else {
+            return IDENTIFIER
+        }
+    }
+    if !after_digit { return IDENTIFIER }
+    match groups {
+        1 => INTEGER_LITERAL
+        3 => MAPZONE_LITERAL
+        5 => COORD_LITERAL
+        _ => IDENTIFIER
+    }
+}
+
+/// The token at `i` inside a string.
+priv fn scan_string(b: [u8], i: u64) -> (u8, u64) {
+    let c = b[i]
+    if c == '"' { return (QUOTE_CLOSE, 1) }
+    if c == '<' { return scan_tag(b, i) }
+    let end = i
+    while end < b.len() {
+        let t = b[end]
+        if t == '\n' || t == '\r' || t == '"' || t == '<' { break }
+        if t == '\\' {
+            let e = byte_at(b, end + 1)
+            if e != '"' && e != '<' && e != '\\' { break }
+            end += 1
+        }
+        end += 1
+    }
+    if end > i { return (STRING_TEXT, end - i) }
+    if c == '\\' { (0, 1 + char_len(b, i + 1)) } else { (0, 1) }
+}
+
+/// `<br>`, `<col=..>`, `</col>`, `<col=` before an expression, `<p,..>`, or the start of `<expression>`.
+priv fn scan_tag(b: [u8], i: u64) -> (u8, u64) {
+    if byte_at(b, i + 1) == 'p' && byte_at(b, i + 2) == ',' {
+        let end = tag_text_end(b, i + 3)
+        if end > i + 3 && byte_at(b, end) == '>' { return (STRING_P_TAG, end + 1 - i) }
+    }
+    let closing = byte_at(b, i + 1) == '/'
+    let from = if closing { i + 2 } else { i + 1 }
+    let name = tag_name_len(b, from)
+    if name == 0 { return (STRING_EXPR_START, 1) }
+    let at = from + name
+    let c = byte_at(b, at)
+    if c == '>' { return (if closing { STRING_CLOSE_TAG } else { STRING_TAG }, at + 1 - i) }
+    if c == '=' && !closing {
+        let end = tag_text_end(b, at + 1)
+        if end > at + 1 && byte_at(b, end) == '>' { return (STRING_TAG, end + 1 - i) }
+        return (STRING_PARTIAL_TAG, at + 1 - i)
+    }
+    (STRING_EXPR_START, 1)
+}
+
+/// Where the text from `i` first holds `<` or `>`, or the end.
+priv fn tag_text_end(b: [u8], i: u64) -> u64 {
+    let end = i
+    while end < b.len() && b[end] != '<' && b[end] != '>' { end += 1 }
+    end
+}
+
+/// The length of the tag name at `i`, provided `>` or `=` can follow it, else 0.
+priv fn tag_name_len(b: [u8], i: u64) -> u64 {
+    let end = i
+    while end < b.len() && end - i < 5 && b[end] >= 'a' && b[end] <= 'z' { end += 1 }
+    let w = b[std.num.min(i, b.len())..end]
+    match w.len() {
+        1 => if w == b"u" { return 1 }
+        2 => if w == b"br" || w == b"gt" || w == b"lt" { return 2 }
+        3 => if w == b"col" || w == b"str" || w == b"img" { return 3 }
+        4 => if w == b"shad" { return 4 }
+        _ => {}
+    }
+    0
+}

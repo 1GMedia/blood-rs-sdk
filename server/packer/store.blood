@@ -1,0 +1,114 @@
+namespace packer
+
+/// Packed files kept between builds, so that only changed sources are packed again. Each has the
+/// size and age of the source it was made from.
+pub struct Store {
+    priv zip_path: str
+    priv manifest_path: str
+    priv entries: Map<str, Vec<u8>> = Map.new()
+    priv stamps: Map<str, str> = Map.new()
+    priv changed: bool = false
+}
+
+/// Opens the store called `name`. A `fresh` one starts empty, as does one whose files are damaged.
+pub fn Store.open(b: Build, name: str, fresh: bool) -> Store needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let s = Store { zip_path: b.out(".cache/$name.zip"), manifest_path: b.out(".cache/$name.manifest.json") }
+    if fresh || !exists(s.zip_path)? { return s }
+    let bytes = read_bytes(s.zip_path)?
+    let limits = zip.Options { max_entries: 1 << 20, max_archive_bytes: 1 << 32, max_entry_bytes: 1 << 32, max_inflated_bytes: 1 << 32 }
+    let archive = zip.Archive.from_bytes_with(bytes, limits) catch {
+        e => {
+            log(.Warn, "${s.zip_path} is damaged and will be made again: $e")
+            return s
+        }
+    }
+    for e in archive.into_entries() { s.entries.insert(e.path.clone(), e.raw_compressed.clone()) }
+    s.stamps = read_manifest(s.manifest_path)?
+    s
+}
+
+/// The stamps by file name. A missing or damaged manifest has none, so everything is packed again.
+pub fn read_manifest(path: str) -> Map<str, str> needs { std.sys.Fs } fails { PackError } {
+    let out: Map<str, str> = Map.new()
+    if !exists(path)? { return out }
+    let text = read_text(path)?
+    std.json.decode<Map<str, str>>(text) catch { std.json.Bad { .. } => out }
+}
+
+/// Says which state of its source an entry was made from.
+pub fn FoundFile.stamp(f: FoundFile) -> str { "${f.size}:${f.modified / 1_000_000}" }
+
+/// The packed file, unless its source changed since.
+pub fn Store.current(s: Store, name: str, stamp: str) -> Option<view Vec<u8>> {
+    if s.stamps.get_view_str(name) is .Some(old) && old == stamp { s.entries.get_view_str(name) } else { .None }
+}
+
+/// The packed file, whatever its age.
+pub fn Store.bytes(s: Store, name: str) -> Option<view Vec<u8>> { s.entries.get_view_str(name) }
+
+pub fn Store.put(mut s: Store, name: str, stamp: str, move bytes: Vec<u8>) {
+    s.entries.insert(name.clone(), bytes)
+    s.stamps.insert(name.clone(), stamp.clone())
+    s.changed = true
+}
+
+/// Writes the store back if anything changed.
+pub fn Store.save(s: Store) needs { std.sys.Fs } fails { PackError } {
+    if !s.changed { return }
+    write_bytes(s.zip_path, zip_stored(s.entries)?)?
+    write_bytes(s.manifest_path, std.json.encode(s.stamps))?
+}
+
+/// An uncompressed zip of `entries`.
+pub fn zip_stored(entries: Map<str, Vec<u8>>) -> Vec<u8> fails { PackError } {
+    let archive = zip.Archive.new()
+    for name in entries.keys_view() {
+        let bytes = entries.get_view_str(name) ?? continue
+        archive.put(name, bytes.view_of(), .Stored) catch { e => fail PackError { message: "Cannot zip $name: $e" } }
+    }
+    archive.to_bytes()
+}
+
+/// Gzips every file of `files` into the client's archive `archive`, by the ids of their names.
+/// Files that did not change come from the store.
+pub fn pack_archive(mut b: Build, store_name: str, archive: u64, ids: Ids, files: Vec<FoundFile>, ext: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    // A new list may have moved every file, and a new program may pack them otherwise.
+    let fresh = b.files.older_than([ids.path(b.settings.src)], b.out("main_file_cache.idx$archive"))?
+    if fresh { b.cache.clear_archive(archive) }
+    let fill = b.cache.count(archive) == 0
+    let store = Store.open(b, store_name, fresh)?
+    for file in files {
+        let name = stem(file.path, ext)
+        let .Some(id) = ids.find(name) else { continue }
+        let stamp = file.stamp()
+        if store.current(name, stamp) is .Some(packed) {
+            if fill { let _ = b.cache.write(archive, id.to_u64(), packed.view_of(), 1) }
+            continue
+        }
+        let bytes = read_bytes(file.path)?
+        let packed: Vec<u8> = if bytes.is_empty() { [] } else { rsio.gzip(bytes) }
+        let _ = b.cache.write(archive, id.to_u64(), packed, 1)
+        store.put(name, stamp, move packed)
+    }
+    store.save()?
+}
+
+pub const MODELS: u64 = 1
+pub const ANIMS: u64 = 2
+pub const MIDIS: u64 = 3
+pub const MAPS: u64 = 4
+
+pub fn pack_graphics(mut b: Build) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let dir = "${b.settings.src}/models"
+    let models = b.ids.model.clone()
+    pack_archive(mut b, "graphics-models", MODELS, models, b.files.of_kind(dir, ".ob2"), ".ob2")?
+    let sets = b.ids.animset.clone()
+    pack_archive(mut b, "graphics-anims", ANIMS, sets, b.files.of_kind(dir, ".anim"), ".anim")?
+}
+
+pub fn pack_midi(mut b: Build) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let files = b.files.of_kind("${b.settings.src}/jingles", ".mid")
+    for f in b.files.of_kind("${b.settings.src}/songs", ".mid") { files.push(f.clone()) }
+    let ids = b.ids.midi.clone()
+    pack_archive(mut b, "midi", MIDIS, ids, files, ".mid")?
+}

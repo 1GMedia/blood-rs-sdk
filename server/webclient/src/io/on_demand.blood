@@ -1,0 +1,449 @@
+namespace client
+
+/// What the files that are fetched as they are needed hold.
+pub const MODELS: i32 = 0
+pub const ANIMS: i32 = 1
+pub const MIDIS: i32 = 2
+pub const MAPS: i32 = 3
+/// Not on the server: the locs of a map that came before it was needed.
+pub const MAP_AHEAD: i32 = 93
+
+/// Files asked of the server at once.
+priv const AT_ONCE: i32 = 10
+/// Files looked up in the browser's store at once.
+priv const LOOKUPS: u64 = 64
+priv const PART: i32 = 500
+/// Turns after which to ask for a file again.
+priv const ASK_AGAIN: i32 = 50
+
+@derive(Copy)
+priv struct MapFiles { square: i32, land: i32, loc: i32, free: bool }
+
+@derive(Copy, Eq)
+priv struct FileId { archive: i32, file: i32 }
+
+/// A file asked of the server, or about to be.
+priv struct Order {
+    id: FileId
+    urgent: bool
+    cycle: i32 = 0
+    sent: bool = false
+    /// Empty until its first part is here.
+    data: Vec<u8> = []
+}
+
+/// A file being looked up in the browser's store: `call` is the browser's number for it, and
+/// `priority` is 0 for one that is needed now.
+@derive(Copy)
+priv struct Lookup { id: FileId, priority: u8, call: i32 = -1 }
+
+@derive(Copy, Eq)
+priv enum LinkStage { Down, Opening, Greeting, Ready }
+
+/// A file that has come, or that the server does not have.
+pub struct Delivery { pub archive: i32, pub file: i32, pub data: Option<Vec<u8>> }
+
+/// Fetches files from the browser's store or the server: those needed now first, then the rest by
+/// priority.
+pub struct OnDemand {
+    versions: [Vec<i32>; 4]
+    crcs: [Vec<u32>; 4]
+    /// How soon to fetch each file nobody asked for yet; 0 for never.
+    priorities: [Vec<u8>; 4]
+    top_priority: u8 = 0
+    model_use: Vec<u8> = []
+    maps: Vec<MapFiles> = []
+    pub frame_count: i32 = 0
+    jingles: Vec<u8> = []
+
+    pub ingame: bool = false
+    /// Whether the browser keeps files for us.
+    pub stores: bool = true
+    /// How often the server could not be reached since it last could.
+    pub fail_count: i32 = 0
+    pub message: str = ""
+
+    /// Asked for and not yet delivered.
+    asked: Vec<FileId> = []
+    lookups: Vec<Lookup> = []
+    missing: Vec<FileId> = []
+    ahead: Vec<FileId> = []
+    pending: Vec<Order> = []
+    done: Vec<Delivery> = []
+
+    link: Stream = Stream.none()
+    stage: LinkStage = .Down
+    opened: f64 = -4000.0
+    active: bool = false
+    urgent: i32 = 0
+    extra: i32 = 0
+    loaded: i32 = 0
+    total: i32 = 0
+    /// The part that is arriving: where it goes and how much is left.
+    part_of: FileId = FileId { archive: -1, file: -1 }
+    part_at: u64 = 0
+    part_size: u64 = 0
+    idle: i32 = 0
+    quiet: i32 = 0
+}
+
+pub fn OnDemand.new(jag: rsio.Jagfile) -> OnDemand {
+    let versions: [Vec<i32>; 4] = [[], [], [], []]
+    let crcs: [Vec<u32>; 4] = [[], [], [], []]
+    let priorities: [Vec<u8>; 4] = [[], [], [], []]
+    let names: [str; 4] = ["model", "anim", "midi", "map"]
+    for i in 0..4 {
+        let name = names[i]
+        let v = config_file(jag, "${name}_version")
+        let c = config_file(jag, "${name}_crc")
+        let count = v.len() / 2
+        versions[i] = [v.g2() for _ in 0..count]
+        crcs[i] = [c.g4() for _ in 0..count]
+        priorities[i] = Vec.filled(count, 0)
+    }
+    let m = config_file(jag, "map_index")
+    let maps = [MapFiles { square: m.g2(), land: m.g2(), loc: m.g2(), free: m.g1() != 0 } for _ in 0..m.len() / 7]
+    OnDemand {
+        versions: move versions
+        crcs: move crcs
+        priorities: move priorities
+        maps
+        model_use: whole_file(jag, "model_index")
+        frame_count: (config_file(jag, "anim_index").len() / 2).to_i32()
+        jingles: whole_file(jag, "midi_index")
+    }
+}
+
+priv fn whole_file(jag: rsio.Jagfile, name: str) -> Vec<u8> {
+    let p = config_file(jag, name)
+    p.gdata(p.len())
+}
+
+pub fn OnDemand.count(d: OnDemand, archive: u64) -> i32 { d.versions[archive].len().to_i32() }
+
+/// The file with the land (`kind` 0) or locs of map square (`x`, `z`), or -1.
+pub fn OnDemand.map_file(d: OnDemand, x: i32, z: i32, kind: i32) -> i32 {
+    for m in d.maps { if m.square == (x << 8) + z { return if kind == 0 { m.land } else { m.loc } } }
+    -1
+}
+
+pub fn OnDemand.holds_locs(d: OnDemand, file: i32) -> bool {
+    for m in d.maps { if m.loc == file { return true } }
+    false
+}
+
+/// Bits that say where model `id` is used.
+pub fn OnDemand.model_use(d: OnDemand, id: i32) -> i32 { if id.to_u64() < d.model_use.len() { d.model_use[id.to_u64()].to_i32() } else { 0 } }
+
+pub fn OnDemand.is_jingle(d: OnDemand, id: i32) -> bool { id.to_u64() < d.jingles.len() && d.jingles[id.to_u64()] == 1 }
+
+priv fn OnDemand.exists(d: OnDemand, id: FileId) -> bool {
+    id.archive >= 0 && id.archive < 4 && id.file.to_u64() < d.versions[id.archive.to_u64()].len() && d.versions[id.archive.to_u64()][id.file.to_u64()] != 0
+}
+
+/// Asks for a file that is needed now.
+pub fn OnDemand.request(mut d: OnDemand, archive: i32, file: i32) {
+    let id = FileId { archive, file }
+    if !d.exists(id) || d.asked.contains(id) { return }
+    d.asked.push(id)
+    d.lookups.push(Lookup { id, priority: 0 })
+}
+
+/// How many files asked for have not come yet.
+pub fn OnDemand.remaining(d: OnDemand) -> u64 { d.asked.len() }
+
+/// Fetches a file when nothing more pressing is left, unless the browser has it.
+pub fn OnDemand.prefetch_priority(mut d: OnDemand, archive: i32, file: i32, priority: u8) {
+    let id = FileId { archive, file }
+    if d.stores && d.exists(id) { d.lookups.push(Lookup { id, priority }) }
+}
+
+/// Fetches a file with a priority before the others that have one.
+pub fn OnDemand.prefetch(mut d: OnDemand, archive: i32, file: i32) {
+    let id = FileId { archive, file }
+    if d.stores && d.exists(id) && d.priority(id) != 0 && d.top_priority != 0 { d.ahead.push(id) }
+}
+
+pub fn OnDemand.clear_prefetches(mut d: OnDemand) { d.ahead.clear() }
+
+pub fn OnDemand.prefetch_maps(mut d: OnDemand, members: bool) {
+    for i in 0..d.maps.len() {
+        let m = d.maps[i]
+        if !members && !m.free { continue }
+        d.prefetch_priority(MAPS, m.loc, 2)
+        d.prefetch_priority(MAPS, m.land, 2)
+    }
+}
+
+/// Whether files are still being looked up in the browser's store.
+pub fn OnDemand.is_looking(d: OnDemand) -> bool { !d.lookups.is_empty() }
+
+priv fn OnDemand.priority(d: OnDemand, id: FileId) -> u8 { d.priorities[id.archive.to_u64()][id.file.to_u64()] }
+
+priv fn OnDemand.set_priority(mut d: OnDemand, id: FileId, to: u8) { d.priorities[id.archive.to_u64()][id.file.to_u64()] = to }
+
+priv fn store_key(id: FileId) -> str { "${id.archive + 1}.${id.file}" }
+
+/// Takes the next file that has come.
+pub fn OnDemand.next(mut d: OnDemand) -> Option<Delivery> {
+    if d.done.is_empty() { return .None }
+    let got = d.done.remove(0) catch { _ => return .None }
+    let archive = if got.archive == MAP_AHEAD { MAPS } else { got.archive }
+    d.asked.retain { id => id.archive != archive || id.file != got.file }
+    .Some(move got)
+}
+
+/// One turn of work, a few times for every one of the game's.
+pub fn OnDemand.step(mut d: OnDemand, now: f64) needs { webhost.Browser } {
+    d.active = true
+    for i in 0..100 {
+        if !d.active { break }
+        d.active = false
+        d.look_up()
+        d.order_missing(now)
+        if d.urgent == 0 && i >= 5 { break }
+        d.order_extra(now)
+        d.read()
+    }
+
+    let any_urgent = false
+    for o in d.pending { if o.urgent { any_urgent = true } }
+    let loading = !d.pending.is_empty()
+    for i in 0..d.pending.len() {
+        if any_urgent && !d.pending[i].urgent { continue }
+        d.pending[i].cycle += 1
+        if d.pending[i].cycle > ASK_AGAIN {
+            d.pending[i].cycle = 0
+            d.send(i, now)
+        }
+    }
+    if loading {
+        d.idle += 1
+        if d.idle > 750 { d.hang_up() }
+    } else {
+        d.idle = 0
+        d.message = ""
+    }
+    if d.ingame && d.stage == .Ready && (d.top_priority > 0 || !d.stores) {
+        d.quiet += 1
+        if d.quiet > 500 {
+            d.quiet = 0
+            if !d.link.write([0, 0, 0, 10]) { d.idle = 5000 }
+        }
+    }
+}
+
+/// Asks the browser for the files at the front of the queue.
+priv fn OnDemand.look_up(mut d: OnDemand) needs { webhost.Browser } {
+    for i in 0..std.num.min(d.lookups.len(), LOOKUPS) {
+        if d.lookups[i].call == -1 { d.lookups[i].call = webhost.Browser.db_get(store_key(d.lookups[i].id)) }
+    }
+}
+
+/// Handles the browser's answer to a lookup. Returns false when it is somebody else's.
+pub fn OnDemand.found(mut d: OnDemand, call: i32, data: [u8]) -> bool {
+    let at = 0u64
+    while at < d.lookups.len() && d.lookups[at].call != call { at += 1 }
+    if at == d.lookups.len() { return false }
+    let l = d.lookups[at]
+    let _ = d.lookups.remove(at) catch { _ => l }
+    let good = d.is_current(l.id, data)
+    if l.priority == 0 {
+        if good { d.deliver(l.id, true, .Some(data.to_vec())) } else { d.missing.push(l.id) }
+    } else if !good {
+        d.set_priority(l.id, l.priority)
+        d.top_priority = std.num.max(d.top_priority, l.priority)
+        d.total += 1
+    }
+    true
+}
+
+/// Whether `data`, which ends with its version, is the file as the server has it now.
+priv fn OnDemand.is_current(d: OnDemand, id: FileId, data: [u8]) -> bool {
+    if data.len() < 2 { return false }
+    let end = data.len() - 2
+    let version = (data[end].to_i32() << 8) + data[end + 1].to_i32()
+    let archive = id.archive.to_u64()
+    version == d.versions[archive][id.file.to_u64()] && std.hash.crc32(data[..end]) == d.crcs[archive][id.file.to_u64()]
+}
+
+priv fn OnDemand.deliver(mut d: OnDemand, id: FileId, urgent: bool, move data: Option<Vec<u8>>) {
+    if !urgent && id.archive != MAPS { return }
+    d.done.push(Delivery {
+        archive: if urgent { id.archive } else { MAP_AHEAD }
+        file: id.file
+        data: match move data { .Some(bytes) => unpack_file(bytes), .None => .None }
+    })
+}
+
+/// A file without its compression and version, or `.None` when it is broken.
+priv fn unpack_file(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 2 { .None } else { rsio.gunzip(bytes[..bytes.len() - 2]) }
+}
+
+priv fn OnDemand.order(mut d: OnDemand, id: FileId, urgent: bool, now: f64) needs { webhost.Browser } {
+    d.set_priority(id, 0)
+    d.pending.push(Order { id, urgent })
+    d.send(d.pending.len() - 1, now)
+    d.active = true
+}
+
+priv fn OnDemand.order_missing(mut d: OnDemand, now: f64) needs { webhost.Browser } {
+    d.urgent = 0
+    d.extra = 0
+    for o in d.pending { if o.urgent { d.urgent += 1 } else { d.extra += 1 } }
+    while d.urgent < AT_ONCE && !d.missing.is_empty() {
+        let id = d.missing[0]
+        let _ = d.missing.remove(0) catch { _ => id }
+        if d.priority(id) != 0 { d.loaded += 1 }
+        d.order(id, true, now)
+        d.urgent += 1
+    }
+}
+
+priv fn OnDemand.order_extra(mut d: OnDemand, now: f64) needs { webhost.Browser } {
+    while d.urgent == 0 {
+        if d.extra >= AT_ONCE || d.top_priority == 0 { return }
+        while !d.ahead.is_empty() {
+            let id = d.ahead[0]
+            let _ = d.ahead.remove(0) catch { _ => id }
+            if d.priority(id) != 0 && d.order_one_extra(id, now) { return }
+        }
+        for archive in 0..4 {
+            for file in 0..d.priorities[archive].len() {
+                if d.priorities[archive][file] == d.top_priority && d.order_one_extra(FileId { archive: archive.to_i32(), file: file.to_i32() }, now) { return }
+            }
+        }
+        d.top_priority -= 1
+    }
+}
+
+/// Returns whether enough are on their way now.
+priv fn OnDemand.order_one_extra(mut d: OnDemand, id: FileId, now: f64) -> bool needs { webhost.Browser } {
+    d.order(id, false, now)
+    if d.loaded < d.total { d.loaded += 1 }
+    d.message = "Loading extra files - ${if d.total == 0 { 0 } else { d.loaded * 100 / d.total }}%"
+    d.extra += 1
+    d.extra == AT_ONCE
+}
+
+/// Asks the server for the file at `i` in `pending`, once the connection is there.
+priv fn OnDemand.send(mut d: OnDemand, i: u64, now: f64) needs { webhost.Browser } {
+    if d.stage == .Down {
+        if now - d.opened < 4000.0 { return }
+        d.opened = now
+        d.link = Stream.open()
+        d.stage = .Opening
+        for j in 0..d.pending.len() { d.pending[j].sent = false }
+    }
+    if d.stage != .Ready { return }
+    let id = d.pending[i].id
+    let mode: u8 = if d.pending[i].urgent { 2 } else if d.ingame { 0 } else { 1 }
+    if d.link.write([id.archive.to_u8(), (id.file >> 8 & 0xff).to_u8(), (id.file & 0xff).to_u8(), mode]) {
+        d.pending[i].sent = true
+        d.quiet = 0
+        d.fail_count = -10000
+    } else {
+        d.fail()
+    }
+}
+
+priv fn OnDemand.fail(mut d: OnDemand) needs { webhost.Browser } {
+    d.hang_up()
+    d.fail_count += 1
+}
+
+priv fn OnDemand.hang_up(mut d: OnDemand) needs { webhost.Browser } {
+    d.link.close()
+    d.stage = .Down
+    d.part_size = 0
+}
+
+/// Handles what happened to socket `id`. Returns false when it is somebody else's.
+pub fn OnDemand.socket(mut d: OnDemand, id: i32, kind: webhost.EventKind, bytes: [u8], now: f64) -> bool needs { webhost.Browser } {
+    if d.stage == .Down || d.link.id != id { return false }
+    if kind == .SocketOpen {
+        d.link.state = .Open
+        d.stage = .Greeting
+        if !d.link.write([15]) { d.fail() }
+    } else if kind == .SocketData {
+        d.link.receive(bytes)
+        if d.stage == .Greeting && d.link.available() >= 8 {
+            let _ = d.link.take(8)
+            d.stage = .Ready
+            d.idle = 0
+            for i in 0..d.pending.len() { if i < d.pending.len() && !d.pending[i].sent { d.send(i, now) } }
+        }
+        while d.stage == .Ready && d.read() {}
+    } else {
+        d.link.state = .Closed
+        if d.stage == .Ready { d.hang_up() } else { d.fail() }
+    }
+    true
+}
+
+/// Reads one header or one part, and returns whether there was one.
+priv fn OnDemand.read(mut d: OnDemand) -> bool needs { webhost.Browser } {
+    if d.stage != .Ready { return false }
+    let moved = false
+    if d.part_size == 0 && d.link.available() >= 6 {
+        moved = true
+        let head = rsio.Packet.from_vec(d.link.take(6))
+        let id = FileId { archive: head.g1(), file: head.g2() }
+        let size = head.g2()
+        let part = head.g1()
+        d.part_of = id
+        d.part_at = (part * PART).to_u64()
+        let matched = false
+        for i in 0..d.pending.len() {
+            if d.pending[i].id == id { matched = true }
+            if matched { d.pending[i].cycle = 0 }
+        }
+        if matched { d.idle = 0 }
+        if size == 0 {
+            d.complete(id, false)
+            return true
+        }
+        if part * PART >= size {
+            d.hang_up()
+            return true
+        }
+        d.part_size = min(PART, size - part * PART).to_u64()
+        for i in 0..d.pending.len() {
+            if d.pending[i].id != id || !d.pending[i].data.is_empty() { continue }
+            if part != 0 {
+                d.hang_up()
+                return true
+            }
+            d.pending[i].data = Vec.filled(size.to_u64(), 0)
+        }
+    }
+    if d.part_size > 0 && d.link.available() >= d.part_size {
+        moved = true
+        let bytes = d.link.take(d.part_size)
+        let last = false
+        for i in 0..d.pending.len() {
+            if d.pending[i].id != d.part_of { continue }
+            let end = d.part_at + d.part_size
+            for j in 0..bytes.len() { if d.part_at + j < d.pending[i].data.len() { d.pending[i].data[d.part_at + j] = bytes[j] } }
+            last = end >= d.pending[i].data.len()
+        }
+        d.part_size = 0
+        if last { d.complete(d.part_of, true) }
+    }
+    if moved { d.active = true }
+    moved
+}
+
+/// Hands over a file that came from the server, or that it does not have, and keeps it for next time.
+priv fn OnDemand.complete(mut d: OnDemand, id: FileId, exists: bool) needs { webhost.Browser } {
+    let at = 0u64
+    while at < d.pending.len() && d.pending[at].id != id { at += 1 }
+    if at == d.pending.len() { return }
+    let o = d.pending.remove(at) catch { _ => return }
+    if exists && d.stores { webhost.Browser.db_put(store_key(id), o.data) }
+    let urgent = o.urgent
+    d.deliver(id, urgent, if exists { .Some(move o.data) } else { .None })
+}
+
+pub fn OnDemand.stop(mut d: OnDemand) needs { webhost.Browser } { d.hang_up() }

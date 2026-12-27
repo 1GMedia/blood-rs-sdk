@@ -1,0 +1,210 @@
+/// Player save files, read without the game's configs so that a save can be searched and edited
+/// while the world runs.
+namespace packer.admin
+
+priv const SAVE_MAGIC: i32 = 0x2004
+/// The versions whose inventories sit where [[SaveFile.with_invs]] puts them.
+priv const OLDEST_EDITABLE: i32 = 7
+priv const NEWEST: i32 = 10
+
+pub const WORN: i32 = 94
+pub const BANK: i32 = 95
+/// How many slots a new bank has.
+pub const BANK_SLOTS: u64 = 576
+
+priv const SKILLS: u64 = 21
+
+/// Playtime was saved in ticks of this many milliseconds before version 10.
+priv const LEGACY_TICK_MS: i64 = 300
+
+@derive(Copy, Eq, Show)
+pub struct SaveItem {
+    pub obj: i32
+    pub count: i64
+}
+
+@derive(Eq, Show)
+pub struct SaveInv {
+    pub kind: i32
+    pub slots: Vec<Option<SaveItem>>
+}
+
+/// Which spot a player stands on.
+@derive(Copy, Eq, Show)
+pub struct SavePlace {
+    pub version: i32
+    pub x: i32
+    pub z: i32
+    pub level: i32
+}
+
+pub struct SaveFile {
+    pub place: SavePlace
+    /// The identity kits of the seven body parts, -1 for none.
+    pub body: Vec<i32>
+    pub colours: Vec<i32>
+    pub gender: i32
+    /// In ticks.
+    pub playtime: i32
+    pub playtime_ms: i64
+    /// The variables that differ from 0, by id.
+    pub vars: Map<i32, i32>
+    pub invs: Vec<SaveInv>
+    priv bytes: Vec<u8>
+    /// Where the count of inventories stands, and where the last one ends.
+    priv invs_at: (u64, u64)
+}
+
+priv fn bad_save(message: str) -> packer.PackError { packer.PackError { message: message.clone() } }
+
+/// Refuses bytes that are not a save or whose checksum is wrong.
+pub fn check_save(bytes: [u8]) fails { packer.PackError } {
+    if bytes.len < 13 || std.bytes.load_u16_be(bytes, 0).to_i32() != SAVE_MAGIC { fail bad_save("not a save file") }
+    if std.bytes.load_u32_be(bytes, bytes.len - 4) != std.hash.crc32(bytes[..bytes.len - 4]) {
+        fail bad_save("CRC mismatch on existing save")
+    }
+}
+
+/// Reads the coordinates, which every version keeps in the same bytes.
+pub fn save_place(bytes: [u8]) -> SavePlace fails { packer.PackError } {
+    check_save(bytes)?
+    let p = rsio.Packet.of(bytes)
+    p.skip(2)
+    SavePlace { version: p.g2(), x: p.g2(), z: p.g2(), level: p.g1() }
+}
+
+priv fn sealed(move bytes: Vec<u8>) -> Vec<u8> {
+    let out = move bytes
+    let crc = std.hash.crc32(out)
+    for shift in [24u32, 16, 8, 0] { out.push(((crc >> shift) & 0xff).to_u8()) }
+    out
+}
+
+/// The same save with the player on another spot.
+pub fn moved_save(bytes: [u8], x: i32, z: i32, level: i32) -> Vec<u8> fails { packer.PackError } {
+    check_save(bytes)?
+    let out: Vec<u8> = bytes[..bytes.len - 4].to_vec()
+    out[4] = (x >> 8).to_u8()
+    out[5] = (x & 0xff).to_u8()
+    out[6] = (z >> 8).to_u8()
+    out[7] = (z & 0xff).to_u8()
+    out[8] = level.to_u8()
+    sealed(move out)
+}
+
+/// Reads a save of version 5 or later: earlier ones do not say how large their inventories are.
+/// The checksum is the caller's to check.
+pub fn SaveFile.parse(bytes: [u8]) -> SaveFile fails { packer.PackError } {
+    let p = rsio.Packet.of(bytes)
+    if p.g2() != SAVE_MAGIC { fail bad_save("bad magic") }
+    let version = p.g2()
+    if version < 5 { fail bad_save("save version $version < 5 (no inv sizes)") }
+    if version > NEWEST { fail bad_save("save version $version is newer than $NEWEST") }
+    let place = SavePlace { version, x: p.g2(), z: p.g2(), level: p.g1() }
+    let body: Vec<i32> = []
+    for _ in 0..7 {
+        let part = p.g1()
+        body.push(if part == 255 { -1 } else { part })
+    }
+    let colours: Vec<i32> = [p.g1() for _ in 0..5]
+    let gender = p.g1()
+    p.skip(2)
+    let playtime = p.g4s()
+    p.skip(SKILLS * 5)
+    let vars: Map<i32, i32> = Map.new()
+    for i in 0..p.g2() {
+        let id = if version >= 7 { p.g2() } else { i }
+        let value = if version >= 7 { p.gvarint().to_i32() } else { p.g4s() }
+        if value != 0 { vars.insert(id, value) }
+    }
+    let from = p.pos
+    let invs: Vec<SaveInv> = []
+    for _ in 0..p.g1() {
+        let kind = p.g2()
+        let slots: Vec<Option<SaveItem>> = []
+        for _ in 0..p.g2() {
+            if p.overrun { break }
+            slots.push(read_slot(mut p))
+        }
+        invs.push(SaveInv { kind, slots })
+    }
+    let to = p.pos
+    let playtime_ms = read_playtime_ms(mut p, version) ?? playtime.to_i64() * LEGACY_TICK_MS
+    if p.overrun { fail bad_save("the save ends early") }
+    SaveFile { place, body, colours, gender, playtime, playtime_ms, vars, invs, bytes: bytes.to_vec(), invs_at: (from, to) }
+}
+
+priv fn read_slot(mut p: rsio.Packet) -> Option<SaveItem> {
+    let obj = p.g2() - 1
+    if obj == -1 { return .None }
+    let few = p.g1()
+    .Some(SaveItem { obj, count: if few == 255 { p.g4s().to_i64() } else { few.to_i64() } })
+}
+
+/// Reads on from the inventories to the time played, which only version 10 saves.
+priv fn read_playtime_ms(mut p: rsio.Packet, version: i32) -> Option<i64> {
+    if version < 10 { return .None }
+    let zones = p.g1()
+    p.skip(zones.to_u64() * 4 + 2 + 1 + 8)
+    let recovering = p.g2()
+    p.skip(recovering.to_u64() * 6 + SKILLS * 4)
+    .Some(p.g8())
+}
+
+/// A checked save of a version whose inventories can be replaced.
+pub fn SaveFile.open(bytes: [u8]) -> SaveFile fails { packer.PackError } {
+    check_save(bytes)?
+    let version = std.bytes.load_u16_be(bytes, 2).to_i32()
+    if version < OLDEST_EDITABLE || version > NEWEST {
+        fail bad_save("save version $version outside $OLDEST_EDITABLE-$NEWEST; refusing to patch")
+    }
+    SaveFile.parse(bytes)?
+}
+
+/// The same save with other inventories.
+pub fn SaveFile.with_invs(s: SaveFile, invs: [SaveInv]) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p1(invs.len.to_i32())
+    for inv in invs {
+        p.p2(inv.kind)
+        p.p2(inv.slots.len().to_i32())
+        for slot in inv.slots {
+            let .Some(item) = slot else {
+                p.p2(0)
+                continue
+            }
+            p.p2(item.obj + 1)
+            if item.count >= 0 && item.count < 255 {
+                p.p1(item.count.to_i32())
+            } else {
+                p.p1(255)
+                p.p4(item.count.to_i32())
+            }
+        }
+    }
+    let all = s.bytes.view_of()
+    let out: Vec<u8> = all[..s.invs_at.0].to_vec()
+    out.push_bytes(p.written())
+    out.push_bytes(all[s.invs_at.1..all.len - 4])
+    sealed(move out)
+}
+
+pub fn SaveFile.inv(s: SaveFile, kind: i32) -> Option<view SaveInv> {
+    let at = s.invs.find_index({ inv => inv.kind == kind })?
+    s.invs.get_view(at)
+}
+
+pub fn SaveFile.varp(s: SaveFile, id: i32) -> i32 { s.vars.get_cloned(id) ?? 0 }
+
+/// The slot of the bank that holds `obj`.
+pub fn SaveFile.bank_slot(s: SaveFile, obj: i32) -> Option<u64> {
+    let bank = s.inv(BANK)?
+    bank.slots.find_index({ slot => slot is .Some(item) && item.obj == obj })
+}
+
+/// How many slots of `inv` hold something.
+pub fn SaveInv.used(inv: SaveInv) -> u64 {
+    let n: u64 = 0
+    for slot in inv.slots { if slot.is_some() { n += 1 } }
+    n
+}

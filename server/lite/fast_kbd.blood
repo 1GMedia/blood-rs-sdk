@@ -1,0 +1,163 @@
+namespace lite
+
+/// The text of the file that switches the fast King Black Dragon attack on.
+pub const FAST_KBD_MODE: str = "kbd-fast-attack-v4"
+
+pub const KBD_NAME: str = "King black dragon"
+
+/// At this many hitpoints or fewer, protection from magic is worth its prayer points.
+priv const PROTECT_MAGIC_HP: i32 = 65
+
+/// The tiles of the dragon's lair.
+priv const LAIR_X: (i32, i32) = (2688, 2752)
+priv const LAIR_Z: (i32, i32) = (9792, 9856)
+
+/// Loot that means the player has to leave before the next fight.
+priv const FORBIDDEN_LOOT: [str; 6] = ["coins", "gold ring", "uncut sapphire", "uncut emerald", "uncut ruby", "uncut diamond"]
+
+priv fn is_forbidden(name: str) -> bool {
+    let lower = name.lower()
+    for f in FORBIDDEN_LOOT { if lower == f { return true } }
+    false
+}
+
+priv fn valuables(state: sdk.WorldState) -> u64 {
+    let n: u64 = 0
+    for i in state.inventory { if !i.name.lower().ends_with("bones") && !is_forbidden(i.name) { n += 1 } }
+    n
+}
+
+/// Whether the player is in the lair, free to act, with nothing on but a rune two-handed sword and
+/// with room for loot. Outside of that the client starts no fight by itself.
+pub fn is_fast_kbd_policy(state: sdk.WorldState) -> bool {
+    let .Some(p) = state.player else { return false }
+    if p.is_dead || p.world_x < LAIR_X.0 || p.world_x >= LAIR_X.1 || p.world_z < LAIR_Z.0 || p.world_z >= LAIR_Z.1 { return false }
+    if state.modal_open || state.dialog.is_open { return false }
+    if state.equipment.len() != 1 || state.equipment[0].name.lower() != "rune 2h sword" { return false }
+    if state.inventory.any({ i => is_forbidden(i.name) }) { return false }
+    valuables(state) < 3
+}
+
+/// The one NPC the client may attack before it publishes the state.
+pub fn fast_kbd_target(state: sdk.WorldState) -> Option<i32> {
+    if !is_fast_kbd_policy(state) { return .None }
+    for n in state.nearby_npcs { if n.name == KBD_NAME && (n.reachable ?? true) { return .Some(n.index) } }
+    .None
+}
+
+/// The prayers to switch on right before the first attack. The server handles buttons before
+/// attacks, so they count for that same swing.
+pub fn fast_kbd_prayers_on(state: sdk.WorldState) -> Vec<i32> {
+    let .Some(p) = state.player else { return [] }
+    if !is_fast_kbd_policy(state) || state.prayers.prayer_points <= 0 { return [] }
+    let level = state.prayers.prayer_level
+    let wanted: Vec<i32> = []
+    // Strength, then attack: the best the level allows.
+    if level >= 31 { wanted.push(10) } else if level >= 13 { wanted.push(4) } else if level >= 4 { wanted.push(1) }
+    if level >= 34 { wanted.push(11) } else if level >= 16 { wanted.push(5) } else if level >= 7 { wanted.push(2) }
+    // Protect from Magic
+    if p.hp <= PROTECT_MAGIC_HP && level >= 37 { wanted.push(12) }
+    // Protect Item
+    if valuables(state) > 0 && level >= 25 { wanted.push(8) }
+    wanted.retain({ i => !(state.prayers.active_prayers.get_cloned(i.to_u64()) ?? false) })
+    wanted
+}
+
+/// The prayers to switch off once the dragon is gone. `pending` says it was there before.
+pub fn fast_kbd_prayers_off(state: sdk.WorldState, pending: bool) -> Vec<i32> {
+    if !pending || !is_fast_kbd_policy(state) || state.nearby_npcs.any({ n => n.name == KBD_NAME }) { return [] }
+    let out: Vec<i32> = []
+    for i in 0..state.prayers.active_prayers.len() { if state.prayers.active_prayers[i] { out.push(i.to_i32()) } }
+    out
+}
+
+/// Attacks the King Black Dragon on the tick it appears. An SDK program is one trip through the
+/// gateway slower. It reports what it sent in the state, so that the program does not repeat it.
+pub struct FastKbd {
+    /// The last state allowed a fight.
+    priv eligible: bool = false
+    priv was_visible: bool = false
+    /// The same, for the check that comes before the state is collected.
+    priv raw_was_visible: bool = false
+    priv last_state: Option<sdk.WorldState> = .None
+    priv attack_tick: i32 = -1
+    priv on_tick: i32 = -1
+    priv on_prayers: Vec<i32> = []
+    priv off_tick: i32 = -1
+    /// The dragon was there, and the prayers are still on.
+    priv off_pending: bool = false
+}
+
+/// Attacks before the state is collected, going by what the last one allowed.
+pub fn FastKbd.before_state(mut f: FastKbd, mut c: Client, game: Game, tick: i32) {
+    let target: Option<i32> = if f.eligible { c.find_npc(game, KBD_NAME) } else { .None }
+    if target is .Some(index) && f.attack_tick != tick {
+        if !f.raw_was_visible && f.last_state is .Some(state) {
+            let wanted = fast_kbd_prayers_on(state)
+            f.pray(mut c, game, wanted, tick)
+        }
+        f.attack(mut c, game, index, tick)
+    }
+    f.raw_was_visible = target is .Some(_)
+}
+
+/// Acts on a state and notes in it what was sent.
+pub fn FastKbd.on_state(mut f: FastKbd, mut c: Client, game: Game, mut state: sdk.WorldState, tick: i32) {
+    let target = fast_kbd_target(state)
+    if target is .Some(index) && f.attack_tick != tick {
+        let wanted = fast_kbd_prayers_on(state)
+        f.pray(mut c, game, wanted, tick)
+        f.attack(mut c, game, index, tick)
+    }
+    if f.attack_tick == tick { state.fast_kbd_attack_tick = .Some(tick) }
+    if f.on_tick == tick { state.fast_kbd_prayer_on = .Some(sdk.PrayerPackets { tick, prayer_indices: f.on_prayers.clone() }) }
+
+    let visible = target is .Some(_)
+    let eligible = is_fast_kbd_policy(state)
+    if f.was_visible && !visible && eligible { f.off_pending = true }
+    if visible || !eligible { f.off_pending = false }
+    if f.off_tick != tick {
+        let sent = toggle(mut c, game, fast_kbd_prayers_off(state, f.off_pending), "runner-fast KBD removal")
+        if !sent.is_empty() {
+            f.off_tick = tick
+            state.fast_kbd_prayer_off = .Some(sdk.PrayerPackets { tick, prayer_indices: sent })
+        }
+    }
+    if f.off_pending && !state.prayers.active_prayers.any({ on => on }) { f.off_pending = false }
+    f.eligible = eligible
+    f.was_visible = visible
+    f.raw_was_visible = visible
+    f.last_state = .Some(state.clone())
+}
+
+priv fn FastKbd.pray(mut f: FastKbd, mut c: Client, game: Game, wanted: [i32], tick: i32) {
+    let sent = toggle(mut c, game, wanted, "runner-fast KBD publication")
+    if !sent.is_empty() {
+        f.on_tick = tick
+        f.on_prayers = sent
+    }
+}
+
+priv fn FastKbd.attack(mut f: FastKbd, mut c: Client, game: Game, index: i32, tick: i32) {
+    if !(c.use_npc(game, index, 2) is .Refused { .. }) { f.attack_tick = tick }
+}
+
+/// Presses prayer buttons and returns those that were sent.
+priv fn toggle(mut c: Client, game: Game, prayers: [i32], reason: str) -> Vec<i32> {
+    let sent: Vec<i32> = []
+    for i in prayers {
+        let outcome = c.execute(game, .TogglePrayer { prayer_index: i, reason: reason.clone() })
+        if outcome is .Done { result } && result.success { sent.push(i) }
+    }
+    sent
+}
+
+/// The first NPC with exactly this name.
+pub fn Client.find_npc(c: Client, game: Game, name: str) -> Option<i32> {
+    for index in c.npc_ids {
+        let .Some(npc) = c.npcs.get_view(index) else { continue }
+        let .Some(kind) = game.npcs.get(npc.kind) else { continue }
+        if kind.name is .Some(n) && n == name { return .Some(index) }
+    }
+    .None
+}

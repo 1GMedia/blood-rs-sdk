@@ -1,0 +1,51 @@
+namespace client
+
+priv struct Entry<V> { key: i64, used: u64, value: V }
+
+/// Up to `room` values by key. A new one takes the place of the one unused for longest.
+pub struct Cache<V> {
+    room: u64
+    entries: Vec<Entry<V>> = []
+    index: std.Map<i64, u64> = std.Map.new()
+    clock: u64 = 0
+}
+
+pub fn Cache.new<V>(room: u64) -> Cache<V> { Cache { room } }
+
+/// Where the value for `key` is, for `at`, until the next `put`. Finding it counts as using it.
+pub fn Cache.find<V>(mut c: Cache<V>, key: i64) -> Option<u64> {
+    let found = c.index.get_cloned(key)
+    if found is .Some(at) {
+        c.clock += 1
+        c.entries[at].used = c.clock
+    }
+    found
+}
+
+pub fn Cache.at<V>(c: Cache<V>, at: u64) -> view V { c.entries[at].value }
+
+/// Keeps `value` and says where it is.
+pub fn Cache.put<V>(mut c: Cache<V>, key: i64, move value: V) -> u64 {
+    c.clock += 1
+    let e = Entry { key, used: c.clock, value: move value }
+    if c.index.get_cloned(key) is .Some(at) {
+        c.entries[at] = move e
+        return at
+    }
+    let at = c.entries.len()
+    if at < c.room {
+        c.entries.push(move e)
+    } else {
+        at = 0
+        for i in 1..c.entries.len() { if c.entries[i].used < c.entries[at].used { at = i } }
+        let _ = c.index.remove(c.entries[at].key)
+        c.entries[at] = move e
+    }
+    c.index.insert(key, at)
+    at
+}
+
+pub fn Cache.clear<V>(mut c: Cache<V>) {
+    c.entries.clear()
+    c.index.clear()
+}

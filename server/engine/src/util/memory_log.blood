@@ -1,0 +1,97 @@
+namespace engine
+
+/// Samples of how much memory the process uses, kept to look back at after it ran out.
+///
+/// The samples also go to `<role>.jsonl` in the directory that `MEMORY_DIAGNOSTICS_DIR` names. A
+/// full file becomes `<role>.jsonl.1`.
+pub struct MemoryLog {
+    priv role: str
+    priv dir: str
+    priv history: std.VecDeque<str>
+    /// When a failure to write was last reported, in milliseconds since 1970.
+    priv complained: i64 = 0
+}
+
+/// How often to take a sample.
+pub const MEMORY_SAMPLE_MS: u64 = 30_000
+
+priv const MAX_HISTORY: u64 = 120
+priv const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024
+
+pub fn MemoryLog.new(role: str) -> MemoryLog needs { std.sys.Env } {
+    MemoryLog { role: role.clone(), dir: std.sys.Env.var("MEMORY_DIAGNOSTICS_DIR") ?? "", history: std.VecDeque.new() }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// The bytes a line like `VmRSS:  123 kB` of a `/proc` file gives, or 0.
+priv fn proc_bytes(text: str, name: str) -> i64 {
+    for line in text.split("\n") {
+        if line.starts_with("$name:") { return (leading_int(line[name.len() + 1..]) ?? 0).to_i64() * 1024 }
+    }
+    0
+}
+
+priv fn read_proc(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+/// The memory in use now, as a JSON object. `context` says what the process was doing.
+priv fn MemoryLog.sample(l: MemoryLog, context: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let status = read_proc("/proc/self/status")
+    let machine = read_proc("/proc/meminfo")
+    let rss = proc_bytes(status, "VmRSS")
+    let process = std.json.object()
+    process.push("at", std.json.Value.from_i64(now_ms()))
+    process.push("role", .Str { value: l.role.clone() })
+    process.push("pid", std.json.Value.from_i64(std.os.current_pid().to_i64()))
+    process.push("rss", std.json.Value.from_i64(rss))
+    let native = std.json.object()
+    native.push("current", std.json.Value.from_i64(rss))
+    native.push("peak", std.json.Value.from_i64(proc_bytes(status, "VmHWM")))
+    let system: std.json.Value = .Null
+    if !machine.is_empty() {
+        let o = std.json.object()
+        for name in ["MemTotal", "MemAvailable", "SwapTotal", "SwapFree"] { o.push(name, std.json.Value.from_i64(proc_bytes(machine, name))) }
+        system = (move o).finish()
+    }
+    let all = std.json.object()
+    all.push("process", (move process).finish())
+    all.push("native", (move native).finish())
+    all.push("system", system)
+    // Threads share this process, so there are none to list.
+    all.push("workers", std.json.object().finish())
+    all.push("context", context)
+    (move all).finish()
+}
+
+/// Takes a sample and keeps it.
+pub fn MemoryLog.record(mut l: MemoryLog, context: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let line = std.json.encode(l.sample(context))
+    l.history.push_back(line.clone())
+    if l.history.len() > MAX_HISTORY { let _ = l.history.pop_front() }
+    if l.dir.is_empty() { return }
+    let written = try append_sample(l.dir, "${l.dir}/${l.role}.jsonl", line)
+    if written is .Err(e) && now_ms() - l.complained > 60_000 {
+        l.complained = now_ms()
+        std.sys.Stdio.eprintln("[memory] could not persist sample: ${e.kind}")
+    }
+}
+
+priv fn append_sample(dir: str, path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len >= MAX_FILE_BYTES { std.sys.Fs.rename(path, "$path.1")? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { let _ = (try std.sys.Fs.close(move fd)) }
+    std.sys.Fs.write_all(fd, "$line\n")?
+}
+
+/// The memory in use now as JSON, with the samples kept so far when `with_history`.
+pub fn MemoryLog.json(l: MemoryLog, context: std.json.Value, with_history: bool) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.json.encode(l.sample(context))
+    if !with_history { return now }
+    let lines: Vec<str> = []
+    for i in 0..l.history.len() { if l.history.get(i) is .Some(line) { lines.push(line.to_owned()) } }
+    "${now[..now.len() - 1]},\"history\":[${std.text.join(lines, ",")}]}"
+}

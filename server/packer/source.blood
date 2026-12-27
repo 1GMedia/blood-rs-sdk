@@ -1,0 +1,43 @@
+namespace packer
+
+/// The lines of a config or script file, trimmed, without comments and empty lines.
+pub fn source_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { PackError } {
+    strip_comments(path, read_text(path)?)?
+}
+
+/// Drops `//` and `/* */` comments. A block comment that starts and ends on one line only takes that
+/// part of the line; one that spans lines takes the rest of the first and the start of the last.
+pub fn strip_comments(path: str, text: str) -> Vec<str> fails { PackError } {
+    let out: Vec<str> = []
+    let first_open: u64 = 0
+    let depth: u64 = 0
+    let number: u64 = 0
+    for raw in text.lines_views() {
+        number += 1
+        let line = raw.trim()
+        if depth > 0 {
+            while (try line.find("/*")).ok() is .Some(at) {
+                line = line[at + 2..].trim_start()
+                depth += 1
+            }
+            while depth > 0 && (try line.find("*/")).ok() is .Some(at) {
+                line = line[at + 2..].trim_start()
+                depth -= 1
+            }
+            if depth > 0 { continue }
+        }
+        if (try line.find("//")).ok() is .Some(at) { line = line[..at].trim_end() }
+        if (try line.find("/*")).ok() is .Some(open) {
+            if (try line.find("*/")).ok() is .Some(close) {
+                line = "${line[..open]}${line[close + 2..]}".trim()
+            } else {
+                line = line[..open].trim_end()
+                depth += 1
+                if first_open == 0 { first_open = number }
+            }
+        }
+        if !line.is_empty() { out.push(move line) }
+    }
+    if depth > 0 { fail PackError { message: "$path has an unclosed multi-line comment! Line: $first_open" } }
+    out
+}

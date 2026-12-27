@@ -1,0 +1,162 @@
+namespace web
+
+/// `text` made safe inside HTML text and quoted attributes.
+pub fn escape_html(text: str) -> str {
+    let out = std.text.with_capacity(text.len() + 16)
+    let from: u64 = 0
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let entity: view str = match bytes[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#039;"
+            _ => ""
+        }
+        if entity.len() > 0 {
+            out.push(text[from..i])
+            out.push(entity)
+            from = i + 1
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// How long ago `then_ms` was, in its largest whole unit: `12s ago`, `3h ago`.
+pub fn time_ago(then_ms: i64, now_ms: i64) -> str {
+    let seconds = (now_ms - then_ms).div_floor(1000)
+    if seconds < 60 { return "${seconds}s ago" }
+    if seconds < 3600 { return "${seconds / 60}m ago" }
+    if seconds < 86400 { return "${seconds / 3600}h ago" }
+    "${seconds / 86400}d ago"
+}
+
+/// `ms` as its two largest units: `45s`, `3m 20s`, `5h 12m`.
+pub fn format_duration(ms: i64) -> str {
+    let seconds = ms.div_floor(1000)
+    if seconds < 60 { return "${seconds}s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "${minutes}m ${seconds % 60}s" }
+    "${minutes / 60}h ${minutes % 60}m"
+}
+
+/// The `Content-Type` of a file the public site serves.
+pub fn site_mime(path: str) -> str { known_mime(path) ?? "text/plain" }
+
+/// The `Content-Type` of a file whose kind the site does not otherwise vouch for.
+pub fn file_mime(path: str) -> str {
+    match extension(path) {
+        ".json" => "application/json"
+        ".jsonl" => "application/jsonl"
+        _ => known_mime(path) ?? "application/octet-stream"
+    }
+}
+
+priv fn known_mime(path: str) -> Option<str> {
+    match extension(path) {
+        ".js" | ".mjs" => .Some("application/javascript")
+        ".css" => .Some("text/css")
+        ".html" => .Some("text/html")
+        ".wasm" => .Some("application/wasm")
+        ".sf2" => .Some("application/octet-stream")
+        ".jpg" | ".jpeg" => .Some("image/jpeg")
+        ".gif" => .Some("image/gif")
+        ".png" => .Some("image/png")
+        _ => .None
+    }
+}
+
+/// The extension of the last path segment with its dot, or an empty text. A leading dot is part of
+/// the name, so `.env` has none.
+priv fn extension(path: str) -> str {
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '/' { return "" }
+        if bytes[i] == '.' {
+            return if i == 0 || bytes[i - 1] == '/' { "" } else { path[i..].clone() }
+        }
+    }
+    ""
+}
+
+/// The integer `text` starts with, after white space and a sign, ignoring what follows it.
+pub fn parse_int(text: str) -> Option<i64> {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] == ' ' || (bytes[i] >= 9 && bytes[i] <= 13)) { i += 1 }
+    let negative = i < bytes.len() && bytes[i] == '-'
+    if i < bytes.len() && (bytes[i] == '-' || bytes[i] == '+') { i += 1 }
+    let start = i
+    let value: i64 = 0
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+        // Larger numbers than any setting or id: stop growing rather than overflow.
+        if value < 100_000_000_000_000_000 { value = value * 10 + (bytes[i] - '0').to_i64() }
+        i += 1
+    }
+    if i == start { return .None }
+    .Some(if negative { -value } else { value })
+}
+
+/// `parse_int` as a 32-bit value, or `fallback` when there is no number or it does not fit.
+pub fn parse_i32(text: str, fallback: i32) -> i32 {
+    match parse_int(text) {
+        .Some(n) if n >= -2147483648 && n <= 2147483647 => n.to_i32()
+        _ => fallback
+    }
+}
+
+/// The length of `text` in UTF-16 units, the way browsers count characters.
+pub fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    let bytes: [u8] = text
+    for b in bytes {
+        if b < 0x80 || b >= 0xc0 { n += 1 }
+        if b >= 0xf0 { n += 1 }
+    }
+    n
+}
+
+/// The longest start of `text` with at most `max` UTF-16 units, never splitting a character.
+pub fn utf16_prefix(text: str, max: u64) -> str {
+    let bytes: [u8] = text
+    let units: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 0x80 && b < 0xc0 { continue }
+        units += if b >= 0xf0 { 2 } else { 1 }
+        if units > max { return text[..i].clone() }
+    }
+    text.clone()
+}
+
+/// `n` in base 36, in lower case.
+pub fn base36(n: u64) -> str {
+    let digits: Vec<u8> = []
+    let rest = n
+    loop {
+        let d = (rest % 36).to_u8()
+        digits.push(if d < 10 { d + '0' } else { d - 10 + 'a' })
+        rest = rest / 36
+        if rest == 0 { break }
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+
+/// The wall clock in milliseconds since 1970.
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// `ms` since 1970 as `2026-01-31T09:05:00.000Z`.
+pub fn iso_time(ms: i64) -> str {
+    let at = std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 })
+    let millis = ms.rem_floor(1000)
+    "${std.time.format_date(at.date)}T${pad2(at.time.hour.to_u64())}:${pad2(at.time.minute.to_u64())}:${pad2(at.time.second.to_u64())}.${pad3(millis.to_u64())}Z"
+}
+
+
+priv fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn pad3(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }

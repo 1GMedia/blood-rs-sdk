@@ -1,0 +1,102 @@
+namespace web
+
+/// The flags that matter to a route: blocked tiles and walls. The SDK clears doors itself, from the
+/// list that comes with them.
+priv const ROUTE_FLAGS: i32 = 0xff | 0x100 | 0x40000 | 0x200000 | -0x80000000
+
+/// The packed maps, in one archive or loose in a directory. Neither always has all of them.
+priv struct MapFiles {
+    dir: str
+    archive: Option<zip.Archive>
+}
+
+/// The collision of the whole world as `{tiles, zones, doors}`, or none when it cannot be read.
+priv fn export_collision(config: Config) -> Option<str> needs { World, std.sys.Fs, std.sys.Stdio } {
+    let maps = MapFiles { dir: "${config.pack_dir}/server/maps", archive: .None }
+    if read_file("${config.pack_dir}/.cache/maps-server.zip") is .Some(bytes) {
+        match (try zip.Archive.from_bytes(bytes)) {
+            .Ok(a) => maps.archive = .Some(a)
+            .Err(e) => std.sys.Stdio.eprintln("exportCollision: failed to read maps zip, falling back to dir only: $e")
+        }
+    }
+    let squares = maps.squares()
+    std.sys.Stdio.eprintln("Exporting collision data for ${squares.len()} mapsquares...")
+
+    let w = std.json.Writer.with_capacity(1 << 20)
+    let zones: Vec<(i32, i32, i32)> = []
+    let flags: Vec<i32> = []
+    w.begin_object()
+    w.key("tiles")
+    w.begin_array()
+    for level in 0..4 {
+        for (mx, mz) in squares {
+            for zone in 0..64 {
+                let x = (mx << 6) + (zone.to_i32() >> 3 << 3)
+                let z = (mz << 6) + ((zone.to_i32() & 7) << 3)
+                if !World.zone_flags(x, z, level.to_i32(), mut flags) { continue }
+                zones.push((level.to_i32(), x, z))
+                for i in 0..std.num.min(flags.len(), 64) {
+                    let blocked = flags[i] & ROUTE_FLAGS
+                    if blocked != 0 { put_numbers(mut w, [level.to_i32(), x + (i.to_i32() >> 3), z + (i.to_i32() & 7), blocked]) }
+                }
+            }
+        }
+    }
+    w.end_array()
+    w.key("zones")
+    w.begin_array()
+    for (level, x, z) in zones { put_numbers(mut w, [level, x, z]) }
+    w.end_array()
+    w.key("doors")
+    w.begin_array()
+    for (mx, mz) in squares {
+        let .Some(locs) = maps.read("l${mx}_$mz") else { continue }
+        for d in scan_doors(mx, mz, locs, maps.read("m${mx}_$mz") ?? [], { id => World.door_loc(id) }) {
+            put_numbers(mut w, [d.level, d.x, d.z, d.shape, d.angle, if d.blockrange { 1 } else { 0 }])
+        }
+    }
+    w.end_array()
+    w.end_object()
+    .Some((move w).finish())
+}
+
+priv fn put_numbers(mut w: std.json.Writer, numbers: [i32]) {
+    w.begin_array()
+    for n in numbers { w.i64(n.to_i64()) }
+    w.end_array()
+}
+
+/// The mapsquares that either place has ground for.
+priv fn MapFiles.squares(m: MapFiles) -> Vec<(i32, i32)> needs { std.sys.Fs } {
+    let found: Vec<(i32, i32)> = []
+    if m.archive is .Some(a) { for e in a.entries() { add_square(mut found, e.path) } }
+    for e in ((try std.sys.Fs.list(m.dir)).ok() ?? []) { add_square(mut found, e.name) }
+    found.sort()
+    found.dedup()
+    found
+}
+
+/// Adds the square that a file like `m50_51` belongs to.
+priv fn add_square(mut found: Vec<(i32, i32)>, name: str) {
+    if !name.starts_with("m") { return }
+    let square = name[1..].clone()
+    let parts = square.split("_")
+    if parts.len() < 2 { return }
+    if digits(parts[0], 3) is .Some(mx) && digits(parts[1], 3) is .Some(mz) { found.push((mx.to_i32(), mz.to_i32())) }
+}
+
+priv fn MapFiles.read(m: MapFiles, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if read_file("${m.dir}/$name") is .Some(bytes) { return .Some(bytes) }
+    let .Some(a) = m.archive else { return .None }
+    (try a.bytes(name, zip.Options.default())).ok()
+}
+
+/// `GET /api/exportCollision`: every tile that blocks, every zone of the world, and every door.
+priv fn collision_reply(ask: Ask) -> Option<http.Response> needs { Site } {
+    if ask.path != "/api/exportCollision" { return .None }
+    if !(ask.method is .Get) { return .Some(plain_reply(405, "Method Not Allowed").with_header("Allow", "GET")) }
+    .Some(match Site.collision() {
+        .Some(json) => own_json(200, json)
+        .None => own_json(500, "{\"success\":false,\"error\":\"the maps cannot be read\"}")
+    })
+}

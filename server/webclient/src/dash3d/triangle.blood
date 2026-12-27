@@ -1,0 +1,345 @@
+namespace client
+
+/// A triangle on screen: each corner's position and its shade.
+@derive(Copy)
+pub struct Tri {
+    pub xa: i32
+    pub xb: i32
+    pub xc: i32
+    pub ya: i32
+    pub yb: i32
+    pub yc: i32
+    pub a: i32 = 0
+    pub b: i32 = 0
+    pub c: i32 = 0
+}
+
+/// The plane a texture lies on, in camera space: its origin and the ends of its two axes.
+@derive(Copy)
+pub struct Plane {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub xb: i32
+    pub yb: i32
+    pub zb: i32
+    pub xc: i32
+    pub yc: i32
+    pub zc: i32
+}
+
+/// One side of a triangle as rows go by: x in 16.16 and a scaled shade.
+@derive(Copy)
+priv struct Edge { x: i32, shade: i32, dx: i32, dshade: i32 }
+
+@inline
+@overflow(wrap)
+priv fn Edge.next(mut e: Edge) {
+    e.x += e.dx
+    e.shade += e.dshade
+}
+
+/// Moves an edge that starts above the canvas down to row 0.
+@inline
+@overflow(wrap)
+priv fn Edge.from_row(e: Edge, y: i32) -> Edge {
+    if y < 0 { Edge { x: e.x - e.dx * y, shade: e.shade - e.dshade * y, ..e } } else { e }
+}
+
+/// The rows a triangle covers: `upper` rows between `left` and `right`, then `lower` more with one
+/// of them replaced by `turn`.
+@derive(Copy)
+priv struct Scan {
+    y: i32
+    upper: i32
+    lower: i32
+    left: Edge
+    right: Edge
+    turn: Edge
+    turns_left: bool
+}
+
+/// Splits a triangle into rows. Shades are scaled up by `scale` bits. `.None` when it starts below
+/// row `rows`.
+@inline
+@overflow(wrap)
+priv fn scan(t: Tri, rows: i32, scale: i32) -> Option<Scan> {
+    let p = t
+    if t.ya > t.yb || t.ya > t.yc {
+        p = if t.yb <= t.yc {
+            Tri { xa: t.xb, xb: t.xc, xc: t.xa, ya: t.yb, yb: t.yc, yc: t.ya, a: t.b, b: t.c, c: t.a }
+        } else {
+            Tri { xa: t.xc, xb: t.xa, xc: t.xb, ya: t.yc, yb: t.ya, yc: t.yb, a: t.c, b: t.a, c: t.b }
+        }
+    }
+    if p.ya >= rows { return .None }
+    let ab = Edge { x: p.xa << 16, shade: p.a << scale, dx: div((p.xb - p.xa) << 16, p.yb - p.ya), dshade: div((p.b - p.a) << scale, p.yb - p.ya) }
+    let ac = Edge { dx: div((p.xc - p.xa) << 16, p.yc - p.ya), dshade: div((p.c - p.a) << scale, p.yc - p.ya), ..ab }
+    let bc = Edge { x: p.xb << 16, shade: p.b << scale, dx: div((p.xc - p.xb) << 16, p.yc - p.yb), dshade: div((p.c - p.b) << scale, p.yc - p.yb) }
+    let y = max(p.ya, 0)
+    let to_b = min(p.yb, rows)
+    let to_c = min(p.yc, rows)
+    let short = ab.from_row(p.ya)
+    let long = ac.from_row(p.ya)
+    if to_b < to_c {
+        let mid = max(to_b, 0)
+        let turn = bc.from_row(to_b)
+        let long_left = (y != mid && ac.dx < ab.dx) || (y == mid && ac.dx > bc.dx)
+        .Some(Scan {
+            y
+            upper: mid - y
+            lower: to_c - mid
+            left: if long_left { long } else { short }
+            right: if long_left { short } else { long }
+            turn
+            turns_left: !long_left
+        })
+    } else {
+        let mid = max(to_c, 0)
+        let turn = Edge { x: p.xc << 16, shade: p.c << scale, ..bc }.from_row(to_c)
+        let c_left = (y != mid && ac.dx < ab.dx) || (y == mid && bc.dx > ab.dx)
+        .Some(Scan {
+            y
+            upper: mid - y
+            lower: to_b - mid
+            left: if c_left { long } else { short }
+            right: if c_left { short } else { long }
+            turn
+            turns_left: c_left
+        })
+    }
+}
+
+/// Where row pixels `from..to` start in the canvas and how many there are, cut to the canvas.
+@inline
+@overflow(wrap)
+priv fn row_span(line: i32, from: i32, to: i32, len: u64) -> (u64, u64) {
+    let start = max(line + from, 0).to_u64()
+    let end = std.num.min(max(line + to, 0).to_u64(), len)
+    (start, std.num.max(start, end))
+}
+
+/// Fills one row, blending with the pixel to the right of each when `trans` is set.
+@inline
+@overflow(wrap)
+priv fn paint(mut px: [i32], start: u64, end: u64, rgb: i32, trans: i32) {
+    if end > px.len() { return }
+    if trans == 0 {
+        for i in start..end { px[i] = rgb }
+    } else {
+        for i in start..end { px[i] = rgb + dim(if i + 1 < px.len() { px[i + 1] } else { 0 }, trans) }
+    }
+}
+
+/// Fills a triangle with `rgb`.
+@overflow(wrap)
+pub fn Raster.flat(mut r: Raster, t: Tri, rgb: i32) {
+    let .Some(s) = scan(t, r.to.max_y, 0) else { return }
+    let last = r.to.last_x()
+    let trans = r.trans
+    let ink = if trans == 0 { rgb } else { dim(rgb, 256 - trans) }
+    let line = s.y * r.to.width
+    let rows = s.upper
+    for lower in 0..2 {
+        for _ in 0..rows {
+            let from = s.left.x >> 16
+            let to = s.right.x >> 16
+            if r.crosses {
+                to = min(to, last)
+                from = max(from, 0)
+            }
+            if from < to {
+                let (start, end) = row_span(line, from, to, r.to.px.len())
+                paint(mut r.to.px, start, end, ink, trans)
+            }
+            s.left.next()
+            s.right.next()
+            line += r.to.width
+        }
+        if lower == 0 {
+            if s.turns_left { s.left = s.turn } else { s.right = s.turn }
+            rows = s.lower
+        }
+    }
+}
+
+/// Fills a triangle, blending the corners' colours along the lightness axis of the colour table.
+@overflow(wrap)
+pub fn Raster.gouraud(mut r: Raster, t: Tri) {
+    let .Some(s) = scan(t, r.to.max_y, 15) else { return }
+    let last = r.to.last_x()
+    let line = s.y * r.to.width
+    let rows = s.upper
+    for lower in 0..2 {
+        for _ in 0..rows {
+            gouraud_row(mut r.to.px, r.colours, line, s.left.x >> 16, s.right.x >> 16, s.left.shade >> 7, s.right.shade >> 7, last, r.crosses, r.low_detail, r.trans)
+            s.left.next()
+            s.right.next()
+            line += r.to.width
+        }
+        if lower == 0 {
+            if s.turns_left { s.left = s.turn } else { s.right = s.turn }
+            rows = s.lower
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn gouraud_row(mut px: [i32], colours: [i32], line: i32, xa: i32, xb: i32, a: i32, b: i32, last: i32, crosses: bool, low_detail: bool, trans: i32) {
+    if xa >= xb { return }
+    let from = xa
+    let to = xb
+    let shade = a
+    let step: i32 = 0
+    if crosses {
+        if !low_detail || xb - xa > 3 { step = (b - a) / (xb - xa) }
+        to = min(to, last)
+        if from < 0 {
+            shade -= from * step
+            from = 0
+        }
+        if from >= to { return }
+        if low_detail { step <<= 2 }
+    } else if !low_detail {
+        step = (b - a) / (xb - xa)
+    } else if xb - xa > 3 {
+        step = ((b - a) * (32768 / ((xb - xa) >> 2))) >> 15
+    }
+    let run: u64 = if low_detail { 4 } else { 1 }
+    let (at, end) = row_span(line, from, to, px.len())
+    while at < end {
+        let rgb = cell(colours, shade >> 8)
+        let stop = std.num.min(at + run, end)
+        paint(mut px, at, stop, if trans == 0 { rgb } else { dim(rgb, 256 - trans) }, trans)
+        at = stop
+        shade += step
+    }
+}
+
+/// How a texture's coordinates run over the screen: a value at the axis, and its steps for eight
+/// pixels right and one row down.
+@derive(Copy)
+priv struct Slope { at: i32, right: i32, down: i32 }
+
+/// Fills a triangle with texture `id`, darkened by the corners' shades (0 to 127).
+///
+/// The perspective divide is made every eighth pixel, and the coordinates run straight between.
+@overflow(wrap)
+pub fn Raster.textured(mut r: Raster, t: Tri, p: Plane, id: i32) {
+    if !light_texture(mut r, id.to_u64()) { return }
+    let .Some(s) = scan(t, r.to.max_y, 16) else { return }
+    let vx = p.x - p.xb
+    let vy = p.y - p.yb
+    let vz = p.z - p.zb
+    let hx = p.xc - p.x
+    let hy = p.yc - p.y
+    let hz = p.zc - p.z
+    let u = Slope { at: (hx * p.y - hy * p.x) << 14, right: (hy * p.z - hz * p.y) << 8, down: (hz * p.x - hx * p.z) << 5 }
+    let v = Slope { at: (vx * p.y - vy * p.x) << 14, right: (vy * p.z - vz * p.y) << 8, down: (vz * p.x - vx * p.z) << 5 }
+    let w = Slope { at: (vy * hx - vx * hy) << 14, right: (vz * hy - vy * hz) << 8, down: (vx * hz - vz * hx) << 5 }
+    let dy = s.y - r.origin_y
+    u.at += u.down * dy
+    v.at += v.down * dy
+    w.at += w.down * dy
+    let last = r.to.last_x()
+    let line = s.y * r.to.width
+    let rows = s.upper
+    let tex: view Texture = r.textures[id.to_u64()]
+    for lower in 0..2 {
+        for _ in 0..rows {
+            if r.low_mem {
+                texture_row<Small>(mut r.to.px, tex.texels, line, s.left.x >> 16, s.right.x >> 16, s.left.shade >> 8, s.right.shade >> 8, last, r.crosses, r.origin_x, u, v, w, tex.see_through)
+            } else {
+                texture_row<Large>(mut r.to.px, tex.texels, line, s.left.x >> 16, s.right.x >> 16, s.left.shade >> 8, s.right.shade >> 8, last, r.crosses, r.origin_x, u, v, w, tex.see_through)
+            }
+            s.left.next()
+            s.right.next()
+            line += r.to.width
+            u.at += u.down
+            v.at += v.down
+            w.at += w.down
+        }
+        if lower == 0 {
+            if s.turns_left { s.left = s.turn } else { s.right = s.turn }
+            rows = s.lower
+        }
+    }
+}
+
+/// The two texture sizes. `BITS` is log2 of the width.
+priv trait TexelSize { fn bits() -> i32; }
+@derive(Copy)
+priv struct Small {}
+@derive(Copy)
+priv struct Large {}
+impl TexelSize for Small { @inline fn bits() -> i32 { 6 } }
+impl TexelSize for Large { @inline fn bits() -> i32 { 7 } }
+
+@inline
+@overflow(wrap)
+priv fn texture_row<S: TexelSize>(mut px: [i32], texels: [i32], line: i32, xa: i32, xb: i32, a: i32, b: i32, last: i32, crosses: bool, origin_x: i32, us: Slope, vs: Slope, ws: Slope, see_through: bool) {
+    if xa >= xb { return }
+    let bits = TexelSize.bits<S>()
+    let from = xa
+    let to = xb
+    let shade = a
+    let step: i32 = 0
+    if crosses {
+        step = (b - a) / (xb - xa)
+        to = min(to, last)
+        if from < 0 {
+            shade -= from * step
+            from = 0
+        }
+        if from >= to { return }
+        step <<= 12
+    } else if xb - xa > 7 {
+        step = ((b - a) * (32768 / ((xb - xa) >> 3))) >> 6
+    }
+    shade <<= 9
+    let dx = from - origin_x
+    let u = us.at + (us.right >> 3) * dx
+    let v = vs.at + (vs.right >> 3) * dx
+    let w = ws.at + (ws.right >> 3) * dx
+    let depth = w >> (bits * 2)
+    // The highest coordinate, one row short of the end.
+    let top: i32 = ((1 << bits) - 1) << bits
+    let cu: i32 = 0
+    let cv: i32 = 0
+    if depth != 0 {
+        cu = max(min(div(u, depth), top), 0)
+        cv = div(v, depth)
+    }
+    let nu: i32 = 0
+    let nv: i32 = 0
+    let at = line + from
+    let left = to - from
+    while left > 0 {
+        u += us.right
+        v += vs.right
+        w += ws.right
+        let depth = w >> (bits * 2)
+        if depth != 0 {
+            nu = max(min(div(u, depth), top), 7)
+            nv = div(v, depth)
+        }
+        let du = (nu - cu) >> 3
+        let dv = (nv - cv) >> 3
+        // Two bits of shade pick one of the four light levels; the rest halve the colour.
+        cu += if bits == 6 { shade >> 3 & 0xc0000 } else { shade & 0x600000 }
+        let dark = shade.to_u32() >> 23
+        for _ in 0..min(left, 8) {
+            let rgb = (cell(texels, (cv & top) + (cu >> bits)).to_u32() >> (dark & 31)).to_i32()
+            let to = at.to_u64()
+            if (!see_through || rgb != 0) && to < px.len() { px[to] = rgb }
+            at += 1
+            cu += du
+            cv += dv
+        }
+        left -= 8
+        cu = nu
+        cv = nv
+        shade += step
+    }
+}

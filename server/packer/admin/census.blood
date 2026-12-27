@@ -1,0 +1,207 @@
+/// Counts of who holds which objects, over every save and the exchange's offers.
+namespace packer.admin
+
+/// How many copies of an object there are, and how many players hold one.
+@derive(Copy, Eq, Show)
+pub struct Held {
+    pub copies: i64
+    pub holders: i64
+}
+
+/// Every object held on the server.
+pub struct Census {
+    pub files: i64 = 0
+    pub skipped: i64 = 0
+    /// Objects in offers and collection boxes, which `items` counts too.
+    pub ge_items: i64 = 0
+    pub items: Map<i32, Held> = Map.new()
+    /// The last holder counted per object. Each holder's stacks are added together.
+    priv last: Map<i32, str> = Map.new()
+}
+
+/// Counts a stack. All of one holder's stacks must come before the next holder's.
+pub fn Census.add(mut c: Census, obj: i32, count: i64, holder: str) {
+    let held = c.items.get_cloned(obj) ?? Held { copies: 0, holders: 0 }
+    held.copies += count
+    if c.last.get_cloned(obj) != .Some(holder.clone()) {
+        held.holders += 1
+        c.last.insert(obj, holder.clone())
+    }
+    c.items.insert(obj, held)
+}
+
+priv fn is_save(name: str) -> bool { name.ends_with(".sav") }
+
+priv fn save_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { packer.PackError } {
+    let entries = std.sys.Fs.list(dir) catch { e => fail refused("$e") }
+    let names: Vec<str> = [entry.name.clone() for entry in entries if is_save(entry.name)]
+    names.sort()
+    names
+}
+
+priv struct GeOffer {
+    priv id: i64
+    priv owner: str
+    priv slot: i64
+    priv item: i64
+    priv side: str
+    priv quantity: i64
+    priv remaining: i64
+    priv filled: i64
+    priv state: str
+    priv items: i64
+    priv coins: i64
+}
+
+/// What the exchange holds for the offer: what a seller has not sold, or a buyer not collected.
+priv fn GeOffer.held(o: GeOffer) -> i64 {
+    if o.side != "sell" { return o.items }
+    if o.slot >= 0 { o.remaining } else { 0 }
+}
+
+priv const OFFER_FIELDS: str = "SELECT id, owner, slot, item, side, quantity, remaining, filled, state, items, coins FROM offers"
+
+priv fn read_offers(rows: bsqlite.RowSet) -> Vec<GeOffer> {
+    [
+        GeOffer {
+            id: accounts.cell_int(rows, i, 0)
+            owner: accounts.cell_text(rows, i, 1)
+            slot: accounts.cell_int(rows, i, 2)
+            item: accounts.cell_int(rows, i, 3)
+            side: accounts.cell_text(rows, i, 4)
+            quantity: accounts.cell_int(rows, i, 5)
+            remaining: accounts.cell_int(rows, i, 6)
+            filled: accounts.cell_int(rows, i, 7)
+            state: accounts.cell_text(rows, i, 8)
+            items: accounts.cell_int(rows, i, 9)
+            coins: accounts.cell_int(rows, i, 10)
+        } for i in 0..rows.len()
+    ]
+}
+
+priv fn all_offers(ledger: str) -> Vec<GeOffer> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(ledger)?
+    defer bsqlite.Database.close(move db)
+    read_offers(accounts.db_query(mut db, "$OFFER_FIELDS ORDER BY owner", [])?)
+}
+
+/// Counts every object in the saves in `players` and the offers in the ledger. Files that are no
+/// save, and a ledger that cannot be read, are left out.
+pub fn take_census(players: str, ledger: str) -> Census needs { std.sys.Fs, std.sys.Clock } fails { packer.PackError } {
+    let c = Census {}
+    for name in save_files(players)? {
+        c.files += 1
+        let bytes = packer.read_bytes("$players/$name")?
+        match try SaveFile.parse(bytes) {
+            .Ok(save) => {
+                let holder = name[..name.len() - 4].clone()
+                for inv in save.invs {
+                    for slot in inv.slots { if slot is .Some(item) { c.add(item.obj, item.count, holder) } }
+                }
+            }
+            .Err(_) => c.skipped += 1
+        }
+    }
+    if !packer.exists(ledger)? { return c }
+    for offer in all_offers(ledger) ?? [] {
+        let held = offer.held()
+        if held <= 0 { continue }
+        c.add(offer.item.to_i32(), held, "ge:${offer.owner}")
+        c.ge_items += held
+    }
+    c
+}
+
+/// `{"files":..,"skipped":..,"geItems":..,"items":{"<id>":[copies,holders]}}`, by id.
+pub fn Census.to_json(c: Census) -> str {
+    let ids: Vec<i32> = [id for id in c.items.keys()]
+    ids.sort()
+    let items: Vec<str> = []
+    for id in ids {
+        let held = c.items.get_cloned(id) ?? continue
+        items.push("\"$id\":[${held.copies},${held.holders}]")
+    }
+    "{\"files\":${c.files},\"skipped\":${c.skipped},\"geItems\":${c.ge_items},\"items\":{${std.text.join(items, ",")}}}"
+}
+
+/// The form a census is stored in.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CensusFile {
+    priv files: i64
+    priv skipped: i64
+    priv ge_items: i64
+    priv items: Map<str, Vec<i64>>
+}
+
+pub fn Census.from_json(text: str) -> Census fails { packer.PackError } {
+    let file = std.json.decode<CensusFile>(text) catch { e => fail refused("not a census: ${e.format()}") }
+    let c = Census { files: file.files, skipped: file.skipped, ge_items: file.ge_items }
+    for key in file.items.keys() {
+        let id = number_in(key) ?? fail refused("not a census: '$key' is no object id")
+        let held = file.items.get_cloned(key) ?? []
+        if held.len() != 2 { fail refused("not a census: object $id needs its copies and holders") }
+        c.items.insert(id.to_i32(), Held { copies: held[0], holders: held[1] })
+    }
+    c
+}
+
+priv fn inv_name(kind: i32) -> str {
+    match kind {
+        93 => "inv"
+        WORN => "worn"
+        BANK => "bank"
+        _ => "inv$kind"
+    }
+}
+
+/// Prints every stack of `objs` in the saves in `players`, and every offer and trade of them.
+pub fn print_owners(objs: Vec<i32>, players: str, ledger: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { packer.PackError } {
+    let rows: Vec<str> = []
+    let skipped: Vec<str> = []
+    let total: i64 = 0
+    let names = save_files(players)?
+    for name in names {
+        let bytes = packer.read_bytes("$players/$name")?
+        match try SaveFile.parse(bytes) {
+            .Ok(save) => for inv in save.invs {
+                for at in 0..inv.slots.len() {
+                    let .Some(item) = inv.slots[at] else { continue }
+                    if !objs.contains(item.obj) { continue }
+                    total += item.count
+                    rows.push("  ${name[..name.len() - 4]}\t${inv_name(inv.kind)}[$at]\tobj ${item.obj}\tx${item.count}")
+                }
+            }
+            .Err(e) => skipped.push("  $name: ${e.message}")
+        }
+    }
+    packer.say("scanned ${names.len()} saves in $players; ${rows.len()} stacks, $total items total")
+    for row in rows { packer.say(row) }
+    if !skipped.is_empty() {
+        packer.say("skipped ${skipped.len()}:")
+        for line in skipped { packer.say(line) }
+    }
+    if !packer.exists(ledger)? {
+        packer.say("\nGE db $ledger: there is no such file")
+        return
+    }
+    try { print_offers(objs, ledger)? } catch { e => packer.say("\nGE db $ledger: $e") }
+}
+
+priv fn print_offers(objs: Vec<i32>, ledger: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let ids = std.text.join(["$id" for id in objs], ",")
+    let db = bsqlite.Database.open(ledger)?
+    defer bsqlite.Database.close(move db)
+    let offers = read_offers(accounts.db_query(mut db, "$OFFER_FIELDS WHERE item IN ($ids) ORDER BY id", [])?)
+    packer.say("\nGE offers touching obj $ids: ${offers.len()}")
+    let escrow: i64 = 0
+    let boxed: i64 = 0
+    for o in offers {
+        if o.side == "sell" { escrow += o.held() } else { boxed += o.held() }
+        packer.say("  #${o.id} ${o.owner} ${o.side} slot=${o.slot} qty=${o.quantity} remaining=${o.remaining} filled=${o.filled} state=${o.state} itemsInBox=${o.items} coins=${o.coins} held=${o.held()}")
+    }
+    packer.say("sell escrow: $escrow, uncollected in buy boxes: $boxed")
+    let trades = accounts.db_query(mut db, "SELECT COUNT(*), COALESCE(SUM(quantity),0) FROM trades WHERE item IN ($ids)", [])?
+    packer.say("GE trades ever: ${accounts.cell_int(trades, 0, 0)} (${accounts.cell_int(trades, 0, 1)} items)")
+}

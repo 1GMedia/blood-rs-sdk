@@ -1,0 +1,109 @@
+namespace lite
+
+/// The generator the reference values were made with.
+@overflow(wrap)
+priv fn rnd(mut seed: u32, n: u32) -> i32 {
+    seed = seed * 1_103_515_245 + 12_345
+    ((seed >> 16) % n).to_i32()
+}
+
+@overflow(wrap)
+priv fn mix(mut h: i32, v: i32) { h = h * 31 + v }
+
+priv fn random_map(mut seed: u32) -> CollisionMap {
+    let map = CollisionMap.new()
+    for _ in 0..500 {
+        let x = 1 + rnd(mut seed, 102)
+        let z = 1 + rnd(mut seed, 102)
+        let kind = rnd(mut seed, 4)
+        let shape = rnd(mut seed, 4)
+        let angle = rnd(mut seed, 4)
+        let sight = rnd(mut seed, 2) == 1
+        let width = 1 + rnd(mut seed, 3)
+        let length = 1 + rnd(mut seed, 3)
+        match kind {
+            0 => map.add_loc(x, z, width, length, angle, sight)
+            1 => map.block_ground(x, z)
+            _ => map.add_wall(x, z, shape, angle, sight)
+        }
+    }
+    map
+}
+
+priv const WALLS: [i32; 5] = [0, 1, 2, 3, 9]
+
+// The expected values come from the TypeScript client.
+test "collision flags and reach rules match the browser client" {
+    let seed: u32 = 12_345
+    let map = random_map(mut seed)
+    let h: i32 = 0
+    for f in map.flags { mix(mut h, f) }
+    assert h == 1_868_632_065
+
+    h = 0
+    for _ in 0..20_000 {
+        let x = 2 + rnd(mut seed, 30)
+        let z = 2 + rnd(mut seed, 30)
+        let dx = x + rnd(mut seed, 5) - 2
+        let dz = z + rnd(mut seed, 5) - 2
+        let angle = rnd(mut seed, 4)
+        let wall = WALLS[rnd(mut seed, 5).to_u64()]
+        let decor = 4 + rnd(mut seed, 5)
+        let width = 1 + rnd(mut seed, 2)
+        let length = 1 + rnd(mut seed, 2)
+        let sides = rnd(mut seed, 16)
+        mix(mut h, if map.reaches_wall(x, z, dx, dz, wall, angle) { 1 } else { 0 })
+        mix(mut h, if map.reaches_decor(x, z, dx, dz, decor, angle) { 1 } else { 0 })
+        mix(mut h, if map.reaches_area(x, z, dx, dz, width, length, sides) { 1 } else { 0 })
+    }
+    assert h == 609_896_218
+}
+
+test "routes match the browser client, and the flood agrees with them" {
+    let seed: u32 = 12_345
+    let map = random_map(mut seed)
+    for _ in 0..200_000 { let _ = rnd(mut seed, 2) }
+    let h: i32 = 0
+    let found: i32 = 0
+    for _ in 0..400 {
+        let x = 1 + rnd(mut seed, 102)
+        let z = 1 + rnd(mut seed, 102)
+        let goal = Goal { x: 1 + rnd(mut seed, 102), z: 1 + rnd(mut seed, 102) }
+        let kind = rnd(mut seed, 4)
+        let angle = rnd(mut seed, 4)
+        let shape = 1 + rnd(mut seed, 10)
+        let width = 1 + rnd(mut seed, 3)
+        let length = 1 + rnd(mut seed, 3)
+        let sides = rnd(mut seed, 16)
+        if kind == 2 { goal = Goal { angle, wall: shape, ..goal } }
+        if kind == 3 { goal = Goal { width, length, blocked_sides: sides, ..goal } }
+        let route = find_route(map, x, z, goal, kind == 0)
+        if kind != 0 { assert flood(map, x, z, .None).reaches(map, goal) == (route is .Some(_)) }
+        let p = rsio.Packet.new()
+        if route is .Some(r) {
+            found += 1
+            mix(mut h, 1)
+            if r.turns.is_empty() {
+                mix(mut h, 0)
+                mix(mut h, 0)
+            } else {
+                mix(mut h, r.end.0)
+                mix(mut h, r.end.1)
+                p.p1(if kind == 0 { lite.client_prot.MOVE_GAMECLICK } else { lite.client_prot.MOVE_OPCLICK })
+                r.write(mut p, 3200, 3200, true)
+            }
+        } else {
+            for _ in 0..3 { mix(mut h, 0) }
+        }
+        for b in p.written() { mix(mut h, b.to_i32()) }
+    }
+    assert found == 393
+    assert h == 1_304_577_599
+}
+
+test "a route from outside the build area is refused" {
+    let map = CollisionMap.new()
+    assert find_route(map, -1, 5, Goal { x: 3, z: 3 }) is .None
+    assert find_route(map, 5, 104, Goal { x: 3, z: 3 }) is .None
+    assert !flood(map, -5, 0, .None).has(0, 0)
+}

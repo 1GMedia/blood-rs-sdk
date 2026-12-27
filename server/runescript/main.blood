@@ -1,0 +1,41 @@
+namespace runescript
+
+const USAGE: str = "usage: runescript CONFIG.json
+
+Compiles RuneScript sources. CONFIG.json holds `symbols`, one table for each kind, and may hold
+`sourcePaths`, `excludePaths`, `checkPointers`, `features` and `writer`.
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 || args[0] == "--help" {
+            std.sys.Stdio.eprintln(USAGE)
+            return if args.len() == 1 { 0 } else { 2 }
+        }
+        run_config(args[0]) catch {
+            CompileError { log } => {
+                std.sys.Stdio.write_out(log) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(log) }
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Unable to read or write '$path'.")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("'${args[0]}' is not UTF-8 text.")
+                1
+            }
+            std.json.Bad => {
+                std.sys.Stdio.eprintln("'${args[0]}' is not a valid configuration.")
+                1
+            }
+        }
+    }
+}
+
+priv fn run_config(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CompileError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let (symbols, options) = parse_config(std.sys.Fs.read_text(path)?)?
+    std.sys.Stdio.write_out(compile(symbols, options)?)?
+    0
+}

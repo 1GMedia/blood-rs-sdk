@@ -1,0 +1,70 @@
+namespace lite
+
+pub fn Client.read_zone(mut c: Client, mut buf: rsio.Packet) {
+    c.zone_x = buf.g1()
+    c.zone_z = buf.g1()
+}
+
+/// Puts a zone of eight by eight tiles back to how the map has it. The server sends what is left
+/// there afterwards.
+pub fn Client.reset_zone(mut c: Client) {
+    let x = c.scene.base_x + c.zone_x
+    let z = c.scene.base_z + c.zone_z
+    for tx in x..x + 8 {
+        for tz in z..z + 8 { let _ = c.ground.remove(pack_coord(c.level, tx, tz)) }
+    }
+    c.scene.reset_zone(c.level, x, z)
+}
+
+/// Handles a packet about one tile of the current zone. False for one that is not about a tile.
+pub fn Client.handle_zone(mut c: Client, opcode: i32, mut buf: rsio.Packet) -> bool {
+    let size = zone_packet_size(opcode)
+    if size == 0 { return false }
+    let at = buf.g1()
+    let sx = c.zone_x + ((at >> 4) & 7)
+    let sz = c.zone_z + (at & 7)
+    let body = rsio.Packet.from_vec(buf.gdata(size - 1))
+    if buf.overrun || !in_scene(sx, sz) { return true }
+    let x = c.scene.base_x + sx
+    let z = c.scene.base_z + sz
+    let tile = pack_coord(c.level, x, z)
+    match opcode {
+        lite.server_prot.LOC_ADD_CHANGE => {
+            let info = body.g1()
+            c.scene.add_loc(c.level, x, z, LocPlace { id: body.g2(), shape: info >> 2, angle: info & 3 })
+        }
+        lite.server_prot.LOC_DEL => c.scene.remove_loc(c.level, x, z, body.g1() >> 2)
+        lite.server_prot.OBJ_ADD => {
+            let id = body.g2()
+            c.ground.push_entry(tile, GroundObj { id, count: body.g2() })
+        }
+        lite.server_prot.OBJ_REVEAL => {
+            let obj = GroundObj { id: body.g2(), count: body.g2() }
+            // The player's own drop is already on the ground for them.
+            if body.g2() != c.self_slot { c.ground.push_entry(tile, obj) }
+        }
+        lite.server_prot.OBJ_DEL => {
+            let id = body.g2() & 0x7fff
+            let _ = c.ground.modify(tile, { stack => if stack.find_index({ o => o.id == id }) is .Some(i) { let _ = stack.try_remove(i) } })
+        }
+        lite.server_prot.OBJ_COUNT => {
+            let id = body.g2() & 0x7fff
+            let old = body.g2()
+            let count = body.g2()
+            let _ = c.ground.modify(tile, { stack => if stack.find_index({ o => o.id == id && o.count == old }) is .Some(i) { stack[i].count = count } })
+        }
+        // Animations and projectiles.
+        _ => {}
+    }
+    true
+}
+
+/// The bytes of a zone packet, which are the same whether it comes alone or inside another.
+priv fn zone_packet_size(opcode: i32) -> u64 {
+    match opcode {
+        lite.server_prot.LOC_ADD_CHANGE | lite.server_prot.LOC_DEL | lite.server_prot.LOC_ANIM | lite.server_prot.OBJ_ADD | lite.server_prot.OBJ_DEL | lite.server_prot.OBJ_COUNT | lite.server_prot.OBJ_REVEAL | lite.server_prot.MAP_ANIM | lite.server_prot.MAP_PROJANIM | lite.server_prot.P_LOCMERGE => {
+            lite.server_prot.SIZES[opcode.to_u64()].to_u64()
+        }
+        _ => 0
+    }
+}

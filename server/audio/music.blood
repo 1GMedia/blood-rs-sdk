@@ -1,0 +1,165 @@
+namespace rsaudio
+
+/// A song's length is rounded up to this many frames, which leaves its last notes time to fade.
+priv const SONG_UNIT: u64 = 12800
+
+/// Frames `Music.tick` renders in one go.
+priv const CHUNK: u64 = 2560
+
+/// Seconds of music kept ready ahead of the clock.
+priv const AHEAD: f64 = 2.0
+
+priv const FADE_STEP_MS: f64 = 50.0
+
+priv const FADE_STEP_DB: f64 = 0.25
+
+/// The fade position at which the next song takes over: 36 dB down.
+priv const FADE_END: f64 = 144.0
+
+/// The fade position of a song that is not faded out: the next one starts at once.
+priv const FADE_OVER: f64 = 200.0
+
+/// Renders songs through a SoundFont to interleaved stereo samples at `SAMPLE_RATE`.
+pub struct Renderer {
+    priv synth: Synth
+    priv song: Song = Song {}
+    priv next: u64 = 0
+    priv ms: f64 = 0.0
+    priv frames: u64 = 0
+}
+
+pub fn Renderer.new(move font: SoundFont) -> Renderer { Renderer { synth: Synth { font: move font } } }
+
+/// Goes to the start of `song`. Notes of the one before it fade out quickly under it.
+pub fn Renderer.start(mut r: Renderer, move song: Song) {
+    r.song = move song
+    r.next = 0
+    r.ms = 0.0
+    r.frames = 0
+    r.synth.reset()
+}
+
+/// Whether the song is over.
+pub fn Renderer.is_done(r: Renderer) -> bool { r.next >= r.song.events.len() && r.frames % SONG_UNIT == 0 }
+
+/// The next `frames` frames, rounded up to a multiple of 64.
+pub fn Renderer.render(mut r: Renderer, frames: u64) -> Vec<f32> {
+    let blocks = (frames + BLOCK - 1) / BLOCK
+    let out = Vec.filled<f32>(blocks * BLOCK * 2, 0.0)
+    for i in 0..blocks {
+        r.ms += 1000.0 / RATE.to_f64() * BLOCK.to_f64()
+        while r.next < r.song.events.len() && r.ms >= r.song.events[r.next].ms.to_f64() {
+            r.synth.send(r.song.events[r.next])
+            r.next += 1
+        }
+        r.synth.render(mut out[i * BLOCK * 2..(i + 1) * BLOCK * 2])
+    }
+    r.frames += blocks * BLOCK
+    out
+}
+
+/// What the host has to do after a `Music.tick`, in this order.
+pub struct MusicTurn {
+    /// Throw away everything queued.
+    pub stop: bool = false
+    /// Set the volume, as a multiplier.
+    pub gain: Option<f64> = .None
+    /// Queue these interleaved stereo samples at `at` seconds on the audio clock.
+    pub samples: Vec<f32> = []
+    pub at: f64 = 0.0
+}
+
+/// The game's music: one song at a time, with a fade between songs when asked for.
+pub struct Music {
+    priv renderer: Renderer
+    priv playing: bool = false
+    priv stopped: bool = false
+    /// Seconds on the audio clock up to which samples are queued.
+    priv queued: f64 = 0.0
+    priv gain: Option<f64> = .None
+    /// How far down the song has faded, in steps.
+    priv fade: f64 = FADE_OVER
+    priv fades: bool = false
+    /// The song that waits for a fade to end, and its volume.
+    priv pending: Option<Song> = .None
+    priv pending_volume: f64 = 0.0
+    /// When the next fade step is due, or none before the first one.
+    priv step_at: Option<f64> = .None
+}
+
+pub fn Music.new(move font: SoundFont) -> Music { Music { renderer: Renderer.new(move font) } }
+
+/// Plays a MIDI file at `volume` dB. With `fade`, the current song fades out first.
+pub fn Music.play(mut m: Music, midi: [u8], volume: f64, fade: bool) {
+    let song = Song.parse(midi)
+    m.fades = fade
+    if fade {
+        m.pending = .Some(move song)
+        m.pending_volume = volume
+        m.step_at = .None
+        return
+    }
+    m.pending = .None
+    m.begin(move song, volume)
+    m.fade = FADE_OVER
+}
+
+pub fn Music.stop(mut m: Music) {
+    m.fades = false
+    m.pending = .None
+    m.playing = false
+    m.stopped = true
+    m.fade = FADE_OVER
+}
+
+/// Sets the volume in dB. During a fade it is for the song that comes.
+pub fn Music.set_volume(mut m: Music, volume: f64) {
+    if m.pending.is_some() {
+        m.pending_volume = volume
+        return
+    }
+    m.gain = .Some(gain_of(volume))
+    m.fade = if m.fades { 0.0 - volume / FADE_STEP_DB } else { FADE_OVER }
+}
+
+priv fn Music.begin(mut m: Music, move song: Song, volume: f64) {
+    m.renderer.start(move song)
+    m.playing = true
+    m.stopped = true
+    m.gain = .Some(gain_of(volume))
+}
+
+priv fn Music.step_fade(mut m: Music) {
+    m.fade += 1.0
+    m.gain = .Some(gain_of(0.0 - m.fade * FADE_STEP_DB))
+    if m.fade < FADE_END { return }
+    let .Some(song) = m.pending.take() else { return }
+    let volume = m.pending_volume
+    m.begin(move song, volume)
+    m.fade = 0.0 - volume / FADE_STEP_DB
+}
+
+/// Runs the music at `now` milliseconds, with the audio clock at `clock` seconds. Call it at least
+/// once a second while there is music; each call renders at most a tenth of a second or so.
+pub fn Music.tick(mut m: Music, now: f64, clock: f64) -> MusicTurn {
+    if m.pending.is_some() {
+        let due = m.step_at ?? now
+        // After a long pause the fade goes on from here rather than catching up.
+        if now - due > 1000.0 { due = now }
+        while due <= now && m.pending.is_some() {
+            m.step_fade()
+            due += FADE_STEP_MS
+        }
+        m.step_at = .Some(due)
+    }
+    let turn = MusicTurn { stop: m.stopped, gain: m.gain }
+    if m.stopped { m.queued = clock }
+    m.stopped = false
+    m.gain = .None
+    if m.playing && m.renderer.is_done() { m.playing = false }
+    if !m.playing || m.queued > clock + AHEAD { return turn }
+    turn.samples = m.renderer.render(CHUNK)
+    turn.at = std.f64.max(m.queued, clock)
+    m.queued = turn.at + CHUNK.to_f64() / SAMPLE_RATE.to_f64()
+    turn
+}

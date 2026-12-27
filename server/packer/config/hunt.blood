@@ -1,0 +1,139 @@
+namespace packer
+
+/// What an npc does to what it found, as script triggers name it. Each group starts at a mode and
+/// numbers its options from 1.
+priv const HUNT_MODES: [(str, i32, i64); 9] = [
+    ("opplayer", rscache.npc_mode.OPPLAYER1, 5),
+    ("applayer", rscache.npc_mode.APPLAYER1, 5),
+    ("oploc", rscache.npc_mode.OPLOC1, 5),
+    ("aploc", rscache.npc_mode.APLOC1, 5),
+    ("opobj", rscache.npc_mode.OPOBJ1, 5),
+    ("apobj", rscache.npc_mode.APOBJ1, 5),
+    ("opnpc", rscache.npc_mode.OPNPC1, 5),
+    ("apnpc", rscache.npc_mode.APNPC1, 5),
+    ("queue", rscache.npc_mode.QUEUE1, 20),
+]
+
+priv fn parse_hunt_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "rate" => parse_range(value, 1, 255)
+        "type" => parse_choice(value, ["off", "player", "npc", "obj", "scenery"])
+        "check_vis" => parse_choice(value, ["off", "lineofsight", "lineofwalk"])
+        "check_nottoostrong" => parse_choice(value, ["off", "outside_wilderness"])
+        "check_notbusy" | "find_keephunting" | "check_afk" => match value {
+            "off" => .Value(.Flag(false))
+            "on" => .Value(.Flag(true))
+            _ => .BadValue
+        }
+        "check_notcombat" => if value.starts_with("%") { parse_id(b.ids.varp, value[1..]) } else { .BadValue }
+        "check_notcombat_self" => if value.starts_with("%") { parse_id(b.ids.varn, value[1..]) } else { .BadValue }
+        "find_newmode" => parse_hunt_mode(value)
+        "nobodynear" => parse_choice(value, ["keephunting", "pausehunt"])
+        "check_category" => parse_id(b.ids.category, value)
+        "check_npc" => parse_id(b.ids.npc, value)
+        "check_obj" => parse_id(b.ids.obj, value)
+        "check_loc" => parse_id(b.ids.loc, value)
+        "check_inv" => parse_inv_check(b.ids.inv, b.ids.obj, value)
+        "check_invparam" => parse_inv_check(b.ids.inv, b.ids.param, value)
+        "check_invcat" => parse_inv_check(b.ids.inv, b.ids.category, value)
+        "extracheck_var" => {
+            let parts = value.split(",")
+            if parts.len() != 2 || !parts[0].starts_with("%") { return .BadValue }
+            parse_check(b.ids.varp.find(parts[0][1..]), .Some(0), parts[1], "=><!&")
+        }
+        _ => .BadKey
+    }
+}
+
+priv fn parse_hunt_mode(value: str) -> Parsed {
+    // The original gives opobj2 the mode of opobj1, and packed files keep that.
+    if value == "opobj2" { return .Value(.Number(rscache.npc_mode.OPOBJ1.to_i64())) }
+    for group in HUNT_MODES {
+        if !value.starts_with(group.0) { continue }
+        let number = read_number(value[group.0.len()..]) ?? 0
+        if number >= 1 && number <= group.2 { return .Value(.Number(group.1.to_i64() + number - 1)) }
+    }
+    .BadValue
+}
+
+/// Reads `inv,item,condition`, where the item is an id of `items`.
+priv fn parse_inv_check(invs: Ids, items: Ids, value: str) -> Parsed {
+    let parts = value.split(",")
+    if parts.len() != 3 { return .BadValue }
+    parse_check(invs.find(parts[0]), items.find(parts[1]), parts[2], "=><!")
+}
+
+/// Reads a condition such as `>5`. Its first character must be one of `signs`.
+priv fn parse_check(first: Option<i32>, second: Option<i32>, text: str, signs: str) -> Parsed {
+    let .Some(first_id) = first else { return .BadValue }
+    let .Some(second_id) = second else { return .BadValue }
+    if text.is_empty() || !text.is_char_boundary(1) { return .BadValue }
+    let condition = text[..1].clone()
+    if !signs.contains(condition) { return .BadValue }
+    let .Some(value) = leading_number(text[1..]) else { return .BadValue }
+    .Value(.Check { first: first_id, second: second_id, condition, value })
+}
+
+/// Checks that each only make sense on their own.
+priv const ONE_CHECK: [str; 7] = ["check_category", "check_npc", "check_obj", "check_loc", "check_inv", "check_invparam", "check_invcat"]
+
+priv const MAX_VAR_CHECKS: i32 = 3
+
+priv fn pack_hunt(mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let types = [p.number() for p in props if p.key == "type"]
+    let checks = [p.key.len() for p in props if position(ONE_CHECK, p.key).is_some()].len()
+    let var_checks: i32 = 0
+    for p in props {
+        match p.key {
+            "type" => if p.number() != rscache.hunt.OFF { out.op1(1, p.number()) }
+            "check_vis" => if p.number() != rscache.hunt.VIS_OFF { out.op1(2, p.number()) }
+            "check_nottoostrong" => if p.number() != rscache.hunt.TOO_STRONG_OFF { out.op1(3, p.number()) }
+            "check_notbusy" => out.op(4, p.is(true))
+            "find_keephunting" => out.op(5, p.is(true))
+            "find_newmode" => out.op1(6, p.number())
+            "nobodynear" => if p.number() != rscache.hunt.NOBODY_NEAR_PAUSEHUNT { out.op1(7, p.number()) }
+            "check_notcombat" => out.op2(8, p.number())
+            "check_notcombat_self" => out.op2(9, p.number())
+            "check_afk" => out.op(10, p.is(false))
+            "rate" => if p.number() != 1 { out.op2(11, p.number()) }
+            "extracheck_var" => {
+                if var_checks == MAX_VAR_CHECKS { fail hunt_error(name, "Limit of 3 extracheck_var properties exceeded.") }
+                if !types.contains(rscache.hunt.PLAYER) { fail hunt_error(name, "Invalid property value: ${p.key}") }
+                out.check(19 + var_checks, p, false)
+                var_checks += 1
+            }
+            _ => {
+                let same = [q.key.len() for q in props if q.key == p.key].len()
+                let fits = match p.key {
+                    "check_category" => types.any({ t => t == rscache.hunt.NPC || t == rscache.hunt.OBJ || t == rscache.hunt.SCENERY })
+                    "check_npc" => types.contains(rscache.hunt.NPC)
+                    "check_obj" => types.contains(rscache.hunt.OBJ)
+                    "check_loc" => types.contains(rscache.hunt.SCENERY)
+                    _ => types.contains(rscache.hunt.PLAYER)
+                }
+                if !fits || same != checks { fail hunt_error(name, "Invalid property value: ${p.key}") }
+                match p.key {
+                    "check_category" => out.op2(12, p.number())
+                    "check_npc" => out.op2(13, p.number())
+                    "check_obj" => out.op2(14, p.number())
+                    "check_loc" => out.op2(15, p.number())
+                    "check_inv" => out.check(16, p, true)
+                    "check_invparam" => out.check(17, p, true)
+                    _ => out.check(18, p, true)
+                }
+            }
+        }
+    }
+}
+
+priv fn hunt_error(name: str, why: str) -> PackError { PackError { message: "Hunt config: [$name] unable to pack line!!!.\n$why" } }
+
+/// Writes a condition on `first`, and on the item `second` when `two`.
+pub fn Records.check(mut r: Records, code: i32, p: Property, two: bool) {
+    if p.value is .Check { first, second, condition, value } {
+        r.op2(code, first)
+        if two { r.dat.p2(second) }
+        r.dat.pjstr(condition)
+        r.dat.p4(value.to_i32())
+    }
+}

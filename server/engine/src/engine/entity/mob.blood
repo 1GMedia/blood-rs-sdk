@@ -1,0 +1,147 @@
+namespace engine
+
+/// A player, wherever it is kept. It stops resolving once another player has its slot.
+@derive(Copy, Eq, Show)
+pub struct PlayerRef {
+    pub slot: u64
+    pub serial: u64
+}
+
+/// An npc, likewise.
+@derive(Copy, Eq, Show)
+pub struct NpcRef {
+    pub slot: u64
+    pub serial: u64
+}
+
+/// Something in the world that can be walked to or acted on.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    None
+    Player(PlayerRef)
+    Npc(NpcRef)
+    Loc(LocKey)
+    Obj(ObjKey)
+}
+
+/// What an entity blocks where it stands.
+@derive(Copy, Eq, Show)
+pub enum BlockWalk { None, Npc, All, Player }
+
+pub fn BlockWalk.of(code: i32) -> BlockWalk {
+    match code {
+        rscache.block_walk.NPC => .Npc
+        rscache.block_walk.ALL => .All
+        rscache.block_walk.PLAYER => .Player
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MoveSpeed {
+    Stationary
+    /// A step every other tick.
+    Crawl
+    Walk
+    Run
+    /// Moved without walking.
+    Instant
+}
+
+/// How an entity finds its way: `Smart` searches for a path, `Naive` heads straight there and `Fly`
+/// does so through walls.
+@derive(Copy, Eq, Show)
+pub enum MoveStrategy { Smart, Naive, Fly }
+
+/// How many corners a path has at most.
+pub const MAX_WAYPOINTS: u64 = 25
+
+/// What players and npcs have in common: where they are, where they are going, what they are
+/// after, and what they did this tick. -1 stands for none in the numbers.
+pub struct Mob {
+    pub at: Coord
+    /// How many tiles wide and long it is.
+    pub size: i32 = 1
+    pub life: LifeCycle = .Forever
+    pub active: bool = false
+
+    pub block_walk: BlockWalk
+    pub strategy: MoveStrategy
+    pub speed: MoveSpeed = .Instant
+    pub walk_dir: i32 = -1
+    pub run_dir: i32 = -1
+    /// The corners of its path as packed coordinates, its end first, and which one is next.
+    pub waypoints: [i32; 25] = [0; 25]
+    pub waypoint: i32 = -1
+    /// Where it was at the end of the last tick.
+    pub last_tick: Coord = NOWHERE
+    pub tele: bool = false
+    pub jump: bool = false
+    /// The tile it last stepped from.
+    pub last_step_x: i32
+    pub last_step_z: i32
+    /// The tile its followers walk to.
+    pub follow_x: i32 = -1
+    pub follow_z: i32 = -1
+    pub steps_taken: i32 = 0
+    /// The number a player typed, or the argument of an npc's queue.
+    pub last_int: i32 = -1
+    pub last_crawl: bool = false
+    /// The tick after the one it last moved in.
+    pub last_movement: i32 = 0
+
+    /// The script to run before it next walks, and an npc's argument for it.
+    pub walktrigger: i32 = -1
+    pub walktrigger_arg: i32 = 0
+
+    pub delayed: bool = false
+    pub delayed_until: i32 = -1
+    pub interacted: bool = false
+    pub repathed: bool = false
+    pub target: Target = .None
+    /// The trigger (for an npc, the mode) to run on reaching the target.
+    pub target_op: i32 = -1
+    /// The type the target had when chosen, and the component used on it.
+    pub target_kind: i32 = -1
+    pub target_com: i32 = -1
+    pub ap_range: i32 = 10
+    pub ap_range_called: bool = false
+    /// Half tiles to turn to after walking to a loc or item.
+    pub target_x: i32 = -1
+    pub target_z: i32 = -1
+
+    /// The half tile it faces, for someone who sees it for the first time.
+    pub facing_x: i32 = -1
+    pub facing_z: i32 = -1
+
+    /// What clients are told this tick. The bits are those of `player_mask` or `npc_mask`.
+    pub masks: u32 = 0
+    /// The bit that says it turned to a tile.
+    pub face_mask: u32 = engine.player_mask.FACE_COORD
+    pub face_x: i32 = -1
+    pub face_z: i32 = -1
+    pub face_entity: i32 = -1
+    /// How many hits it took this tick. The first and second alternate between the two marks.
+    pub hits: i32 = 0
+    pub hit: Hit = Hit {}
+    pub hit2: Hit = Hit {}
+    pub anim: i32 = -1
+    pub anim_delay: i32 = -1
+    pub say: Option<str> = .None
+    pub spotanim: i32 = -1
+    pub spotanim_height: i32 = -1
+    pub spotanim_delay: i32 = -1
+}
+
+pub const NOWHERE: Coord = Coord { level: -1, x: -1, z: -1 }
+
+pub fn Mob.new(at: Coord, block_walk: BlockWalk, strategy: MoveStrategy) -> Mob {
+    Mob { at, block_walk, strategy, last_step_x: at.x - 1, last_step_z: at.z }
+}
+
+pub fn Mob.footprint(m: Mob) -> Footprint { Footprint { x: m.at.x, z: m.at.z, width: m.size, length: m.size } }
+
+pub fn Mob.has_waypoints(m: Mob) -> bool { m.waypoint != -1 }
+
+/// Whether it has at most one corner left to reach.
+pub fn Mob.is_last_waypoint(m: Mob) -> bool { m.waypoint <= 0 }

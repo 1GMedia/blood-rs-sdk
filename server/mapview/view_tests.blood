@@ -1,0 +1,216 @@
+namespace mapview
+
+const GROUND: i32 = 0x336699
+const LANDMARK: i32 = 0xffcc00
+
+/// A bare map of `map_w` by `map_h` tiles with an 8-tile square landmark in the middle.
+fn fixture(w: i32, h: i32, map_w: i32, map_h: i32, zoom: f64) -> MapView {
+    let atlas = Atlas.empty(map_w, map_h)
+    for x in 0..map_w {
+        for y in 0..map_h {
+            let near = x >= map_w / 2 - 4 && x < map_w / 2 + 4 && y >= map_h / 2 - 4 && y < map_h / 2 + 4
+            atlas.ground[atlas.at(x, y)] = if near { LANDMARK } else { GROUND }
+        }
+    }
+    let view = MapView.new(move atlas, w, h)
+    view.layers = Layers { labels: false, players: false, history: false }
+    view.focus_x = map_w / 2
+    view.focus_y = map_h / 2
+    view.zoom = zoom
+    view.target_zoom = zoom
+    view
+}
+
+/// The map alone, without the buttons over it.
+fn paint(mut view: MapView) {
+    view.canvas.clear()
+    view.atlas.paint(mut view.canvas, view.viewport(), view.zoom, view.layers, view.flash)
+}
+
+fn pixel(view: MapView, x: i32, y: i32) -> i32 { view.canvas.px[(y * view.canvas.width + x).to_u64()] }
+
+/// The width and height of the box around every pixel of `rgb`.
+fn extent(c: client.Canvas, rgb: i32) -> (i32, i32) {
+    let left = c.width
+    let top = c.height
+    let right: i32 = -1
+    let bottom: i32 = -1
+    for y in 0..c.height {
+        for x in 0..c.width {
+            if c.px[(y * c.width + x).to_u64()] != rgb { continue }
+            left = std.num.min(left, x)
+            right = std.num.max(right, x)
+            top = std.num.min(top, y)
+            bottom = std.num.max(bottom, y)
+        }
+    }
+    (right - left + 1, bottom - top + 1)
+}
+
+test "the smallest zoom keeps an 8-tile square square in any viewport" {
+    let shapes: [(i32, i32, i32, i32); 3] = [(120, 48, 60, 100), (48, 120, 100, 60), (120, 120, 60, 60)]
+    for (w, h, map_w, map_h) in shapes {
+        let view = fixture(w, h, map_w, map_h, 1.5)
+        paint(mut view)
+        assert extent(view.canvas, LANDMARK) == (6, 6)
+        assert pixel(view, 0, 0) == 0
+        assert pixel(view, w / 2, h / 2) == LANDMARK
+    }
+}
+
+test "the usual zoom keeps the scale of a tile" {
+    let view = fixture(120, 48, 200, 200, 4.0)
+    paint(mut view)
+    assert extent(view.canvas, LANDMARK) == (16, 16)
+    assert pixel(view, 0, 0) == GROUND
+}
+
+/// A font whose every character is one pixel, one pixel wide, with lines 10 apart.
+fn dot_font() -> LabelFont {
+    // Every glyph shares the one pixel at 6 * 128 + 87, right after the headers.
+    let bytes: Vec<u8> = []
+    for _ in 0..95 { bytes.push_bytes([0, 6, 87, 1, 1, 0, 0, 1, 11]) }
+    bytes.push(255)
+    LabelFont.of(bytes)
+}
+
+test "blank margins do not hide labels" {
+    let view = fixture(120, 48, 60, 100, 1.5)
+    view.atlas.labels.push(Label { text: "Landmark", x: 30, z: 50, size: 0 })
+    view.atlas.fonts.push(dot_font())
+    view.layers.labels = true
+    paint(mut view)
+    // Eight one-pixel letters centred on 60, 24, over a shadow below and to the right.
+    for i in 0..8 { assert pixel(view, 56 + i.to_i32(), 24) == client.WHITE }
+    for i in 0..8 { assert pixel(view, 56 + i.to_i32(), 25) == client.BLACK }
+    assert pixel(view, 55, 24) != client.WHITE
+    assert pixel(view, 64, 24) == client.BLACK
+}
+
+test "tags in a label take no width, and a slash starts a line" {
+    let font = dot_font()
+    assert font.width("a@red@b~abc~") == 2
+    let view = fixture(120, 120, 200, 200, 4.0)
+    view.atlas.labels.push(Label { text: "ab/cd", x: 100, z: 100, size: 0 })
+    for _ in 0..8 { view.atlas.fonts.push(dot_font()) }
+    view.layers.labels = true
+    paint(mut view)
+    assert pixel(view, 59, 55) == client.WHITE
+    assert pixel(view, 59, 65) == client.WHITE
+}
+
+test "the viewport reaches past the map's edges" {
+    let view = fixture(120, 48, 60, 100, 1.5)
+    assert view.viewport() == Viewport { left: -50, top: 18, right: 110, bottom: 82 }
+}
+
+test "every layer stays on the map at every edge" {
+    let view = fixture(120, 120, 40, 40, 4.0)
+    view.atlas.item_dot = .Some(client.Pix32.new(4, 4))
+    view.atlas.npc_dot = .Some(client.Pix32.new(4, 4))
+    view.layers = Layers { labels: true, borders: true, npcs: true, items: true, multi: true, free: true }
+    paint(mut view)
+    assert extent(view.canvas, LANDMARK) == (16, 16)
+    assert pixel(view, 0, 0) == 0
+}
+
+test "a click pressed and released between two steps stays queued" {
+    let view = fixture(120, 48, 60, 100, 4.0)
+    view.mouse_down(10, 20, 1)
+    view.mouse_up()
+    let m = view.mouse()
+    assert (m.next_button, m.press_x, m.press_y, m.button) == (1, 10, 20, 0)
+    view.step(0.0)
+    view.mouse_up()
+    assert view.mouse().x == -1
+    assert view.mouse().press_x == -1
+}
+
+/// A plain map of the real map's size.
+fn big() -> MapView {
+    let view = fixture(800, 600, 1920, 3328, 4.0)
+    view.atlas.origin_x = 28 * 64
+    view.atlas.origin_z = 41 * 64
+    view
+}
+
+test "dragging pans, and the blank border stays out of sight" {
+    let view = big()
+    view.mouse_down(400, 300, 1)
+    view.step(0.0)
+    view.mouse_move(300, 320)
+    view.step(14.0)
+    assert (view.focus_x, view.focus_y) == (960 + 50, 1664 - 10)
+    view.mouse_up()
+    view.hold(.Left, true)
+    for _ in 0..1000 { view.step(28.0) }
+    assert view.viewport().left == 48
+}
+
+test "wheel, keys and buttons set the zoom" {
+    let view = big()
+    view.turn_wheel(-100000.0)
+    view.step(0.0)
+    assert view.target_zoom == 16.0
+    view.turn_wheel(100000.0)
+    view.step(0.0)
+    assert view.target_zoom == 1.5
+    view.type_key('3')
+    view.step(0.0)
+    assert view.target_zoom == 6.0
+    view.mouse_down(360, 590, 1)
+    view.step(0.0)
+    assert view.target_zoom == 8.0
+    for _ in 0..100 { view.step(0.0) }
+    assert view.zoom == 8.0
+}
+
+test "two fingers zoom and pan" {
+    let view = big()
+    view.touch([(100.0, 100.0), (200.0, 100.0)])
+    view.touch_move([(110.0, 100.0), (260.0, 100.0)])
+    assert view.target_zoom == 6.0
+    assert view.focus_x == 942
+    view.touch_move([(0.0, 0.0)])
+    assert view.focus_x == 942
+}
+
+test "teleports leave crosses, and trails follow steps" {
+    let view = big()
+    let a = big().atlas
+    view.crowd.update("[{\"x\":3200,\"z\":3200,\"level\":0,\"name\":\"Al\"},{\"x\":3210,\"z\":3200,\"level\":0,\"name\":\"Bo\"}]", a, 0.0)?
+    view.crowd.update("[{\"x\":3205,\"z\":3200,\"level\":0,\"name\":\"Al\"},{\"x\":3300,\"z\":3200,\"level\":0,\"name\":\"Bo\"}]", a, 1000.0)?
+    view.layers.players = true
+    view.focus_x = 3200 - a.origin_x
+    view.focus_y = a.origin_z + a.height - 3200
+    view.now = 1000.0
+    view.draw()
+    assert pixel(view, 405, 300) == client.GREEN
+    // Bo's cross fades from red, and no trail joins its ends.
+    assert pixel(view, 416, 296) == client.RED
+    assert pixel(view, 450, 300) == GROUND
+    view.crowd.expire(9001.0)
+    view.draw()
+    assert pixel(view, 416, 296) == GROUND
+    assert (try view.crowd.update(b"[{}]", view.atlas, 0.0)) is .Err(_)
+}
+
+test "walks warm the tiles they cross, and jumps do not" {
+    let a = big().atlas
+    let heat = Heat.parse("{\"hours\":168,\"lines\":[[3200,3200,3210,3200],[3200,3210,3400,3210],[3200,3220],[3200],[1e99,-1e99,5,5]]}", a)?
+    let c = client.Canvas.new(100, 100)
+    let left = 3190 - a.origin_x
+    let top = a.origin_z + a.height - 3230
+    heat.paint(mut c, Viewport { left, top, right: left + 100, bottom: top + 100 })
+    let warm: u64 = 0
+    for p in c.px { if p != 0 { warm += 1 } }
+    assert warm == 11 + 1 + 1
+    assert (try Heat.parse("{\"lines\":[[1,2", a)) is .Err(_)
+}
+
+test "world rows map into three stacked bands" {
+    assert drawn_z(3200) == .Some(3200)
+    assert drawn_z(142 * 64 + 5) == .Some(63 * 64 + 5)
+    assert drawn_z(69 * 64) == .Some(83 * 64)
+    assert drawn_z(64 * 64) is .None
+}

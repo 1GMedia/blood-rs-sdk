@@ -1,0 +1,526 @@
+namespace runescript
+
+/// The work that macros may cause in one compilation, in bytes of expanded bodies. Macros that use
+/// each other can otherwise grow without end.
+const MAX_EXPANSION: u64 = 16 << 20
+/// How deep macros may use other macros.
+const MAX_MACRO_DEPTH: u64 = 200
+
+/// `#define name, arg, ..` up to `#enddef`.
+priv struct Macro {
+    name: str
+    args: Vec<str>
+    body: str
+    file: u32
+    line: i32
+}
+
+/// Where a macro was expanded: the part of the expanded text it fills, and the place in the file.
+/// Columns count UTF-16 units.
+priv struct Expansion {
+    line: i32
+    col: i32
+    end_line: i32
+    end_col: i32
+    call_line: i32
+    call_col: i32
+    macro: u64
+    args: Vec<str>
+}
+
+/// The place in a macro that a diagnostic is about.
+@derive(Copy)
+priv struct Origin {
+    call_line: i32
+    call_col: i32
+    macro: u64
+    line: i32
+    col: i32
+}
+
+priv fn js_trim_start(s: str) -> str {
+    let at: u64 = 0
+    for c in s.chars() {
+        if !is_js_space(c) { break }
+        at += utf8_len(c)
+    }
+    s[at..].clone()
+}
+
+priv fn js_trim_end(s: str) -> str {
+    let at: u64 = 0
+    let end: u64 = 0
+    for c in s.chars() {
+        at += utf8_len(c)
+        if !is_js_space(c) { end = at }
+    }
+    s[0..end].clone()
+}
+
+priv fn js_trim(s: str) -> str { js_trim_end(js_trim_start(s)) }
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+
+/// Reports an error at a line and column of a file.
+priv fn error_at(mut c: Compiler, file: u32, line: i32, col: i32, move text: str) {
+    c.log.push(Diagnostic { severity: .Error, file, line, col, text })
+}
+
+/// Reads the macros that the current file defines.
+priv fn read_macros(mut c: Compiler) {
+    let file = c.file
+    let line: i32 = 0
+    let open: Option<Macro> = .None
+    let body: Vec<str> = []
+    for full in text_lines(c.files[file.to_u64()].text) {
+        line += 1
+        let words = js_trim_start(without_comment(full))
+        let ends = words.starts_with("#enddef") && !(words.len() > 7 && is_name_char(words.byte(7)))
+        match std.mem.take(mut open) {
+            .Some(m) => {
+                if !ends {
+                    body.push(full.clone())
+                    open = .Some(m)
+                } else if c.macro_ids.contains_str(m.name) {
+                    error_at(mut c, file, m.line, 1, "Macro '${m.name}' is already defined.")
+                } else {
+                    c.macro_ids.insert(m.name.clone(), c.macros.len())
+                    m.body = std.text.join(body, "\n")
+                    c.macros.push(m)
+                }
+            }
+            .None => {
+                body.clear()
+                if ends {
+                    error_at(mut c, file, line, 1, "Encountered #enddef without a matching #define.")
+                } else {
+                    open = read_define(words, file, line)
+                }
+            }
+        }
+    }
+    if open is .Some(m) { error_at(mut c, file, m.line, 1, "Macro '${m.name}' is missing a closing #enddef.") }
+}
+
+priv fn text_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if out[last].ends_with("\r") { out[last] = out[last][0..out[last].len() - 1].clone() }
+        }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// Whether `c` belongs to a word as `\b` sees it.
+priv fn is_name_char(c: u8) -> bool { is_word(c) && c != '+' && c != '.' && c != ':' }
+
+/// The macro that a line starts, if it is a `#define`.
+priv fn read_define(words: str, file: u32, line: i32) -> Option<Macro> {
+    if !words.starts_with("#define") { return .None }
+    let rest = words[7..].clone()
+    let spaced = js_trim_start(rest)
+    let end = word_end(spaced, 0)
+    if spaced.len() == rest.len() || end == 0 { return .None }
+    let after = js_trim_start(spaced[end..])
+    if !after.starts_with(",") || after.contains("\r") || after.contains("\u{2028}") || after.contains("\u{2029}") { return .None }
+    let args: Vec<str> = []
+    let list = after[1..].clone()
+    for a in list.split(",") {
+        let arg = js_trim(a)
+        if arg.len() > 0 { args.push(arg) }
+    }
+    .Some(Macro { name: spaced[0..end].clone(), args, body: "", file, line })
+}
+
+/// The end of the name at `at`.
+priv fn word_end(b: [u8], at: u64) -> u64 {
+    let end = at
+    while end < b.len() && is_word(b[end]) { end += 1 }
+    end
+}
+
+/// A line without the `//` comment and the white space at its end.
+priv fn without_comment(line: str) -> str {
+    let b: [u8] = line
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i] == '\\' {
+            i += 1 + char_len(b, i + 1)
+            continue
+        }
+        if quote != 0 {
+            if b[i] == quote { quote = 0 }
+        } else if b[i] == '"' || b[i] == '\'' {
+            quote = b[i]
+        } else if b[i] == '/' && b[i + 1] == '/' {
+            return js_trim_end(line[0..i])
+        }
+        i += 1
+    }
+    js_trim_end(line)
+}
+
+@derive(Copy, Eq)
+priv enum Within { Code, LineComment, BlockComment, Text, Tag, Quote }
+
+/// Copies a source while expanding its macros.
+priv struct Expander {
+    src: Vec<u8>
+    at: u64 = 0
+    /// The place of `at`.
+    line: i32 = 1
+    col: i32 = 1
+    out: Vec<u8> = []
+    /// The place of the end of `out`.
+    out_line: i32 = 1
+    out_col: i32 = 1
+    within: Within = .Code
+    /// It is the body of a macro, which goes on one line without its `//` comments.
+    in_macro: bool
+    found: Vec<Expansion> = []
+}
+
+/// The UTF-16 units that a character has, counted at its first byte.
+priv fn units(b: u8) -> i32 { if b >= 0x80 && b < 0xC0 { 0 } else if b >= 0xF0 { 2 } else { 1 } }
+
+priv fn put_bytes(mut e: Expander, bytes: [u8]) {
+    for b in bytes {
+        e.out.push(b)
+        if b == '\n' {
+            e.out_line += 1
+            e.out_col = 1
+        } else {
+            e.out_col += units(b)
+        }
+    }
+}
+
+/// Moves over `n` bytes of the source.
+priv fn pass_bytes(mut e: Expander, n: u64) {
+    for i in e.at..e.at + n {
+        if e.src[i] == '\n' {
+            e.line += 1
+            e.col = 1
+        } else if e.src[i] != '\r' {
+            e.col += units(e.src[i])
+        }
+    }
+    e.at += n
+}
+
+priv fn copy_bytes(mut e: Expander, n: u64) {
+    let bytes = e.src[e.at..e.at + n].to_vec()
+    put_bytes(mut e, bytes)
+    pass_bytes(mut e, n)
+}
+
+/// The text of the current file with its macros expanded. Remembers where they were.
+priv fn expand_macros(mut c: Compiler) -> str {
+    let text = c.files[c.file.to_u64()].text.clone()
+    if !text.contains("#") { return text }
+    let chain: Vec<u64> = []
+    let (out, found) = expand_text(mut c, text, c.file, mut chain, false)
+    c.expansions[c.file.to_u64()] = found
+    out
+}
+
+/// Expands the macros in a text. `chain` holds the macros being expanded, outermost first.
+priv fn expand_text(mut c: Compiler, text: str, file: u32, mut chain: Vec<u64>, in_macro: bool) -> (str, Vec<Expansion>) {
+    let e = Expander { src: std.bytes.of_str(text), in_macro }
+    while e.at < e.src.len() {
+        let b = e.src[e.at]
+        let next = byte_at(e.src, e.at + 1)
+        if b == '\n' && e.within != .Tag {
+            put_bytes(mut e, if in_macro { b" " } else { b"\n" })
+            pass_bytes(mut e, 1)
+            if e.within == .LineComment { e.within = .Code }
+            continue
+        }
+        match e.within {
+            .LineComment => if in_macro { pass_bytes(mut e, 1) } else { copy_bytes(mut e, 1) }
+            .BlockComment => {
+                if b == '*' && next == '/' {
+                    copy_bytes(mut e, 2)
+                    e.within = .Code
+                } else {
+                    copy_bytes(mut e, 1)
+                }
+            }
+            .Tag => {
+                if b == '>' { e.within = .Text }
+                copy_bytes(mut e, 1)
+            }
+            .Text | .Quote => {
+                let quote: u8 = if e.within == .Text { '"' } else { '\'' }
+                if b == '<' && e.within == .Text {
+                    e.within = .Tag
+                } else if b == '\\' && e.at + 1 < e.src.len() {
+                    copy_bytes(mut e, 1)
+                } else if b == quote {
+                    e.within = .Code
+                }
+                copy_bytes(mut e, 1)
+            }
+            .Code => match b {
+                '/' if next == '/' => {
+                    if in_macro { pass_bytes(mut e, 2) } else { copy_bytes(mut e, 2) }
+                    e.within = .LineComment
+                }
+                '/' if next == '*' => {
+                    copy_bytes(mut e, 2)
+                    e.within = .BlockComment
+                }
+                '"' | '\'' => {
+                    copy_bytes(mut e, 1)
+                    e.within = if b == '"' { .Text } else { .Quote }
+                }
+                '\r' if next == '\n' => pass_bytes(mut e, 1)
+                '#' if is_word(next) => expand_call(mut c, mut e, file, mut chain)
+                _ => copy_bytes(mut e, 1)
+            }
+        }
+    }
+    (std.text.from_utf8_lossy(e.out), std.mem.take(mut e.found))
+}
+
+/// Expands the macro call at the current place.
+priv fn expand_call(mut c: Compiler, mut e: Expander, file: u32, mut chain: Vec<u64>) {
+    let line = e.line
+    let col = e.col
+    let start = e.at
+    let name_end = word_end(e.src, start + 1)
+    let name = std.text.from_utf8_lossy(e.src[start + 1..name_end])
+    let .Some(id) = c.macro_ids.lookup_str(name) else {
+        error_at(mut c, file, line, col, "Macro '$name' is not defined.")
+        copy_bytes(mut e, name_end - start)
+        return
+    }
+    if chain.contains(id) {
+        let path: str = ""
+        for m in chain { path.push("${c.macros[m].name} -> ") }
+        error_at(mut c, file, line, col, "Macro expansion is cyclic: $path$name")
+        copy_bytes(mut e, name_end - start)
+        return
+    }
+    let wanted = c.macros[id].args.len()
+    let end = name_end
+    let args: Vec<str> = []
+    let open = skip_space(e.src, name_end)
+    if byte_at(e.src, open) == '(' {
+        let .Some(call) = read_call(e.src, open) else {
+            error_at(mut c, file, line, col, "Macro '$name' is missing a closing ')'.")
+            copy_bytes(mut e, open + 1 - start)
+            return
+        }
+        end = call.1
+        args = call.0
+        if wanted == 0 {
+            error_at(mut c, file, line, col, "Macro '$name' does not take arguments.")
+            copy_bytes(mut e, end - start)
+            return
+        }
+    } else if wanted > 0 {
+        error_at(mut c, file, line, col, "Macro '$name' requires $wanted argument(s).")
+        copy_bytes(mut e, end - start)
+        return
+    }
+    if args.len() != wanted { error_at(mut c, file, line, col, "Macro '$name' expects $wanted argument(s) but got ${args.len()}.") }
+    if args.len() < wanted { args.append_move(Vec.filled(wanted - args.len(), "")) }
+    args.truncate(wanted)
+
+    let body = fill_in(c.macros[id].body, c.macros[id].args, args)
+    c.expanded += body.len() + 1
+    if c.expanded > MAX_EXPANSION || chain.len() >= MAX_MACRO_DEPTH {
+        if !c.expansion_failed { error_at(mut c, file, line, col, "Macro '$name' expands to too much.") }
+        c.expansion_failed = true
+        copy_bytes(mut e, end - start)
+        return
+    }
+    let semicolon = skip_space(e.src, end)
+    if byte_at(e.src, semicolon) == ';' { end = semicolon + 1 }
+    let macro_file = c.macros[id].file
+    chain.push(id)
+    let (text, _) = expand_text(mut c, body, macro_file, mut chain, true)
+    chain.truncate(chain.len() - 1)
+    let out_line = e.out_line
+    let out_col = e.out_col
+    put_bytes(mut e, text)
+    e.found.push(Expansion {
+        line: out_line
+        col: out_col
+        end_line: e.out_line
+        end_col: std.num.max(out_col, e.out_col - 1)
+        call_line: line
+        call_col: col
+        macro: id
+        args
+    })
+    pass_bytes(mut e, end - start)
+}
+
+priv fn skip_space(b: [u8], at: u64) -> u64 {
+    let end = at
+    while end < b.len() && (b[end] == ' ' || b[end] == '\t' || b[end] == '\r' || b[end] == '\n') { end += 1 }
+    end
+}
+
+/// The arguments in the parentheses that open at `at`, and where those end.
+priv fn read_call(b: [u8], at: u64) -> Option<(Vec<str>, u64)> {
+    let args: Vec<str> = []
+    let arg: Vec<u8> = []
+    let depth: u64 = 1
+    let quote: u8 = 0
+    let i = at + 1
+    while i < b.len() {
+        let x = b[i]
+        let next = byte_at(b, i + 1)
+        if quote != 0 {
+            arg.push(x)
+            if x == '\\' && i + 1 < b.len() {
+                arg.push(next)
+                i += 1
+            } else if x == quote {
+                quote = 0
+            }
+        } else if x == '/' && next == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            continue
+        } else if x == '/' && next == '*' {
+            i += 2
+            while i < b.len() && !(b[i] == '*' && byte_at(b, i + 1) == '/') { i += 1 }
+            i += 2
+            continue
+        } else if x == ')' && depth == 1 {
+            let last = js_trim(std.text.from_utf8_lossy(arg))
+            if last.len() > 0 || args.len() > 0 { args.push(last) }
+            return .Some((args, i + 1))
+        } else if x == ',' && depth == 1 {
+            args.push(js_trim(std.text.from_utf8_lossy(arg)))
+            arg.clear()
+        } else {
+            if x == '(' { depth += 1 }
+            if x == ')' { depth -= 1 }
+            if x == '"' || x == '\'' { quote = x }
+            arg.push(x)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// A macro's body with its parameters replaced, except in comments and quotes.
+priv fn fill_in(body: str, names: Vec<str>, args: Vec<str>) -> str {
+    if names.len() == 0 { return body.clone() }
+    let b: [u8] = body
+    let out: Vec<u8> = []
+    let within: Within = .Code
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        let next = byte_at(b, i + 1)
+        if within == .Code && is_word(x) {
+            let end = word_end(b, i)
+            let arg: Option<u64> = .None
+            for n in 0..names.len() {
+                let name: [u8] = names[n]
+                if name == b[i..end] { arg = .Some(n) }
+            }
+            match arg {
+                .Some(n) => {
+                    let value: [u8] = args[n]
+                    for v in value { out.push(v) }
+                }
+                .None => for v in b[i..end] { out.push(v) }
+            }
+            i = end
+            continue
+        }
+        out.push(x)
+        i += 1
+        match within {
+            .Code => match x {
+                '/' if next == '/' || next == '*' => {
+                    out.push(next)
+                    i += 1
+                    within = if next == '/' { .LineComment } else { .BlockComment }
+                }
+                '"' => { within = .Text }
+                '\'' => { within = .Quote }
+                _ => {}
+            }
+            .LineComment => if x == '\n' { within = .Code }
+            .BlockComment => {
+                if x == '*' && next == '/' {
+                    out.push(next)
+                    i += 1
+                    within = .Code
+                }
+            }
+            .Tag => if x == '>' { within = .Text }
+            .Text | .Quote => {
+                if x == '<' && within == .Text {
+                    within = .Tag
+                } else if x == '\\' && i < b.len() {
+                    out.push(next)
+                    i += 1
+                } else if (x == '"' && within == .Text) || (x == '\'' && within == .Quote) {
+                    within = .Code
+                }
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether a place in a file's expanded text comes from a macro, and from where in it.
+priv fn find_origin(c: Compiler, file: u32, line: i32, col: i32) -> Option<Origin> {
+    let best: Option<u64> = .None
+    let best_size: i64 = 0
+    let found = c.expansions[file.to_u64()].view_of()
+    for i in 0..found.len() {
+        let x = found[i]
+        if line < x.line || line > x.end_line || (line == x.line && col < x.col) || (line == x.end_line && col > x.end_col) { continue }
+        let size = (x.end_line - x.line).to_i64() * 100_000 + (x.end_col - x.col).to_i64()
+        if best is .None || size < best_size {
+            best = .Some(i)
+            best_size = size
+        }
+    }
+    let .Some(i) = best else { return .None }
+    let x = found[i]
+    let m = c.macros[x.macro]
+    let out = Origin { call_line: x.call_line, call_col: x.call_col, macro: x.macro, line: m.line, col: 1 }
+    if line == x.line {
+        let (l, k) = place_in(fill_in(m.body, m.args, x.args), col - x.col)
+        if l > 0 {
+            out.line = m.line + l
+            out.col = k
+        }
+    }
+    .Some(out)
+}
+
+/// The line and column of the UTF-16 unit `index` of a text, or 0 if it is shorter.
+priv fn place_in(text: str, index: i32) -> (i32, i32) {
+    let b: [u8] = text
+    let line: i32 = 1
+    let col: i32 = 1
+    let at: i32 = 0
+    for i in 0..b.len() {
+        if b[i] == '\r' && byte_at(b, i + 1) == '\n' { continue }
+        let n = units(b[i])
+        if n > 0 && at + n > index { return (line, col + index - at) }
+        at += n
+        if b[i] == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += n
+        }
+    }
+    if at == index { (line, col) } else { (0, 0) }
+}

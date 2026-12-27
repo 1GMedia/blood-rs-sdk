@@ -1,0 +1,188 @@
+namespace lite
+
+/// A connection or request failed.
+@derive(std.Eq, std.Show)
+pub struct LinkError {
+    pub why: str
+}
+
+/// What `Link.receive` returned.
+pub enum LinkEvent {
+    Bytes(Vec<u8>)
+    Text(str)
+    /// The connection is gone. `why` says how it ended.
+    Closed { why: str }
+    /// Nothing arrived in time.
+    Quiet
+}
+
+/// An answer to `Link.get`.
+pub struct Fetched {
+    pub status: i32
+    pub body: Vec<u8>
+}
+
+/// The network as this client needs it: web pages, and any number of WebSockets named by number.
+/// A test provides its own.
+pub shareable service Link {
+    fn get(url: str, timeout_ms: u64) -> Fetched fails { LinkError };
+    /// Connects to a `ws://` or `wss://` address.
+    fn open(url: str, protocol: Option<str>, timeout_ms: u64) -> u64 fails { LinkError };
+    fn send(socket: u64, bytes: [u8]) fails { LinkError };
+    fn send_text(socket: u64, text: str) fails { LinkError };
+    /// Waits about `wait_ms` at the most for the next message. A socket belongs to one task.
+    fn receive(socket: u64, wait_ms: u64) -> LinkEvent;
+    fn close(socket: u64);
+}
+
+/// The world's files are 8 MB together.
+priv const MAX_BODY: u64 = 128u64 * 1024u64 * 1024u64
+priv const MAX_MESSAGE: u64 = 32u64 * 1024u64 * 1024u64
+priv const SEND_NS: u64 = 10_000_000_000
+
+/// Local addresses and `ws://` are allowed, because a game server often runs on the same machine.
+pub layer Link.Live: Link needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+} {
+    let sockets: std.sync.Mutex<Sockets> = std.sync.Mutex.new(Sockets { open: [], next: 1 })
+    defer shut_down(move sockets)
+
+    fn get(url: str, timeout_ms: u64) -> Fetched fails { LinkError } { fetch(url, timeout_ms)? }
+
+    fn open(url: str, protocol: Option<str>, timeout_ms: u64) -> u64 fails { LinkError } {
+        let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+        let config = http.WsDialConfig {
+            allow_insecure: true,
+            allow_private_ips: true,
+            connect_timeout_ms: timeout_ms,
+            client: limits,
+        }
+        let conn = try { http.WsConn.connect(url, [], protocol, config)? } catch {
+            err => fail LinkError { why: "$err" },
+        }
+        sockets.with { mut s =>
+            let id = s.next
+            s.next += 1
+            s.open.push(Open { id, conn: move conn })
+            id
+        }
+    }
+
+    fn send(socket: u64, bytes: [u8]) fails { LinkError } {
+        let conn = take(sockets, socket) ?? fail LinkError { why: "not connected" }
+        let sent = try conn.send_binary(bytes, std.sys.Clock.now() + SEND_NS)
+        put(sockets, socket, move conn)
+        if sent is .Err(err) { fail LinkError { why: "$err" } }
+    }
+
+    fn send_text(socket: u64, text: str) fails { LinkError } {
+        let conn = take(sockets, socket) ?? fail LinkError { why: "not connected" }
+        let sent = try conn.send_text(text, std.sys.Clock.now() + SEND_NS)
+        put(sockets, socket, move conn)
+        if sent is .Err(err) { fail LinkError { why: "$err" } }
+    }
+
+    fn receive(socket: u64, wait_ms: u64) -> LinkEvent {
+        receive_from(sockets, socket, std.sys.Clock.now() + std.num.max(wait_ms, 1u64) * 1_000_000)
+    }
+
+    fn close(socket: u64) {
+        match move take(sockets, socket) {
+            .Some(c) => http.WsConn.close(move c, http.WsClose.normal(), 1_000),
+            .None => (),
+        }
+    }
+}
+
+priv linear struct Open {
+    id: u64
+    conn: http.WsConn
+}
+
+priv linear struct Sockets {
+    open: Vec<Open>
+    next: u64
+}
+
+/// Takes a socket out while it is in use, so that nobody else waits for the lock meanwhile.
+priv fn take(sockets: std.sync.Mutex<Sockets>, id: u64) -> Option<http.WsConn> {
+    let found: Option<Open> = sockets.with { mut s =>
+        match s.open.find_index({ o => o.id == id }) {
+            .Some(i) => try { Option.Some(s.open.swap_remove(i)?) } catch { std.NotFound { .. } => Option.None },
+            .None => Option.None,
+        }
+    }
+    match move found {
+        .Some(o) => {
+            let Open { id: _, conn } = move o
+            .Some(conn)
+        }
+        .None => .None,
+    }
+}
+
+priv fn put(sockets: std.sync.Mutex<Sockets>, id: u64, move conn: http.WsConn) {
+    sockets.with { mut s => s.open.push(Open { id, conn: move conn }) }
+}
+
+priv fn shut_down(move sockets: std.sync.Mutex<Sockets>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Sockets { open, next: _ } = std.sync.Mutex.into_inner(move sockets)
+    for o in move open {
+        let Open { id: _, conn } = move o
+        http.WsConn.abort(move conn)
+    }
+}
+
+priv fn receive_from(sockets: std.sync.Mutex<Sockets>, id: u64, deadline: u64) -> LinkEvent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let conn = match move take(sockets, id) {
+        .Some(c) => c,
+        .None => return .Closed { why: "not connected" },
+    }
+    loop {
+        let step: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(deadline)
+        match move step {
+            .Ok(.Some(.Message(.Binary(bytes)))) => {
+                put(sockets, id, move conn)
+                return .Bytes(bytes)
+            }
+            .Ok(.Some(.Message(.Text(text)))) => {
+                put(sockets, id, move conn)
+                return .Text(text)
+            }
+            .Ok(.Some(.Closed(how))) => {
+                http.WsConn.abort(move conn)
+                return .Closed { why: "$how" }
+            }
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => {
+                http.WsConn.abort(move conn)
+                return .Closed { why: "closed" }
+            }
+            .Err(.Transport(.Timeout { .. })) => {
+                put(sockets, id, move conn)
+                return .Quiet
+            }
+            .Err(err) => {
+                http.WsConn.abort(move conn)
+                return .Closed { why: "$err" }
+            }
+        }
+    }
+}
+
+priv fn fetch(url: str, timeout_ms: u64) -> Fetched
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    } fails { LinkError } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            let options = http.RequestOptions {
+                timeout: .Some(http.ClientTimeout {
+                    connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms,
+                }),
+                max_response_bytes: .Some(MAX_BODY),
+            }
+            let reply = try { http.Client.get(url, options)? } catch { err => fail LinkError { why: "$err" } }
+            Fetched { status: reply.status.to_i32(), body: move reply.body }
+        }
+    }

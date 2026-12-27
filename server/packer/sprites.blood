@@ -1,0 +1,128 @@
+namespace packer
+
+priv const TITLE_FILE: (u64, u64) = (0, 1)
+priv const MEDIA_FILE: (u64, u64) = (0, 4)
+priv const TEXTURES_FILE: (u64, u64) = (0, 6)
+
+priv const TITLE_CRC: i32 = -564448443
+priv const MEDIA_CRC: i32 = -1297876501
+priv const TEXTURES_CRC: i32 = 915347346
+
+/// The client's textures have fixed numbers.
+priv const TEXTURES: i32 = 50
+
+pub struct BackPiece {
+    pub name: str
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// The parts of `back.png`, the frame around the game, that the client draws separately.
+pub const BACK_PIECES: [BackPiece; 12] = [
+    BackPiece { name: "backbase1", x: 0, y: 453, w: 496, h: 50 },
+    BackPiece { name: "backbase2", x: 496, y: 466, w: 269, h: 37 },
+    BackPiece { name: "backhmid1", x: 516, y: 160, w: 249, h: 45 },
+    BackPiece { name: "backhmid2", x: 0, y: 338, w: 553, h: 19 },
+    BackPiece { name: "backleft1", x: 0, y: 4, w: 4, h: 334 },
+    BackPiece { name: "backleft2", x: 0, y: 357, w: 17, h: 96 },
+    BackPiece { name: "backright1", x: 722, y: 4, w: 43, h: 156 },
+    BackPiece { name: "backright2", x: 743, y: 205, w: 22, h: 261 },
+    BackPiece { name: "backtop1", x: 0, y: 0, w: 765, h: 4 },
+    BackPiece { name: "backvmid1", x: 516, y: 4, w: 34, h: 156 },
+    BackPiece { name: "backvmid2", x: 516, y: 205, w: 37, h: 133 },
+    BackPiece { name: "backvmid3", x: 496, y: 357, w: 57, h: 109 },
+]
+
+pub const BACK_SIZE: (u64, u64) = (765, 503)
+
+/// The order of the original archive, after the pieces of `back.png`. Other sprites follow it.
+priv const MEDIA_ORDER: [str; 42] = [
+    "mapback", "chatback", "invback", "magicon", "magicoff", "prayeron", "prayeroff", "prayerglow",
+    "wornicons", "sideicons", "compass", "miscgraphics", "miscgraphics2", "miscgraphics3", "staticons",
+    "staticons2", "combaticons", "combaticons2", "combaticons3", "combatboxes", "tradebacking",
+    "headicons", "hitmarks", "cross", "mapdots", "sworddecor", "redstone1", "redstone2", "redstone3",
+    "leftarrow", "rightarrow", "steelborder", "steelborder2", "scrollbar", "mapscene", "mapfunction",
+    "magicon2", "magicoff2", "gnomeball_buttons", "mapmarker", "mod_icons", "mapedge",
+]
+
+/// Encodes `<dir>/<name>.png`, with the tile size in `<dir>/meta/<name>.opt` if there is one.
+priv fn encode_file(mut index: rsio.Packet, dir: str, name: str) -> rsio.Packet needs { std.sys.Fs } fails { PackError } {
+    let path = "$dir/$name.png"
+    let picture = Picture.load(path)?
+    let palette = picture.palette(path)?
+    let meta = "$dir/meta/$name.opt"
+    encode_picture(mut index, picture, palette, path, if exists(meta)? { .Some(read_text(meta)?) } else { .None })?
+}
+
+/// Whether `out` is older than a file in one of `dirs`, one of `paths` or the program.
+pub fn Build.is_stale(b: Build, dirs: [str], paths: [str], out: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    if b.files.older_than(paths, out)? { return true }
+    for dir in dirs { if b.files.outdated(dir, "", out)? { return true } }
+    false
+}
+
+/// Checks a packed archive and puts it in the client's cache.
+pub fn Build.store_jag(mut b: Build, what: str, file: (u64, u64), crc: i32) needs { std.sys.Fs } fails { PackError } {
+    let packed = read_bytes(b.out("client/$what"))?
+    if b.settings.verify { check_crc(what, packed, crc)? }
+    let _ = b.cache.write(file.0, file.1, packed)
+}
+
+pub fn pack_title(mut b: Build) needs { std.sys.Fs } fails { PackError } {
+    let src = b.settings.src.clone()
+    let out = b.out("client/title")
+    let jpg = "$src/binary/title.jpg"
+    if b.is_stale(["$src/title", "$src/fonts"], [jpg.clone()], out)? {
+        let index = rsio.Packet.new()
+        let jag = rsio.Jagfile.new()
+        for name in ["p11_full", "p12_full", "b12_full", "q8_full"] { jag.write("$name.dat", encode_file(mut index, "$src/fonts", name)?.written()) }
+        for name in ["logo", "titlebox", "titlebutton", "runes"] {
+            jag.write("$name.dat", encode_file(mut index, "$src/title", name)?.written())
+            if name == "logo" { jag.write("title.dat", read_bytes(jpg)?) }
+        }
+        jag.write("index.dat", index.written())
+        write_bytes(out, jag.encode())?
+    }
+    b.store_jag("title", TITLE_FILE, TITLE_CRC)?
+}
+
+pub fn pack_media(mut b: Build) needs { std.sys.Fs } fails { PackError } {
+    let dir = "${b.settings.src}/sprites"
+    let out = b.out("client/media")
+    if b.is_stale([dir.clone()], [], out)? {
+        let index = rsio.Packet.new()
+        let jag = rsio.Jagfile.new()
+
+        let back_path = "$dir/back.png"
+        let back = Picture.load(back_path)?
+        if back.w != BACK_SIZE.0 || back.h != BACK_SIZE.1 { fail PackError { message: "$back_path is ${back.w}x${back.h}, and must be ${BACK_SIZE.0}x${BACK_SIZE.1}" } }
+        let palette = back.palette(back_path)?
+        for piece in BACK_PIECES {
+            let part = back.crop(piece.x, piece.y, piece.w, piece.h)
+            jag.write("${piece.name}.dat", encode_picture(mut index, part, palette, back_path, .None)?.written())
+        }
+
+        let found = [stem(path, ".png") for path in b.files.with_ext(dir, ".png")]
+        let names = [name.clone() for name in MEDIA_ORDER if found.contains(name)]
+        for name in found { if name != "back" && position(MEDIA_ORDER, name).is_none() { names.push(name.clone()) } }
+        for name in names { jag.write("$name.dat", encode_file(mut index, dir, name)?.written()) }
+        jag.write("index.dat", index.written())
+        write_bytes(out, jag.encode())?
+    }
+    b.store_jag("media", MEDIA_FILE, MEDIA_CRC)?
+}
+
+pub fn pack_textures(mut b: Build) needs { std.sys.Fs } fails { PackError } {
+    let dir = "${b.settings.src}/textures"
+    let out = b.out("client/textures")
+    if b.is_stale([dir.clone()], [b.ids.texture.path(b.settings.src)], out)? {
+        let index = rsio.Packet.new()
+        let jag = rsio.Jagfile.new()
+        for id in 0..TEXTURES { jag.write("$id.dat", encode_file(mut index, dir, b.ids.texture.name_of(id))?.written()) }
+        jag.write("index.dat", index.written())
+        write_bytes(out, jag.encode())?
+    }
+    b.store_jag("textures", TEXTURES_FILE, TEXTURES_CRC)?
+}

@@ -1,0 +1,217 @@
+/// The gateway's own connections: to the login server, which checks passwords, and to the game
+/// server, which knows about outdated clients.
+namespace gateway
+
+pub fn Server.login_connect(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random } {
+    let host = s.g.config.login_host.clone()
+    let port = s.g.config.login_port
+    s.g.say_log("Connecting to login server at ws://$host:$port...")
+    s.login.addresses = addresses(host, port)
+    s.login.tried = 0
+    s.login_next()
+}
+
+/// Tries the next address of the login server.
+pub fn Server.login_next(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let host = s.g.config.login_host.clone()
+    let port = s.g.config.login_port
+    while s.login.tried < s.login.addresses.len() {
+        let address = s.login.addresses[s.login.tried]
+        s.login.tried += 1
+        let .Some(fd) = start_connect(address) else { continue }
+        let ws = http.WsClient.connect("$host:$port", "/", fresh_key(), [], .None, http.WsClientConfig {}) catch { e => {
+            s.g.say_error("Login server address refused: $e")
+            close_socket(fd)
+            continue
+        } }
+        std.sys.Poll.register(mut s.poll, fd, std.sys.Token { raw: LOGIN }, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => {
+            close_socket(fd)
+            continue
+        } }
+        s.login.fd = fd
+        s.login.connected = false
+        s.login.ws = ws
+        s.login.tx = std.bytes.Bytes.new()
+        s.login.sent = 0
+        return
+    }
+    s.g.say_error("Login server connection error")
+    s.g.login_closed()
+}
+
+priv fn fresh_key() -> [u8; 16] needs { std.sys.Random } {
+    let out: [u8; 16] = [0; 16]
+    let bytes = std.sys.Random.bytes(16) ?? []
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    out
+}
+
+priv fn fresh_mask() -> [u8; 4] needs { std.sys.Random } {
+    let key = fresh_key()
+    [key[0], key[1], key[2], key[3]]
+}
+
+pub fn Server.login_drop(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    if s.login.fd < 0 { return }
+    std.sys.Poll.deregister(mut s.poll, s.login.fd) ?? ()
+    close_socket(s.login.fd)
+    s.login.fd = -1
+}
+
+pub fn Server.login_send(mut s: Server, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    s.login.ws.send_text(text, fresh_mask()) catch { e => return s.g.say_error("Can't ask the login server: $e") }
+    s.login_flush()
+}
+
+/// Writes what there is for the login server.
+pub fn Server.login_flush(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    if s.login.fd < 0 || !s.login.connected { return }
+    if s.login.ws.has_tx() {
+        let n = s.login.ws.tx_view().len()
+        s.login.tx.push_bytes(s.login.ws.tx_view())
+        s.login.ws.consume_tx(n)
+    }
+    while s.login.sent < s.login.tx.len() {
+        match write_socket(s.login.fd, s.login.tx, s.login.sent) {
+            .Bytes(n) => { s.login.sent += n }
+            // The read side reports a broken socket.
+            .Later | .Gone => break
+        }
+    }
+    let unsent = s.login.sent < s.login.tx.len()
+    if !unsent {
+        s.login.tx.clear()
+        s.login.sent = 0
+    }
+    watch_socket(mut s.poll, s.login.fd, LOGIN, true, unsent)
+}
+
+pub fn Server.login_ready(mut s: Server, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if s.login.fd < 0 { return }
+    if !s.login.connected {
+        if !finish_connect(s.login.fd) {
+            s.login_drop()
+            return s.login_next()
+        }
+        s.login.connected = true
+        return s.login_flush()
+    }
+    if e.writable { s.login_flush() }
+    if !e.readable && !e.hangup && !e.error { return }
+    let rx = std.bytes.Bytes.new()
+    let events: Vec<http.WsEvent> = []
+    let lost = false
+    match read_socket(s.login.fd, mut rx) {
+        .Bytes(_) => s.login.ws.receive(rx.view_of(), mut events) catch { why => {
+            s.g.say_error("Login server broke the protocol: $why")
+            lost = true
+        } }
+        .Later => return
+        .Gone => { lost = true }
+    }
+    while s.login.ws.has_pending_reply() { let _ = s.login.ws.encode_next_reply(fresh_mask()) }
+    s.login_flush()
+    for event in events {
+        match event {
+            .Opened { .. } => s.g.login_opened()
+            .Message(.Text(text)) => s.g.login_message(text)
+            .Message(.Binary(bytes)) => s.g.login_message(std.text.from_utf8_lossy(bytes))
+            .Closed(_) => { lost = true }
+            .Ping(_) | .Pong(_) => ()
+        }
+    }
+    if lost {
+        s.login_drop()
+        s.g.login_closed()
+    }
+}
+
+/// The largest answer to a lookup.
+priv const MAX_LOOKUP: u64 = 65536
+
+/// Asks the game server whether `name`'s client was refused for its age.
+pub fn Server.lookup_start(mut s: Server, link: u64, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let .Some(url) = s.engine else { return s.g.looked_up(link, .None) }
+    if s.engine_addresses.is_empty() { s.engine_addresses = addresses(url.host, url.port) }
+    let query = "username="
+    std.url.encode_component(mut query, name)
+    let base = url.target.strip_suffix("/") ?? url.target
+    let request = "GET $base/outdated-client?$query HTTP/1.1\r\nHost: ${url.host}:${url.port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    let fd: Option<i32> = .None
+    for address in s.engine_addresses { if fd.is_none() { fd = start_connect(address) } }
+    let .Some(raw) = fd else { return s.g.looked_up(link, .None) }
+    let i: u64 = 0
+    while i < s.lookups.len() && s.lookups[i].fd >= 0 { i += 1 }
+    if i == s.lookups.len() { s.lookups.push(Lookup { tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }) }
+    std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: LOOKUPS + i }, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => {
+        close_socket(raw)
+        return s.g.looked_up(link, .None)
+    } }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(request)
+    s.lookups[i] = Lookup { fd: raw, link, tx, rx: std.bytes.Bytes.new() }
+}
+
+pub fn Server.lookup_end(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut s.poll, s.lookups[i].fd) ?? ()
+    close_socket(s.lookups[i].fd)
+    s.lookups[i] = Lookup { tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+}
+
+pub fn Server.lookup_answer(mut s: Server, i: u64, answer: Option<Outdated>) needs { std.sys.Net, std.sys.Poll } {
+    let link = s.lookups[i].link
+    s.lookup_end(i)
+    s.g.looked_up(link, answer)
+}
+
+pub fn Server.lookup_ready(mut s: Server, i: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    if i >= s.lookups.len() || s.lookups[i].fd < 0 { return }
+    let fd = s.lookups[i].fd
+    if !s.lookups[i].connected {
+        if !finish_connect(fd) {
+            // The name may have a new address.
+            s.engine_addresses = []
+            return s.lookup_answer(i, .None)
+        }
+        s.lookups[i].connected = true
+    }
+    if e.writable && s.lookups[i].sent < s.lookups[i].tx.len() {
+        match write_socket(fd, s.lookups[i].tx, s.lookups[i].sent) {
+            .Bytes(n) => { s.lookups[i].sent += n }
+            .Later => ()
+            .Gone => return s.lookup_answer(i, .None)
+        }
+        if s.lookups[i].sent == s.lookups[i].tx.len() { watch_socket(mut s.poll, fd, LOOKUPS + i, true, false) }
+        return
+    }
+    if !e.readable && !e.hangup && !e.error { return }
+    let ended = match read_socket(fd, mut s.lookups[i].rx) {
+        .Bytes(_) => false
+        .Later => return
+        .Gone => true
+    }
+    if s.lookups[i].rx.len() > MAX_LOOKUP { return s.lookup_answer(i, .None) }
+    let reply = http.parse_reply_bounded(s.lookups[i].rx.view_of(), false, MAX_LOOKUP) catch { http.BadReply { .. } | http.BodyTooLarge { .. } => {
+        // Not all here yet, unless the server is done.
+        if ended { s.lookup_answer(i, .None) }
+        return
+    } }
+    s.lookup_answer(i, if reply.status == 200 { read_outdated(std.text.from_utf8_lossy(reply.body)) } else { .None })
+}
+
+@derive(std.Json, Copy)
+priv struct RefusedClient {
+    revision: i64
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct OutdatedReply {
+    server_revision: Option<i64> = .None
+    outdated: Option<RefusedClient> = .None
+}
+
+priv fn read_outdated(json: str) -> Option<Outdated> {
+    let reply = std.json.decode<OutdatedReply>(json) catch { std.json.Bad { .. } => return .None }
+    if reply.server_revision is .Some(server) && reply.outdated is .Some(o) { .Some(Outdated { client: o.revision, server }) } else { .None }
+}

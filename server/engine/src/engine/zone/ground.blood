@@ -1,0 +1,575 @@
+namespace engine
+
+/// The world's rules about items on the ground.
+@derive(Copy)
+pub struct GroundRules {
+    pub members: bool = true
+    /// Ticks until everyone sees what a player dropped.
+    pub reveal_ticks: i32 = 100
+    /// How long dropped items stay, in percent.
+    pub despawn_scale: i32 = 100
+    /// Whether the grand exchange is open. Closed, its booths are bank tables and its tellers are away.
+    pub exchange: bool = true
+}
+
+/// The locs and items of the world, the zones they lie in, and what they block.
+pub struct Ground {
+    pub rules: GroundRules
+    pub collision: routefinder.Collision
+    /// The current tick, and how many are online. The world keeps both up to date.
+    pub tick: i32 = 0
+    pub population: i32 = 0
+    /// The slots of the players online by base-37 name. The world keeps it up to date.
+    pub slots: Map<i64, i32> = Map.new()
+    /// The zones where many may fight one, and those that free worlds have, on level 0.
+    pub multiway: std.Set<i32> = std.Set.new()
+    pub free: std.Set<i32> = std.Set.new()
+    priv zones: Map<i32, Zone> = Map.new()
+    /// The zones players are in, per level.
+    priv crowds: Vec<ZoneGrid> = []
+    priv locs: std.SlotMap<Loc>
+    priv objs: std.SlotMap<Obj>
+    /// Everything with a timer running, in the order they were set.
+    priv timers: Vec<(Scenery, u64)> = []
+    priv next_ticket: u64 = 1
+    /// The zones where something happened this tick.
+    priv tracked: Vec<i32> = []
+}
+
+/// How many items fit in a zone. One more makes room by removing the oldest dropped one.
+priv const MAX_OBJS: u64 = 129
+
+/// The most of one item in a pile.
+pub const STACK_LIMIT: i32 = 0x7fff_ffff
+
+pub fn Ground.new(rules: GroundRules) -> Ground {
+    Ground { rules, collision: routefinder.Collision.new(), crowds: [ZoneGrid.new() for _ in 0..4], locs: std.SlotMap.new(), objs: std.SlotMap.new() }
+}
+
+pub fn Ground.loc(g: Ground, id: LocKey) -> Option<Loc> { .Some(g.locs.values_view()[g.locs.index_of(id.key)?]) }
+
+pub fn Ground.obj(g: Ground, id: ObjKey) -> Option<Obj> { .Some(g.objs.values_view()[g.objs.index_of(id.key)?]) }
+
+priv fn Ground.edit_loc(mut g: Ground, id: LocKey, f: (mut Loc) -> ()) {
+    if !g.locs.contains(id.key) { return }
+    let done: Option<()> = try g.locs.update(id.key, f)
+    assert done.is_some()
+}
+
+/// Changes what an item records about itself. Clients are not told.
+pub fn Ground.edit_obj(mut g: Ground, id: ObjKey, f: (mut Obj) -> ()) {
+    if !g.objs.contains(id.key) { return }
+    let done: Option<()> = try g.objs.update(id.key, f)
+    assert done.is_some()
+}
+
+pub fn Ground.zone(g: Ground, index: i32) -> Option<view Zone> { g.zones.get_view(index) }
+
+pub fn Ground.zone_count(g: Ground) -> u64 { g.zones.len() }
+
+/// How many locs and items the zones list.
+pub fn Ground.counts(g: Ground) -> (u64, u64) { (g.locs.len(), g.objs.len()) }
+
+priv fn Ground.edit_zone(mut g: Ground, at: Coord, f: (mut Zone) -> ()) {
+    let index = zone_index(at)
+    let i = g.zones.ensure(index, Zone.new(index))
+    g.zones.with_value_mut(i, f)
+}
+
+/// Adds an event to the zone of a tile.
+priv fn Ground.report(mut g: Ground, at: Coord, event: ZoneEvent) {
+    g.track(at)
+    g.edit_zone(at) { mut z => z.events.push(event.clone()) }
+}
+
+priv fn Ground.track(mut g: Ground, at: Coord) {
+    let first = false
+    g.edit_zone(at) { mut z =>
+        first = !z.tracked
+        z.tracked = true
+    }
+    if first { g.tracked.push(zone_index(at)) }
+}
+
+/// The zones where something happened this tick.
+pub fn Ground.tracked_zones(g: Ground) -> [i32] { g.tracked }
+
+// ---- players and npcs ----
+
+pub fn Ground.enter_player(mut g: Ground, at: Coord, slot: i32) {
+    g.edit_zone(at) { mut z => z.players.push(slot) }
+    if at.level >= 0 && at.level < 4 { g.crowds[at.level.to_u64()].mark(at.x >> 3, at.z >> 3) }
+}
+
+pub fn Ground.leave_player(mut g: Ground, at: Coord, slot: i32) {
+    let empty = false
+    g.edit_zone(at) { mut z =>
+        z.players.retain { other => other != slot }
+        empty = z.players.is_empty()
+    }
+    if empty && at.level >= 0 && at.level < 4 { g.crowds[at.level.to_u64()].unmark(at.x >> 3, at.z >> 3) }
+}
+
+pub fn Ground.enter_npc(mut g: Ground, at: Coord, slot: i32) { g.edit_zone(at) { mut z => z.npcs.push(slot) } }
+
+pub fn Ground.leave_npc(mut g: Ground, at: Coord, slot: i32) { g.edit_zone(at) { mut z => z.npcs.retain { other => other != slot } } }
+
+/// Whether a player is within `radius` zones of the zone of a tile.
+pub fn Ground.is_player_near(g: Ground, at: Coord, radius: i32) -> bool {
+    at.level >= 0 && at.level < 4 && g.crowds[at.level.to_u64()].is_marked_near(at.x >> 3, at.z >> 3, radius)
+}
+
+// ---- collision ----
+
+/// Adds or removes what a loc blocks.
+pub fn Ground.block_loc(mut g: Ground, kind: rscache.LocType, look: LocLook, at: Coord, edit: routefinder.Edit) {
+    let .Some(layer) = routefinder.loc_layer(look.shape) else { return }
+    match layer {
+        .Wall => g.collision.change_wall(at.x, at.z, at.level, look.angle, look.shape, kind.blockrange, edit)
+        .Ground => {
+            let sideways = look.angle & 1 == 1
+            let (width, length) = if sideways { (kind.length, kind.width) } else { (kind.width, kind.length) }
+            g.collision.change_loc(at.x, at.z, at.level, width, length, kind.blockrange, edit)
+        }
+        .GroundDecor => if kind.active == 1 { g.collision.change(at.x, at.z, at.level, routefinder.flag.FLOOR, edit) }
+        .WallDecor => {}
+    }
+}
+
+priv fn Ground.block_if_solid(mut g: Ground, cache: rscache.Cache, look: LocLook, at: Coord, edit: routefinder.Edit) {
+    if cache.locs.get(look.kind) is .Some(kind) && kind.blockwalk { g.block_loc(kind, look, at, edit) }
+}
+
+// ---- timers ----
+
+/// Starts the timer of a loc or item, or stops it when `ticks` is not positive.
+priv fn Ground.set_timer(mut g: Ground, what: Scenery, ticks: i32) {
+    let ticket: u64 = 0
+    if ticks > 0 {
+        ticket = g.next_ticket
+        g.next_ticket += 1
+        g.timers.push((what, ticket))
+    }
+    let timer = if ticks > 0 { ticks } else { -1 }
+    let now = g.tick
+    match what {
+        .Loc(id) => g.edit_loc(id) { mut l =>
+            l.timer = timer
+            l.timer_set = now
+            l.ticket = ticket
+        }
+        .Obj(id) => g.edit_obj(id) { mut o =>
+            o.timer = timer
+            o.timer_set = now
+            o.ticket = ticket
+        }
+        .None => {}
+    }
+}
+
+/// Runs every timer one tick on: items appear to all, locs change back, things come and go.
+pub fn Ground.run_timers(mut g: Ground, cache: rscache.Cache) needs { std.sys.Stdio } {
+    let running = std.mem.replace(mut g.timers, [])
+    let left: Vec<(Scenery, u64)> = []
+    for (what, ticket) in running {
+        let is_running = match what {
+            .Loc(id) => g.loc(id) is .Some(l) && l.ticket == ticket
+            .Obj(id) => g.obj(id) is .Some(o) && o.ticket == ticket
+            .None => false
+        }
+        if !is_running { continue }
+        match what {
+            .Loc(id) => g.turn_loc(cache, id)
+            .Obj(id) => g.turn_obj(cache, id)
+            .None => {}
+        }
+        left.push((what, ticket))
+    }
+    // Timers that stopped since are dropped by the check above on the next tick.
+    for t in g.timers { left.push(t) }
+    g.timers = left
+}
+
+priv fn Ground.turn_loc(mut g: Ground, cache: rscache.Cache, id: LocKey) needs { std.sys.Stdio } {
+    g.edit_loc(id) { mut l => l.timer -= 1 }
+    let .Some(l) = g.loc(id) else { return }
+    if l.timer > 0 { return }
+    if l.timer == 0 && l.active && l.life == .Despawn {
+        g.remove_loc(cache, id, 0)
+    } else if l.timer == 0 && l.active && l.life == .Respawn && l.is_changed() {
+        g.revert_loc(cache, id)
+    } else if l.timer == 0 && !l.active && l.life == .Respawn {
+        g.restore_loc(cache, id, 0)
+    } else {
+        let why = if l.timer == 0 { "there is no event" } else { "has a negative lifecycle tick" }
+        std.sys.Stdio.eprintln("Loc is tracked but $why. Type: ${l.look.kind}, Coords: ${l.at.x}, ${l.at.z}")
+        g.set_timer(.Loc(id), -1)
+    }
+}
+
+priv fn Ground.turn_obj(mut g: Ground, cache: rscache.Cache, id: ObjKey) needs { std.sys.Stdio } {
+    let shown = false
+    g.edit_obj(id) { mut o =>
+        if o.reveal > -1 {
+            o.reveal -= 1
+            shown = o.reveal == 0
+        }
+    }
+    if shown { g.reveal_obj(cache, id) }
+    g.edit_obj(id) { mut o => o.timer -= 1 }
+    let .Some(o) = g.obj(id) else { return }
+    if o.timer > 0 { return }
+    if o.timer == 0 && o.active && o.life == .Despawn {
+        g.remove_obj(id, 0)
+    } else if o.timer == 0 && !o.active && o.life == .Respawn {
+        g.restore_obj(id, 0)
+    } else {
+        g.set_timer(.Obj(id), -1)
+        std.sys.Stdio.eprintln(if o.timer == 0 { "Obj is tracked but has no event" } else { "Obj is tracked but has a negative lifecycle tick" })
+    }
+}
+
+// ---- locs ----
+
+/// Adds a loc of the map, before the world starts.
+pub fn Ground.place_loc(mut g: Ground, move loc: Loc) -> LocKey {
+    loc.active = true
+    let at = loc.at
+    let id = LocKey { key: g.locs.insert(loc) }
+    g.edit_zone(at) { mut z => z.locs.push(id) }
+    id
+}
+
+/// Makes a loc of the map something else before the world starts.
+pub fn Ground.redefine_loc(mut g: Ground, id: LocKey, kind: i32) {
+    g.edit_loc(id) { mut l => l.look = LocLook.new(kind, l.look.shape, l.look.angle) }
+}
+
+/// Adds a new loc for `ticks`.
+pub fn Ground.add_loc(mut g: Ground, cache: rscache.Cache, move loc: Loc, ticks: i32) -> LocKey {
+    let at = loc.at
+    let id = LocKey { key: g.locs.insert(loc) }
+    g.edit_zone(at) { mut z => z.locs.push(id) }
+    g.restore_loc(cache, id, ticks)
+    id
+}
+
+/// Puts a loc in the world, looking as it did at first.
+pub fn Ground.restore_loc(mut g: Ground, cache: rscache.Cache, id: LocKey, ticks: i32) {
+    let .Some(l) = g.loc(id) else { return }
+    g.block_if_solid(cache, l.look, l.at, .Add)
+    g.edit_loc(id) { mut loc =>
+        loc.look = loc.base
+        loc.active = true
+    }
+    g.report_look(id)
+    g.set_timer(.Loc(id), ticks)
+}
+
+/// Tells clients what a loc looks like.
+priv fn Ground.report_look(mut g: Ground, id: LocKey) {
+    let .Some(l) = g.loc(id) else { return }
+    let change: ZoneMessage = .LocAddChange { coord: pack_zone_coord(l.at.x, l.at.z), loc: l.look.kind, shape: l.look.shape, angle: l.look.angle }
+    g.report(l.at, ZoneEvent { to: .Loc(id), message: change })
+}
+
+/// Makes a loc look different, for `ticks` when that is not how it was at first.
+pub fn Ground.change_loc(mut g: Ground, cache: rscache.Cache, id: LocKey, look: LocLook, ticks: i32) {
+    let .Some(old) = g.loc(id) else { return }
+    if old.life == .Despawn && !old.active { return }
+    let new = LocLook.new(look.kind, look.shape, look.angle)
+    g.swap_look(cache, id, old, new)
+    let lasting = new == old.base && old.life != .Despawn
+    g.set_timer(.Loc(id), if lasting { -1 } else { ticks })
+}
+
+pub fn Ground.revert_loc(mut g: Ground, cache: rscache.Cache, id: LocKey) {
+    let .Some(old) = g.loc(id) else { return }
+    g.swap_look(cache, id, Loc { active: true, ..old }, old.base)
+    g.set_timer(.Loc(id), -1)
+}
+
+priv fn Ground.swap_look(mut g: Ground, cache: rscache.Cache, id: LocKey, old: Loc, new: LocLook) {
+    if old.active { g.block_if_solid(cache, old.look, old.at, .Remove) }
+    g.block_if_solid(cache, new, old.at, .Add)
+    g.edit_loc(id) { mut l =>
+        l.look = new
+        l.active = true
+    }
+    g.edit_zone(old.at) { mut z =>
+        z.locs.retain { other => other != id }
+        z.locs.push(id)
+    }
+    g.report_look(id)
+}
+
+/// Takes a loc out of the world. One of the map comes back after `ticks`; another is gone for good.
+pub fn Ground.remove_loc(mut g: Ground, cache: rscache.Cache, id: LocKey, ticks: i32) {
+    let .Some(l) = g.loc(id) else { return }
+    if !l.active { return }
+    g.block_if_solid(cache, l.look, l.at, .Remove)
+    g.edit_loc(id) { mut loc => loc.active = false }
+    g.edit_zone(l.at) { mut z =>
+        z.locs.retain { other => other != id }
+        if l.life == .Respawn { z.locs.push(id) }
+        z.events.retain { e => e.to != .Loc(id) }
+    }
+    g.report(l.at, ZoneEvent { to: .Loc(id), message: .LocDel { coord: pack_zone_coord(l.at.x, l.at.z), shape: l.look.shape, angle: l.look.angle } })
+    if l.life == .Respawn { g.set_timer(.Loc(id), ticks) } else { let _ = g.locs.remove(id.key) }
+}
+
+/// How long a loc is drawn as part of a player, and its sides in world coordinates.
+@derive(Copy)
+pub struct Merge {
+    pub player_slot: i32
+    pub start_cycle: i32
+    pub end_cycle: i32
+    pub south: i32
+    pub east: i32
+    pub north: i32
+    pub west: i32
+}
+
+pub fn Ground.merge_loc(mut g: Ground, id: LocKey, m: Merge) {
+    let .Some(l) = g.loc(id) else { return }
+    let message: ZoneMessage = .LocMerge {
+        x: l.at.x, z: l.at.z, shape: l.look.shape, angle: l.look.angle, loc: l.look.kind
+        start_cycle: m.start_cycle, end_cycle: m.end_cycle, player_slot: m.player_slot
+        east: m.east, south: m.south, west: m.west, north: m.north
+    }
+    g.report(l.at, ZoneEvent { to: .Loc(id), message })
+}
+
+pub fn Ground.animate_loc(mut g: Ground, id: LocKey, seq: i32) {
+    let .Some(l) = g.loc(id) else { return }
+    g.report(l.at, ZoneEvent { to: .Loc(id), message: .LocAnim { coord: pack_zone_coord(l.at.x, l.at.z), shape: l.look.shape, angle: l.look.angle, seq } })
+}
+
+/// The locs on a tile that are in the world, the oldest first.
+pub fn Ground.locs_at(g: Ground, at: Coord) -> Vec<LocKey> {
+    let .Some(z) = g.zone(zone_index(at)) else { return [] }
+    [id for id in z.locs if g.loc(id) is .Some(l) && l.active && l.at.x == at.x && l.at.z == at.z]
+}
+
+/// The first loc of type `kind` on a tile.
+pub fn Ground.find_loc(g: Ground, at: Coord, kind: i32) -> Option<LocKey> {
+    for id in g.locs_at(at) { if g.loc(id) is .Some(l) && l.look.kind == kind { return .Some(id) } }
+    .None
+}
+
+// ---- items ----
+
+/// Adds an item of the map, before the world starts.
+pub fn Ground.place_obj(mut g: Ground, move obj: Obj) -> ObjKey {
+    obj.active = true
+    let at = obj.at
+    let id = ObjKey { key: g.objs.insert(obj) }
+    g.edit_zone(at) { mut z => z.objs.push(id) }
+    id
+}
+
+/// Drops an item for `ticks`, for `receiver` to see first. It joins a pile of the same item when
+/// `receiver` has one there, and that pile's id is returned.
+pub fn Ground.add_obj(mut g: Ground, cache: rscache.Cache, move obj: Obj, receiver: i64, ticks: i32) -> ObjKey {
+    if obj.life == .Despawn && obj.owner == NOBODY && receiver != NOBODY {
+        obj.owner = receiver
+        if obj.origin == .World { obj.origin = .PlayerDrop }
+    }
+    if g.join_pile(cache, obj, receiver, ticks) is .Some(pile) { return pile }
+
+    let at = obj.at
+    if g.zone(zone_index(at)) is .Some(z) && z.objs.len() >= MAX_OBJS {
+        let oldest: Option<ObjKey> = .None
+        for id in z.objs {
+            if g.obj(id) is .Some(o) && o.life == .Despawn {
+                oldest = .Some(id)
+                break
+            }
+        }
+        if oldest is .Some(id) { g.remove_obj(id, 0) }
+    }
+    let id = ObjKey { key: g.objs.insert(obj) }
+    g.edit_zone(at) { mut z => z.objs.push(id) }
+    g.show_obj(id, receiver)
+    let stay = ticks
+    if ticks > 0 { stay = std.num.max(1, ((ticks.to_i64() * g.rules.despawn_scale.to_i64() * 2 + 100) / 200).to_i32()) }
+    g.set_timer(.Obj(id), stay)
+    let reveal = std.num.max(1, g.rules.reveal_ticks)
+    g.edit_obj(id) { mut o =>
+        o.reveal = if receiver == NOBODY { -1 } else { reveal }
+        if receiver != NOBODY { o.receiver = receiver }
+    }
+    id
+}
+
+priv fn Ground.join_pile(mut g: Ground, cache: rscache.Cache, obj: Obj, receiver: i64, ticks: i32) -> Option<ObjKey> {
+    if obj.life != .Despawn { return .None }
+    let kind = cache.objs.get(obj.kind)?
+    if !kind.stackable { return .None }
+    let id = g.find_obj_of(obj.at, obj.kind, receiver)?
+    let old = g.obj(id)?
+    if old.life != .Despawn || obj.count.to_i64() + old.count.to_i64() > STACK_LIMIT.to_i64() { return .None }
+    g.edit_obj(id) { mut pile =>
+        if pile.owner != obj.owner {
+            if pile.owner == NOBODY { pile.owner = obj.owner } else if obj.owner != NOBODY { pile.owner = SHARED_OWNER }
+        }
+        pile.origin = pile.origin.merge(obj.origin)
+    }
+    g.change_obj(id, obj.count + old.count)
+    g.edit_obj(id) { mut pile => pile.timer = ticks }
+    .Some(id)
+}
+
+/// Puts an item of the map back.
+pub fn Ground.restore_obj(mut g: Ground, id: ObjKey, ticks: i32) {
+    g.show_obj(id, NOBODY)
+    g.set_timer(.Obj(id), ticks)
+}
+
+priv fn Ground.show_obj(mut g: Ground, id: ObjKey, receiver: i64) {
+    g.edit_obj(id) { mut o => o.active = true }
+    let .Some(o) = g.obj(id) else { return }
+    let message: ZoneMessage = .ObjAdd { coord: pack_zone_coord(o.at.x, o.at.z), obj: o.kind, count: o.count }
+    g.report(o.at, ZoneEvent { to: .Obj(id), shared: o.life == .Respawn || receiver == NOBODY, receiver, message })
+}
+
+/// Lets everyone see an item that only one player saw, unless it is not for others.
+pub fn Ground.reveal_obj(mut g: Ground, cache: rscache.Cache, id: ObjKey) {
+    let .Some(o) = g.obj(id) else { return }
+    g.track(o.at)
+    let kind = cache.objs.get(o.kind)
+    let is_public = kind is .Some(k) && k.tradeable && (!k.members || g.rules.members) && o.reveal != -1
+    g.edit_obj(id) { mut obj =>
+        obj.last_change = -1
+        obj.reveal = -1
+        if is_public { obj.receiver = NOBODY }
+    }
+    if !is_public { return }
+    let slot = g.slots.lookup(o.receiver) ?? 0
+    let message: ZoneMessage = .ObjReveal { coord: pack_zone_coord(o.at.x, o.at.z), obj: o.kind, count: o.count, receiver: slot }
+    g.report(o.at, ZoneEvent { to: .Obj(id), receiver: o.receiver, message })
+}
+
+/// Changes how many are in a pile.
+pub fn Ground.change_obj(mut g: Ground, id: ObjKey, count: i32) {
+    let .Some(o) = g.obj(id) else { return }
+    let now = g.tick
+    g.edit_obj(id) { mut obj =>
+        obj.count = count
+        obj.last_change = now
+    }
+    let message: ZoneMessage = .ObjCount { coord: pack_zone_coord(o.at.x, o.at.z), obj: o.kind, old_count: o.count, new_count: count }
+    g.report(o.at, ZoneEvent { to: .Obj(id), shared: false, receiver: o.receiver, message })
+}
+
+/// Takes an item out of the world. One of the map comes back after `ticks`, sooner when more are
+/// online; another is gone for good.
+pub fn Ground.remove_obj(mut g: Ground, id: ObjKey, ticks: i32) {
+    let .Some(o) = g.obj(id) else { return }
+    if !o.active { return }
+    g.track(o.at)
+    g.edit_obj(id) { mut obj => obj.active = false }
+    g.edit_zone(o.at) { mut z =>
+        if o.life == .Despawn { z.objs.retain { other => other != id } }
+        z.events.retain { e => e.to != .Obj(id) }
+    }
+    if o.timer_set != g.tick {
+        let is_public = o.life == .Respawn || o.receiver == NOBODY
+        let message: ZoneMessage = .ObjDel { coord: pack_zone_coord(o.at.x, o.at.z), obj: o.kind }
+        g.report(o.at, ZoneEvent { to: .Obj(id), shared: is_public, receiver: if is_public { NOBODY } else { o.receiver }, message })
+    }
+    if o.life == .Despawn {
+        let _ = g.objs.remove(id.key)
+    } else {
+        g.set_timer(.Obj(id), if ticks > 0 { g.scale_by_population(ticks) } else { -1 })
+    }
+}
+
+/// Shortens a delay the more players are online, down to half at two thousand.
+pub fn Ground.scale_by_population(g: Ground, ticks: i32) -> i32 {
+    ((4000 - std.num.min(g.population, 2000)).to_i64() * ticks.to_i64() / 4000).to_i32()
+}
+
+/// The items on a tile that are in the world, the oldest first.
+pub fn Ground.objs_at(g: Ground, at: Coord) -> Vec<ObjKey> {
+    let .Some(z) = g.zone(zone_index(at)) else { return [] }
+    [id for id in z.objs if g.obj(id) is .Some(o) && o.is_valid() && o.at.x == at.x && o.at.z == at.z]
+}
+
+/// The first item of type `kind` on a tile that the player called `name` sees.
+pub fn Ground.find_obj(g: Ground, at: Coord, kind: i32, name: i64) -> Option<ObjKey> {
+    for id in g.objs_at(at) { if g.obj(id) is .Some(o) && o.kind == kind && (o.receiver == NOBODY || o.receiver == name) { return .Some(id) } }
+    .None
+}
+
+/// The first item of type `kind` on a tile that is for `receiver` alone, or for all with `NOBODY`.
+pub fn Ground.find_obj_of(g: Ground, at: Coord, kind: i32, receiver: i64) -> Option<ObjKey> {
+    for id in g.objs_at(at) { if g.obj(id) is .Some(o) && o.kind == kind && o.receiver == receiver { return .Some(id) } }
+    .None
+}
+
+// ---- effects ----
+
+/// Plays an animation on a tile.
+pub fn Ground.animate_tile(mut g: Ground, at: Coord, spotanim: i32, height: i32, delay: i32) {
+    g.report(at, ZoneEvent { message: .MapAnim { coord: pack_zone_coord(at.x, at.z), spotanim, height, delay } })
+}
+
+/// Reports a projectile, a `MapProjAnim`, from the zone it starts in.
+pub fn Ground.shoot(mut g: Ground, from: Coord, projectile: ZoneMessage) { g.report(from, ZoneEvent { message: projectile }) }
+
+// ---- what clients are sent ----
+
+/// Makes ready what everyone near is sent, once nothing more will happen this tick.
+pub fn Ground.compute_shared(mut g: Ground) {
+    for i in 0..g.tracked.len() { g.edit_zone(zone_corner(g.tracked[i])) { mut z => z.compute_shared() } }
+}
+
+pub fn Ground.end_tick(mut g: Ground) {
+    for i in 0..g.tracked.len() {
+        g.edit_zone(zone_corner(g.tracked[i])) { mut z =>
+            z.shared = []
+            z.events.clear()
+            z.tracked = false
+        }
+    }
+    g.tracked.clear()
+}
+
+/// What a client needs that comes near a zone: the zone cleared to the map, then how it differed
+/// before this tick. `name` is the player's, and the origin is what their map is centred on.
+pub fn Ground.full_zone(g: Ground, index: i32, name: i64, origin_x: i32, origin_z: i32) -> Vec<ServerMessage> {
+    let corner = zone_corner(index)
+    let zone = ZoneRef { zone_x: corner.x >> 3, zone_z: corner.z >> 3, origin_x, origin_z }
+    let out: Vec<ServerMessage> = [.ZoneFullFollows { zone }]
+    let .Some(z) = g.zone(index) else { return out }
+    for id in z.objs {
+        let .Some(o) = g.obj(id) else { continue }
+        if z.is_news(id, name) || (o.receiver != NOBODY && o.receiver != name) { continue }
+        out.push(.ZonePartialFollows { zone })
+        if o.active { out.push(.Zone { change: .ObjAdd { coord: pack_zone_coord(o.at.x, o.at.z), obj: o.kind, count: o.count } }) }
+    }
+    for id in z.locs {
+        let .Some(l) = g.loc(id) else { continue }
+        if l.timer_set == g.tick { continue }
+        let coord = pack_zone_coord(l.at.x, l.at.z)
+        if l.active && (l.life == .Despawn || l.is_changed()) {
+            out.push(.Zone { change: .LocAddChange { coord, loc: l.look.kind, shape: l.look.shape, angle: l.look.angle } })
+        } else if !l.active && l.life == .Respawn {
+            out.push(.Zone { change: .LocDel { coord, shape: l.look.shape, angle: l.look.angle } })
+        }
+    }
+    out
+}
+
+/// This tick's changes to a zone, for a client that already knows the zone.
+pub fn Ground.zone_news(g: Ground, index: i32, name: i64, origin_x: i32, origin_z: i32) -> Vec<ServerMessage> {
+    let out: Vec<ServerMessage> = []
+    let .Some(z) = g.zone(index) else { return out }
+    let zone = z.reference(origin_x, origin_z)
+    if !z.shared.is_empty() { out.push(.ZonePartialEnclosed { zone, data: z.shared.clone() }) }
+    if z.events.is_empty() { return out }
+    out.push(.ZonePartialFollows { zone })
+    for e in z.events { if !e.shared && (e.receiver == NOBODY || e.receiver == name) { out.push(.Zone { change: e.message }) } }
+    out
+}

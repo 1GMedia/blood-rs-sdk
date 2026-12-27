@@ -1,0 +1,45 @@
+namespace packer
+
+/// Packs everything that changed, for the engine or the `packer` program. The current directory is
+/// the engine's, which the settings' paths are relative to.
+pub fn pack_all(s: Settings) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { PackError } {
+    let program = std.sys.Process.self_path() ?? ""
+    let files = Files.scan(s.src, program)?
+    let ids = AllIds.load(files, s)?
+    // A new program packs every file again. Starting over keeps the old copies out of the cache.
+    let cache = if files.older_than([], "${s.out}/main_file_cache.dat")? { rsio.FileStream.new() } else { open_cache(s.out)? }
+    let b = Build { settings: s.clone(), files, ids, cache }
+
+    pack_configs(mut b)?
+    pack_interfaces(mut b)?
+    compile_scripts(b)?
+    pack_title(mut b)?
+    pack_media(mut b)?
+    pack_textures(mut b)?
+    pack_wordenc(mut b)?
+    pack_sounds(mut b)?
+    pack_graphics(mut b)?
+    pack_midi(mut b)?
+    pack_maps(mut b)?
+    pack_versionlist(mut b)?
+    pack_ondemand(b)?
+    b.cache.save(s.out) catch { e => fail io_error(e) }
+}
+
+priv fn open_cache(dir: str) -> rsio.FileStream needs { std.sys.Fs } fails { PackError } {
+    rsio.FileStream.open(dir) catch { e => fail io_error(e) }
+}
+
+/// Deletes everything a build makes, with the id lists that are the server's own: those can hold
+/// names that the content dropped long ago.
+pub fn clean(s: Settings) needs { std.sys.Fs } fails { PackError } {
+    remove_tree(s.out)?
+    for kind in ["category", "enum", "param", "script", "struct", "mesanim", "dbrow", "dbtable", "hunt", "varn", "vars"] {
+        remove_tree("${s.src}/pack/$kind.pack")?
+    }
+    remove_tree("data/symbols")?
+}
+
+priv fn remove_tree(path: str) needs { std.sys.Fs } fails { PackError } {
+    if exists(path)? { std.sys.Fs.remove_tree(path) catch { e => fail io_error(e) } }
+}

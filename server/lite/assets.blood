@@ -1,0 +1,220 @@
+namespace lite
+
+/// Which of a server's files to use, and how.
+pub struct AssetOptions {
+    /// The game server's address for web requests, such as `http://localhost:8888`.
+    pub origin: str
+    /// Where to keep files between runs. Their names carry their checksums, so many programs can
+    /// share it.
+    pub cache_dir: str
+    /// Whether the server's world is for members. A server doesn't tell, and the wrong value hides
+    /// members' items.
+    pub members: bool = true
+    /// Whether to mask words in chat. The server may already have done so.
+    pub censor: bool = true
+    pub quiet: bool = false
+}
+
+/// The server's files as one login needs them.
+pub linear struct Assets {
+    /// The checksums of the server's nine archives, which a login repeats.
+    pub checksums: Vec<i32>
+    pub game: std.sync.Shared<Game>
+}
+
+/// The servers' files. Every session of a server shares one copy.
+pub shareable service GameFiles {
+    /// The files of a server: those loaded before, or else from the disk or the server.
+    fn load(options: AssetOptions) -> Assets fails { SessionError }
+    /// Forgets the files, so that the next `load` asks the server again. Sessions keep theirs.
+    fn forget()
+}
+
+/// Keeps the files of the last server asked for.
+pub layer GameFiles.Live: GameFiles needs { Link, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let slot: std.sync.Mutex<Option<Stored>> = std.sync.Mutex.new(Option<Stored>.None)
+    defer release_slot(move slot)
+
+    fn load(options: AssetOptions) -> Assets fails { SessionError } {
+        if kept(slot, options.origin) is .Some(assets) { return assets }
+        // Two sessions may load at once. The second then throws its copy away.
+        let fresh = load_assets(options)?
+        let copy = fresh.share()
+        let old = slot.with { mut s => std.mem.replace(mut s, Option.Some(Stored { origin: options.origin.clone(), assets: move copy })) }
+        release_stored(move old)
+        fresh
+    }
+
+    fn forget() { release_stored(slot.with { mut s => std.mem.replace(mut s, Option<Stored>.None) }) }
+}
+
+priv linear struct Stored {
+    origin: str
+    assets: Assets
+}
+
+priv const ARCHIVES: [(str, u64); 3] = [("config", 2), ("interface", 3), ("wordenc", 7)]
+priv const VERSIONLIST: u64 = 5
+priv const ARCHIVE_COUNT: u64 = 9
+priv const FETCH_TIMEOUT_MS: u64 = 120_000
+
+pub fn Assets.share(a: Assets) -> Assets { Assets { checksums: a.checksums.clone(), game: a.game.share() } }
+
+pub fn Assets.release(move a: Assets) {
+    let Assets { checksums: _, game } = move a
+    std.sync.Shared.release(move game)
+}
+
+priv fn release_slot(move slot: std.sync.Mutex<Option<Stored>>) { release_stored(std.sync.Mutex.into_inner(move slot)) }
+
+priv fn release_stored(move old: Option<Stored>) {
+    match move old {
+        .Some(s) => {
+            let Stored { origin: _, assets } = move s
+            Assets.release(move assets)
+        }
+        .None => (),
+    }
+}
+
+priv fn kept(slot: std.sync.Mutex<Option<Stored>>, origin: str) -> Option<Assets> {
+    slot.with { mut s =>
+        match s {
+            .Some(stored) if stored.origin == origin => Option.Some(stored.assets.share()),
+            _ => Option.None,
+        }
+    }
+}
+
+priv fn load_assets(o: AssetOptions) -> Assets needs { Link, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SessionError } {
+    let checksums = fetch_checksums(o.origin)?
+    if !o.quiet { say("[lite:cache] checksums ok (${checksums.len()} archives)") }
+    let jags: Vec<rsio.Jagfile> = []
+    for (name, index) in ARCHIVES {
+        let bytes = archive(o, name, checksums[index])?
+        if !o.quiet { say("[lite:cache] $name ready (${bytes.len() / 1024}KB)") }
+        jags.push(parse_jag(name, bytes)?)
+    }
+    let world = load_index(o, checksums[VERSIONLIST])?
+    let game = Game.load(jags[0], jags[1], jags[2], move world, o.members) catch {
+        err => fail .Failed { message: "lite: the server's config archives are damaged: $err" }
+    }
+    if !o.censor { game.words = .None }
+    if !o.quiet {
+        say("[lite:cache] config unpacked: ${game.items.len()} objs, ${game.npcs.all.len()} npcs, ${game.locs.all.len()} locs, ${game.components.all.len()} components")
+    }
+    Assets { checksums, game: std.sync.Shared.new(move game) }
+}
+
+priv fn parse_jag(name: str, bytes: [u8]) -> rsio.Jagfile fails { SessionError } {
+    rsio.Jagfile.parse(bytes) catch { err => fail .Failed { message: "lite: the $name archive is damaged: $err" } }
+}
+
+priv fn download(url: str) -> Vec<u8> needs { Link } fails { SessionError } {
+    let page = Link.get(url, FETCH_TIMEOUT_MS) catch { LinkError { why } => fail .Failed { message: "lite: GET $url failed: $why" } }
+    if page.status < 200 || page.status > 299 { fail .Failed { message: "lite: GET $url failed with ${page.status}" } }
+    move page.body
+}
+
+/// Reads the checksums and the check that follows them. It catches a page that something other than
+/// the game server wrote.
+priv fn fetch_checksums(origin: str) -> Vec<i32> needs { Link } fails { SessionError } {
+    let page = rsio.Packet.from_vec(download("$origin/crc")?)
+    let checksums: Vec<i32> = []
+    let sum: i32 = 1234
+    for _ in 0..ARCHIVE_COUNT {
+        let crc = page.g4s()
+        checksums.push(crc)
+        sum = sum.wrapping_add(sum).wrapping_add(crc)
+    }
+    if page.g4s() != sum || page.overrun { fail .Failed { message: "lite: /crc checksum mismatch - is something proxying the game server?" } }
+    checksums
+}
+
+priv fn unsigned(crc: i32) -> u32 { (crc.to_i64() & 0xffff_ffff).to_u32() }
+
+priv fn archive(o: AssetOptions, name: str, crc: i32) -> Vec<u8> needs { Link, std.sys.Fs, std.sys.Stdio } fails { SessionError } {
+    let path = "${o.cache_dir}/$name${unsigned(crc)}.jag"
+    if saved(path) is .Some(bytes) && std.hash.crc32(bytes) == unsigned(crc) { return bytes }
+    let bytes = download("${o.origin}/$name$crc")?
+    if std.hash.crc32(bytes) != unsigned(crc) { fail .Failed { message: "lite: $name archive failed CRC check" } }
+    save(path, bytes)
+    bytes
+}
+
+priv fn saved(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// A file that can't be kept is only downloaded again next time.
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    rsio.write_file(path, bytes) catch { err => complain("[lite:cache] could not save $path: $err") }
+}
+
+/// The index of the world's scenery. Building it takes every map file, so it is kept on disk.
+priv fn load_index(o: AssetOptions, crc: i32) -> LocIndex needs { Link, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SessionError } {
+    let path = "${o.cache_dir}/locindex-${unsigned(crc)}.bin"
+    if saved(path) is .Some(bytes) && LocIndex.from_bytes(bytes) is .Some(index) {
+        if !o.quiet { say("[lite:locs] loaded ${index.len()} locs from cache") }
+        return index
+    }
+    if !o.quiet { say("[lite:locs] building world loc index (first run only)...") }
+    let start = std.sys.Clock.now()
+    let versions = parse_jag("versionlist", download("${o.origin}/versionlist$crc")?)?
+    let squares = versions.read("map_index") catch { _ => fail .Failed { message: "lite: versionlist has no map_index" } }
+    let index = index_world(squares, download("${o.origin}/ondemand.zip")?) catch {
+        zip.Error.Truncated | zip.Error.Malformed => fail .Failed { message: "lite: ondemand.zip is damaged" }
+        _ => fail .Failed { message: "lite: ondemand.zip is not a zip archive this client can read" }
+    }
+    if !o.quiet {
+        if index.missing_locs + index.missing_land > 0 {
+            say("[lite:locs] warning: ${index.missing_locs} loc / ${index.missing_land} land files absent from ondemand.zip")
+        }
+        let ms = (std.sys.Clock.now() - start) / 1_000_000
+        say("[lite:locs] built ${index.index.len()} entries from ${index.squares} mapsquares in ${ms}ms")
+    }
+    save(path, index.index.to_bytes())
+    move index.index
+}
+
+pub struct WorldIndex {
+    pub index: LocIndex
+    pub squares: u64
+    /// Map files the list names that the archive lacks or that are damaged.
+    pub missing_locs: u64 = 0
+    pub missing_land: u64 = 0
+}
+
+/// Indexes the world. `squares` is the list of map squares, and `files` a zip archive that holds
+/// every map file, gzipped.
+pub fn index_world(move squares: rsio.Packet, files: [u8]) -> WorldIndex fails { zip.Error } {
+    let archive = zip.Archive.from_bytes(files)?
+    let builder = LocIndexBuilder.new()
+    let count = squares.len() / 7
+    let missing_locs: u64 = 0
+    let missing_land: u64 = 0
+    for _ in 0..count {
+        let square = squares.g2()
+        let land = squares.g2()
+        let locs = squares.g2()
+        // Whether the square is for members only.
+        let _ = squares.g1()
+        match map_file(archive, locs) {
+            .Some(file) => builder.add_loc_file(square, file),
+            .None => { missing_locs += 1 }
+        }
+        match map_file(archive, land) {
+            .Some(file) => builder.add_land_file(square, file),
+            .None => { missing_land += 1 }
+        }
+    }
+    WorldIndex { index: LocIndexBuilder.finish(move builder), squares: count, missing_locs, missing_land }
+}
+
+priv fn map_file(archive: zip.Archive, id: i32) -> Option<rsio.Packet> {
+    // Maps are the fourth of the server's file stores.
+    // The index counts a map it cannot read.
+    let .Ok(packed) = try archive.bytes("4.$id", zip.Options.default()) else { return .None }
+    let .Some(plain) = rsio.gunzip(packed) else { return .None }
+    .Some(rsio.Packet.from_vec(plain))
+}
