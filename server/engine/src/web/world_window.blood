@@ -130,34 +130,40 @@ priv fn read_map(x: WorldWindow, read: (MapCopy) -> ()) {
     }
 }
 
+priv fn positions_of(x: WorldWindow, now: i64) -> str {
+    let kept: Option<str> = at_desk(x) { k => k.fresh_positions(now) }
+    kept ?? ask_for_text(x, .Positions, "[]")
+}
+
+/// Puts the collision flags of the zone at a tile in `flags`, unless there is no such zone.
+priv fn read_zone(x: WorldWindow, west: i32, south: i32, level: i32, mut flags: Vec<i32>) -> bool {
+    let found = false
+    read_map(x) { m =>
+        if !m.collision.is_allocated(west, south, level) { return }
+        flags = [m.collision.get(west + (i >> 3), south + (i & 7), level).cast_signed() for i in 0i32..64]
+        found = true
+    }
+    found
+}
+
+priv fn read_door(x: WorldWindow, id: i32) -> Option<web.DoorLoc> {
+    let found: Option<web.DoorLoc> = .None
+    read_map(x) { m => if id >= 0 && id.to_u64() < m.locs.len() { found = .Some(m.locs[id.to_u64()]) } }
+    found
+}
+
 /// The world as the web server sees it through `x`.
 pub layer Window(x: WorldWindow): web.World needs { std.sys.Clock } {
     fn player_count() -> u64 { at_desk(x) { k => k.online } }
-    fn positions_json() -> str {
-        let now = wall_ms()
-        let kept = at_desk(x) { k => k.fresh_positions(now) }
-        kept ?? ask_for_text(x, .Positions, "[]")
-    }
+    fn positions_json() -> str { positions_of(x, wall_ms()) }
     fn tick_stats_json() -> str { ask_for_text(x, .TickStats, "{}") }
     fn outdated_client(name: str) -> Option<web.OutdatedClient> {
         if ask_world(x, .Outdated { name: name.clone() }) is .Some(.Outdated(client)) { client } else { .None }
     }
     fn metrics() -> str { ask_for_text(x, .Metrics, "") }
     fn memory_json(history: bool) -> str { ask_for_text(x, .Memory { history }, "{}") }
-    fn zone_flags(x_tile: i32, z: i32, level: i32, mut flags: Vec<i32>) -> bool {
-        let found = false
-        read_map(x) { m =>
-            if !m.collision.is_allocated(x_tile, z, level) { return }
-            flags = [m.collision.get(x_tile + (i >> 3), z + (i & 7), level).cast_signed() for i in 0i32..64]
-            found = true
-        }
-        found
-    }
-    fn door_loc(id: i32) -> Option<web.DoorLoc> {
-        let found: Option<web.DoorLoc> = .None
-        read_map(x) { m => if id >= 0 && id.to_u64() < m.locs.len() { found = .Some(m.locs[id.to_u64()]) } }
-        found
-    }
+    fn zone_flags(x_tile: i32, z: i32, level: i32, mut flags: Vec<i32>) -> bool { read_zone(x, x_tile, z, level, mut flags) }
+    fn door_loc(id: i32) -> Option<web.DoorLoc> { read_door(x, id) }
 }
 
 /// Who is online, likewise.
