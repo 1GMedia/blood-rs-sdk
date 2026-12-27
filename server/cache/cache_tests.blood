@@ -1,0 +1,342 @@
+namespace rscache
+
+// Expected values come from the TypeScript implementation this package replaced, except where a test
+// builds the data itself.
+
+priv fn packet(build: |mut rsio.Packet| -> ()) -> rsio.Packet {
+    let p = rsio.Packet.new()
+    build(mut p)
+    rsio.Packet.of(p.written())
+}
+
+test "an obj takes fields from both files and finds its certificate" {
+    let server = packet { mut p =>
+        p.p2(3)
+        p.p1(250)
+        p.pjstr("bronze_axe")
+        p.p1(75)
+        p.p2(1000)
+        p.p1(249)
+        p.p1(2)
+        p.p3(7)
+        p.pbool(true)
+        p.pjstr("chop")
+        p.p3(8)
+        p.pbool(false)
+        p.p4(-3)
+        p.p1(0)
+        p.p1(250)
+        p.pjstr("cert_bronze_axe")
+        p.p1(0)
+        p.p1(0)
+    }
+    let client = packet { mut p =>
+        p.p2(3)
+        p.p1(1)
+        p.p2(500)
+        p.p1(2)
+        p.pjstr("Bronze axe")
+        p.p1(12)
+        p.p4(16)
+        p.p1(35)
+        p.pjstr("Wield")
+        p.p1(0)
+        p.p1(97)
+        p.p2(0)
+        p.p1(98)
+        p.p2(2)
+        p.p1(0)
+        p.p1(0)
+    }
+    let objs: Configs<ObjType> = rscache.parse_split_configs(move server, move client)?
+    rscache.finish_objs(mut objs, Configs.new<ParamType>(), true)?
+    let axe = objs.by_name("bronze_axe").get()?
+    assert axe.model == 500
+    assert axe.cost == 16
+    assert rscache.str_param(axe.params, 7, .None) == "chop"
+    assert rscache.int_param(axe.params, 8, 0) == -3
+    assert rscache.int_param(axe.params, 9, 5) == 5
+    let cert = objs.by_name("cert_bronze_axe").get()?
+    assert cert.name is .Some(name) && name == "Bronze axe"
+    assert cert.stackable
+    assert cert.cost == 16
+    assert objs.id_of("nothing") == -1
+    assert objs.get(-1).is_none()
+    assert objs.get(3).is_none()
+}
+
+test "a record with an unknown opcode or a missing end is refused" {
+    let odd = packet { mut p =>
+        p.p2(1)
+        p.p1(99)
+    }
+    let a: Result<Configs<InvType>, CacheError> = try rscache.parse_configs(move odd)
+    assert a is .Err(.BadCode { kind, id, code }) && kind == "inv" && id == 0 && code == 99
+    let short = packet { mut p =>
+        p.p2(1)
+        p.p1(2)
+        p.p1(3)
+    }
+    let b: Result<Configs<InvType>, CacheError> = try rscache.parse_configs(move short)
+    assert b is .Err(.Truncated { kind }) && kind == "inv"
+}
+
+test "an indexed table column finds its rows by any tuple member" {
+    let tables = packet { mut p =>
+        p.p2(1)
+        // Column 0 is a list of ints, and column 1 a list of pairs of an int and a string.
+        p.p1(1)
+        p.p1(2)
+        p.p1(0)
+        p.p1(1)
+        p.p1(rscache.var_type.INT)
+        p.p1(0x81)
+        p.p1(2)
+        p.p1(rscache.var_type.INT)
+        p.p1(rscache.var_type.STRING)
+        p.p1(1)
+        p.p4(9)
+        p.pjstr("nine")
+        p.p1(255)
+        p.p1(252)
+        p.p1(2)
+        p.p1(rscache.DB_INDEXED)
+        p.p1(rscache.DB_INDEXED)
+        p.p1(0)
+    }
+    let rows = packet { mut p =>
+        p.p2(2)
+        for row in 0i32..2 {
+            p.p1(3)
+            p.p1(2)
+            p.p1(0)
+            p.p1(1)
+            p.p1(rscache.var_type.INT)
+            p.p1(2)
+            p.p4(5)
+            p.p4(6 + row)
+            if row == 0 {
+                p.p1(1)
+                p.p1(2)
+                p.p1(rscache.var_type.INT)
+                p.p1(rscache.var_type.STRING)
+                p.p1(2)
+                p.p4(1)
+                p.pjstr("one")
+                p.p4(2)
+                p.pjstr("two")
+            }
+            p.p1(255)
+            p.p1(4)
+            p.p2(0)
+            p.p1(0)
+        }
+    }
+    let t: Configs<DbTableType> = rscache.parse_configs(move tables)?
+    let r: Configs<DbRowType> = rscache.parse_configs(move rows)?
+    let index = DbIndex.new(t, r)
+    assert index.find(.Int(5), rscache.pack_column(0, 0, 0)).get()? == [0, 1]
+    assert index.find(.Int(7), rscache.pack_column(0, 0, 0)).get()? == [1]
+    assert index.find(.Int(8), rscache.pack_column(0, 0, 0)).get()?.is_empty()
+    assert index.find(.Str("two"), rscache.pack_column(0, 1, 2)).get()? == [0]
+    assert index.find(.Int(5), rscache.pack_column(0, 2, 0)).is_none()
+    let first = r.get(0).get()?
+    assert first.read(t, 1, 1) == [Value.Int(2), Value.Str("two")]
+    let second = r.get(1).get()?
+    assert second.read(t, 1, 0) == [Value.Int(9), Value.Str("nine")]
+}
+
+test "a sequence takes the delays it leaves out from its frames" {
+    let seqs: Configs<SeqType> = Configs.new()
+    seqs.push(SeqType { id: 0, frames: [4, 5, 6], iframes: [-1, -1, -1], delay: [0, 3, 0] })
+    seqs.push(SeqType { id: 1 })
+    let frames = AnimFrames {}
+    frames.frames.insert(4, AnimFrame { delay: 7, base: 0, moves: [] })
+    rscache.finish_seqs(mut seqs, frames)
+    assert seqs.all[0].delay == [7, 3, 1]
+    assert seqs.all[0].duration == 11
+    assert seqs.all[1].frames == [-1]
+    assert seqs.all[1].duration == 0
+}
+
+test "midi lengths follow tempo changes" {
+    let file = packet { mut p =>
+        p.pdata(b"MThd")
+        p.p4(6)
+        p.p2(0)
+        p.p2(1)
+        p.p2(96)
+        p.pdata(b"MTrk")
+        p.p4(20)
+        // A note, then half speed after one beat, then two more beats.
+        p.pdata(b"\x00\x90\x3c\x40\x60\xff\x51\x03\x0f\x42\x40\x81\x40\x3c\x00\x00\xff\x2f\x00\x00")
+    }
+    assert rscache.midi_length(file.data).get()? == 2500
+    let riff = packet { mut p =>
+        p.pdata(b"RIFF\0\0\0\0RMIDdata")
+        p.ip4(file.data.len().to_i32())
+        p.pdata(file.data)
+    }
+    assert rscache.midi_length(riff.data).get()? == 2500
+    assert rscache.midi_length(b"MThd").is_none()
+    assert rscache.midi_length([]).is_none()
+}
+
+test "sprites survive packing in either pixel order" {
+    let pix = Pix {
+        pixels: [1, 0, 2, 0, 1, 2]
+        palette: [0, 0xff0000, 0x00ff00]
+        width: 4
+        height: 3
+        crop_left: 1
+        crop_top: 1
+        crop_width: 3
+        crop_height: 2
+        pixel_order: 0
+    }
+    for order in 0i32..2 {
+        pix.pixel_order = order
+        let dat = rsio.Packet.new()
+        let index = rsio.Packet.new()
+        pix.pack_header(mut dat, mut index)
+        for _ in 0..6 { pix.pack(mut dat, mut index) }
+        let jag = rsio.Jagfile.new()
+        jag.write("a.dat", dat.written())
+        jag.write("index.dat", index.written())
+        let sprites = rscache.read_sprites(jag, "a")
+        assert sprites.len() == 6
+        assert sprites[5].pixels == pix.pixels
+        assert sprites[5].palette == pix.palette
+        let sheet = rscache.sprite_sheet(sprites)?
+        assert sheet.w == 12 && sheet.h == 6
+        assert sheet.pixels.slice(0, 4) == [255, 0, 255, 255]
+        assert sheet.pixels.slice(13 * 4, 14 * 4) == [255, 0, 0, 255]
+        assert (try rscache.sprite_sheet(sprites, 2, 2)) is .Err(e) && e.count == 6
+    }
+}
+
+test "unpacked sprites record their size and are only written when they change" {
+    provide { std.sys.Host } {
+        // `Fs` cannot remove a directory, so each run uses its own file names in one that stays.
+        let dir = "/tmp/rscache-sprites"
+        let name = "b${std.sys.Clock.now()}"
+        let pix = Pix { pixels: [1], palette: [0, 5], width: 2, height: 1, crop_left: 0, crop_top: 0, crop_width: 1, crop_height: 1, pixel_order: 0 }
+        let dat = rsio.Packet.new()
+        let index = rsio.Packet.new()
+        pix.pack_header(mut dat, mut index)
+        pix.pack(mut dat, mut index)
+        pix.pack(mut dat, mut index)
+        let jag = rsio.Jagfile.new()
+        jag.write("a.dat", dat.written())
+        jag.write("index.dat", index.written())
+        rscache.unpack_sprites(jag, "a", dir, name)?
+        assert std.sys.Fs.read_text("$dir/meta/$name.opt")? == "2x1\n"
+        let png = image.decode(std.sys.Fs.read("$dir/$name.png")?, image.Caps.default())?
+        assert png.w == 4 && png.h == 1
+        assert png.pixels == [0, 0, 5, 255, 255, 0, 255, 255, 0, 0, 5, 255, 255, 0, 255, 255]
+        // The same pixels in another file, here one with a comment before its end, stay as they are.
+        let plain = image.png_encode(png)?
+        let own = std.bytes.Bytes.new()
+        own.push_bytes(plain.view_range(0, plain.len() - 12))
+        own.push_u32_be(3)
+        own.push_bytes(b"tEXta\0b")
+        own.push_u32_be(std.hash.crc32(b"tEXta\0b"))
+        own.push_bytes(plain.view_range(plain.len() - 12, plain.len()))
+        rsio.write_file("$dir/$name.png", own)?
+        rscache.unpack_sprites(jag, "a", dir, name)?
+        let same = std.bytes.eq(std.sys.Fs.read("$dir/$name.png")?, own)
+        std.sys.Fs.remove("$dir/$name.png")?
+        std.sys.Fs.remove("$dir/meta/$name.opt")?
+        assert same
+    }
+}
+
+priv fn word_enc() -> WordEnc needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+    // Tests run from the package or from the repository.
+    let near = "../engine/data/raw/wordenc"
+    let path = if std.sys.Fs.exists(near)? { near } else { "server/engine/data/raw/wordenc" }
+    WordEnc.load(rscache.load_jag(path)?)?
+}
+
+test "the filter masks words, domains and addresses and leaves ordinary text alone" {
+    provide { std.sys.Host } {
+        let w = word_enc()?
+        for (text, want) in [
+            ("hello there friend", "hello there friend")
+            ("fuck", "****")
+            ("sssssshhhhiiiit", "***************")
+            ("visit hotmail.com now", "visit *********** now")
+            ("www.google.com/foo", "***.**************")
+            ("mail me at bob@hotmail.com", "mail me at bob@***********")
+            ("go to google dot com slash x", "go to **********************")
+            ("HELLO World. HI", "HELLO World. HI")
+            ("", "")
+            ("class seeks glass ", "class seeks glass")
+            ("bank the.czcook to.ht,cook want at ", "bank the.**cook *****,cook want at")
+            ("quiOs.yT ", "********")
+            ("Varrock cook6cook@newmail;damniiiit{ ", "Varrock cook6cook@*******;*********{")
+            ("£k\tajymz Pan?Ties b?n ", "**\tajymz ******** b?n")
+            ("xz Varrock(a)parisoffice Friend5<0<'", "xz Varrock(a)*********** Friend5<0<'")
+        ] { assert w.filter(text) == want }
+        w.censor = false
+        assert w.filter("  fuck   tHE Duck ") == "fuck the Duck"
+    }
+}
+
+test "a wall of one letter is cheap to filter" {
+    provide { std.sys.Host } {
+        let w = word_enc()?
+        for letter in ["s", "f", "c", "a", "s!", "s5", "("] {
+            let wall = letter.repeat(400 / letter.len())
+            let start = std.sys.Clock.now()
+            let _ = w.filter(wall)
+            assert std.sys.Clock.now() - start < 60_000_000
+        }
+    }
+}
+
+test "chat packs common letters into half bytes and always fits a frame" {
+    let p = rsio.Packet.new()
+    rscache.pack_words(mut p, "Hello there. 10 GP each!", 100)
+    let size = p.pos
+    p.pos = 0
+    assert rscache.unpack_words(mut p, size, 100) == "Hello there. 10 Gp each! "
+    p.reset()
+    rscache.pack_words(mut p, "9".repeat(400), 400)
+    assert p.pos == 240
+    p.reset()
+    rscache.pack_words(mut p, "abcdef", 3)
+    size = p.pos
+    p.pos = 0
+    assert rscache.unpack_words(mut p, size, 3) == "Abc "
+}
+
+test "broken files never trap" {
+    let rng = std.rand.seeded(7)
+    let refused: i32 = 0
+    for round in 0u64..400 {
+        let junk: Vec<u8> = []
+        for _ in 0..round { junk.push(if rng.below(3) == 0 { rng.below(4) } else { rng.below(256) }.to_u8()) }
+        if (try Model.parse(junk)) is .Err(_) { refused += 1 }
+        let frames = AnimFrames {}
+        let _: Option<()> = try frames.unpack(junk)
+        let _ = rscache.midi_length(junk)
+        let midi: Vec<u8> = []
+        midi.push_bytes(b"MThd\0\0\0\x06\0\x01\0\x01\0\x60MTrk\0\0\0\x20")
+        midi.push_bytes(junk)
+        let _ = rscache.midi_length(midi)
+        let jag = rsio.Jagfile.new()
+        jag.write("a.dat", b"\0\0")
+        jag.write("index.dat", junk)
+        for s in rscache.read_sprites(jag, "a") { let _ = s.image() }
+        let _: Option<FontType> = try FontType.parse(rsio.Packet.of(junk), rsio.Packet.of(junk), false)
+        let _: Option<Configs<ObjType>> = try rscache.parse_configs(rsio.Packet.of(junk))
+        let _: Option<Configs<LocType>> = try rscache.parse_configs(rsio.Packet.of(junk))
+        let _: Option<Configs<DbRowType>> = try rscache.parse_configs(rsio.Packet.of(junk))
+        let _: Option<Configs<DbTableType>> = try rscache.parse_configs(rsio.Packet.of(junk))
+        let _: Option<Components> = try Components.parse(rsio.Packet.of(junk), rsio.Packet.of(junk))
+        let p = rsio.Packet.of(junk)
+        let _ = rscache.unpack_words(mut p, round + 5, 80)
+    }
+    assert refused > 350
+}

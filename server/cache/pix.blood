@@ -1,0 +1,191 @@
+namespace rscache
+
+/// One paletted sprite: a full size, and the smaller rectangle of it that holds pixels.
+pub struct Pix {
+    /// Palette indexes of the rectangle, row by row. 0 is transparent.
+    pub pixels: Vec<u8>
+    /// 24-bit colours. Entry 0 is unused.
+    pub palette: Vec<i32>
+    pub width: i32
+    pub height: i32
+    pub crop_left: i32
+    pub crop_top: i32
+    pub crop_width: i32
+    pub crop_height: i32
+    /// Whether the archive stores the pixels by row (0) or by column (1).
+    pub pixel_order: i32
+}
+
+/// The sprites cannot fill a rectangular sheet of the size chosen for them.
+@derive(Copy, Eq, Show)
+pub struct SheetSize {
+    pub columns: u64
+    pub rows: u64
+    pub count: u64
+}
+
+/// The colour behind transparent pixels in a sprite's PNG.
+priv const MAGENTA: [u8; 4] = b"\xff\x00\xff\xff"
+priv const MAX_SPRITES: u64 = 1000
+/// Larger than any sprite in the game, so that a broken file cannot ask for gigabytes.
+priv const MAX_SIDE: i32 = 4096
+
+/// Every sprite called `name` in `jag`, in order. Empty when there are none.
+pub fn read_sprites(jag: rsio.Jagfile, name: str) -> Vec<Pix> {
+    let .Ok(dat) = try rscache.read_jag(jag, "$name.dat") else { return [] }
+    let .Ok(idx) = try rscache.read_jag(jag, "index.dat") else { return [] }
+    idx.pos = dat.g2().to_u64()
+    let width = idx.g2()
+    let height = idx.g2()
+    if width > MAX_SIDE || height > MAX_SIDE { return [] }
+    let palette: Vec<i32> = []
+    for i in 0..idx.g1() { palette.push(if i == 0 { 0 } else { idx.g3() }) }
+    let out: Vec<Pix> = []
+    while out.len() < MAX_SPRITES && idx.available() > 0 && dat.available() > 0 {
+        let pix = Pix {
+            crop_left: idx.g1()
+            crop_top: idx.g1()
+            crop_width: idx.g2()
+            crop_height: idx.g2()
+            pixel_order: idx.g1()
+            width
+            height
+            palette: palette.clone()
+            pixels: []
+        }
+        let w = pix.crop_width.to_u64()
+        let h = pix.crop_height.to_u64()
+        let stored = dat.gdata(w * h)
+        if idx.overrun || dat.overrun { break }
+        pix.pixels = match pix.pixel_order {
+            0 => move stored
+            1 => [stored[i % w * h + i / w] for i in 0..w * h]
+            _ => Vec.filled(w * h, 0)
+        }
+        out.push(move pix)
+    }
+    out
+}
+
+/// Starts a sprite group: its place in the index, its size and its palette. `Pix.pack` adds the
+/// sprites themselves.
+pub fn Pix.pack_header(p: Pix, mut dat: rsio.Packet, mut index: rsio.Packet) {
+    dat.p2(index.pos.to_i32())
+    index.p2(p.width)
+    index.p2(p.height)
+    index.p1(p.palette.len().to_i32())
+    for i in 1..p.palette.len() { index.p3(p.palette[i]) }
+}
+
+pub fn Pix.pack(p: Pix, mut dat: rsio.Packet, mut index: rsio.Packet) {
+    index.p1(p.crop_left)
+    index.p1(p.crop_top)
+    index.p2(p.crop_width)
+    index.p2(p.crop_height)
+    index.p1(p.pixel_order)
+    if p.pixel_order == 0 { dat.pdata(p.pixels) }
+    if p.pixel_order != 1 { return }
+    let w = p.crop_width.to_u64()
+    for x in 0..w {
+        for y in 0..p.crop_height.to_u64() { dat.p1(p.pixels[y * w + x].to_i32()) }
+    }
+}
+
+/// An opaque image in the colour that sprite PNGs use for transparency.
+pub fn blank_sheet(w: u64, h: u64) -> image.Image {
+    let pixels = Vec.with_capacity<u8>(w * h * 4)
+    for _ in 0..w * h { pixels.push_bytes(MAGENTA) }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+/// Copies `src` onto `dst` with its corner at `x`, `y`. What falls outside is dropped.
+pub fn blit(mut dst: image.Image, src: image.Image, x: u64, y: u64) {
+    let dst_w = dst.w.to_u64()
+    if x >= dst_w { return }
+    let count = std.num.min(src.w.to_u64(), dst_w - x) * 4
+    for row in 0..src.h.to_u64() {
+        if y + row >= dst.h.to_u64() { return }
+        dst.pixels.copy_from_slice(((y + row) * dst_w + x) * 4, src.pixels, row * src.w.to_u64() * 4, count)
+    }
+}
+
+/// The sprite at its full size.
+pub fn Pix.image(p: Pix) -> image.Image {
+    let w = p.width.to_u64()
+    let out = rscache.blank_sheet(w, p.height.to_u64())
+    let crop = p.crop_width.to_u64()
+    for i in 0..p.pixels.len() {
+        let colour = p.pixels[i].to_u64()
+        if colour == 0 { continue }
+        let at = (p.crop_left.to_u64() + i % crop + (p.crop_top.to_u64() + i / crop) * w) * 4
+        if at + 4 > out.pixels.len() { continue }
+        let rgb = p.palette.get_cloned(colour) ?? 0
+        out.pixels.put_u24_be(at, rgb.to_u32())
+        out.pixels[at + 3] = 255
+    }
+    out
+}
+
+/// All of `sprites` on one image. The sheet's shape is `columns` by `rows`, or when either is 0 the
+/// squarest one that `wide` prefers.
+pub fn sprite_sheet(sprites: Vec<Pix>, columns: u64 = 0, rows: u64 = 0, wide: bool = true) -> image.Image fails { SheetSize } {
+    let count = sprites.len()
+    if count == 0 { fail SheetSize { columns, rows, count } }
+    if count == 1 { return sprites[0].image() }
+    let across = columns
+    let down = rows
+    if across == 0 || down == 0 {
+        across = count
+        down = 1
+        if !is_prime(count) {
+            across = 1
+            while across * across < count { across += 1 }
+            down = (count + across - 1) / across
+        }
+        let tries: u64 = 0
+        while across * down > count && tries < 10 {
+            across = if wide { across + 1 } else { across - 1 }
+            down = if wide { down - 1 } else { down + 1 }
+            tries += 1
+        }
+    }
+    if across * down != count { fail SheetSize { columns: across, rows: down, count } }
+    let w = sprites[0].width.to_u64()
+    let h = sprites[0].height.to_u64()
+    let sheet = rscache.blank_sheet(across * w, down * h)
+    for i in 0..count { rscache.blit(mut sheet, sprites[i].image(), i % across * w, i / across * h) }
+    sheet
+}
+
+priv fn is_prime(n: u64) -> bool {
+    let i: u64 = 2
+    while i * i <= n {
+        if n % i == 0 { return false }
+        i += 1
+    }
+    n > 1
+}
+
+/// Writes `picture` as a PNG, unless `path` already shows the same pixels.
+pub fn write_png(path: str, picture: image.Image) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    if std.sys.Fs.exists(path)? {
+        let old = try image.decode(std.sys.Fs.read(path)?, image.Caps.default())
+        if old is .Ok(was) && was.w == picture.w && was.h == picture.h && std.bytes.eq(was.pixels, picture.pixels) { return }
+    }
+    rsio.write_file(path, image.png_encode(picture)?)?
+}
+
+/// Writes the sprites called `name` to `dir/<as_name>.png`, and the size of one of them to
+/// `dir/meta/<as_name>.opt` when there are several.
+pub fn unpack_sprites(jag: rsio.Jagfile, name: str, dir: str, as_name: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error, SheetSize } {
+    let sprites = rscache.read_sprites(jag, name)
+    if sprites.is_empty() { return }
+    std.sys.Fs.make_dir_all("$dir/meta")?
+    let meta = "$dir/meta/$as_name.opt"
+    if sprites.len() > 1 {
+        rsio.write_file(meta, std.bytes.of_str("${sprites[0].width}x${sprites[0].height}\n"))?
+    } else if std.sys.Fs.exists(meta)? {
+        std.sys.Fs.remove(meta)?
+    }
+    rscache.write_png("$dir/$as_name.png", rscache.sprite_sheet(sprites)?)?
+}
