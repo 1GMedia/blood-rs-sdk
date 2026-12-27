@@ -1,0 +1,343 @@
+namespace client
+
+@derive(Copy, Eq)
+priv enum LoginStep {
+    Idle
+    /// Waiting for the connection.
+    Connect
+    /// Waiting for eight bytes to skip and the server's first answer.
+    Greet
+    Seed
+    Answer
+    /// Waiting for the player's rights.
+    Welcome
+    /// Waiting to try again at `Login.until`.
+    Again
+    /// Counting down after leaving another world.
+    Transfer
+}
+
+pub struct Login {
+    pub screen: TitleScreen = .Welcome
+    /// 0 while typing the name and 1 for the password.
+    pub field: i32 = 0
+    pub line1: str = ""
+    pub line2: str = ""
+    pub user: str = ""
+    pub pass: str = ""
+    /// Whether the page's own name and password were tried.
+    pub tried_page: bool = false
+    step: LoginStep = .Idle
+    reconnect: bool = false
+    started: f64 = 0.0
+    until: f64 = 0.0
+    left: i32 = -1
+}
+
+pub fn Login.say(mut l: Login, line1: str, line2: str) {
+    l.line1 = line1.clone()
+    l.line2 = line2.clone()
+}
+
+pub fn Login.is_busy(l: Login) -> bool { l.step != .Idle }
+
+/// Starts logging in with the name and password typed so far.
+pub fn Client.begin_login(mut c: Client, reconnect: bool) needs { webhost.Browser } {
+    if c.login.is_busy() { return }
+    let user_len = rsio.str_to_latin1(c.login.user).len()
+    let pass_len = rsio.str_to_latin1(c.login.pass).len()
+    if user_len < 1 || user_len > 12 {
+        c.login.say("", "Username must be 1-12 characters.")
+    } else if pass_len < 1 || pass_len > 20 {
+        c.login.say("", "Password must be 1-20 characters.")
+    } else {
+        if !reconnect {
+            c.login.say("", "Connecting to server...")
+            c.draw_title(true)
+        }
+        c.login.reconnect = reconnect
+        c.dial()
+        return
+    }
+    if reconnect { c.logout() }
+}
+
+priv fn Client.dial(mut c: Client) needs { webhost.Browser } {
+    c.stream.close()
+    c.stream = Stream.open()
+    c.login.started = webhost.Browser.now()
+    c.login.step = .Connect
+}
+
+/// Goes on with a login, and returns how long to wait before the next step.
+pub fn Client.login_turn(mut c: Client) -> f64 needs { webhost.Browser } {
+    let waiting: u64 = match c.login.step {
+        .Greet => 9
+        .Seed => 8
+        .Answer => 1
+        .Welcome => 2
+        .Transfer => if c.login.left < 0 { 1 } else { 0 }
+        _ => 0
+    }
+    if c.login.step == .Connect && c.stream.state == .Closed || c.now - c.login.started > PATIENCE && waiting > 0 {
+        c.end_login("", "Error connecting to server.")
+        return 0.0
+    }
+    if c.stream.available() < waiting {
+        if c.stream.state == .Closed { c.answer(-1) }
+        return 10.0
+    }
+    match c.login.step {
+        .Idle => return 0.0
+        .Connect => {
+            if c.stream.state == .Open {
+                let server = (rsio.to_base37(c.login.user) >> 16 & 31).to_u8()
+                let _ = c.stream.write([14, server])
+                c.login.step = .Greet
+            }
+        }
+        .Greet => {
+            let _ = c.stream.take(8)
+            let answer = c.stream.byte()
+            if answer == 0 { c.login.step = .Seed } else { c.answer(answer) }
+        }
+        .Seed => {
+            c.send_login()
+            c.login.step = .Answer
+        }
+        .Answer => c.answer(c.stream.byte())
+        .Welcome => {
+            c.staff_level = c.stream.byte()
+            c.mouse_track.on = c.stream.byte() == 1
+            c.login.step = .Idle
+            c.enter_game()
+            return 0.0
+        }
+        .Again => {
+            if c.now < c.login.until { return c.login.until - c.now }
+            c.dial()
+        }
+        .Transfer => return c.count_down()
+    }
+    if c.login.is_busy() { 10.0 } else { 0.0 }
+}
+
+/// Sends the name, the password and the keys of both ciphers.
+priv fn Client.send_login(mut c: Client) needs { webhost.Browser } {
+    let server = rsio.Packet.from_vec(c.stream.take(8))
+    let seed: [i32; 4] = [c.cast.random.below(99999999), c.cast.random.below(99999999), server.g4s(), server.g4s()]
+    let secret = rsio.Packet.new()
+    secret.p1(10)
+    for s in seed { secret.p4(s) }
+    // The computer's own number, which the game no longer uses.
+    secret.p4(1337)
+    secret.pjstr(c.login.user)
+    secret.pjstr(c.login.pass)
+    if c.setup.key is .Some(key) { secret.rsaenc(key) }
+
+    let p = rsio.Packet.new()
+    p.p1(if c.login.reconnect { 18 } else { 16 })
+    p.p1(secret.pos.to_i32() + 36 + 1 + 2 + 1)
+    p.p1(255)
+    p.p2(REVISION)
+    p.p1(if c.setup.low_mem { 1 } else { 0 })
+    for crc in c.load.sums { p.p4(crc.to_i32()) }
+    p.pdata(secret.written())
+    c.out_key = rsio.Isaac.new(seed)
+    for s in mut seed { s = std.i32.wrapping_add(s, 50) }
+    c.in_key = rsio.Isaac.new(seed)
+    let _ = c.stream.write(p.written())
+}
+
+/// Ends a login that failed.
+priv fn Client.end_login(mut c: Client, line1: str, line2: str) needs { webhost.Browser } {
+    c.login.step = .Idle
+    c.login.say(line1, line2)
+    if c.login.reconnect { c.logout() }
+}
+
+priv fn Client.answer(mut c: Client, answer: i32) needs { webhost.Browser } {
+    match answer {
+        1 => {
+            c.login.step = .Again
+            c.login.until = c.now + 2000.0
+        }
+        2 => c.login.step = .Welcome
+        3 => c.end_login("", "Invalid username or password.")
+        4 => c.end_login("Your account has been disabled.", "Please check your message-centre for details.")
+        5 => c.end_login("Your account is already logged in.", "Try again in 60 secs...")
+        6 => c.end_login("RuneScape has been updated!", "Please reload this page.")
+        7 => c.end_login("This world is full.", "Please use a different world.")
+        8 => c.end_login("Unable to connect.", "Login server offline.")
+        9 => c.end_login("Login limit exceeded.", "Too many connections from your address.")
+        10 => c.end_login("Unable to connect.", "Bad session id.")
+        11 => {
+            let line1 = c.login.line1.clone()
+            c.end_login(line1, "Please try again.")
+        }
+        12 => c.end_login("You need a members account to login to this world.", "Please subscribe, or use a different world.")
+        13 => c.end_login("Could not complete login.", "Please try using a different world.")
+        14 => c.end_login("The server is being updated.", "Please wait 1 minute and try again.")
+        15 => {
+            c.login.step = .Idle
+            c.resume_game()
+        }
+        16 => c.end_login("Login attempts exceeded.", "Please wait 1 minute and try again.")
+        17 => c.end_login("You are standing in a members-only area.", "To play on this world move to a free area first")
+        20 => c.end_login("Invalid loginserver requested", "Please try using a different world.")
+        21 => {
+            c.login.step = .Transfer
+            c.login.left = -1
+        }
+        -1 => c.end_login("No response from server", "Please try using a different world.")
+        _ => {
+            webhost.log("response:$answer")
+            c.end_login("Unexpected server response", "Please try using a different world.")
+        }
+    }
+}
+
+/// Counts the seconds until a player who just left another world may come in.
+priv fn Client.count_down(mut c: Client) -> f64 needs { webhost.Browser } {
+    if c.login.left < 0 {
+        c.login.left = c.stream.byte() + 1
+        c.login.until = c.now
+    }
+    if c.now < c.login.until { return c.login.until - c.now }
+    c.login.left -= 1
+    if c.login.left < 0 {
+        c.dial()
+        return 10.0
+    }
+    c.login.say("You have only just left another world", "Your profile will be transferred in: ${c.login.left} seconds")
+    c.draw_title(true)
+    c.login.until = c.now + 1000.0
+    1000.0
+}
+
+/// Readies the connection's buffers for a game that starts or goes on.
+priv fn Client.start_packets(mut c: Client) {
+    c.ingame = true
+    c.out.reset()
+    c.in.reset()
+    c.ptype = -1
+    c.ptypes = [-1; 3]
+    c.psize = 0
+    c.last_read = c.now
+    c.last_write = c.now
+    c.reboot_timer = 0
+    c.menu.entries.clear()
+    c.menu.open = false
+}
+
+/// Goes on with a game whose connection was lost.
+priv fn Client.resume_game(mut c: Client) {
+    c.start_packets()
+    c.scene_start = c.now
+}
+
+priv fn Client.enter_game(mut c: Client) {
+    c.start_packets()
+    c.mouse_track.clicked = 0.0
+    c.mouse_track.still = 0
+    c.mouse_track.points.clear()
+    c.mouse_track.focused = true
+    c.shell.focus = true
+    c.shell.last_input = c.now
+    c.logout_timer = 0
+    c.hint.kind = 0
+    c.lines.clear()
+    c.using = false
+    c.targeting = false
+    c.scene_state = 0
+    c.sound.queue.clear()
+
+    let random: JavaRandom = c.cast.random
+    c.drift.x = random.below(100) - 50
+    c.drift.z = random.below(110) - 55
+    c.drift.angle = random.below(80) - 40
+    c.drift.map_angle = random.below(120) - 60
+    c.drift.map_zoom = random.below(30) - 20
+    c.orbit.yaw = (random.below(20) - 10) & 0x7ff
+    c.cast.random = random
+
+    c.minimap_state = 0
+    c.minimap_level = -1
+    c.flag_x = 0
+    c.flag_z = 0
+    c.player_ids.clear()
+    c.npc_ids.clear()
+    c.cast.players.clear()
+    c.cast.npcs.clear()
+    for look in mut c.looks { look.clear() }
+    c.cast.players.put(SELF, Player {})
+    c.cast.projectiles.clear()
+    c.cast.effects.clear()
+    for pile in mut c.ground { pile.clear() }
+    c.loc_changes.clear()
+    c.friend_state = 0
+    c.friends.clear()
+    c.tutorial = -1
+    c.chat_modal = -1
+    c.main_modal = -1
+    c.side_modal = -1
+    c.overlay = -1
+    c.paused_button = false
+    c.tab = 3
+    c.dialog_open = false
+    c.social_open = false
+    c.tutorial_message = ""
+    c.multizone = 0
+    c.flash_tab = -1
+    c.design_male = true
+    c.check_design()
+    c.design_colours = [0; 5]
+    // As steep as it goes, for a view from above.
+    c.orbit.pitch = 383
+    c.player_ops = [""; 5]
+    c.player_ops_first = [false; 5]
+    c.op_counts = [0; 11]
+    c.prepare_game()
+}
+
+/// Leaves the title screen for the game's own.
+priv fn Client.prepare_game(mut c: Client) {
+    c.flames.on = false
+    c.areas.chat.clear()
+    c.areas.map.clear()
+    c.art.map_back.plot(mut c.areas.map, 0, 0)
+    c.areas.side.clear()
+    c.areas.game.clear()
+    c.redraw_all = true
+}
+
+pub fn Client.logout(mut c: Client) needs { webhost.Browser } {
+    if c.bot is .Some(_) { webhost.Browser.dom_style(OVERLAY, "display", "none") }
+    c.stream.close()
+    c.ingame = false
+    c.login.screen = .Welcome
+    c.login.user = ""
+    c.login.pass = ""
+    c.cast.lib.forget_models()
+    c.world.clear()
+    for w in mut c.walk { w.reset() }
+    c.sound.stop_music()
+    c.redraw_all = true
+}
+
+/// Tries to get a lost connection back.
+pub fn Client.lose_connection(mut c: Client) needs { webhost.Browser } {
+    if c.logout_timer > 0 {
+        c.logout()
+        return
+    }
+    for (text, y) in [("Connection lost", 143), ("Please wait - attempting to reestablish", 158)] {
+        c.fonts[P12].centre(mut c.areas.game, text, 257, y + 1, BLACK)
+        c.fonts[P12].centre(mut c.areas.game, text, 256, y, WHITE)
+    }
+    show(c.areas.game, mut c.areas.scratch, 4, 4)
+    c.minimap_state = 0
+    c.flag_x = 0
+    c.ingame = false
+    c.begin_login(true)
+}
