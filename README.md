@@ -97,7 +97,7 @@ Once connected to the gateway, the botclient relays game state to the SDK and
 dispatches low-level actions such as `sendWalk(x, z)` from the SDK. Dispatch
 success is not confirmation that the game server applied the intended effect.
 
-This means that the SDK can't talk directly to the game server, but must go through a client: the browser botclient or the headless lite client (`server/webclient/src/lite`).
+This means that the SDK can't talk directly to the game server, but must go through a client: the browser botclient or the headless lite client (`server/lite`).
 
 You don't need to run your own gateway or web client bundler in order to run automations against the demo server, but you may choose to if you are fixing bugs or adding features to the rs-sdk project
 

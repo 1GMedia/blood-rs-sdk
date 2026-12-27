@@ -1,0 +1,86 @@
+namespace lite
+
+priv const COIN: i32 = 995
+
+priv fn town() -> Game {
+    let game = test_game()
+    game.define_item(COIN, Item { name: .Some("Coins") })
+    game.define_npc(rscache.NpcType { id: 1, name: .Some("Man"), op: [.Some("Talk-to"), .None, .Some("Pickpocket")] })
+    game
+}
+
+/// A thief's client on the men's spot, with one man beside it.
+priv fn thief_client(game: Game) -> Client {
+    let c = test_client(game)
+    c.me.body.tile_x = MEN_X - TEST_BASE
+    c.me.body.tile_z = MEN_Z - TEST_BASE
+    c.npcs.insert(4, Npc { kind: 1, body: Entity { tile_x: MEN_X - TEST_BASE + 1, tile_z: MEN_Z - TEST_BASE } })
+    c.npc_ids = [4]
+    c.levels[3] = 10
+    c.base_levels[3] = 10
+    c.settle()
+    c
+}
+
+priv fn Client.purse(mut c: Client, game: Game, coins: i32) { c.ui.set_slots(game, BACKPACK, [Slot { item: if coins == 0 { 0 } else { COIN + 1 }, count: coins }]) }
+
+priv fn pick() -> Vec<u8> { wire(lite.client_prot.OPNPC3, [4]) }
+
+test "a thief tries again once it knows how the last try went" {
+    let game = town()
+    let c = thief_client(game)
+    let t = Thief.new("bota", false)
+    t.enter()
+    t.on_tick(mut c, game)
+    assert c.out.take() == pick()
+    t.on_tick(mut c, game)
+    assert c.out.take().is_empty()
+    // Coins came in.
+    c.purse(game, 3)
+    t.on_tick(mut c, game)
+    assert c.out.take() == pick()
+    assert t.stats.picks == 1 && t.coins == 3
+    // The man hit back, which also stuns.
+    c.levels[3] = 9
+    t.on_tick(mut c, game)
+    assert t.stats.stuns == 1
+    for _ in 0..8 { t.on_tick(mut c, game) }
+    assert c.out.take().is_empty()
+    t.on_tick(mut c, game)
+    assert c.out.take() == pick()
+    // Without any answer it tries again after a while.
+    for _ in 0..5 { t.on_tick(mut c, game) }
+    assert c.out.take().is_empty()
+    t.on_tick(mut c, game)
+    assert c.out.take() == pick()
+}
+
+test "a worker drops its coins, and only the collector takes them" {
+    let game = town()
+    let c = thief_client(game)
+    c.purse(game, 150)
+    let worker = Thief.new("bota", false)
+    worker.enter()
+    worker.on_tick(mut c, game)
+    assert c.out.take() == wire(lite.client_prot.OPHELD5, [COIN, 0, BACKPACK])
+    assert worker.stats.drops == 1 && worker.stats.dropped_gp == 150
+    c.purse(game, 0)
+    c.ground.insert(pack_coord(0, MEN_X, MEN_Z), [GroundObj { id: COIN, count: 150 }])
+    worker.on_tick(mut c, game)
+    worker.on_tick(mut c, game)
+    assert c.out.take() == pick()
+    let collector = Thief.new("botb", true)
+    collector.enter()
+    collector.on_tick(mut c, game)
+    assert c.out.take() == wire(lite.client_prot.OPOBJ3, [MEN_X, MEN_Z, COIN])
+    assert collector.stats.picked_up_gp == 150
+}
+
+test "a thief that is far away walks back" {
+    let game = town()
+    let c = test_client(game)
+    let t = Thief.new("bota", false)
+    t.enter()
+    t.on_tick(mut c, game)
+    assert c.out.take()[0] == lite.client_prot.MOVE_GAMECLICK.to_u8()
+}

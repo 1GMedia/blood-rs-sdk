@@ -1,0 +1,122 @@
+namespace engine
+
+/// Runs the script of a button. It gets protected access to the player, except from an overlay.
+priv fn World.run_button(mut w: World, d: GameData, p: u64, com: rscache.Component, trigger: i32, script: Option<ScriptRef>) needs { ScriptServices } {
+    if script is .Some(found) {
+        let .Some(root) = d.cache.components.get(com.root_layer) else { return }
+        w.start_script(d, p, found, !root.overlay)
+    } else {
+        w.say_no_trigger(d, p, "${engine.trigger.name(trigger)},${com.name}")
+    }
+}
+
+/// Goes on with the script that waits for the player.
+priv fn World.resume_player(mut w: World, d: GameData, p: u64) needs { ScriptServices } {
+    let waiting = std.mem.take(mut w.players[p].active_script)
+    if move waiting is .Some(state) { let _ = w.run_player_script(d, p, move state, true, true) }
+}
+
+priv fn Player.waits_for(me: Player, what: Execution) -> bool { if me.active_script is .Some(s) { s.execution == what } else { false } }
+
+pub fn World.press_button(mut w: World, d: GameData, p: u64, id: i32) -> bool needs { ScriptServices } {
+    let .Some(com) = d.cache.components.get(id) else { return false }
+    if com.button_type == rscache.com_button.NONE || !w.players[p].sees_component(d.cache, id) { return false }
+    if w.exchange_button(d, p, id) { return true }
+    w.players[p].last_com = id
+    if w.players[p].resume_buttons.contains(id) {
+        if w.players[p].waits_for(.PauseButton) {
+            // The choice is made. The script may pause again for a plain "continue".
+            w.players[p].resume_buttons = []
+            w.resume_player(d, p)
+        }
+    } else {
+        w.run_button(d, p, com, engine.trigger.IF_BUTTON, d.scripts.by_trigger_only(engine.trigger.IF_BUTTON, id, -1))
+    }
+    true
+}
+
+/// Does option `op` of an item in an interface, such as "Buy 10".
+pub fn World.press_item(mut w: World, d: GameData, p: u64, op: i32, item: HeldItem) -> bool needs { ScriptServices } {
+    if w.players[p].mob.delayed { return false }
+    let .Some(com) = d.cache.components.get(item.com) else { return false }
+    if !w.players[p].sees_component(d.cache, item.com) { return false }
+    if op < 1 || op.to_u64() > com.iop.len() || w.shown_at(p, item) != .Same { return false }
+    if w.exchange_inv_button(d, p, item.com, item.slot, item.obj, op) { return true }
+    w.players[p].last_item = item.obj
+    w.players[p].last_slot = item.slot
+    let trigger = engine.trigger.INV_BUTTON1 + op - 1
+    w.run_button(d, p, com, trigger, d.scripts.by_trigger(trigger, item.com, -1))
+    true
+}
+
+/// Drags an item to another slot.
+pub fn World.drag_item(mut w: World, d: GameData, p: u64, id: i32, slot: i32, target_slot: i32) -> bool needs { ScriptServices } {
+    let .Some(com) = d.cache.components.get(id) else { return false }
+    if !com.draggable && !com.swappable || !w.players[p].sees_component(d.cache, id) { return false }
+    let slots: Vec<(i32, Option<Item>)> = []
+    {
+        let .Some(inv) = w.listened_inv(p, id) else { return false }
+        if !inv.is_slot(slot) || !inv.is_slot(target_slot) || inv.get(slot).is_none() { return false }
+        slots.push((slot, inv.get(slot)))
+        slots.push((target_slot, inv.get(target_slot)))
+    }
+    if w.players[p].mob.delayed {
+        // The client has moved the item already, and is told to put it back.
+        w.players[p].write(.InvPartial { com: id, slots })
+        return false
+    }
+    w.players[p].last_slot = slot
+    w.players[p].last_target_slot = target_slot
+    w.run_button(d, p, com, engine.trigger.INV_BUTTOND, d.scripts.by_trigger(engine.trigger.INV_BUTTOND, id, -1))
+    true
+}
+
+/// Hands the number a player typed to whoever asked for it.
+pub fn World.give_number(mut w: World, d: GameData, p: u64, input: i32) -> bool needs { ScriptServices } {
+    if w.exchange_count(d, p, input) { return true }
+    if !w.players[p].waits_for(.CountDialog) { return false }
+    let waiting = std.mem.take(mut w.players[p].active_script)
+    if move waiting is .Some(state) {
+        let s = move state
+        s.last_int = input
+        let _ = w.run_player_script(d, p, move s, true, true)
+    }
+    true
+}
+
+/// A click on "continue".
+pub fn World.press_continue(mut w: World, d: GameData, p: u64) -> bool needs { ScriptServices } {
+    // A choice is made with one of its buttons. Going on without one would repeat whatever the player
+    // chose last.
+    if !w.players[p].waits_for(.PauseButton) || !w.players[p].resume_buttons.is_empty() { return false }
+    w.resume_player(d, p)
+    true
+}
+
+/// A click on a side tab during the tutorial.
+pub fn World.press_tab(mut w: World, d: GameData, p: u64, tab: i32) -> bool needs { ScriptServices } {
+    if tab < 0 || tab > 13 { return false }
+    if d.scripts.by_trigger_only(engine.trigger.TUTORIAL, -1, -1) is .Some(script) { w.start_script(d, p, script, true) }
+    true
+}
+
+/// How many colours there are for hair, body, legs, feet and skin.
+priv const DESIGN_COLOURS: [i32; 5] = [12, 16, 16, 6, 8]
+
+/// Takes over the looks a player designed, when each part is one that players may choose.
+pub fn World.save_design(mut w: World, d: GameData, p: u64, gender: i32, idkit: [i32], colour: [i32]) -> bool {
+    if !w.players[p].allow_design || gender < 0 || gender > 1 || idkit.len() != 7 || colour.len() != 5 { return false }
+    for i in 0..7u64 {
+        let part = i.to_i32() + gender * 7
+        // Women have no beard.
+        if part == 8 && idkit[i] == -1 { continue }
+        let .Some(kit) = d.cache.idks.get(idkit[i]) else { return false }
+        if kit.disable || kit.body_part != part { return false }
+    }
+    for i in 0..5u64 { if colour[i] >= DESIGN_COLOURS[i] { return false } }
+    w.players[p].gender = gender
+    for i in 0..7u64 { w.players[p].body[i] = idkit[i] }
+    for i in 0..5u64 { w.players[p].colors[i] = colour[i] }
+    w.players[p].build_appearance(w.players[p].appearance_inv)
+    true
+}
