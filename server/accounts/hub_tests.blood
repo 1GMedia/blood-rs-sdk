@@ -1,0 +1,124 @@
+namespace accounts
+
+/// Runs both ends until `want` events came to `a`, or two seconds passed.
+priv fn pump(mut a: Hub, mut b: Hub, want: u64, mut seen_b: Vec<HubEvent>) -> Vec<HubEvent>
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let seen: Vec<HubEvent> = []
+    for _ in 0u64..400 {
+        if seen.len() >= want { break }
+        seen.append_move(a.wait(5)?)
+        seen_b.append_move(b.wait(0)?)
+    }
+    seen
+}
+
+test "hub: messages of every size cross both ways and a close is noticed" {
+    provide { std.sys.Host } {
+        let server = Hub.listen(0)?
+        defer Hub.close(mut server)
+        let client = Hub.new()?
+        let theirs: Vec<HubEvent> = []
+        let to = client.dial(std.sys.SocketAddr.localhost(server.port()?))?
+        assert !client.is_open(to)
+        assert pump(mut client, mut server, 1, mut theirs)? == [HubEvent.Opened { peer: to }]
+        assert client.is_open(to)
+        assert theirs.len() == 1
+        let .Opened { peer: from } = theirs[0].clone() else { assert false; return }
+
+        let big = "é".repeat(150_000)
+        client.send(to, "")
+        client.send(to, "hello")
+        client.send(to, big)
+        theirs = []
+        let got = pump(mut server, mut client, 3, mut theirs)?
+        assert got == [
+            HubEvent.Text { peer: from, text: "" },
+            HubEvent.Text { peer: from, text: "hello" },
+            HubEvent.Text { peer: from, text: big.clone() },
+        ]
+        server.send(from, big)
+        assert pump(mut client, mut server, 1, mut theirs)? == [HubEvent.Text { peer: to, text: big }]
+        client.close()
+        let late = Hub.new()?
+        defer Hub.close(mut late)
+        assert pump(mut server, mut late, 1, mut theirs)? == [HubEvent.Closed { peer: from }]
+        server.send(from, "nobody is there")
+    }
+}
+
+test "hub: a refused connection closes" {
+    provide { std.sys.Host } {
+        let gone = Hub.listen(0)?
+        let port = gone.port()?
+        gone.close()
+        let client = Hub.new()?
+        defer Hub.close(mut client)
+        let other = Hub.new()?
+        defer Hub.close(mut other)
+        let unseen: Vec<HubEvent> = []
+        let started = try client.dial(std.sys.SocketAddr.localhost(port))
+        if started is .Ok(to) {
+            assert pump(mut client, mut other, 1, mut unseen)? == [HubEvent.Closed { peer: to }]
+        }
+    }
+}
+
+priv fn raw_peer() -> Peer {
+    Peer {
+        id: 7,
+        fd: -1,
+        phase: .Handshake,
+        key: .None,
+        host: "",
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        sent: 0,
+        parts: .None,
+        give_up: 0,
+        broken: false,
+    }
+}
+
+test "hub: a request that is not a WebSocket is answered and closed" {
+    let p = raw_peer()
+    let events: Vec<HubEvent> = []
+    p.rx.push_str("GET / HTTP/1.1\r\nHost: x\r\n")
+    shake(mut p, mut events)
+    assert p.phase is .Handshake
+    p.rx.push_str("\r\n")
+    shake(mut p, mut events)
+    assert p.phase is .Closing
+    assert events.is_empty()
+    assert p.tx.to_str()?.starts_with("HTTP/1.1 400 ")
+}
+
+test "hub: split messages join, pings are answered and broken frames cut the peer off" {
+    provide { std.sys.Host } {
+        let p = raw_peer()
+        p.phase = .Open
+        let events: Vec<HubEvent> = []
+        let mask: Option<[u8; 4]> = .Some([1, 2, 3, 4])
+        http.ws_encode_frame_into(mut p.rx, false, TEXT_FRAME, "one ", mask)
+        http.ws_encode_frame_into(mut p.rx, true, PING_FRAME, "p", mask)
+        http.ws_encode_frame_into(mut p.rx, true, 0, "two", mask)
+        read_frames(mut p, mut events)
+        assert events == [HubEvent.Text { peer: 7, text: "one two" }]
+        assert p.tx.view_of() == http.ws_encode_frame(true, PONG_FRAME, "p", .None).view_of()
+        assert !p.broken && p.rx.is_empty()
+
+        http.ws_encode_frame_into(mut p.rx, true, TEXT_FRAME, "unmasked", .None)
+        read_frames(mut p, mut events)
+        assert p.broken
+        let q = raw_peer()
+        q.phase = .Open
+        http.ws_encode_frame_into(mut q.rx, true, 0, "no start", mask)
+        read_frames(mut q, mut events)
+        assert q.broken
+        let r = raw_peer()
+        r.phase = .Open
+        http.ws_encode_frame_into(mut r.rx, true, TEXT_FRAME, [0xff, 0xfe], mask)
+        read_frames(mut r, mut events)
+        assert r.broken
+        assert events.len() == 1
+    }
+}

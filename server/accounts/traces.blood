@@ -1,0 +1,238 @@
+/// Anonymous movement traces for the map's history: lines of walked tiles with no names in them.
+namespace accounts
+
+/// Requested windows go up to one of these, which bounds the cache and the builds.
+priv const TRACE_HOURS: [i64; 5] = [1, 6, 24, 72, 168]
+priv const TRACE_MAX_POINTS: u64 = 2_000_000
+/// A busy window is cut short rather than taking all the memory there is.
+priv const TRACE_MAX_INPUT: u64 = 8_000_000
+priv const TRACE_MAX_RAW: u64 = 500_000
+/// Past this many segments, every n-th is read so the whole window is still covered.
+priv const TRACE_MAX_SEGMENTS: i64 = 100_000
+/// A segment never spans more than an hour.
+priv const SEGMENT_SPAN_MS: i64 = 3_600_000
+
+/// Two samples are joined only when they are close in time and near enough to have been walked.
+/// Anything else (a teleport, a login gap) would draw a line nobody walked.
+priv const LINE_MAX_SECONDS: i64 = 15
+priv const LINE_MAX_STEP: i64 = 70
+priv const LINE_TILES_PER_SECOND: i64 = 8
+/// Samples before this moment were not taken at every turn, so they are drawn as dots.
+priv const LINE_FIRST_EPOCH: i64 = 1_784_669_400
+
+/// The window a request for `hours` gets.
+pub fn trace_window(hours: f64) -> i64 {
+    let wanted = if hours == 0.0 || !hours.is_finite() { if hours > 0.0 { 1.0e9 } else { 24.0 } } else { hours }
+    for bucket in TRACE_HOURS { if bucket.to_f64() >= wanted { return bucket } }
+    168
+}
+
+/// `x, z` pairs in one flat list, as the map reads them.
+priv fn split_into_traces(samples: [TelemetrySample]) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = []
+    let line: Vec<i64> = []
+    for i in 0..samples.len() {
+        let s = samples[i]
+        if i > 0 {
+            let last = samples[i - 1]
+            if s.x == last.x && s.z == last.z { continue }
+            let seconds = s.epoch.saturating_sub(last.epoch)
+            let step = std.num.max(distance(s.x, last.x), distance(s.z, last.z))
+            let reach = std.num.max(8, std.num.min(LINE_MAX_STEP, seconds.saturating_mul(LINE_TILES_PER_SECOND)))
+            if last.epoch < LINE_FIRST_EPOCH || seconds > LINE_MAX_SECONDS || step > reach {
+                out.push(std.mem.replace(mut line, []))
+            }
+        }
+        line.push(s.x)
+        line.push(s.z)
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+priv fn distance(a: i64, b: i64) -> i64 { if a > b { a.saturating_sub(b) } else { b.saturating_sub(a) } }
+
+/// Drops repeated points and the middle of straight runs.
+priv fn thin_line(line: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in 0..line.len() / 2 {
+        let x = line[p * 2]
+        let z = line[p * 2 + 1]
+        let n = out.len()
+        if n >= 2 && out[n - 2] == x && out[n - 1] == z { continue }
+        if n >= 4 {
+            let ax = (out[n - 2] - out[n - 4]).to_f64()
+            let az = (out[n - 1] - out[n - 3]).to_f64()
+            let bx = (x - out[n - 2]).to_f64()
+            let bz = (z - out[n - 1]).to_f64()
+            if ax * bz == bx * az && ax * bx + az * bz > 0.0 {
+                out[n - 2] = x
+                out[n - 1] = z
+                continue
+            }
+        }
+        out.push(x)
+        out.push(z)
+    }
+    out
+}
+
+/// Drops a corner that lies within `reach` tiles of the line between its neighbours. Real corners
+/// stay, so a line never starts to cut through walls.
+priv fn simplify_line(line: [i64], reach: f64) -> Vec<i64> {
+    if line.len() <= 4 { return line.to_vec() }
+    let ax = line[0]
+    let az = line[1]
+    let out: Vec<i64> = [ax, az]
+    for p in 1..line.len() / 2 - 1 {
+        let bx = line[p * 2]
+        let bz = line[p * 2 + 1]
+        let dx = (line[p * 2 + 2] - ax).to_f64()
+        let dz = (line[p * 2 + 3] - az).to_f64()
+        let ex = (bx - ax).to_f64()
+        let ez = (bz - az).to_f64()
+        let length = dx * dx + dz * dz
+        let off = if length == 0.0 { ex * ex + ez * ez } else {
+            let cross = ex * dz - ez * dx
+            cross * cross / length
+        }
+        if off > reach * reach {
+            out.push(bx)
+            out.push(bz)
+            ax = bx
+            az = bz
+        }
+    }
+    out.push(line[line.len() - 2])
+    out.push(line[line.len() - 1])
+    out
+}
+
+/// Tiles fit in 14 bits; a stored sample far outside the map is damage and is left out, which also
+/// keeps the arithmetic above in range.
+priv fn on_the_map(s: TelemetrySample) -> bool { s.x >= 0 && s.x < 65_536 && s.z >= 0 && s.z < 65_536 }
+
+priv struct TraceLines {
+    priv lines: Vec<Vec<i64>> = []
+    priv points: u64 = 0
+    priv cut: bool = false
+}
+
+priv fn add_track(mut t: TraceLines, track: [TelemetrySample]) {
+    if t.points >= TRACE_MAX_INPUT {
+        t.cut = true
+        return
+    }
+    let samples: Vec<TelemetrySample> = [s for s in track if on_the_map(s)]
+    for trace in split_into_traces(samples) {
+        let line = thin_line(trace)
+        t.points += line.len() / 2
+        t.lines.push(line)
+    }
+}
+
+priv struct TraceSegment {
+    priv start: str,
+    priv data: Vec<u8>,
+}
+
+/// The traces of the last `hours`, from the log files in `dir`, as gzipped JSON.
+pub fn build_traces(dir: str, hours: i64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let now = std.sys.Clock.wall().ns
+    let since_ns = now - hours * 3_600_000_000_000
+    let since = db_date(std.time.Timestamp { ns: since_ns })
+    // Only the start has an index; no segment that began earlier can reach into the window.
+    let first = std.time.Timestamp { ns: since_ns - SEGMENT_SPAN_MS * 1_000_000 }
+    let bound = db_date(first)
+    let days: Vec<str> = [d.clone() for d in log_days(dir) if d >= log_day(first)]
+
+    let count: i64 = 0
+    for day in days {
+        let db = open_db(log_file(dir, day), 10_000)?
+        defer bsqlite.Database.close(move db)
+        count += cell_int(db_query(mut db, "SELECT count(*) FROM player_telemetry_segment WHERE start_time >= ?", [sql_text(bound)])?, 0, 0)
+    }
+    let stride = std.num.max(1, (count + TRACE_MAX_SEGMENTS - 1) / TRACE_MAX_SEGMENTS)
+
+    let segments: Vec<TraceSegment> = []
+    for day in days {
+        let db = open_db(log_file(dir, day), 10_000)?
+        defer bsqlite.Database.close(move db)
+        let sampled = if stride > 1 { "AND id % $stride = 0 " } else { "" }
+        let rows = db_query(mut db, "SELECT start_time, data FROM player_telemetry_segment WHERE start_time >= ? AND end_time >= ? ${sampled}ORDER BY start_time DESC LIMIT $TRACE_MAX_SEGMENTS", [sql_text(bound), sql_text(since)])?
+        for i in 0..rows.len() {
+            segments.push(TraceSegment { start: cell_text(rows, i, 0), data: cell_blob(rows, i, 1) ?? [] })
+        }
+    }
+    segments.sort_by { a, b => b.start.cmp(a.start) }
+    let traces = TraceLines {}
+    if segments.len() >= TRACE_MAX_SEGMENTS.to_u64() {
+        segments.truncate(TRACE_MAX_SEGMENTS.to_u64())
+        traces.cut = true
+    }
+    for segment in segments {
+        if traces.cut && traces.points >= TRACE_MAX_INPUT { break }
+        // A damaged segment costs its own hour of one player, not the whole map.
+        let track = try { decode_segment(segment.data)? } catch { _ => continue }
+        add_track(mut traces, track)
+    }
+
+    // The last hour is not in segments yet. When segments were sampled it is left out: drawn in
+    // full beside them it would weigh too much.
+    if stride == 1 { add_raw(mut traces, dir, days, since)? }
+    if traces.cut { std.sys.Stdio.eprintln("Traces build for ${hours}h hit input cap - result is a partial sample") }
+
+    let reach = 1.0
+    let before = traces.points + 1
+    while traces.points > TRACE_MAX_POINTS && traces.points < before {
+        before = traces.points
+        traces.points = 0
+        for i in 0..traces.lines.len() {
+            if traces.lines[i].len() > 4 { traces.lines[i] = simplify_line(traces.lines[i], reach) }
+            traces.points += traces.lines[i].len() / 2
+        }
+        reach *= 2.0
+    }
+    std.compress.gzip.compress(std.bytes.of_str(traces_json(hours, traces.lines)))
+}
+
+priv fn add_raw(mut traces: TraceLines, dir: str, days: [str], since: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let sessions: std.OrderedMap<str, Vec<TelemetrySample>> = std.OrderedMap.new()
+    let taken: u64 = 0
+    for day in days {
+        if taken >= TRACE_MAX_RAW { break }
+        let db = open_db(log_file(dir, day), 10_000)?
+        defer bsqlite.Database.close(move db)
+        let rows = db_query(mut db, "SELECT username, session_uuid, timestamp, x, z FROM player_telemetry WHERE timestamp >= ? ORDER BY id LIMIT ${TRACE_MAX_RAW - taken}", [sql_text(since)])?
+        taken += rows.len()
+        for i in 0..rows.len() {
+            let sample = TelemetrySample { epoch: epoch_of(rows, i, 2), x: cell_int(rows, i, 3), z: cell_int(rows, i, 4), level: 0, xp: 0 }
+            let key = "${cell_text(rows, i, 0)}\0${cell_text(rows, i, 1)}"
+            sessions.entry(key).or_insert([]).push(sample)
+        }
+    }
+    if taken >= TRACE_MAX_RAW { traces.cut = true }
+    for (_, track) in move sessions.into_entries() { add_track(mut traces, track) }
+}
+
+/// The date in a cell as seconds since 1970, or 0.
+priv fn epoch_of(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    let cell = rows.cell(row, column) ?? return 0
+    let at = parse_db_date(cell) ?? return 0
+    std.i64.div_floor(at.ns, 1_000_000_000)
+}
+
+priv fn traces_json(hours: i64, lines: [Vec<i64>]) -> str {
+    let out = "{\"hours\":$hours,\"lines\":["
+    for i in 0..lines.len() {
+        if i > 0 { out.push(",") }
+        out.push("[")
+        for j in 0..lines[i].len() {
+            if j > 0 { out.push(",") }
+            out.push("${lines[i][j]}")
+        }
+        out.push("]")
+    }
+    out.push("]}")
+    out
+}
