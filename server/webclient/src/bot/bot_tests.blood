@@ -1,0 +1,257 @@
+namespace client
+
+priv const HERE: i32 = 50
+priv const BASE: i32 = 3200
+
+/// A client in the middle of an empty area, with a few interfaces.
+priv fn test_bot(seed: i64 = 1) -> Client {
+    let c = Client.new(Setup {}, seed)
+    c.ingame = true
+    c.base_x = BASE
+    c.base_z = BASE
+    c.cast.players.put(SELF, Player { body: standing(HERE, HERE), ..Player {} })
+    c.define(Component { id: 9200, kind: LAYER, text: "First question", children: [Child { id: 9201, x: 0, y: 0 }, Child { id: 9202, x: 0, y: 0 }] })
+    c.define(test_button(9201, BUTTON_OK, "Yes"))
+    c.define(test_button(9202, BUTTON_OK, "No"))
+    c.define(Component { id: 9230, kind: LAYER, children: [Child { id: 9231, x: 0, y: 0 }] })
+    c.define(Component { id: 9231, kind: TEXT, button: BUTTON_CONTINUE, button_text: "Continue" })
+    c.define(test_button(9240, BUTTON_CLOSE, "Close Window"))
+    c.cast.lib.kinds.npcs.rows.push(NpcType { id: 0, name: "Banker", size: 1, ops: ["Talk-to", "", "Bank"] })
+    c
+}
+
+priv fn standing(x: i32, z: i32) -> Body {
+    let b = Body {}
+    b.route_x[0] = x
+    b.route_z[0] = z
+    b.x = x * 128 + 64
+    b.z = z * 128 + 64
+    b
+}
+
+priv fn test_button(id: i32, button: i32, text: str) -> Component { Component { id, kind: TEXT, button, width: 100, height: 20, text: text.clone(), button_text: "Select" } }
+
+priv fn Client.define(mut c: Client, move com: Component) {
+    let at = com.id.to_u64()
+    while c.ui.all.rows.len() <= at { c.ui.all.rows.push(Component {}) }
+    c.ui.all.rows[at] = move com
+}
+
+priv fn Client.open_chat(mut c: Client, id: i32) {
+    c.chat_modal = id
+    c.paused_button = false
+    c.forget_page()
+}
+
+/// Changes a text the way a packet does.
+priv fn Client.retext(mut c: Client, id: i32, text: str) {
+    c.ui.all.rows[id.to_u64()].text = text.clone()
+    let _ = c.dialog_page()
+}
+
+priv fn Client.act(mut c: Client, action: sdk.Action) -> sdk.ActionResult {
+    let watch = std.mem.take(mut c.watch)
+    let outcome = bridge.execute(mut c, (), mut watch, action)
+    c.watch = move watch
+    match outcome {
+        .Done { result } => result
+        .NeedsCount { .. } => bridge.result(false, "asked for a number")
+    }
+}
+
+/// Whether the client wrote just these packets, each an opcode and two-byte values. Forgets them.
+priv fn Client.wrote(mut c: Client, packets: [(i32, Vec<i32>)]) -> bool {
+    let p = rsio.Packet.new()
+    let key = std.mem.replace(mut c.out_key, rsio.Isaac.new([]))
+    let again = rsio.Isaac.new([])
+    for (op, values) in packets {
+        p.p1(op + (again.next() & 0xff))
+        for v in values { p.p2(v) }
+    }
+    let same = p.written().to_vec() == c.out.written().to_vec()
+    c.out.reset()
+    let _ = move key
+    same
+}
+
+priv fn Client.guarded(mut c: Client, option: i32, component: i32) -> sdk.Action {
+    .ClickDialogOption { option_index: option, reason: "test", guard: .Some(sdk.DialogGuard { page_id: c.dialog_page() ?? "", component_id: component }) }
+}
+
+test "a guarded click is sent only while its page stays as it was" {
+    let c = test_bot()
+    c.open_chat(9200)
+    let click = c.guarded(1, 9201)
+    assert c.act(click).success
+    assert c.wrote([(OUT_IF_BUTTON, [9201])])
+
+    let changes: [str; 5] = ["other interface", "opened again", "other question", "question and back", "hidden and back"]
+    for change in changes {
+        let c = test_bot()
+        c.open_chat(9200)
+        let click = c.guarded(1, 9201)
+        match change {
+            "other interface" => c.open_chat(9230)
+            "opened again" => c.open_chat(9200)
+            "other question" => c.retext(9200, "Second question")
+            "question and back" => {
+                c.retext(9200, "Second question")
+                c.retext(9200, "First question")
+            }
+            _ => {
+                c.ui.all.rows[9201].hide = true
+                let _ = c.dialog_page()
+                c.ui.all.rows[9201].hide = false
+                let _ = c.dialog_page()
+            }
+        }
+        assert !c.act(click).success
+        assert c.wrote([])
+    }
+}
+
+test "a page of another client is refused, and so is another option's button" {
+    let a = test_bot(1)
+    let b = test_bot(2)
+    a.open_chat(9200)
+    b.open_chat(9200)
+    let click = a.guarded(1, 9201)
+    assert !b.act(click).success
+    assert b.wrote([])
+    let wrong = b.guarded(1, 9202)
+    assert !b.act(wrong).success
+    assert b.wrote([])
+    assert b.act(.ClickDialogOption { option_index: 2, reason: "test", guard: .None }).success
+    assert b.wrote([(OUT_IF_BUTTON, [9202])])
+}
+
+test "continue is sent once" {
+    let c = test_bot()
+    c.open_chat(9230)
+    let click = c.guarded(1, 9231)
+    assert c.act(click).success
+    assert c.wrote([(OUT_RESUME_PAUSEBUTTON, [9231])])
+    assert c.paused_button
+    assert !c.act(click).success
+    assert c.wrote([])
+}
+
+test "a close button closes the window instead of being sent" {
+    let c = test_bot()
+    c.main_modal = 9200
+    assert c.act(.ClickComponent { component_id: 9240, reason: "test" }).success
+    assert c.main_modal == -1
+    assert c.wrote([(OUT_CLOSE_MODAL, [])])
+    assert c.act(.ClickComponent { component_id: 9201, reason: "test" }).success
+    assert c.wrote([(OUT_IF_BUTTON, [9201])])
+}
+
+/// The steps to a square, which leave with the packet they are for.
+priv fn Client.steps_first(mut c: Client, op: i32) -> bool {
+    let key = rsio.Isaac.new([])
+    let sent = c.out.written().to_vec()
+    let first = (OUT_MOVE_OPCLICK + key.next() & 0xff).to_u32()
+    let same = sent.len() > 3 && sent[0].to_u32() == first && c.last_op == op
+    c.out.reset()
+    c.out_key = rsio.Isaac.new([])
+    same
+}
+
+test "npcs out of reach are still used, and the answer says that no route was found" {
+    let c = test_bot()
+    c.cast.npcs.put(7, Npc { body: standing(HERE + 3, HERE), kind: 0, ..Npc {} })
+    let use = sdk.Action.InteractNpc { npc_index: 7, option_index: 1, reason: "test" }
+    let near = c.act(use)
+    assert near.success && !near.message.contains("unrouted")
+    assert c.steps_first(OUT_OPNPC1)
+
+    for d in -1i32..2 { for e in -1i32..2 { if d != 0 || e != 0 { c.walk[0].block_floor(HERE + 3 + d, HERE + e) } } }
+    let sealed = c.act(use)
+    assert sealed.success && sealed.message.contains("unrouted")
+    assert c.wrote([(OUT_OPNPC1, [7])])
+    assert !c.act(.InteractNpc { npc_index: 8, option_index: 1, reason: "test" }).success
+    assert c.wrote([])
+}
+
+test "players are used with any of five options, and from where one stands if asked" {
+    let c = test_bot()
+    c.cast.players.put(9, Player { body: standing(HERE + 5, HERE), ..Player {} })
+    assert c.act(.InteractPlayer { player_index: 9, option_index: 5, approach: .None, reason: "test" }).success
+    assert c.steps_first(OUT_OPPLAYER5)
+    assert c.act(.InteractPlayer { player_index: 9, option_index: 2, approach: .Some(false), reason: "test" }).success
+    assert c.wrote([(OUT_OPPLAYER2, [9])])
+    assert !c.act(.InteractPlayer { player_index: 10, option_index: 2, approach: .None, reason: "test" }).success
+    assert !c.act(.SpellOnPlayer { player_index: 10, spell_component: 1152, reason: "test" }).success
+    assert c.wrote([])
+}
+
+test "a loc's shape decides where to stand to use it" {
+    let c = test_bot()
+    for id in 0..3i32 { c.cast.lib.kinds.locs.rows.push(LocType { id, name: "Thing", width: 2, length: 1, forceapproach: 1, ..LocType {} }) }
+    let (x, z) = (HERE + 4, HERE)
+    c.world.set_wall(0, x, z, 0, 1, 0, .Loc(0), .None, code_of(x, z, 0), WALL_STRAIGHT + (2 << 6))
+    assert c.loc_goal(x, z, 0) == .Some(bridge.Goal { x, z, wall: 1, angle: 2 })
+    let _ = c.world.add_scenery(0, x, z + 5, 0, .Loc(0), code_of(x, z + 5, 1), CENTREPIECE + (1 << 6), 1, 2, 0)
+    assert c.loc_goal(x, z + 5, 1) == .Some(bridge.Goal { x, z: z + 5, width: 1, length: 2, blocked_sides: 2 })
+    assert c.loc_goal(x, z, 2) is .None
+
+    assert c.act(.InteractLoc { x: BASE + x, z: BASE + z, loc_id: 2, option_index: 1, reason: "test" }).success
+    assert c.steps_first(OUT_OPLOC1)
+    assert !c.act(.InteractLoc { x: BASE + x, z: BASE + z, loc_id: 99, option_index: 1, reason: "test" }).success
+    assert !c.act(.InteractLoc { x: 5, z: 5, loc_id: 2, option_index: 1, reason: "test" }).success
+    assert c.wrote([])
+}
+
+priv fn code_of(x: i32, z: i32, id: i32) -> i32 { 0x40000000 + x + (z << 7) + (id << 14) }
+
+test "a square counts as reachable just when the client finds a route to it" {
+    let d = Dice { random: JavaRandom.new(5) }
+    let c = Collision.new()
+    for _ in 0..1500 { if d.of(0, 3) == 0 { c.wall(d.of(1, 100), d.of(1, 100), d.of(0, 4), d.of(0, 4), false, true) } else { c.scenery(d.of(1, 100), d.of(1, 100), d.of(1, 4), d.of(1, 4), 0, false, true) } }
+    let map = bridge.CollisionMap { flags: c.flags.clone() }
+    let found: i32 = 0
+    for _ in 0..300 {
+        let (x, z) = (d.of(1, 102), d.of(1, 102))
+        let g = Goal { x: d.of(1, 102), z: d.of(1, 102), width: d.of(1, 3), length: d.of(1, 3), closed: d.of(0, 16) }
+        let route = c.route(x, z, g) is .Some(_)
+        assert bridge.flood(map, x, z, .None).reaches(map, bridge.Goal { x: g.x, z: g.z, width: g.width, length: g.length, blocked_sides: g.closed }) == route
+        if route { found += 1 }
+    }
+    assert found > 20 && found < 300
+}
+
+test "the gateway hears of a turn, and a number the server waits for is given at once" {
+    let c = test_bot()
+    let g = bridge.Gateway.new()
+    g.on_connected("bot", "pw", "bot-1", 400)
+    g.out.clear()
+    g.on_tick(mut c, ())
+    assert g.out.len() == 1 && g.out[0].contains("\"type\":\"state\"")
+    g.out.clear()
+    c.dialog_open = true
+    let asked = g.on_message("{\"type\":\"action\",\"actionId\":\"a\",\"action\":{\"type\":\"submitCountDialog\",\"value\":7,\"reason\":\"test\"}}", 0)
+    assert asked is .Queued
+    g.on_cycle(mut c, (), 0)
+    assert g.out.len() == 2 && g.out[0].contains("Submitted 7 to count dialog")
+    assert !c.dialog_open
+}
+
+test "the panel shows the state in columns" {
+    let s = sdk.WorldState { tick: 7, in_game: true }
+    s.inventory = [
+        sdk.InventoryItem { slot: 0, id: 1, name: "Logs", count: 1 }
+        sdk.InventoryItem { slot: 1, id: 1, name: "Logs", count: 2 }
+    ]
+    s.skills = [sdk.SkillState { name: "Attack", level: 9, base_level: 10, experience: 1234567 }]
+    let text = state_text(s)
+    assert text.starts_with("=== BOT SDK STATE ===\nTick: 7  In Game: true\n\n--- KEY STATS ---\nAttack      9/10  1,234,567 xp\n\n--- INVENTORY ---\nLogs                 x3\n\n--- NEARBY NPCS ---\nNone\n")
+}
+
+test "times and packets are written for people" {
+    assert time_of_day(0) == "00:00:00"
+    assert time_of_day(-1) == "23:59:59"
+    assert time_of_day(86400 * 3 + 3723) == "01:02:03"
+    assert packet_line("01:02:03", OUT_IF_BUTTON, [1, 255, 16]) == "[01:02:03] IF_BUTTON            | size:   3 | 01 ff 10"
+    assert packet_line("01:02:03", 999, []).contains("UNKNOWN_999")
+    assert grouped(-1234) == "-1,234" && grouped(999) == "999"
+}

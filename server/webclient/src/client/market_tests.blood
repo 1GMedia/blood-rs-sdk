@@ -1,0 +1,83 @@
+namespace client
+
+/// A search interface: 0 is the window, 1 the field, 2 clears it, 3 is the receipt, and 4 with the
+/// icon 5 is the first result. 6 belongs to something else.
+priv fn search_window() -> Components {
+    let ui = Components { all: Table { blank: Component {} } }
+    for i in 0..7i32 { ui.all.rows.push(Component { id: i, kind: TEXT }) }
+    ui.all.rows[0].kind = LAYER
+    for i in 1..6i32 { ui.all.rows[0].children.push(Child { id: i, x: 0, y: 0 }) }
+    ui.all.rows[1].client_code = SEARCH_FIELD
+    ui.all.rows[1].text = PLACEHOLDER
+    ui.all.rows[2].client_code = SEARCH_CLEAR
+    ui.all.rows[3].client_code = SEARCH_RECEIPT
+    ui.all.rows[4].client_code = RESULT_BUTTON
+    ui.all.rows[5].client_code = RESULT_ICON
+    ui.all.rows[5].slots = [Slot { obj: 1334 }]
+    ui
+}
+
+priv fn Market.write(mut m: Market, mut ui: Components, text: str) {
+    for i in 0..text.len() { assert m.key(mut ui, text.byte(i).to_i32(), 10.0) == .None }
+}
+
+test "a pause in typing sends the query, and Enter sends it at once" {
+    let ui = search_window()
+    let m = Market {}
+    assert m.sync(mut ui, 0, false, 0.0) == .None
+    m.write(mut ui, "rscim")
+    assert m.sync(mut ui, 0, false, 189.0) == .None
+    assert m.sync(mut ui, 0, false, 190.0) == .Some(Search { query: "rscim", item: 0 })
+    assert ui.all.at(1).text == "rscim*"
+    assert m.key(mut ui, 8, 200.0) == .None
+    assert m.key(mut ui, 13, 201.0) == .Some(Search { query: "rsci", item: 0 })
+    assert m.key(mut ui, 64, 202.0) == .None
+    assert ui.all.at(1).text == "rsci*"
+}
+
+test "a result counts only once it answers the query on the screen" {
+    let ui = search_window()
+    let m = Market {}
+    let _ = m.sync(mut ui, 0, false, 0.0)
+    m.write(mut ui, "rune")
+    assert m.click(mut ui, 4) == (true, [Search { query: "rune", item: 0 }])
+    ui.all.rows[3].text = "rune"
+    assert m.click(mut ui, 4) == (true, [Search { query: "rune", item: 1333 }])
+    assert ui.shown_result(0, 99) == .None
+    ui.all.rows[0].hide = true
+    assert ui.shown_result(0, 4) == .None
+}
+
+test "an interface that opens again goes by the server's receipt, not the text on the screen" {
+    let ui = search_window()
+    let m = Market {}
+    let _ = m.sync(mut ui, 0, false, 0.0)
+    let _ = m.sync(mut ui, -1, false, 0.0)
+    ui.all.rows[1].text = "...a truncated display*"
+    ui.all.rows[3].text = "rscim"
+    let _ = m.sync(mut ui, 0, false, 0.0)
+    assert m.click(mut ui, 4) == (true, [Search { query: "rscim", item: 1333 }])
+}
+
+test "clearing and clicking elsewhere send what was typed, and closing drops it" {
+    let ui = search_window()
+    let m = Market {}
+    let _ = m.sync(mut ui, 0, false, 0.0)
+    for _ in 0..60 { let _ = m.key(mut ui, 120, 10.0) }
+    assert m.key(mut ui, 13, 10.0) == .Some(Search { query: "x".repeat(48), item: 0 })
+    assert m.click(mut ui, 2) == (true, [Search { query: "", item: 0 }])
+    m.write(mut ui, "logs")
+    assert m.click(mut ui, 6) == (false, [Search { query: "logs", item: 0 }])
+    m.write(mut ui, "oops")
+    assert m.sync(mut ui, -1, false, 1000.0) == .None
+    assert m.sync(mut ui, -1, false, 2000.0) == .None
+    assert !m.is_open()
+}
+
+test "a long receipt of accented letters is cut between letters" {
+    let ui = search_window()
+    ui.all.rows[3].text = "éé".repeat(20)
+    let m = Market {}
+    let _ = m.sync(mut ui, 0, false, 0.0)
+    assert ui.all.at(1).text == "...${"é".repeat(32)}*"
+}

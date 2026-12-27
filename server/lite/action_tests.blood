@@ -5,9 +5,9 @@ priv const BANK_SIDE: i32 = 2006
 test "using one item on another names the target first" {
     let game = test_game()
     let c = test_client(game)
-    c.give(game, BACKPACK, [(0, 946), (3, 1511)])
+    c.give(game, bridge.BACKPACK, [(0, 946), (3, 1511)])
     assert c.use_item_on_item(0, 3)
-    assert c.out.take() == wire(lite.client_prot.OPHELDU, [1511, 3, BACKPACK, 946, 0, BACKPACK])
+    assert c.out.take() == wire(lite.client_prot.OPHELDU, [1511, 3, bridge.BACKPACK, 946, 0, bridge.BACKPACK])
     assert !c.use_item_on_item(0, 5)
     assert c.out.take().is_empty()
 }
@@ -15,9 +15,9 @@ test "using one item on another names the target first" {
 test "a spell on an item names the item, then the spell" {
     let game = test_game()
     let c = test_client(game)
-    c.give(game, BACKPACK, [(2, 1511)])
+    c.give(game, bridge.BACKPACK, [(2, 1511)])
     assert c.cast_on_item(2, 1162)
-    assert c.out.take() == wire(lite.client_prot.OPHELDT, [1511, 2, BACKPACK, 1162])
+    assert c.out.take() == wire(lite.client_prot.OPHELDT, [1511, 2, bridge.BACKPACK, 1162])
 }
 
 test "bank amounts pick the bank's own menu options" {
@@ -36,7 +36,7 @@ test "bank amounts pick the bank's own menu options" {
     for (amount, opcode) in cases {
         assert c.deposit(4, amount)
         assert c.out.take() == wire(opcode, [995, 4, BANK_SIDE])
-        assert needs_count(amount) == (amount == 7)
+        assert bridge.needs_count(amount) == (amount == 7)
     }
 }
 
@@ -89,22 +89,22 @@ test "the longest chat still fits its frame" {
 test "a slot's button names the item in it, or 0 for none" {
     let game = test_game()
     let c = test_client(game)
-    c.give(game, BACKPACK, [(1, 1511)])
-    assert c.press_slot(BACKPACK, 2, 1)
-    assert c.out.take() == wire(lite.client_prot.INV_BUTTON2, [1511, 1, BACKPACK])
-    assert c.press_slot(BACKPACK, 1, 9)
-    assert c.out.take() == wire(lite.client_prot.INV_BUTTON1, [0, 9, BACKPACK])
-    assert !c.press_slot(BACKPACK, 6, 1)
+    c.give(game, bridge.BACKPACK, [(1, 1511)])
+    assert c.press_slot(bridge.BACKPACK, 2, 1)
+    assert c.out.take() == wire(lite.client_prot.INV_BUTTON2, [1511, 1, bridge.BACKPACK])
+    assert c.press_slot(bridge.BACKPACK, 1, 9)
+    assert c.out.take() == wire(lite.client_prot.INV_BUTTON1, [0, 9, bridge.BACKPACK])
+    assert !c.press_slot(bridge.BACKPACK, 6, 1)
 }
 
 test "only the backpack's items have options of their own" {
     let game = test_game()
     game.define(inventory(BANK_SIDE, 4, 7))
     let c = test_client(game)
-    c.give(game, BACKPACK, [(2, 385)])
+    c.give(game, bridge.BACKPACK, [(2, 385)])
     c.give(game, BANK_SIDE, [(1, 385)])
     assert c.use_item(2, 4)
-    assert c.out.take() == wire(lite.client_prot.OPHELD4, [385, 2, BACKPACK])
+    assert c.out.take() == wire(lite.client_prot.OPHELD4, [385, 2, bridge.BACKPACK])
     assert c.use_item(1, 4, BANK_SIDE)
     assert c.out.take() == wire(lite.client_prot.INV_BUTTON4, [385, 1, BANK_SIDE])
 }
@@ -187,11 +187,11 @@ test "locs are used even without a route, but not when unknown or out of the are
     game.world = ringed(60, 60, 2)
     game.define_loc(1996)
     let c = test_client(game)
-    c.give(game, BACKPACK, [(0, 954)])
+    c.give(game, bridge.BACKPACK, [(0, 954)])
     assert c.use_loc(game, 3260, 3260, 1996, 1) == .Unrouted
     assert c.out.take() == wire(lite.client_prot.OPLOC1, [3260, 3260, 1996])
     assert c.use_item_on_loc(game, 0, 3260, 3260, 1996) == .Unrouted
-    assert c.out.take() == wire(lite.client_prot.OPLOCU, [3260, 3260, 1996, 954, 0, BACKPACK])
+    assert c.out.take() == wire(lite.client_prot.OPLOCU, [3260, 3260, 1996, 954, 0, bridge.BACKPACK])
     assert c.cast_on_loc(game, 3260, 3260, 1996, 1179) == .Unrouted
     assert c.out.take() == wire(lite.client_prot.OPLOCT, [3260, 3260, 1996, 1179])
     assert c.cast_on_loc(game, 3260, 3260, 5000, 1179) == .Refused { reason: "invalid_target" }
@@ -207,12 +207,12 @@ test "a loc's shape decides where to stand to use it" {
     game.define_loc(4321, 3, 1, 1)
     game.define_loc(999, 2, 2)
     // A gate: a wall can only be used from its own side.
-    assert loc_goal(game, 20, 30, LocPlace { id: 1553, shape: 0, angle: 2 }) == Goal { x: 20, z: 30, wall: 1, angle: 2 }
-    assert loc_goal(game, 20, 30, LocPlace { id: 1553, shape: 6, angle: 3 }) == Goal { x: 20, z: 30, wall: 7, angle: 3 }
+    assert loc_goal(game, 20, 30, LocPlace { id: 1553, shape: 0, angle: 2 }) == bridge.Goal { x: 20, z: 30, wall: 1, angle: 2 }
+    assert loc_goal(game, 20, 30, LocPlace { id: 1553, shape: 6, angle: 3 }) == bridge.Goal { x: 20, z: 30, wall: 7, angle: 3 }
     // A turned loc has its sides swapped.
-    assert loc_goal(game, 20, 30, LocPlace { id: 4321, shape: 10, angle: 1 }) == Goal { x: 20, z: 30, width: 1, length: 3, blocked_sides: 2 }
+    assert loc_goal(game, 20, 30, LocPlace { id: 4321, shape: 10, angle: 1 }) == bridge.Goal { x: 20, z: 30, width: 1, length: 3, blocked_sides: 2 }
     let c = test_client(game)
-    assert c.scene.loc_goal(game, 0, 5, 6, 999) == Goal { x: 5, z: 6, width: 2, length: 2 }
+    assert c.scene.loc_goal(game, 0, 5, 6, 999) == bridge.Goal { x: 5, z: 6, width: 2, length: 2 }
 }
 
 test "answers tell a sent packet from a finished deed" {
@@ -236,12 +236,12 @@ test "a number is only given once the server asks for it" {
     let c = test_client(game)
     let .NeedsCount { value, message } = c.execute(game, .SubmitCountDialog { value: 300, reason: "test" }) else { fail std.NotFound {} }
     assert value == 300
-    assert c.answer_count(value, message, 0) is .None
+    assert bridge.answer_count(mut c, game, value, message, 0) is .None
     assert c.get_packet(game, lite.server_prot.P_COUNTDIALOG, { mut _ => () })
-    let .Some(done) = c.answer_count(value, message, 20) else { fail std.NotFound {} }
+    let .Some(done) = bridge.answer_count(mut c, game, value, message, 20) else { fail std.NotFound {} }
     assert done.success
     assert c.out.take() == [lite.client_prot.RESUME_P_COUNTDIALOG.to_u8(), 0, 0, 1, 44]
-    let .Some(late) = c.answer_count(value, message, COUNT_WAIT_MS) else { fail std.NotFound {} }
+    let .Some(late) = bridge.answer_count(mut c, game, value, message, bridge.COUNT_WAIT_MS) else { fail std.NotFound {} }
     assert !late.success
     assert late.message == "Timeout waiting for count dialog"
 }

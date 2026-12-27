@@ -1,0 +1,146 @@
+namespace client
+
+/// What the packet log calls each packet.
+priv const OUT_NAMES: [(i32, str); 83] = [
+    (OUT_MARKET_SEARCH, "MARKET_SEARCH"), (OUT_NO_TIMEOUT, "NO_TIMEOUT"), (OUT_IDLE_TIMER, "IDLE_TIMER"),
+    (OUT_EVENT_MOUSE_CLICK, "EVENT_MOUSE_CLICK"), (OUT_EVENT_MOUSE_MOVE, "EVENT_MOUSE_MOVE"), (OUT_EVENT_APPLET_FOCUS, "EVENT_APPLET_FOCUS"),
+    (OUT_EVENT_CAMERA_POSITION, "EVENT_CAMERA_POSITION"), (OUT_ANTICHEAT_OPLOGIC1, "ANTICHEAT_OPLOGIC1"),
+    (OUT_ANTICHEAT_OPLOGIC2, "ANTICHEAT_OPLOGIC2"), (OUT_ANTICHEAT_OPLOGIC3, "ANTICHEAT_OPLOGIC3"), (OUT_ANTICHEAT_OPLOGIC4, "ANTICHEAT_OPLOGIC4"),
+    (OUT_ANTICHEAT_OPLOGIC5, "ANTICHEAT_OPLOGIC5"), (OUT_ANTICHEAT_OPLOGIC6, "ANTICHEAT_OPLOGIC6"), (OUT_ANTICHEAT_OPLOGIC7, "ANTICHEAT_OPLOGIC7"),
+    (OUT_ANTICHEAT_OPLOGIC8, "ANTICHEAT_OPLOGIC8"), (OUT_ANTICHEAT_OPLOGIC9, "ANTICHEAT_OPLOGIC9"),
+    (OUT_ANTICHEAT_CYCLELOGIC1, "ANTICHEAT_CYCLELOGIC1"), (OUT_ANTICHEAT_CYCLELOGIC2, "ANTICHEAT_CYCLELOGIC2"),
+    (OUT_ANTICHEAT_CYCLELOGIC3, "ANTICHEAT_CYCLELOGIC3"), (OUT_ANTICHEAT_CYCLELOGIC4, "ANTICHEAT_CYCLELOGIC4"),
+    (OUT_ANTICHEAT_CYCLELOGIC5, "ANTICHEAT_CYCLELOGIC5"), (OUT_ANTICHEAT_CYCLELOGIC6, "ANTICHEAT_CYCLELOGIC6"),
+    (OUT_ANTICHEAT_CYCLELOGIC7, "ANTICHEAT_CYCLELOGIC7"), (OUT_OPOBJ1, "OPOBJ1"), (OUT_OPOBJ2, "OPOBJ2"), (OUT_OPOBJ3, "OPOBJ3"),
+    (OUT_OPOBJ4, "OPOBJ4"), (OUT_OPOBJ5, "OPOBJ5"), (OUT_OPOBJT, "OPOBJT"), (OUT_OPOBJU, "OPOBJU"), (OUT_OPNPC1, "OPNPC1"), (OUT_OPNPC2, "OPNPC2"),
+    (OUT_OPNPC3, "OPNPC3"), (OUT_OPNPC4, "OPNPC4"), (OUT_OPNPC5, "OPNPC5"), (OUT_OPNPCT, "OPNPCT"), (OUT_OPNPCU, "OPNPCU"), (OUT_OPLOC1, "OPLOC1"),
+    (OUT_OPLOC2, "OPLOC2"), (OUT_OPLOC3, "OPLOC3"), (OUT_OPLOC4, "OPLOC4"), (OUT_OPLOC5, "OPLOC5"), (OUT_OPLOCT, "OPLOCT"), (OUT_OPLOCU, "OPLOCU"),
+    (OUT_OPPLAYER1, "OPPLAYER1"), (OUT_OPPLAYER2, "OPPLAYER2"), (OUT_OPPLAYER3, "OPPLAYER3"), (OUT_OPPLAYER4, "OPPLAYER4"),
+    (OUT_OPPLAYER5, "OPPLAYER5"), (OUT_OPPLAYERT, "OPPLAYERT"), (OUT_OPPLAYERU, "OPPLAYERU"), (OUT_OPHELD1, "OPHELD1"), (OUT_OPHELD2, "OPHELD2"),
+    (OUT_OPHELD3, "OPHELD3"), (OUT_OPHELD4, "OPHELD4"), (OUT_OPHELD5, "OPHELD5"), (OUT_OPHELDT, "OPHELDT"), (OUT_OPHELDU, "OPHELDU"),
+    (OUT_INV_BUTTON1, "INV_BUTTON1"), (OUT_INV_BUTTON2, "INV_BUTTON2"), (OUT_INV_BUTTON3, "INV_BUTTON3"), (OUT_INV_BUTTON4, "INV_BUTTON4"),
+    (OUT_INV_BUTTON5, "INV_BUTTON5"), (OUT_IF_BUTTON, "IF_BUTTON"), (OUT_RESUME_PAUSEBUTTON, "RESUME_PAUSEBUTTON"), (OUT_CLOSE_MODAL, "CLOSE_MODAL"),
+    (OUT_RESUME_P_COUNTDIALOG, "RESUME_P_COUNTDIALOG"), (OUT_TUT_CLICKSIDE, "TUT_CLICKSIDE"), (OUT_MAP_BUILD_COMPLETE, "MAP_BUILD_COMPLETE"),
+    (OUT_MOVE_OPCLICK, "MOVE_OPCLICK"), (OUT_SEND_SNAPSHOT, "SEND_SNAPSHOT"), (OUT_MOVE_MINIMAPCLICK, "MOVE_MINIMAPCLICK"),
+    (OUT_INV_BUTTOND, "INV_BUTTOND"), (OUT_IGNORELIST_DEL, "IGNORELIST_DEL"), (OUT_IGNORELIST_ADD, "IGNORELIST_ADD"),
+    (OUT_IDK_SAVEDESIGN, "IDK_SAVEDESIGN"), (OUT_CHAT_SETMODE, "CHAT_SETMODE"), (OUT_MESSAGE_PRIVATE, "MESSAGE_PRIVATE"),
+    (OUT_FRIENDLIST_DEL, "FRIENDLIST_DEL"), (OUT_FRIENDLIST_ADD, "FRIENDLIST_ADD"), (OUT_CLIENT_CHEAT, "CLIENT_CHEAT"),
+    (OUT_MESSAGE_PUBLIC, "MESSAGE_PUBLIC"), (OUT_MOVE_GAMECLICK, "MOVE_GAMECLICK"),
+]
+
+/// The panel, what it holds, and its buttons.
+priv const PANEL: str = "bot-packet-log"
+priv const PACKETS: str = "bot-packet-content"
+priv const SWITCH: str = "pkt-toggle"
+priv const COPY: str = "pkt-copy"
+priv const ORANGE: str = "#FF6600"
+/// Past this many entries, only the newest half stays.
+priv const MAX_PACKETS: u64 = 500
+
+priv const PACKET_PANEL: str = """
+    <div id="bot-packet-log" style="position: fixed; top: 10px; left: 10px; width: 450px; max-height: 500px; background: rgba(0, 0, 0, 0.9); border: 2px solid #FF6600; border-radius: 8px; font-family: 'Consolas', 'Monaco', monospace; font-size: 10px; color: #FF6600; z-index: 10001; overflow: hidden; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5); display: none;">
+        <div id="bot-packet-header" style="display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; background: rgba(255, 102, 0, 0.2); border-bottom: 1px solid #FF6600; cursor: move;">
+            <span style="font-weight: bold;">PACKET LOG</span>
+            <div>
+                <button id="pkt-toggle" style="background: #333; border: 1px solid #FF6600; color: #FF6600; cursor: pointer; padding: 2px 8px; margin-right: 4px; font-size: 10px;">OFF</button>
+                <button id="pkt-clear" style="background: none; border: 1px solid #FF6600; color: #FF6600; cursor: pointer; padding: 2px 8px; margin-right: 4px; font-size: 10px;">Clear</button>
+                <button id="pkt-copy" style="background: none; border: 1px solid #FF6600; color: #FF6600; cursor: pointer; padding: 2px 8px; margin-right: 4px; font-size: 10px;">Copy</button>
+                <button id="pkt-close" style="background: none; border: 1px solid #FF6600; color: #FF6600; cursor: pointer; padding: 2px 8px;">X</button>
+            </div>
+        </div>
+        <pre id="bot-packet-content" style="margin: 0; padding: 10px; overflow-y: auto; max-height: 430px; white-space: pre; word-wrap: normal; overflow-x: auto;"></pre>
+    </div>
+    """
+
+priv const HOW_TO: str = "Packet logging disabled. Click \"OFF\" button to enable.\n\nUsage:\n1. Click \"OFF\" to toggle logging ON\n2. Perform actions in-game\n3. Click \"Copy\" to copy log to clipboard\n4. Click \"Clear\" to clear the log"
+
+/// What the client sends, on a panel that can be dragged about.
+pub struct PacketLog {
+    pub on: bool = false
+    pub open: bool = false
+    pub lines: Vec<str> = []
+    pub left: f64 = 10.0
+    pub top: f64 = 10.0
+    /// Where in the panel the mouse holds it.
+    pub held: Option<(f64, f64)> = .None
+    /// Until when the button says that the log was copied, or 0.
+    pub copied_until: f64 = 0.0
+}
+
+/// Notes what is about to be sent. One write may hold several packets, and is named after the last.
+pub fn Client.log_packet(mut c: Client, bytes: [u8]) needs { webhost.Browser } {
+    let .Some(b) = std.mem.take(mut c.bot) else { return }
+    let bot = b
+    if bot.packets.on {
+        let at = clock_text(c.date)
+        bot.packets.add(packet_line(at, c.last_op, bytes))
+    }
+    c.bot = .Some(bot)
+}
+
+priv fn packet_line(at: str, op: i32, bytes: [u8]) -> str {
+    let name = "UNKNOWN_$op"
+    for (code, known) in OUT_NAMES { if code == op { name = known.clone() } }
+    let hex: Vec<u8> = []
+    for b in bytes {
+        if !hex.is_empty() { hex.push(' ') }
+        hex.push_hex(b.to_u64(), 2, .Lower)
+    }
+    "[$at] ${left(name, 20)} | size: ${right("${bytes.len()}", 3)} | ${std.text.from_utf8_lossy(hex)}"
+}
+
+pub fn PacketLog.show(p: PacketLog) needs { webhost.Browser } { webhost.Browser.dom_text(PACKETS, std.text.join(p.lines, "\n")) }
+
+pub fn PacketLog.add(mut p: PacketLog, move line: str) needs { webhost.Browser } {
+    p.lines.push(move line)
+    if p.lines.len() > MAX_PACKETS { p.lines.drop_front(p.lines.len() - MAX_PACKETS / 2) }
+    p.show()
+    webhost.Browser.dom_set(PACKETS, "scrollTop", "${webhost.Browser.dom_number(PACKETS, "scrollHeight")}")
+}
+
+/// Opens the panel and starts logging, or closes it and stops.
+pub fn PacketLog.toggle_panel(mut p: PacketLog) needs { webhost.Browser } {
+    p.open = !p.open
+    webhost.Browser.dom_style(PANEL, "display", if p.open { "block" } else { "none" })
+    if p.open != p.on { p.set(p.open) }
+}
+
+pub fn PacketLog.set(mut p: PacketLog, on: bool) needs { webhost.Browser } {
+    p.on = on
+    webhost.Browser.dom_text(SWITCH, if on { "ON" } else { "OFF" })
+    webhost.Browser.dom_style(SWITCH, "background", if on { ORANGE } else { "#333" })
+    webhost.Browser.dom_style(SWITCH, "color", if on { "#000" } else { ORANGE })
+    if on { p.lines = ["--- Packet logging started ---"] } else { p.lines.push("\n--- Packet logging stopped ---") }
+    p.show()
+}
+
+pub fn PacketLog.clear(mut p: PacketLog) needs { webhost.Browser } {
+    p.lines = [if p.on { "--- Log cleared ---" } else { "Packet logging disabled. Click \"OFF\" button to enable." }]
+    p.show()
+}
+
+pub fn PacketLog.copy_all(mut p: PacketLog, now: f64) needs { webhost.Browser } {
+    webhost.Browser.copy_text(webhost.dom_get(PACKETS, "textContent"))
+    p.copied_until = now + 1000.0
+    copy_button("Copied!", ORANGE, "#000")
+}
+
+priv fn copy_button(text: str, back: str, colour: str) needs { webhost.Browser } {
+    webhost.Browser.dom_text(COPY, text)
+    webhost.Browser.dom_style(COPY, "background", back)
+    webhost.Browser.dom_style(COPY, "color", colour)
+}
+
+pub fn PacketLog.clock(mut p: PacketLog, now: f64) needs { webhost.Browser } {
+    if p.copied_until == 0.0 || now < p.copied_until { return }
+    p.copied_until = 0.0
+    copy_button("Copy", "none", ORANGE)
+}
+
+pub fn PacketLog.drag(mut p: PacketLog, x: f64, y: f64) needs { webhost.Browser } {
+    let .Some((in_x, in_y)) = p.held else { return }
+    p.left = x - in_x
+    p.top = y - in_y
+    webhost.Browser.dom_style(PANEL, "left", "${p.left}px")
+    webhost.Browser.dom_style(PANEL, "top", "${p.top}px")
+}

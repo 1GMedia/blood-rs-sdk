@@ -15,6 +15,8 @@ priv struct Hub {
     next_upstream: u64 = FIRST_UPSTREAM
     masks: Vec<u8> = []
     gateway_port: u16
+    /// Whether WebSocket clients may ask for files. Raw ones always may.
+    ws_files: bool
 }
 
 /// Connections we make are numbered apart from those that come in.
@@ -82,7 +84,7 @@ priv const FILE_TURNS: u64 = 32
 pub fn run_hub(config: Config)
     needs { Sockets, Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError } {
-    let h = Hub { poller: std.sys.Poll.open()?, gateway_port: config.agent_port }
+    let h = Hub { poller: std.sys.Poll.open()?, gateway_port: config.agent_port, ws_files: config.ws_ondemand }
     Sockets.attach(.Some(h.poller.waker(std.sys.WAKE_TOKEN)?))
     let events: Vec<std.sys.PollEvent> = []
     let next_tick: u64 = 0
@@ -130,10 +132,16 @@ priv fn take_turn(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random 
                 let at = h.now + CLOSE_DELAY_MS
                 let _ = h.links.modify(id) { mut l => l.close_at = at }
             }
+            .Goodbye { code, reason } => say_goodbye(mut h, id, code, reason)
             .Drop => h.doomed.push((id, true))
             .Files(bytes) => {
-                let _ = h.links.modify(id) { mut l => l.kind = .Files }
-                ask_files(mut h, id, bytes)
+                let known = false
+                let _ = h.links.modify(id) { mut l =>
+                    known = l.kind == .Files
+                    l.kind = .Files
+                }
+                // Turning to the service is no request yet, so it does not end the connection.
+                if known || h.may_ask(id) { take_requests(mut h, id, bytes) }
             }
         }
         reap(mut h)
@@ -261,7 +269,7 @@ priv fn on_message(mut h: Hub, id: u64, m: WsMessage) needs { std.sys.Net, std.s
     } else if leaving {
         h.doomed.push((id, true))
     } else if kind == .Files {
-        ask_files(mut h, id, body)
+        take_requests(mut h, id, body)
     } else {
         h.turn.received.push((id, body))
     }
@@ -459,6 +467,12 @@ priv fn pump(mut h: Hub, id: u64) needs { std.sys.Net, std.sys.Poll } {
     if switch { rearm(mut h.poller, fd, id, waits) }
     if failed || (finish && left == 0) { h.doomed.push((id, false)) }
 }
+
+/// Whether a client is served files.
+priv fn Hub.may_ask(h: Hub, id: u64) -> bool { h.ws_files || (h.links.get_view(id) is .Some(l) && l.raw) }
+
+/// Takes in requests for files, or drops a client that is not served any.
+priv fn take_requests(mut h: Hub, id: u64, bytes: [u8]) { if h.may_ask(id) { ask_files(mut h, id, bytes) } else { h.doomed.push((id, true)) } }
 
 /// Takes in requests for files, four bytes each.
 priv fn ask_files(mut h: Hub, id: u64, bytes: [u8]) {
