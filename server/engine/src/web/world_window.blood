@@ -184,7 +184,7 @@ pub fn World.note_for_web(w: World, x: WorldWindow) {
 }
 
 /// Answers what the web server asked since the last time, and samples the memory when that is due.
-pub fn World.serve_web(w: World, d: GameData, x: WorldWindow, logins: () -> str) needs { web.Sockets, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn World.serve_web(w: World, d: GameData, x: WorldWindow, logins: std.sync.Shared<std.sync.Mutex<accounts.LoginTimes>>) needs { web.Sockets, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let now = std.sys.Clock.now() / 1_000_000
     let sample = false
     let asked = at_desk(x) { mut k =>
@@ -210,7 +210,7 @@ pub fn World.serve_web(w: World, d: GameData, x: WorldWindow, logins: () -> str)
                 .Text(text)
             }
             .TickStats => .Text(w.tick_stats())
-            .Metrics => .Text("${w.figures.metrics.text()}\n${logins()}")
+            .Metrics => .Text("${w.figures.metrics.text()}\n${logins.with { s => Mutex.with(s) { t => t.metrics() } }}")
             .Memory { history } => {
                 let context = w.memory_context()
                 .Text(x.inner.with { s => Mutex.with(s.memory) { log => log.json(context, history) } })

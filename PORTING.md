@@ -84,6 +84,12 @@ reference output. Print reference values from the original code and put them in 
 - `engine` stops a script that still points at a player or npc who has left once someone else has the
   place. The original went on with an object that was no longer in the world.
 - `engine` dates logs with the start of the tick.
+- The world feed greets a viewer within one round of the game's loop, about 10 ms, instead of at once. A
+  rectangle that starts more than 2^30 tiles from the origin is moved to there.
+- `engine` answers the web server's questions between ticks, so `/tickstats`, `/metrics`, `/memory` and player
+  positions can take as long as a tick does. Collision data is read from a copy, made when somebody asks and
+  kept for 100 ticks after its last use. `/memory` counts connections, waiting bytes and those closed for
+  pressure; the original also listed limits, skipped states and frames.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
 - `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat`

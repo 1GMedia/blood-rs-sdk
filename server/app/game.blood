@@ -171,7 +171,7 @@ priv fn run_world(config: engine.WorldConfig, side: app.SideServers, window: eng
         let port_text = if config.web.port == 80 { "" } else { ":${config.web.port}" }
         std.sys.Stdio.eprintln("World ready: Visit http://localhost$port_text/rs2.cgi")
         window.open()
-        let code = run_ticks(mut w, mut d, window, { => times.with { t => std.sync.Mutex.with(t) { it => it.metrics() } } }, ticks, stop, login_orders, login_answers, friend_orders, friend_news, logger_orders, pack_requests, pack_news)
+        let code = run_ticks(mut w, mut d, window, times, ticks, stop, login_orders, login_answers, friend_orders, friend_news, logger_orders, pack_requests, pack_news)
         window.close()
         // The links send what they were given before they end.
         login_orders.close()
@@ -235,7 +235,7 @@ priv fn run_web(site: web.Config) needs { AppServices, web.Sockets, web.Site, we
 
 /// Runs the world until it has shut down, or cannot go on.
 priv fn run_ticks(
-    mut w: engine.World, mut d: engine.GameData, window: engine.WorldWindow, login_metrics: () -> str, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
+    mut w: engine.World, mut d: engine.GameData, window: engine.WorldWindow, times: std.sync.Shared<std.sync.Mutex<accounts.LoginTimes>>, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
     login_orders: std.sync.Channel<accounts.LoginOrder>, login_answers: std.sync.Channel<accounts.LoginAnswer>,
     friend_orders: std.sync.Channel<accounts.FriendOrder>, friend_news: std.sync.Channel<accounts.FriendNews>, logger_orders: std.sync.Channel<accounts.LoggerOrder>,
     pack_requests: std.sync.Channel<()>, pack_news: std.sync.Channel<app.PackNews>
@@ -249,7 +249,7 @@ priv fn run_ticks(
     loop {
         w.meet_clients(d)
         w.hear_viewers(d)
-        w.serve_web(d, window, login_metrics)
+        w.serve_web(d, window, times)
         while login_answers.try_recv() is .Ok(answer) { w.take_login_answer(d, answer) }
         while friend_news.try_recv() is .Ok(news) { w.take_friend_news(d, news) }
         while pack_news.try_recv() is .Ok(news) { take_pack_news(mut w, d, news) }

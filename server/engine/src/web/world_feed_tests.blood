@@ -159,7 +159,7 @@ test "viewers are sent what they always were" {
     let c = Choices { seed: 11 }
     let board = web.Switchboard.new()
     defer board.release()
-    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.SystemStdio } {
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture } {
         for slot in 1u64..7 {
             w.show_player(d, slot, c.spot())
             w.turns[0].push(slot)
@@ -184,8 +184,11 @@ test "viewers are sent what they always were" {
         }
         let ids = [join_feed() for _ in 0..4]
         tell_feed(ids[3], "{\"t\":\"sub\",\"x\":3200,\"z\":3200.9,\"w\":900,\"h\":64}")
+        w.hear_viewers(d)
 
         let hash: i32 = 0
+        let greetings = sent_to(ids)
+        for v in 0u64..4 { for text in greetings[v] { add_to_hash(mut hash, "$v:$text\n") } }
         let hashes: Vec<i32> = []
         for t in 0i32..400 {
             std.sys.Clock.sleep(std.time.millis(600))
@@ -236,10 +239,7 @@ test "viewers are sent what they always were" {
             w.run_feed(d)
             let news = sent_to(ids)
             for v in 0u64..4 {
-                for text in news[v] {
-                    std.sys.Stdio.eprintln("N=$t $v:$text")
-                    add_to_hash(mut hash, "$v:$text\n")
-                }
+                for text in news[v] { add_to_hash(mut hash, "$v:$text\n") }
             }
             w.end_show()
             if t % 100 == 99 { hashes.push(hash) }
