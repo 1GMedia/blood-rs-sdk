@@ -6,8 +6,8 @@ Successful patterns for fishing automation.
 
 Fishing spots are **NPCs**, not locations:
 
-```typescript
-const spot = sdk.getState()?.nearbyNpcs.find((npc) => /fishing\s*spot/i.test(npc.name));
+```blood
+let spot = bot.npc("fishing spot")
 ```
 
 ## Spot Types Matter
@@ -22,49 +22,29 @@ Different spots have different level requirements:
 
 Filter for the right spot type:
 
-```typescript
-// Level 1 fishing - need "Bait" option (indicates small net spot)
-const fishingSpots = sdk.getState()?.nearbyNpcs.filter(
-  npc => /fishing\s*spot/i.test(npc.name),
-) ?? [];
-const smallNetSpots = fishingSpots.filter((npc) =>
-  npc.optionsWithIndex.some((opt) => /^bait$/i.test(opt.text)),
-);
+```blood
+// Level 1 fishing: the "Bait" option indicates a small net spot
+let bait = sdk.Pattern.exactly("bait")
+let small_net_spots = bot.state.nearby_npcs.filter({ n => n.name.lower().contains("fishing spot") && sdk.find_option(n.options_with_index, bait) is .Some(_) })
+log(small_net_spots.len())
 ```
 
 ## Fishing Action
 
-```typescript
-const spot = sdk.getState()?.nearbyNpcs.find((npc) => /fishing\s*spot/i.test(npc.name));
-const netOpt = spot?.optionsWithIndex.find((o) => /^net$/i.test(o.text));
-if (spot && netOpt) await sdk.sendInteractNpc(spot.index, netOpt.opIndex);
+```blood
+let r = bot.interact_npc("fishing spot", "^net$$")?
 ```
 
 ## Continuous Clicking Works
 
 Don't over-engineer wait conditions. Just keep clicking:
 
-```typescript
-while (true) {
-  const state = sdk.getState();
-  if (!state) {
-    await sdk.waitForStateUpdate();
-    continue;
-  }
-
-  // Dismiss any dialogs (level-ups)
-  if (state.dialog.isOpen) {
-    await sdk.sendClickDialog(0);
-    continue;
-  }
-
-  const spot = state.nearbyNpcs.find((npc) => /fishing\s*spot/i.test(npc.name));
-  if (spot) {
-    const netOpt = spot.optionsWithIndex.find((o) => /^net$/i.test(o.text));
-    if (netOpt) await sdk.sendInteractNpc(spot.index, netOpt.opIndex);
-  }
-
-  await new Promise((r) => setTimeout(r, 1000));
+```blood
+for _ in 0..600 {
+    // Closes any dialogs (level-ups) by itself, and takes the nearest spot
+    let r = bot.interact_npc("fishing spot", "^net$$")?
+    if !r.success { log(r.message) }
+    bot.pause(1000)?
 }
 ```
 
@@ -84,19 +64,13 @@ while (true) {
 
 Fishing spots move. Check distance and walk back if needed:
 
-```typescript
-const START_AREA = { x: 3087, z: 3230 };
-const MAX_DRIFT = 15;
+```blood
+let (x, z): (i32, i32) = (3087, 3230)
+let max_drift = 15
 
-const player = sdk.getState()?.player;
-if (!player) throw new Error('No player state');
-const drift = Math.sqrt(
-  Math.pow(player.worldX - START_AREA.x, 2) +
-    Math.pow(player.worldZ - START_AREA.z, 2),
-);
-
-if (drift > MAX_DRIFT) {
-  console.log(`Drifted ${drift.toFixed(0)} tiles, walking back`);
-  await bot.walkTo(START_AREA.x, START_AREA.z);
+let drift = bot.distance_to(x, z)
+if drift > max_drift {
+    log("Drifted $drift tiles, walking back")
+    let _ = bot.walk_to(x, z)?
 }
 ```

@@ -16,5 +16,33 @@ test "no bytes about players or npcs can stop the client" {
             c.psize = c.in.available().to_i32()
             if op == IN_PLAYER_INFO { let _ = try c.read_players() } else { let _ = try c.read_npcs() }
         }
+        assert c.player_ids.len() < 2048 && c.npc_ids.len() < 8192
+    }
+}
+
+test "public chat adds a line, unless its sender is ignored" {
+    assert IN_SIZES[IN_MESSAGE_PUBLIC.to_u64()] == -1
+    let c = Client.new(Setup {}, 7)
+    for (from, lines) in [("someone else", 1u64), ("pest", 1), ("someone else", 2)] {
+        if from == "pest" { c.ignores.push(rsio.to_base37("pest")) }
+        let p = rsio.Packet.new()
+        p.p8(rsio.to_base37(from))
+        rscache.pack_words(mut p, "hello you", 80)
+        c.psize = p.pos.to_i32()
+        c.in = rsio.Packet.from_vec(p.written().to_vec())
+        assert c.take_social(IN_MESSAGE_PUBLIC)
+        assert c.lines.len() == lines
+    }
+    assert c.lines[0].kind == LINE_PUBLIC
+    assert c.lines[0].sender == "Someone Else"
+    assert c.lines[0].text == "Hello you"
+}
+
+test "packets about a component the client does not have are told apart" {
+    let c = Client.new(Setup {}, 7)
+    for (op, missing) in [(IN_IF_SETTEXT, true), (IN_IF_SETHIDE, true), (IN_IF_SETCOLOUR, true), (IN_IF_SETOBJECT, true), (IN_IF_SETPOSITION, true), (IN_UPDATE_INV_FULL, true), (IN_MESSAGE_GAME, false)] {
+        c.in = rsio.Packet.from_vec([255, 255, 0, 1, 0, 100])
+        assert c.missing_component(op).is_some() == missing
+        assert c.in.pos == 0
     }
 }

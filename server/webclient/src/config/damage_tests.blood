@@ -1,0 +1,93 @@
+namespace client
+
+priv const FILES: [str; 9] = ["loc", "npc", "obj", "idk", "seq", "spotanim", "flo", "varp", "varbit"]
+
+/// Bytes that are mostly small, as counts, codes and lengths in the cache are.
+priv fn JavaRandom.file(mut r: JavaRandom, size: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..size {
+        out.push(match r.below(8) {
+            0 => 255
+            1 | 2 => r.below(256).to_u8()
+            3 => 0
+            _ => r.below(12).to_u8()
+        })
+    }
+    out
+}
+
+/// An archive with `things` damaged entries of every kind.
+priv fn JavaRandom.archive(mut r: JavaRandom, things: i32) -> rsio.Jagfile {
+    let jag = rsio.Jagfile.new()
+    for name in FILES {
+        let idx = rsio.Packet.new()
+        idx.p2(things)
+        for _ in 0..things { idx.p2(60) }
+        let dat = rsio.Packet.new()
+        dat.p2(things)
+        dat.pdata(r.file(things * 60))
+        jag.write("$name.idx", idx.written())
+        jag.write("$name.dat", dat.written())
+    }
+    jag
+}
+
+/// A model file with room for what its last 18 bytes promise, and anything in it.
+priv fn JavaRandom.model(mut r: JavaRandom) -> Vec<u8> {
+    let points = 1 + r.below(40)
+    let faces = r.below(40)
+    let out = r.file(points + faces * 6 + r.below(400))
+    let end = rsio.Packet.new()
+    end.p2(points)
+    end.p2(faces)
+    end.p1(r.below(3))
+    end.p1(r.below(2))
+    end.p1(if r.below(2) == 0 { 255 } else { r.below(12) })
+    for _ in 0..3 { end.p1(r.below(2)) }
+    for _ in 0..4 { end.p2(r.below(80)) }
+    out.push_bytes(end.written())
+    out
+}
+
+test "damaged cache files give things that are safe to draw" {
+    let dice = JavaRandom.new(5)
+    let r = Raster.new(Canvas.new(512, 334))
+    let s = Stage.new()
+    let drawn: i32 = 0
+    for _ in 0..12 {
+        let jag = dice.archive(30)
+        let lib = Library { kinds: Kinds.read(jag, dice.below(2) == 0, mut dice), files: ModelFiles.new(3200) }
+        for id in 0..3200u64 { if id < 12 || dice.below(3) == 0 { lib.files.put(id, dice.model()) } }
+        for _ in 0..20 { lib.frames.add(dice.file(20 + dice.below(400))) }
+        let vars = [dice.below(8) for _ in 0..300]
+        for id in 0..32i32 {
+            let frame = dice.below(40) - 1
+            let y = Corners { sw: dice.below(900), se: dice.below(900), ne: dice.below(900), nw: dice.below(900) }
+            for shape in 0..23i32 { if lib.loc_model(r, id, shape, dice.below(8), y, frame) is .Some(m) {
+                let l: view LocType = lib.kinds.locs.at(id)
+                assert m.obj_raise == if l.raiseobject && !l.hillskew && !l.sharelight { m.height } else { 0 }
+                m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400)
+                drawn += 1
+            } }
+            if lib.npc_model(r, id, frame, dice.below(40) - 1, [1, 2, 9999999]) is .Some(m) { m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400) }
+            if lib.spot_model(id) is .Some(m) { m.draw(mut r, mut s, 0, 0, 0, 0, 0, 0, 300) }
+            let _ = lib.icon(mut r, mut s, id, dice.below(9), 0)
+            let _ = lib.kinds.locs.at(id).multi.choose(lib.kinds.bits, vars)
+        }
+    }
+    assert drawn > 50
+}
+
+test "damaged interfaces are read to their end" {
+    let dice = JavaRandom.new(6)
+    let media = rsio.Jagfile.new()
+    for _ in 0..400 {
+        let jag = rsio.Jagfile.new()
+        let data = rsio.Packet.new()
+        data.p2(dice.below(300))
+        data.pdata(dice.file(dice.below(3000)))
+        jag.write("data", data.written())
+        let all = Components.read(jag, media)
+        assert all.all.rows.len() <= 65536
+    }
+}

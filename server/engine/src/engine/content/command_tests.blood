@@ -1,0 +1,29 @@
+namespace engine
+
+test "commands: the logger hears of runite only from the two rocks that players fight over" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("miner", 3059, 3884)
+        for (x, z, told) in [(3059i32, 3885i32, true), (3060, 3884, true), (3059, 3884, false), (3060, 3885, false), (3046, 10265, false)] {
+            g.w.logger_orders.clear()
+            let _ = g.command(p, .None, .None, [int(Coord { level: 0, x, z }.pack()), op(engine.op.RUNITE_MINED, 0)])
+            assert g.w.logger_orders.count({ order => order is .Runite { username, .. } && username == "miner" }) == (if told { 1 } else { 0 })
+            assert g.w.logger_orders.len() == (if told { 1 } else { 0 })
+        }
+        assert complaints() == ""
+    }
+}
+
+test "commands: random events are off unless the configuration asks for them" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("walker", 3200, 3200)
+        assert !WorldConfig {}.extra.random_events
+        for on in [false, true] {
+            g.d.config.extra.random_events = on
+            let s = g.command(p, .None, .None, [op(engine.op.MAP_RANDOM_EVENTS, 0)])
+            assert s.pop_int() == (if on { 1 } else { 0 })
+        }
+        assert complaints() == ""
+    }
+}

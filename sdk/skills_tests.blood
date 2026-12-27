@@ -125,6 +125,8 @@ test "mining ends with ore and experience" {
         let refused = b.mine_rock("")?
         assert (refused.reason, refused.message) == ("rejected", "You need a pickaxe to mine this rock.")
         assert b.mine_rock("runite")?.reason == "loc_not_found"
+        // That is the name of the ore. The rock is called differently.
+        assert b.mine_rock("^copper ore$$")?.reason == "loc_not_found"
     }
 }
 
@@ -263,3 +265,79 @@ test "products by their labels" {
     }
     assert smithing_place("") is .None && smithing_place("teapot") is .None
 }
+
+test "a full bag is told before the rock is touched" {
+    let rock = "{\"id\":2090,\"name\":\"Rocks copper ore\",\"x\":3201,\"z\":3201,\"distance\":1,\"optionsWithIndex\":[${option(1, "Mine")}]}"
+    let ores = std.text.join([held(slot, 436, "Copper ore") for slot in 0i32..28], ",")
+    provide { Link.Fake([rule_start(view(1, ores, "", rock))], "") } {
+        let b = connect(test_config())?
+        assert b.mine_rock("")?.reason == "inventory_full"
+        assert count_sent("interactLoc") == 0
+    }
+}
+
+/// A player with the same number as the cow.
+priv const RIVAL: str = r#","nearbyPlayers":[{"index":5,"name":"Zezima","x":3201,"z":3201,"distance":1}]"#
+
+priv fn hit_on(party: str) -> str { ",\"combatEvents\":[{\"tick\":3,\"type\":\"damage_dealt\",\"damage\":1,\"sourceType\":\"player\",\"targetType\":\"$party\",\"targetIndex\":5}]" }
+
+test "an attack on a player says why the server refuses it" {
+    let near = "${cow(option(2, "Attack"))}$RIVAL"
+    let cases = [
+        (hit_on("other_player"), ""),
+        (hit_on("npc"), "timeout"),
+        (said(3, "You can't attack players who aren't in the wilderness."), "not_attackable"),
+        (said(3, "Your level difference is too great!"), "not_attackable"),
+        (said(3, "I'm already under attack."), "already_in_combat"),
+    ]
+    for (more, reason) in cases {
+        let rules = [rule_start(view(1, "", "", "", near)), rule_on("interactPlayer", [view(3, "", "", "", "$near$more")])].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            let how = b.attack("zezima")?
+            assert how.reason == reason
+            assert reason != "not_attackable" || how.message.contains(if more.contains("wilderness") { "wilderness" } else { "level" })
+        }
+    }
+}
+
+test "a spell on a player hits or is refused" {
+    let near = "${cow(option(2, "Attack"))}$RIVAL"
+    let runes = held(0, 558, "Mind rune", "", 5)
+    for (after, reason) in [
+        (view(3, runes, skill("Magic", 120), "", near), ""),
+        (view(3, runes, skill("Magic", 100), "", "$near${said(3, "Your level difference is too great!")}"), "not_attackable"),
+    ] {
+        let rules = [rule_start(view(1, runes, skill("Magic", 100), "", near)), rule_on("spellOnPlayer", [after.clone()])].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            let how = b.cast_spell("zezima", sdk.spell.WIND_STRIKE)?
+            assert (how.reason, how.xp_gained) == (reason.clone(), if reason.is_empty() { 20 } else { 0 })
+        }
+    }
+}
+
+test "a fight is judged by its own target" {
+    let near = cow(option(2, "Attack"))
+    let page = r#","dialog":{"isOpen":true,"options":[{"index":1,"text":"Click here to continue"}]}"#
+    let cases = [
+        // A refusal that comes together with a hit doesn't count.
+        ([view(3, "", "", "", "$near${hit_on("npc")}${said(3, "I'm already under attack.")}")].to_vec(), "", 0u64),
+        // Experience can come from another fight.
+        ([view(3, "", skill("Attack", 50), "", near)].to_vec(), "timeout", 0),
+        // A new level in between is clicked away.
+        ([view(3, "", "", "", "$near${hit_on("npc")}$page")].to_vec(), "", 1),
+    ]
+    for (after, reason, clicks) in cases {
+        let rules = [
+            rule_start(view(1, "", skill("Attack", 0), "", near)), rule_on("interactNpc", after),
+            rule_on("clickDialogOption", [view(4, "", "", "", "$near${hit_on("npc")}")]),
+        ].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            assert b.attack("cow")?.reason == reason
+            assert count_sent("clickDialogOption") == clicks
+        }
+    }
+}
+

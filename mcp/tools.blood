@@ -1,0 +1,244 @@
+/// What the server offers: its tools with their schemas, its guides, and how to use them.
+namespace rsmcp
+
+pub const INSTRUCTIONS: str = """
+    Plays an MMO through bots. execute_code compiles and runs Blood against one bot with `bot` (an sdk.Bot: its state and all actions) in scope; the full API is the SDK API Reference resource (sdk/API.md).
+    Results carry structuredContent { ok, result, logs, error: { kind, message } | null, world }. error.kind is one of exception, compile_error, timeout, superseded, cancelled, not_connected, invalid_input.
+    Hand a result over with output(value) and print with log(value). Call what waits with `?`, as in `let r = bot.chop_tree("^tree$$$$")?`: a lost connection or the end of the time then ends the run. In a string, `$$$$` stands for one dollar sign. That an action didn't work is no failure: look at r.success and r.message.
+    Pass values through `args` (a std.json.Value) instead of splicing them into `code`. Reusable routines belong in a program file run via `script`.
+    One execution per bot: a new call for the same bot cancels the running one (error.kind "superseded"), so never run two calls for one bot in parallel. Different bots run concurrently.
+    Every call compiles first, which takes a second or two, so keep game loops inside one execute_code call. Set world: "none" when calling it in a loop.
+    Open shops/banks block inventory actions; close them with bot.close_interface(). Skill dialog options are not in product order; click by text.
+    """
+
+pub const API_GUIDE: str = "file://../sdk/API.md"
+pub const MARKET_GUIDE: str = "file://../sdk/MARKET.md"
+
+pub fn make_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let run = mcp.Tool.new(
+        "execute_code",
+        """
+            Compile and run Blood on a bot: inline `code`, or a program file via `script`. Auto-connects using credentials from bots/{name}/bot.env. The code is a function body with bot (sdk.Bot), args (your `args` as std.json.Value), log(value) and output(value) in scope; hand a JSON value over with `output`. A new call for the same bot cancels the one still running. Timeout or explicit MCP cancellation ends the program, including inside high-level actions. Returns structuredContent { ok, result, logs, error, elapsedMs, world }.
+            """,
+        mcp.Schema.parse(RUN_INPUT)?,
+    ).with_output_schema(mcp.Schema.parse(run_output())?)
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [
+            mcp.Tool.new(
+                "get_market",
+                "Read public Grand Exchange prices/history without connecting, launching or taking control of a bot. No trading or private offers. Use the game HTTP origin (local default http://localhost:8888), not the gateway port. See the Grand Exchange guide resource for trading.",
+                mcp.Schema.parse(MARKET_INPUT)?,
+            ),
+            run,
+            mcp.Tool.new("disconnect_bot", "Stop a bot's running code and take it off the list", mcp.Schema.parse(DISCONNECT_INPUT)?),
+            mcp.Tool.new("list_bots", "List the bots used so far", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{}}")?),
+        ]
+        resources: .Static { items: [
+            mcp.Resource {
+                uri: API_GUIDE, name: "SDK API Reference", mime_type: .Some("text/markdown")
+                description: .Some("Generated reference of the Blood SDK: high-level actions (bot.chop_tree, walk_to, attack, open_bank, ...), single actions (bot.send_walk, ...), the state and its lookups.")
+            }
+            mcp.Resource {
+                uri: MARKET_GUIDE, name: "Grand Exchange guide", mime_type: .Some("text/markdown")
+                description: .Some("Public market reads, physical trading, offer receipts and recovery after uncertain outcomes.")
+            }
+        ] }
+    })?
+}
+
+priv const DISCONNECT_INPUT: str = """
+    {"type":"object","properties":{"name":{"type":"string","description":"Bot name to disconnect"}},"required":["name"]}
+    """
+
+priv const RUN_INPUT: str = r#"{
+  "type": "object",
+  "properties": {
+    "bot_name": { "type": "string", "description": "Bot name (matches folder in bots/). Auto-connects on every call." },
+    "code": { "type": "string", "description": "Blood function body. In scope: bot, args, log(value), output(value), and all of sdk (e.g. sdk.spell.HIGH_ALCHEMY). Example: let r = bot.chop_tree(\"^tree$$\")? then on the next line output(r). A world-state summary is included with every result, so there is no need to output bot.state just to look around. Provide exactly one of code or script." },
+    "script": { "type": "string", "description": "Path (absolute, or relative to the repo root) of a Blood program like bots/_template/script.blood, e.g. \"bots/mybot/chop.blood\". It may use the other files in its folder. Provide exactly one of code or script." },
+    "args": { "description": "Any JSON value, there as `args` in the code (sdk.run_args() in a script). Use it instead of interpolating values into `code`." },
+    "world": { "type": "string", "enum": ["none", "brief", "full"], "description": "World state to include with the result: brief (default; nearby lists capped at 10), full (capped at 50), or none." },
+    "timeout": { "type": "number", "description": "Execution timeout in minutes (default: 2, max: 60). Compiling doesn't count." }
+  },
+  "required": ["bot_name"]
+}"#
+
+priv const MARKET_INPUT: str = r#"{
+  "type": "object",
+  "properties": {
+    "origin": { "type": "string", "description": "Game HTTP(S) origin, e.g. http://localhost:8888." },
+    "operation": { "type": "string", "enum": ["status", "items", "item", "history"] },
+    "query": { "type": "string", "maxLength": 80 },
+    "item_id": { "type": "integer", "minimum": 1 },
+    "days": { "type": "integer", "enum": [1, 7, 30, 90] },
+    "sort": { "type": "string", "enum": ["relevance", "name", "name-desc", "recent", "rises", "falls", "marketCap", "price", "volume", "value", "buyValue", "sellRecent"] },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+    "offset": { "type": "integer", "minimum": 0, "maximum": 100000 },
+    "from": { "type": "integer", "minimum": 0 },
+    "to": { "type": "integer", "minimum": 1 },
+    "interval": { "type": "integer", "enum": [3600000, 86400000] }
+  },
+  "required": ["origin", "operation"],
+  "additionalProperties": false
+}"#
+
+// --- The schema of `RunResult` ---
+
+/// An object that has all of these members. Each is a name and the schema of its value.
+priv fn schema_of(members: [(str, str)], about: str = "") -> str {
+    let names: Vec<str> = []
+    let types: Vec<str> = []
+    for (name, kind) in members {
+        names.push("\"$name\"")
+        types.push("\"$name\":$kind")
+    }
+    let told = if about.is_empty() { "" } else { ",\"description\":${std.json.encode(about)}" }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(types, ",")}},\"required\":[${std.text.join(names, ",")}]$told}"
+}
+
+priv fn list_of(kind: str) -> str { "{\"type\":\"array\",\"items\":$kind}" }
+
+priv fn or_null(kind: str) -> str { "{\"anyOf\":[$kind,{\"type\":\"null\"}]}" }
+
+priv const NUMBER: str = "{\"type\":\"number\"}"
+priv const TEXT: str = "{\"type\":\"string\"}"
+priv const FLAG: str = "{\"type\":\"boolean\"}"
+
+priv fn names_of(names: str) -> str { "{\"type\":\"string\",\"enum\":[\"${names.replace(" ", "\",\"")}\"]}" }
+
+/// The members of the given names, all of one type.
+priv fn all_of(names: str, kind: str) -> Vec<(str, str)> { names.split(" ").map({ n => (n.clone(), kind.clone()) }) }
+
+/// A list with its full length, as in `WorldList`.
+priv fn capped_list(members: Vec<(str, str)>) -> str {
+    schema_of([("total", NUMBER), ("items", list_of(schema_of(members)))], "`total` counts everything nearby; `items` is capped by the world option, never by crowding.")
+}
+
+priv fn joined(lists: Vec<Vec<(str, str)>>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for list in lists { out.append_cloned(list) }
+    out
+}
+
+pub fn run_output() -> str {
+    let player = schema_of(joined([
+        all_of("name", TEXT), all_of("combatLevel x z level hp maxHp runEnergy", NUMBER), all_of("isDead inCombat", FLAG), all_of("combatTargetIndex", or_null(NUMBER)),
+    ]))
+    let dialog = schema_of(
+        [("text", or_null(TEXT)), ("isWaiting", FLAG), ("options", list_of(schema_of([("index", NUMBER), ("text", TEXT)])))],
+        "Click options by `index` with bot.send_click_dialog, or by text with bot.click_dialog.",
+    )
+    let window = schema_of(
+        [("kind", names_of("shop bank trade ge interface")), ("interfaceId", NUMBER), ("options", list_of(schema_of([("componentId", NUMBER), ("text", TEXT)])))],
+        "An open modal blocks inventory actions; close it with bot.close_interface().",
+    )
+    let reach = or_null(FLAG)
+    let nearby = schema_of([
+        ("npcs", capped_list(joined([
+            all_of("index id", NUMBER), all_of("name", TEXT), all_of("combatLevel x z distance", NUMBER), all_of("hp maxHp", or_null(NUMBER)),
+            all_of("inCombat", FLAG), all_of("reachable", reach), all_of("options", list_of(TEXT)),
+        ]))),
+        ("players", capped_list(joined([all_of("index", NUMBER), all_of("name", TEXT), all_of("combatLevel x z distance", NUMBER)]))),
+        ("locs", capped_list(joined([
+            all_of("id", NUMBER), all_of("name", TEXT), all_of("x z distance", NUMBER), all_of("reachable", reach), all_of("options", list_of(TEXT)),
+        ]))),
+        ("groundItems", capped_list(joined([all_of("id", NUMBER), all_of("name", TEXT), all_of("count x z distance", NUMBER), all_of("reachable", reach)]))),
+    ])
+    let world = schema_of([
+        ("tick", NUMBER), ("inGame", FLAG), ("stateAgeMs", or_null(NUMBER)), ("player", or_null(player)),
+        ("skills", list_of(schema_of(joined([all_of("name", TEXT), all_of("level baseLevel xp", NUMBER)])))),
+        ("inventory", schema_of([("freeSlots", NUMBER), ("items", list_of(schema_of(joined([all_of("slot id", NUMBER), all_of("name", TEXT), all_of("count", NUMBER)]))))])),
+        ("equipment", list_of(schema_of(joined([all_of("slot id", NUMBER), all_of("name", TEXT)])))),
+        ("dialog", or_null(dialog)), ("modal", or_null(window)), ("nearby", nearby),
+        ("messages", schema_of(
+            [("chat", list_of(schema_of([("from", TEXT), ("text", TEXT), ("private", FLAG)]))), ("system", list_of(TEXT))],
+            "Messages not shown by a previous call.",
+        )),
+    ])
+    let error = schema_of([
+        ("kind", names_of("exception compile_error timeout superseded cancelled not_connected invalid_input")),
+        ("message", TEXT), ("activeActions", list_of(TEXT)),
+    ])
+    schema_of([
+        ("ok", FLAG), ("result", "{\"description\":\"The JSON value the code handed to output, or null.\"}"), ("logs", list_of(TEXT)),
+        ("error", or_null(error)), ("elapsedMs", NUMBER), ("world", or_null(world)),
+    ])
+}
+
+// --- The arguments of a call ---
+
+/// Reads the arguments of `execute_code`, or says what is wrong with them.
+pub fn read_order(raw: str) -> Order fails { Trouble } {
+    let given: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw)
+    let args = given ?? .Null
+    let bot = text_member(args, "bot_name") ?? ""
+    if bot.is_empty() { fail bad_input("bot_name is required") }
+    let code = member(args, "code")
+    let script = member(args, "script")
+    let source: Source = match (code, script) {
+        (.Some(.Str { value }), .None) if !value.is_empty() => .Code { text: value },
+        (.Some(_), .None) => fail bad_input("code must be a non-empty string"),
+        (.None, .Some(.Str { value })) if !value.is_empty() => .Script { path: value },
+        (.None, .Some(_)) => fail bad_input("script must be a non-empty path"),
+        _ => fail bad_input("Provide exactly one of code or script"),
+    }
+    let world: Option<sdk.WorldDetail> = match member(args, "world") {
+        .None | .Some(.Str { value: "brief" }) => .Some(.Brief),
+        .Some(.Str { value: "full" }) => .Some(.Full),
+        .Some(.Str { value: "none" }) => .None,
+        _ => fail bad_input("world must be none, brief or full"),
+    }
+    let minutes: Option<f64> = try std.json.decode<f64>(std.json.encode(member(args, "timeout") ?? .Null))
+    let asked = minutes ?? 2.0
+    let limit = std.num.min(std.num.max(if asked == 0.0 { 2.0 } else { asked }, 0.1), 60.0)
+    Order { bot, source, world, args: std.json.encode(member(args, "args") ?? .Null), limit_ms: (limit * 60_000.0).to_u64() }
+}
+
+priv fn bad_input(message: str) -> Trouble { Trouble { kind: .InvalidInput, message: message.clone() } }
+
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = try v.get(key)
+    found
+}
+
+pub fn text_member(v: std.json.Value, key: str) -> Option<str> {
+    match member(v, key) { .Some(.Str { value }) => .Some(value), _ => .None }
+}
+
+@derive(std.Json)
+priv struct MarketOrder {
+    origin: str = ""
+    operation: str = ""
+    query: str = ""
+    item_id: Option<i64> = .None
+    days: i64 = 7
+    sort: Option<sdk.MarketSort> = .None
+    limit: i64 = 25
+    offset: i64 = 0
+    from: Option<i64> = .None
+    to: Option<i64> = .None
+    interval: i64 = sdk.DAY_MS
+}
+
+/// Answers `get_market` with JSON.
+pub fn read_market(raw: str) -> str needs { sdk.Link } fails { Trouble } {
+    let o = try { std.json.decode<MarketOrder>(raw)? } catch { err => fail bad_input("The arguments don't fit the tool's schema: ${err.format()}") }
+    if o.origin.is_empty() { fail bad_input("Provide the game HTTP origin.") }
+    try {
+        let market = sdk.MarketClient.at(o.origin)?
+        match o.operation {
+            "status" => std.json.encode_pretty(market.status()?),
+            "items" => std.json.encode_pretty(market.items(o.query, o.sort, o.days, o.limit, o.offset)?),
+            "item" | "history" => {
+                let id = o.item_id ?? fail bad_input("item_id is required for item/history reads.")
+                if o.operation == "item" { std.json.encode_pretty(market.item(id, o.days)?) }
+                else { std.json.encode_pretty(market.history(id, o.from, o.to, o.interval)?) }
+            }
+            _ => fail bad_input("Use operation status, items, item or history."),
+        }
+    } catch {
+        Trouble { kind, message } => fail Trouble { kind, message },
+        sdk.MarketError.Unavailable { why } => fail Trouble { kind: .Exception, message: why },
+        sdk.MarketError.Failed { why, .. } => fail Trouble { kind: .Exception, message: why },
+    }
+}

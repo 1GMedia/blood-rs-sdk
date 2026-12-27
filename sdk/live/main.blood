@@ -1,0 +1,236 @@
+/// The program that plays the scenes.
+namespace sdk.live
+
+/// Where the server is, and what this program needs around it.
+priv struct Setup {
+    /// The game server's web address, as in `localhost:8888`.
+    server: str
+    gateway: str
+    /// Where the server keeps its saves.
+    saves: str
+    /// The program `lite.runner`.
+    client: str
+}
+
+priv const USAGE: str = "Plays scenes on a game server on this machine, and says which of them work.
+
+usage: live [--list] [scene ...]
+
+Without a scene it plays all of them. It writes a save for a new character into the server's
+directory of saves each time, so use a server that is only for tests.
+
+  RS_LIVE_SERVER   the game server's web address, as in localhost:8888. Without it every scene is skipped.
+  RS_LIVE_GATEWAY  the gateway (ws://localhost:7780)
+  RS_LIVE_SAVES    the server's saves (server/engine/data/players/main)
+  RS_LITE_RUNNER   the program lite.runner, which plays the characters (lite-runner)"
+
+pub fn main() -> u8 {
+    provide { sdk.Online } {
+        let args = std.os.args()
+        if args.any({ a => a == "--help" || a == "-h" }) {
+            sdk.Link.log(USAGE)
+            return 0
+        }
+        if args.len() == 3 && args[0] == AS_PARTNER {
+            return match try play_partner(args[1], args[2], gateway_address()) {
+                .Ok(_) => 0,
+                .Err(halt) => { sdk.Link.log(Trouble.Halted(halt).text()); 1 }
+            }
+        }
+        let all = scenes()
+        if args.any({ a => a == "--list" }) {
+            for s in all { sdk.Link.log(s.name) }
+            return 0
+        }
+        for name in args {
+            if !all.any({ s => s.name == name }) {
+                sdk.Link.log("No scene is called $name. See --list.")
+                return 2
+            }
+        }
+        let chosen = all.filter({ s => args.is_empty() || args.contains(s.name) })
+        let server = sdk.Link.env("RS_LIVE_SERVER") ?? ""
+        if server.is_empty() {
+            sdk.Link.log("skipped ${chosen.len()} scenes: RS_LIVE_SERVER is not set. See --help.")
+            return 0
+        }
+        if !is_local(server) {
+            sdk.Link.log("$server is not on this machine. The scenes need the server's saves, and a server of their own.")
+            return 2
+        }
+        play_all(chosen, Setup {
+            server,
+            gateway: gateway_address(),
+            saves: sdk.Link.env("RS_LIVE_SAVES") ?? "server/engine/data/players/main",
+            client: sdk.Link.env("RS_LITE_RUNNER") ?? "lite-runner",
+        })
+    }
+}
+
+priv fn gateway_address() -> str needs { sdk.Link } { sdk.Link.env("RS_LIVE_GATEWAY") ?? "ws://localhost:7780" }
+
+priv fn is_local(server: str) -> bool {
+    let host = match try server.split_once(":") { .Ok(p) => p.before.clone(), .Err(_) => server.clone() }
+    host == "localhost" || host == "127.0.0.1"
+}
+
+priv fn play_all(chosen: Vec<Scene>, setup: Setup) -> u8
+    needs { sdk.Link, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let broken: Vec<str> = []
+    // Names must differ between scenes and between runs, and have 12 letters at the most.
+    let run = sdk.Link.unix_ms() / 1000 % 1_000_000
+    let n: i32 = 0
+    for scene in chosen {
+        n += 1
+        let began = sdk.Link.now()
+        let result = try one_scene(scene, "s$run${"abcdefghijklmnopqrstuvwxyz"[(n % 26).to_u64()..(n % 26 + 1).to_u64()]}${n / 26}", setup)
+        let took = (sdk.Link.now() - began) / 1000
+        match result {
+            .Ok(_) => sdk.Link.log("PASS ${scene.name} (${took}s)"),
+            .Err(why) => {
+                sdk.Link.log("FAIL ${scene.name} (${took}s): ${why.text()}")
+                broken.push(scene.name.clone())
+            }
+        }
+    }
+    sdk.Link.log("${chosen.len() - broken.len()} of ${chosen.len()} scenes passed")
+    if !broken.is_empty() { sdk.Link.log("failed: ${std.text.join(broken, " ")}") }
+    if broken.is_empty() { 0 } else { 1 }
+}
+
+@derive(std.Eq, std.Show)
+priv enum Trouble {
+    Halted(sdk.Halt)
+    /// Something around the scene.
+    Around { why: str }
+}
+
+priv fn Trouble.text(t: Trouble) -> str {
+    match t {
+        .Halted(.Stopped { why }) => why.clone(),
+        .Halted(.OutOfTime) => "it took too long",
+        .Halted(.NotConnected { why }) => "no connection: $why",
+        .Around { why } => why.clone(),
+    }
+}
+
+priv const PASSWORD: str = "test"
+
+/// Puts the characters into the game, plays the scene and takes them out again.
+priv fn one_scene(scene: Scene, name: str, setup: Setup)
+    needs { sdk.Link, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Trouble } {
+    let client = start_client(scene.start, name, setup)?
+    let result: Result<(), sdk.Halt> = .Ok(())
+    if scene.partner is .None {
+        result = try steer(scene, name, setup.gateway)
+    } else {
+        let other = "$name$PARTNER"
+        match move try start_client(scene.partner, other, setup) {
+            .Ok(second) => {
+                result = try steer_two(scene, name, other, setup.gateway)
+                std.sys.IoChild.abort(move second)
+            }
+            .Err(why) => {
+                std.sys.IoChild.abort(move client)
+                fail why
+            }
+        }
+    }
+    std.sys.IoChild.abort(move client)
+    match move result {
+        .Ok(_) => (),
+        .Err(.Stopped { why }) => fail .Halted(.Stopped { why: "$why (client log: ${work_dir(name)}/client.log)" }),
+        .Err(halt) => fail .Halted(halt),
+    }
+}
+
+priv fn work_dir(name: str) -> str needs { std.sys.Env } { "${std.sys.temp_dir()}/sdk-live/$name" }
+
+/// Writes the character's save and starts a game client for it.
+priv fn start_client(start: Option<Start>, name: str, setup: Setup) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let dir = work_dir(name)
+    let env = "BOT_USERNAME=$name\nPASSWORD=$PASSWORD\nSERVER=${setup.server}\nGATEWAY_URL=${setup.gateway}\n"
+    put("$dir/bots/$name/bot.env", std.bytes.of_str(env).view_of())?
+    if start is .Some(s) {
+        let save = try { s.save()? } catch { BadStart { why } => fail .Around { why } }
+        put("${setup.saves}/$name.sav", save)?
+    }
+    let cmd = std.sys.command(setup.client)
+    cmd.args.push(name.clone())
+    cmd.cwd = dir.clone()
+    cmd.stdout = .File { path: "$dir/client.log" }
+    cmd.stderr = .File { path: "$dir/client.log", append: true }
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        err => fail .Around { why: "could not start ${setup.client}: $err" }
+    }
+}
+
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    rsio.write_file(path, bytes) catch { err => fail .Around { why: "could not write $path: $err" } }
+}
+
+/// Connects to the character and plays the scene.
+priv fn steer(scene: Scene, name: str, gateway: str) needs { sdk.Link } fails { sdk.Halt } {
+    let b = joined(name, gateway)?
+    let result = try prepared(mut b, scene)
+    b.disconnect()
+    result?
+}
+
+/// Plays the scene while this program, started once more, plays the partner.
+priv fn steer_two(scene: Scene, name: str, other: str, gateway: str) needs { sdk.Link, std.sys.Env, std.sys.Process } fails { sdk.Halt } {
+    let cmd = std.sys.command(std.text.from_utf8_lossy((std.os.argv0_bytes() ?? fail gave_up("no program name to start the partner with")).view_of()))
+    cmd.args.append_cloned([AS_PARTNER.clone(), other.clone(), name.clone()])
+    let log = "${work_dir(other)}/partner.log"
+    cmd.stdout = .File { path: log.clone() }
+    let partner = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { err => fail gave_up("could not start the partner: $err") }
+    let result = try steer(scene, name, gateway)
+    let end = try partner.wait_within(if result is .Ok(_) { 20_000_000_000 } else { 0 })
+    std.sys.IoChild.abort(move partner)
+    result?
+    check(end is .Ok(.Some(.Code(0))), "the partner failed, see $log")?
+}
+
+/// The option that makes this program the partner in a scene for two.
+priv const AS_PARTNER: str = "--partner"
+
+priv fn play_partner(name: str, buyer: str, gateway: str) needs { sdk.Link } fails { sdk.Halt } {
+    let b = joined(name, gateway)?
+    let _ = b.limit_time(150_000)
+    let result = try sell_sword(mut b, buyer)
+    b.disconnect()
+    result?
+}
+
+/// Waits until the character is in the game, and connects to it.
+priv fn joined(name: str, gateway: str) -> sdk.Bot needs { sdk.Link } fails { sdk.Halt } {
+    let b = sdk.Bot.new(sdk.Config { username: name.clone(), password: PASSWORD, gateway_url: gateway.clone(), launch_url: "http://${sdk.Link.env("RS_LIVE_SERVER") ?? "localhost:8888"}", launch_browser: .Never })
+    check(b.wait_for_client(90_000)?, "the game client of $name didn't log in within 90 seconds")?
+    b.connect()?
+    b
+}
+
+priv fn prepared(mut b: sdk.Bot, scene: Scene) needs { sdk.Link } fails { sdk.Halt } {
+    let _ = b.limit_time(scene.limit * 1000)
+    let has_items = match scene.start { .Some(s) => !s.items.is_empty(), .None => false }
+    // The inventory comes a moment after the position.
+    let _ = b.wait_until(10_000, { s => s.player is .Some(_) && (!has_items || !s.inventory.is_empty()) })?
+    let _ = b.wait_ticks(2)?
+    if scene.start is .None { leave_tutorial(mut b)? }
+    match scene.play {
+        .Train(t) => train(mut b, t)?,
+        .Tell(s) => play(mut b, s)?,
+    }
+}
+
+/// Whether the character is still on Tutorial Island.
+priv fn on_tutorial(b: sdk.Bot) -> bool { b.x() >= 3050 && b.x() <= 3156 && b.z() >= 3056 && b.z() <= 3136 }
+
+priv fn leave_tutorial(mut b: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    for _ in 0..30 {
+        if !on_tutorial(b) { return }
+        let _ = b.skip_tutorial()?
+        let _ = b.wait_ticks(2)?
+    }
+    check(!on_tutorial(b), "still on Tutorial Island")?
+}

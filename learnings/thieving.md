@@ -14,24 +14,9 @@ Men at Lumbridge castle are excellent for early thieving. Proven: 1 → 43 in ~1
 
 ### Basic Pickpocket Pattern
 
-```typescript
-// Find a man to pickpocket
-const man = sdk.getState()?.nearbyNpcs.find(n => /^man$/i.test(n.name));
-if (!man) {
-    console.log('No man found nearby');
-    return;
-}
-
-// Find the Pickpocket option
-const pickpocketOpt = man.optionsWithIndex.find(o => /pickpocket/i.test(o.text));
-if (!pickpocketOpt) {
-    console.log('No pickpocket option on this NPC');
-    return;
-}
-
-// Execute pickpocket
-await sdk.sendInteractNpc(man.index, pickpocketOpt.opIndex);
-await new Promise(r => setTimeout(r, 1500));  // Wait for result
+```blood
+let r = bot.pickpocket("^man$$")?
+if !r.success { log("${r.reason}: ${r.message}") }
 ```
 
 ### XP and Gold Rates
@@ -49,67 +34,42 @@ await new Promise(r => setTimeout(r, 1500));  // Wait for result
 
 When caught, the character is stunned for ~5 seconds:
 
-```typescript
-// Check for stun (player can't act)
-const messages = sdk.getState()?.gameMessages ?? [];
-const wasStunned = messages.some(m => /stunned|caught/i.test(m.text));
-
-if (wasStunned) {
-    console.log('Stunned! Waiting for recovery...');
-    await new Promise(r => setTimeout(r, 5000));  // 5 second stun
+```blood
+let r = bot.pickpocket("^man$$")?
+if r.reason == "stunned" {
+    log("Stunned! Waiting for recovery...")
+    bot.pause(5000)? // 5 second stun
 }
 ```
 
 ### Full Thieving Loop
 
-```typescript
-async function pickpocketLoop(duration) {
-    const startTime = Date.now();
-    let successCount = 0;
-
-    while (Date.now() - startTime < duration) {
-        // Dismiss any dialogs first
-        if (sdk.getState()?.dialog.isOpen) {
-            await sdk.sendClickDialog(0);
-            continue;
-        }
-
-        // Find target
-        const man = sdk.getState()?.nearbyNpcs.find(n => /^man$/i.test(n.name));
-        if (!man) {
-            // Walk to Lumbridge castle
-            await bot.walkTo(3222, 3218);
-            await new Promise(r => setTimeout(r, 1000));
-            continue;
-        }
-
-        // Pickpocket
-        const opt = man.optionsWithIndex.find(o => /pickpocket/i.test(o.text));
-        if (opt) {
-            await sdk.sendInteractNpc(man.index, opt.opIndex);
-            await new Promise(r => setTimeout(r, 1500));
-            successCount++;
-        }
+```blood
+let attempts: u64 = 0
+let end = sdk.Link.now() + 60_000
+while sdk.Link.now() < end {
+    if bot.npc("^man$$") is .None {
+        let _ = bot.walk_to(3222, 3218)? // Lumbridge castle
+        continue
     }
-
-    console.log(`Completed ${successCount} pickpocket attempts`);
+    let r = bot.pickpocket("^man$$")? // closes dialogs by itself
+    attempts += 1
+    if r.reason == "stunned" { bot.pause(5000)? }
 }
+log("Completed $attempts pickpocket attempts")
 ```
 
 ## Thieving + Banking Loop
 
 Bank when you hit 200-500 GP to avoid losing progress on disconnect:
 
-```typescript
-const GP_BANK_THRESHOLD = 500;
-
-// Check GP in inventory
-const coins = sdk.getState()?.inventory.find(i => /coins/i.test(i.name));
-const gp = coins?.count ?? 0;
-
-if (gp >= GP_BANK_THRESHOLD) {
-    console.log(`Have ${gp} GP - banking!`);
-    await bankTrip();  // Walk to Draynor, deposit
+```blood
+let gp = bot.count("^coins$$")
+if gp >= 500 {
+    log("Have $gp GP - banking!")
+    let _ = bot.walk_to(3092, 3243)? // Draynor
+    let opened = bot.open_bank()?
+    if opened.success { let _ = bot.deposit_item("^coins$$")? }
 }
 ```
 
@@ -128,46 +88,21 @@ Al Kharid is excellent for sustained thieving because kebabs cost only 1gp and c
 
 ### Thieving + Kebab Loop
 
-```typescript
-const MIN_KEBABS = 3;
-const EAT_HP_THRESHOLD = 7;
+```blood
+let player = bot.state.player ?? fail .Stopped { why: "No player state" }
 
-// Check if we need food
-const state = sdk.getState();
-if (!state?.player) throw new Error('No player state');
-const hp = state.player.hp;
-const kebabCount = state.inventory
-    .filter(item => /kebab/i.test(item.name))
-    .reduce((total, item) => total + item.count, 0);
-const coins = state.inventory.find(item => /coins/i.test(item.name))?.count ?? 0;
-
-if (hp <= EAT_HP_THRESHOLD) {
-    // Eat food if available
-    const food = sdk.getState()?.inventory.find(i => /kebab/i.test(i.name));
-    if (food) {
-        const eatOpt = food.optionsWithIndex.find(o => /eat/i.test(o.text));
-        if (eatOpt) await sdk.sendUseItem(food.slot, eatOpt.opIndex);
-    }
-}
+// Eat if hurt
+if player.hp <= 7 && bot.item("kebab") is .Some(food) { let _ = bot.eat_food(food)? }
 
 // Restock kebabs if low
-if (kebabCount < MIN_KEBABS && coins >= 3) {
-    await bot.walkTo(3273, 3180);  // Kebab seller
-    // ... buy kebab dialog (see dialogs.md)
+if bot.count("kebab") < 3 && bot.count("^coins$$") >= 3 {
+    let _ = bot.walk_to(3273, 3180)? // Kebab seller
+    // Then buy with the dialog, as in dialogs.md
 }
 
-// Walk to the warriors if not nearby
-const distToTargets = Math.hypot(
-    state.player.worldX - 3293,
-    state.player.worldZ - 3170,
-);
-if (distToTargets > 15) {
-    await bot.walkTo(3293, 3170);
-}
-
-// Pickpocket - match the actual NPC name, /^man$/i finds nothing here
-const target = sdk.getState()?.nearbyNpcs.find(n => /^al-kharid warrior$/i.test(n.name));
-// ... standard pickpocket pattern
+// Walk to the warriors, and match the actual NPC name: "^man$$" finds nothing here
+let _ = bot.walk_to(3293, 3170, 15)?
+let r = bot.pickpocket("^al-kharid warrior$$")?
 ```
 
 ### Results from calk Character
@@ -188,24 +123,19 @@ Stand on **(2669, 3310)** to steal from the **east** Baker's stall at (2667, 331
 - Gives cakes, bread, chocolate slices (all heal HP)
 - Use cakes to sustain HP while pickpocketing knights/heroes
 
-```typescript
-// Safe spot cake stealing
-const SAFE_X = 2669, SAFE_Z = 3310;
-const STALL_X = 2667, STALL_Z = 3310;
-
+```blood
 // Make sure you're on the safe spot
-await sdk.sendWalk(SAFE_X, SAFE_Z, true);
-await sdk.waitForTicks(5);
+let _ = bot.send_walk(2669, 3310)?
+let _ = bot.wait_ticks(5)?
 
-// Steal - find stall by coords to avoid targeting wrong one
-const locs = sdk.getState()?.nearbyLocs ?? [];
-const eastStall = locs.find(l =>
-    l.x === STALL_X && l.z === STALL_Z &&
-    l.optionsWithIndex.some(o => /steal/i.test(o.text))
-);
-if (eastStall) {
-    await sdk.sendInteractLoc(STALL_X, STALL_Z, eastStall.id, 2);
-    await sdk.waitForTicks(4);
+// Find the stall by its place, to avoid the wrong one
+let steal = sdk.Pattern.new("steal")
+for l in bot.state.nearby_locs.clone() {
+    if l.x == 2667 && l.z == 3310 && sdk.find_option(l.options_with_index, steal) is .Some(option) {
+        let _ = bot.send_interact_loc(l.x, l.z, l.id, option.op_index)?
+        let _ = bot.wait_ticks(4)?
+        break
+    }
 }
 ```
 

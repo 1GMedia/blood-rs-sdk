@@ -1,0 +1,70 @@
+/// How a character starts a scene, and the save that says so.
+namespace sdk.live
+
+/// The skills in the order a save has them. The two gaps are skills this version doesn't have.
+priv const SKILLS: [str; 21] = [
+    "Attack", "Defence", "Strength", "Hitpoints", "Ranged", "Prayer", "Magic", "Cooking", "Woodcutting", "Fletching",
+    "Fishing", "Firemaking", "Crafting", "Smithing", "Mining", "Herblore", "Agility", "Thieving", "Slayer", "",
+    "Runecraft",
+]
+
+priv const TUTORIAL_VAR: i32 = 281
+/// What the variable holds once the tutorial is over.
+priv const TUTORIAL_DONE: i32 = 1000
+
+/// Inventory types and their sizes.
+priv const HELD: (i32, u64) = (93, 28)
+priv const BANK: (i32, u64) = (95, 496)
+
+pub struct Start {
+    pub x: i32
+    pub z: i32
+    pub level: i32 = 0
+    /// Skills that aren't at the level a new character has.
+    pub skills: Vec<(str, i32)> = []
+    /// Ids and counts. Each takes a slot of its own.
+    pub items: Vec<(i32, i32)> = []
+    pub bank: Vec<(i32, i32)> = []
+}
+
+/// The save for `s`, or what is wrong with it.
+pub fn Start.save(s: Start) -> Vec<u8> fails { BadStart } {
+    let p = accounts.SavedPlayer.fresh()
+    p.x = s.x
+    p.z = s.z
+    p.level = s.level
+    p.playtime = 1000
+    // A character without the iron man rules can use everything.
+    p.ironman = false
+    p.iron_loss = .Legacy
+    p.set_var(TUTORIAL_VAR, TUTORIAL_DONE)
+    for (name, level) in s.skills {
+        let i = skill_index(name) ?? fail BadStart { why: "no skill $name" }
+        if level < 1 || level > 99 { fail BadStart { why: "$name can't be $level" } }
+        p.xp[i] = if level == 1 { 0 } else { accounts.xp_of_level(level) }
+        p.levels[i] = level
+        p.base_levels[i] = level
+    }
+    if !s.items.is_empty() { p.invs.push(filled(HELD, s.items)?) }
+    if !s.bank.is_empty() { p.invs.push(filled(BANK, s.bank)?) }
+    accounts.write_save(p)
+}
+
+priv fn skill_index(name: str) -> Option<u64> {
+    for i in 0..SKILLS.len() { if SKILLS[i] == name && !name.is_empty() { return .Some(i) } }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct BadStart { pub why: str }
+
+priv fn filled(kind: (i32, u64), items: Vec<(i32, i32)>) -> accounts.SavedInv fails { BadStart } {
+    if items.len() > kind.1 { fail BadStart { why: "${items.len()} items don't fit in ${kind.1} slots" } }
+    let slots: Vec<Option<accounts.SavedObj>> = [.None for _ in 0..kind.1]
+    let at: u64 = 0
+    for (id, count) in items {
+        slots[at] = .Some(accounts.SavedObj { id, count })
+        at += 1
+    }
+    accounts.SavedInv { type_id: kind.0, slots }
+}

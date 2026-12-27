@@ -1,0 +1,135 @@
+/// Scenes that pass as soon as a skill gains experience.
+namespace sdk.live
+
+/// One thing to try. Names and options are patterns, as everywhere in `sdk`.
+pub enum Step {
+    /// Chooses an option of the nearest scenery that has it.
+    Loc { name: str, option: str }
+    Npc { name: str, option: str }
+    /// Chooses an option of something held.
+    Item { name: str, option: str }
+    ItemOnLoc { item: str, loc: str }
+    ItemOnItem { item: str, on: str }
+    SpellOnItem { spell: i32, item: str }
+    SpellOnNpc { spell: i32, npc: str }
+}
+
+pub struct Training {
+    pub skill: str
+    /// The first that is possible is done each time.
+    pub steps: Vec<Step>
+    /// What to put on first.
+    pub wear: Vec<str> = []
+    /// Which option of a dialog or a window to click. Where none matches, the first one is.
+    pub answer: str = ""
+    /// Which button of a window to click when none has a text that matches, from 0.
+    pub button: u64 = 0
+}
+
+/// How often to try before giving up.
+priv const TRIES: i32 = 40
+
+pub fn train(mut b: sdk.Bot, t: Training) needs { sdk.Link } fails { sdk.Halt } {
+    for name in t.wear { need(b.equip_item(name)?)? }
+    let before = b.state.xp(t.skill)
+    for _ in 0..TRIES {
+        if b.state.xp(t.skill) > before { return }
+        if answer(mut b, t.answer, t.button)? {
+            // Trying again at once would interrupt what the answer began.
+            let _ = b.wait_until(5_000, { s => s.xp(t.skill) > before || s.dialog.is_open || s.interface.is_open })?
+            continue
+        }
+        let held = sdk.inventory_print(b.state)
+        if !attempt(mut b, t.steps)? {
+            // What it needs may walk by, or grow back.
+            let _ = b.wait_ticks(3)?
+            continue
+        }
+        let _ = b.wait_until(10_000, { s =>
+            s.xp(t.skill) > before || s.dialog.is_open || s.interface.is_open || sdk.inventory_print(s) != held
+        })?
+    }
+    check(b.state.xp(t.skill) > before, "no ${t.skill} experience after $TRIES tries. ${scenery(b)}")?
+}
+
+/// Where the character is and what the game said last, to explain a failure.
+pub fn scenery(b: sdk.Bot) -> str {
+    let said = b.state.game_messages
+    let last = if said.is_empty() { "" } else { said[said.len() - 1].text }
+    let window = if b.state.dialog.is_open { b.state.dialog.options.map({ o => o.text.clone() }) } else { b.state.interface.options.map({ o => o.text.clone() }) }
+    "At ${b.x()},${b.z()}, the game said last: '$last', choices: ${std.text.join(window, " | ")}"
+}
+
+/// Answers a dialog or a window that is open. Returns whether there was one.
+pub fn answer(mut b: sdk.Bot, text: str, button: u64 = 0) -> bool needs { sdk.Link } fails { sdk.Halt } {
+    let wanted = sdk.Pattern.new(text)
+    if b.state.dialog.is_open {
+        let options = b.state.dialog.options.clone()
+        // By its text, so that the click can't land on the next page.
+        let _ = match options.find({ o => wanted.matches(o.text) }) {
+            .Some(o) => b.click_dialog(sdk.Pattern.exactly(o.text).text)?,
+            .None if options.is_empty() => b.send_click_dialog(0)?,
+            .None => b.click_dialog(sdk.Pattern.exactly(options[0].text).text)?,
+        }
+    } else if b.state.interface.is_open && !b.state.interface.options.is_empty() {
+        let options = b.state.interface.options.clone()
+        let at = if button < options.len() { button } else { 0 }
+        let hit = options.find({ o => wanted.matches(o.text) })
+        let _ = b.send_click_component(match hit { .Some(o) => o.component_id, .None => options[at].component_id })?
+    } else {
+        return false
+    }
+    let _ = b.wait_ticks(1)?
+    true
+}
+
+/// Does the first step that is possible.
+priv fn attempt(mut b: sdk.Bot, steps: Vec<Step>) -> bool needs { sdk.Link } fails { sdk.Halt } {
+    for step in steps { if one_step(mut b, step)? { return true } }
+    false
+}
+
+priv fn one_step(mut b: sdk.Bot, step: Step) -> bool needs { sdk.Link } fails { sdk.Halt } {
+    let sent = match step {
+        .Loc { name, option } => {
+            let loc = b.loc(name, option) ?? return false
+            let o = sdk.find_option(loc.options_with_index, sdk.Pattern.new(option)) ?? return false
+            b.send_interact_loc(loc.x, loc.z, loc.id, o.op_index)?
+        }
+        .Npc { name, option } => {
+            let npc = b.npc(name) ?? return false
+            let o = sdk.find_option(npc.options_with_index, sdk.Pattern.new(option)) ?? return false
+            b.send_interact_npc(npc.index, o.op_index)?
+        }
+        .Item { name, option } => {
+            let item = b.item(name) ?? return false
+            let o = sdk.find_option(item.options_with_index, sdk.Pattern.new(option)) ?? return false
+            b.send_use_item(item.slot, o.op_index)?
+        }
+        .ItemOnLoc { item, loc } => {
+            let held = b.item(item) ?? return false
+            let at = b.loc(loc) ?? return false
+            b.send_use_item_on_loc(held.slot, at.x, at.z, at.id)?
+        }
+        .ItemOnItem { item, on } => {
+            let held = b.item(item) ?? return false
+            let target = b.item(on) ?? return false
+            b.send_use_item_on_item(held.slot, target.slot)?
+        }
+        .SpellOnItem { spell, item } => {
+            let held = b.item(item) ?? return false
+            b.send_spell_on_item(held.slot, spell)?
+        }
+        .SpellOnNpc { spell, npc } => {
+            let target = b.npc(npc) ?? return false
+            b.send_spell_on_npc(target.index, spell)?
+        }
+    }
+    sent.success
+}
+
+/// Fails the scene unless `ok`.
+pub fn check(ok: bool, why: str) fails { sdk.Halt } { if !ok { fail .Stopped { why: why.clone() } } }
+
+/// Fails the scene unless the action worked.
+pub fn need(o: sdk.Outcome) fails { sdk.Halt } { check(o.success, "${o.reason}: ${o.message}")? }

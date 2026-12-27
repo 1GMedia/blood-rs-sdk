@@ -1,0 +1,128 @@
+/// The runs in progress and the bots used so far, shared by everything that handles calls.
+namespace rsmcp
+
+/// Why a run has to end early.
+@derive(std.Eq, std.Show)
+pub enum StopReason {
+    /// A newer call for the same bot takes its place.
+    Superseded
+    Cancelled { why: str }
+}
+
+priv struct RunRecord {
+    id: u64
+    bot: str
+    stop: Option<StopReason> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KnownBot {
+    pub name: str
+    pub username: str
+    /// Whether its last run reached the game.
+    pub connected: bool
+}
+
+priv struct DeskState {
+    last_id: u64 = 0
+    /// In the order in which their calls came.
+    runs: Vec<RunRecord> = []
+    bots: Vec<KnownBot> = []
+    /// By bot, the tick of the newest message that the agent has seen.
+    shown: Map<str, i32> = Map.new()
+}
+
+pub struct Desk { priv state: std.sync.Shared<std.sync.Mutex<DeskState>> }
+
+pub fn Desk.new() -> Desk { Desk { state: std.sync.Shared.new(std.sync.Mutex.new(DeskState {})) } }
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { state } = move d
+    state.release_with { move inner => let _ = std.sync.Mutex.into_inner(move inner) }
+}
+
+priv fn with_desk<R: ?Discard>(d: Desk, body: (mut DeskState) -> R) -> R { d.state.with { s => std.sync.Mutex.with(s, body) } }
+
+/// Registers a run and tells the earlier ones of the same bot to stop. Case makes no difference in a name.
+pub fn Desk.begin(d: Desk, bot: str) -> u64 {
+    let key = bot.lower()
+    with_desk(d) { mut s =>
+        for i in 0..s.runs.len() {
+            if s.runs[i].bot == key && s.runs[i].stop is .None { s.runs[i].stop = .Some(.Superseded) }
+        }
+        s.last_id += 1
+        s.runs.push(RunRecord { id: s.last_id, bot: key.clone() })
+        s.last_id
+    }
+}
+
+/// Whether an earlier run still has the bot, or the SDK is still being compiled, which is the run of no bot.
+pub fn Desk.must_wait(d: Desk, id: u64) -> bool {
+    with_desk(d) { mut s =>
+        match s.runs.find({ r => r.id == id }) {
+            .Some(own) => s.runs.any({ r => r.id < id && (r.bot == own.bot || r.bot.is_empty()) }),
+            .None => false,
+        }
+    }
+}
+
+pub fn Desk.stop(d: Desk, id: u64, why: str) {
+    with_desk(d) { mut s =>
+        for i in 0..s.runs.len() {
+            if s.runs[i].id == id && s.runs[i].stop is .None { s.runs[i].stop = .Some(.Cancelled { why: why.clone() }) }
+        }
+    }
+}
+
+pub fn Desk.stop_all(d: Desk, why: str) {
+    with_desk(d) { mut s => for i in 0..s.runs.len() { s.runs[i].stop = .Some(.Cancelled { why: why.clone() }) } }
+}
+
+pub fn Desk.stop_reason(d: Desk, id: u64) -> Option<StopReason> {
+    with_desk(d) { mut s => match s.runs.find({ r => r.id == id }) { .Some(r) => r.stop.clone(), .None => .None } }
+}
+
+pub fn Desk.finish(d: Desk, id: u64) { with_desk(d) { mut s => s.runs.retain({ r => r.id != id }) } }
+
+pub fn Desk.is_idle(d: Desk) -> bool { with_desk(d) { mut s => s.runs.is_empty() } }
+
+pub fn Desk.remember(d: Desk, bot: KnownBot) {
+    with_desk(d) { mut s =>
+        let known = false
+        for i in 0..s.bots.len() {
+            if s.bots[i].name.lower() == bot.name.lower() {
+                s.bots[i].connected = bot.connected
+                known = true
+            }
+        }
+        if !known { s.bots.push(bot.clone()) }
+    }
+}
+
+/// False if the bot wasn't used.
+pub fn Desk.forget(d: Desk, name: str) -> bool {
+    let key = name.lower()
+    with_desk(d) { mut s =>
+        let before = s.bots.len()
+        s.bots.retain({ b => b.name.lower() != key })
+        s.bots.len() < before
+    }
+}
+
+pub fn Desk.bots(d: Desk) -> Vec<KnownBot> { with_desk(d) { mut s => s.bots.clone() } }
+
+/// Returns the tick after which messages are new to the agent, and counts those up to `newest` as seen.
+/// A tick below the last one means that the game started again.
+pub fn Desk.see_messages(d: Desk, bot: str, newest: Option<i32>) -> i32 {
+    let key = bot.lower()
+    with_desk(d) { mut s =>
+        let seen = s.shown.get_cloned(key) ?? -1
+        match newest {
+            .None => seen,
+            .Some(tick) => {
+                s.shown.insert(key.clone(), tick)
+                if tick < seen { -1 } else { seen }
+            }
+        }
+    }
+}
