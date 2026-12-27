@@ -1,0 +1,223 @@
+namespace client
+
+/// Places in `Areas.title`.
+priv const FLAME_LEFT: u64 = 0
+priv const FLAME_RIGHT: u64 = 1
+priv const TOP: u64 = 2
+priv const BOX: u64 = 4
+priv const BOX_W: i32 = 360
+priv const BOX_H: i32 = 200
+
+@derive(Copy, Eq)
+pub enum TitleScreen { Welcome, Form, NewUser }
+
+/// Cuts the title picture up into the areas of the screen. The right half is its mirror image.
+pub fn Client.set_title(mut c: Client, move picture: Pix32, jag: rsio.Jagfile) {
+    for i in 0..TITLE_AT.len() { picture.stamp(mut c.areas.title[i], -TITLE_AT[i].0, -TITLE_AT[i].1) }
+    picture.hflip()
+    for i in 0..TITLE_AT.len() { picture.stamp(mut c.areas.title[i], 382 - TITLE_AT[i].0, -TITLE_AT[i].1) }
+    let logo = pix32(jag, "logo", 0)
+    logo.plot(mut c.areas.title[TOP], c.width / 2 - logo.w / 2 - 128, 18)
+    c.art.title_box = pix8(jag, "titlebox", 0)
+    c.art.title_button = pix8(jag, "titlebutton", 0)
+    let set = c.int_param("fl_icon", 0)
+    c.flames.runes = [pix8(jag, "runes", if set == 0 { i } else { (i & 3) + 12 }) for i in 0..12]
+    c.redraw_all = true
+}
+
+/// A number from the page's address, or `fallback`.
+pub fn Client.int_param(c: Client, name: str, fallback: i32) -> i32 {
+    let text = webhost.query_value(c.setup.query, name) ?? return fallback
+    let digits = if text.starts_with("+") || text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    let n = std.num.parse_u64(digits) ?? return fallback
+    if n > 0x7fff_ffff { return fallback }
+    if text.starts_with("-") { -n.to_i32() } else { n.to_i32() }
+}
+
+pub fn Client.light_flames(mut c: Client) {
+    c.flames.start(c.areas.title[FLAME_LEFT], c.areas.title[FLAME_RIGHT], mut c.cast.random, c.now)
+}
+
+/// Draws the flames when they are due.
+pub fn Client.flames_turn(mut c: Client) needs { webhost.Browser } {
+    if !c.flames.on { return }
+    let left = Canvas.new(0, 0)
+    std.mem.swap(mut left, mut c.areas.title[FLAME_LEFT])
+    let drawn = c.flames.turn(mut left, mut c.areas.title[FLAME_RIGHT], mut c.cast.random, c.cast.cycle, c.now)
+    std.mem.swap(mut left, mut c.areas.title[FLAME_LEFT])
+    if drawn {
+        c.show_title(FLAME_LEFT)
+        c.show_title(FLAME_RIGHT)
+    }
+}
+
+priv fn Client.show_title(mut c: Client, i: u64) needs { webhost.Browser } { show(c.areas.title[i], mut c.areas.scratch, TITLE_AT[i].0, TITLE_AT[i].1) }
+
+/// Draws everything around the box after something was over it.
+priv fn Client.show_title_frame(mut c: Client) needs { webhost.Browser } {
+    if !c.redraw_all { return }
+    c.redraw_all = false
+    for i in 0..9 { if i != BOX && (i > FLAME_RIGHT || !c.flames.on) { c.show_title(i) } }
+}
+
+/// Shows how far loading is.
+pub fn Client.show_progress(mut c: Client, text: str, percent: i32) needs { webhost.Browser } {
+    webhost.log("${percent}%: $text")
+    c.load.percent = percent
+    c.load.text = text.clone()
+    if c.fonts.is_empty() || c.load.picture_due {
+        c.show_plain_progress(text, percent)
+        return
+    }
+    let x = BOX_W / 2 - 152
+    let y = BOX_H / 2 - 38
+    let done = percent * 3
+    c.fonts[B12].centre(mut c.areas.title[BOX], "RuneScape is loading - please wait...", BOX_W / 2, y - 8, WHITE)
+    c.areas.title[BOX].outline(x, y, 304, 34, 0x8c1111)
+    c.areas.title[BOX].outline(x + 1, y + 1, 302, 32, BLACK)
+    c.areas.title[BOX].rect(x + 2, y + 2, done, 30, 0x8c1111)
+    c.areas.title[BOX].rect(x + 2 + done, y + 2, 300 - done, 30, BLACK)
+    c.fonts[B12].centre(mut c.areas.title[BOX], text, BOX_W / 2, y + 23, WHITE)
+    c.show_title(BOX)
+    c.show_title_frame()
+}
+
+/// The same before there is a title screen, with the browser's own text.
+priv fn Client.show_plain_progress(mut c: Client, text: str, percent: i32) needs { webhost.Browser } {
+    let x = (c.width / 2).to_f64()
+    let y = (c.height / 2 - 18).to_f64()
+    if c.redraw_all {
+        webhost.Browser.canvas_fill("black", 0.0, 0.0, c.width.to_f64(), c.height.to_f64())
+        c.redraw_all = false
+    }
+    let red = "rgb(140, 17, 17)"
+    let done = (percent * 3).to_f64()
+    webhost.Browser.canvas_stroke(red, x - 151.5, y + 0.5, 304.0, 34.0)
+    webhost.Browser.canvas_fill(red, x - 150.0, y + 2.0, done, 30.0)
+    webhost.Browser.canvas_fill("black", x - 150.0 + done, y + 2.0, 300.0 - done, 30.0)
+    let font = "bold 13px helvetica, sans-serif"
+    let half = (c.width - webhost.Browser.canvas_measure(font, text).round().to_i32()) / 2
+    webhost.Browser.canvas_text(font, "white", text, half.to_f64(), y + 22.0)
+}
+
+/// Characters a name or password may have.
+priv const TYPED: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!\"£$$%^&*()-_=+[{]};:'@#~,<.>/?\\| "
+
+/// Handles clicks and keys on the title screen for one turn.
+pub fn Client.title_turn(mut c: Client) needs { webhost.Browser } {
+    let x = c.width / 2
+    let y = c.height / 2
+    let clicked = c.shell.click.button == 1
+    match c.login.screen {
+        .Welcome => {
+            if clicked && c.on_button(x - 80, y + 40) {
+                c.login.screen = .NewUser
+                c.login.field = 0
+            }
+            if clicked && c.on_button(x + 80, y + 40) {
+                c.login.say("", "Enter your username & password.")
+                c.login.screen = .Form
+                c.login.field = 0
+            }
+        }
+        .Form => {
+            let click_y = c.shell.click.y
+            if clicked && click_y >= y && click_y < y + 15 { c.login.field = 0 }
+            if clicked && click_y >= y + 15 && click_y < y + 30 { c.login.field = 1 }
+            if clicked && c.on_button(x - 80, y + 70) {
+                c.begin_login(false)
+                return
+            }
+            if clicked && c.on_button(x + 80, y + 70) {
+                c.login.screen = .Welcome
+                c.login.user = ""
+                c.login.pass = ""
+            }
+            c.type_login()
+        }
+        .NewUser => { if clicked && c.on_button(x, y + 70) { c.login.screen = .Welcome } }
+    }
+}
+
+priv fn Client.on_button(c: Client, x: i32, y: i32) -> bool { c.shell.click_in(x - 75, y - 20, x + 75, y + 20) }
+
+priv fn Client.type_login(mut c: Client) {
+    while true {
+        let key = c.shell.poll_key()
+        if key == -1 { return }
+        let typed = char_text(key)
+        let valid = !typed.is_empty() && std.text.contains(TYPED, typed)
+        if c.login.field == 0 { type_into(mut c.login.user, typed, valid, key, 12) } else { type_into(mut c.login.pass, typed, valid, key, 20) }
+        if key == KEY_TAB || key == KEY_ENTER || key == 13 { c.login.field = 1 - c.login.field }
+    }
+}
+
+priv fn type_into(mut text: str, typed: str, valid: bool, key: i32, room: u64) {
+    if key == KEY_BACK { drop_last(mut text) }
+    if valid && rsio.str_to_latin1(text).len() < room { text.push(typed) }
+}
+
+/// Removes the last character.
+pub fn drop_last(mut text: str) {
+    let bytes = rsio.str_to_latin1(text)
+    if bytes.is_empty() { return }
+    text = rsio.latin1_to_str(bytes[..bytes.len() - 1])
+}
+
+/// The character `key` as text, or "" for keys that are not one.
+pub fn char_text(key: i32) -> str { if key < 32 || key > 255 { "" } else { rsio.latin1_to_str([key.to_u8()]) } }
+
+/// Draws the title screen. While `connecting`, its buttons are gone.
+pub fn Client.draw_title(mut c: Client, connecting: bool = false) needs { webhost.Browser } {
+    c.light_flames()
+    c.paint_title_box(connecting)
+    c.show_title(BOX)
+    c.show_title_frame()
+}
+
+priv fn Client.paint_title_box(mut c: Client, connecting: bool) {
+    let x = BOX_W / 2
+    let y = BOX_H / 2
+    let b12: view Font = c.fonts[B12]
+    let button: view Pix8 = c.art.title_button
+    let blink = c.cast.cycle % 40 < 20
+    c.art.title_box.plot(mut c.areas.title[BOX], 0, 0)
+    match c.login.screen {
+        .Welcome => {
+            c.fonts[P11].centre_tagged(mut c.areas.title[BOX], c.demand.message, x, y + 80, 0x75a9a9, true)
+            b12.centre_tagged(mut c.areas.title[BOX], "Welcome to RuneScape", x, y - 20, YELLOW, true)
+            button.plot(mut c.areas.title[BOX], x - 153, y)
+            b12.centre_tagged(mut c.areas.title[BOX], "New User", x - 80, y + 25, WHITE, true)
+            button.plot(mut c.areas.title[BOX], x + 7, y)
+            b12.centre_tagged(mut c.areas.title[BOX], "Existing User", x + 80, y + 25, WHITE, true)
+        }
+        .Form => {
+            if c.login.line1.is_empty() {
+                b12.centre_tagged(mut c.areas.title[BOX], c.login.line2, x, y - 47, YELLOW, true)
+            } else {
+                b12.centre_tagged(mut c.areas.title[BOX], c.login.line1, x, y - 55, YELLOW, true)
+                b12.centre_tagged(mut c.areas.title[BOX], c.login.line2, x, y - 40, YELLOW, true)
+            }
+            let cursor = "@yel@|"
+            let user = "Username: ${c.login.user}${if c.login.field == 0 && blink { cursor } else { "" }}"
+            b12.draw_tagged(mut c.areas.title[BOX], user, x - 90, y - 10, WHITE, true)
+            let pass = "Password: ${stars(c.login.pass)}${if c.login.field == 1 && blink { cursor } else { "" }}"
+            b12.draw_tagged(mut c.areas.title[BOX], pass, x - 88, y + 5, WHITE, true)
+            if !connecting {
+                button.plot(mut c.areas.title[BOX], x - 153, y + 30)
+                b12.centre_tagged(mut c.areas.title[BOX], "Login", x - 80, y + 55, WHITE, true)
+                button.plot(mut c.areas.title[BOX], x + 7, y + 30)
+                b12.centre_tagged(mut c.areas.title[BOX], "Cancel", x + 80, y + 55, WHITE, true)
+            }
+        }
+        .NewUser => {
+            b12.centre_tagged(mut c.areas.title[BOX], "Create a free account", x, y - 60, YELLOW, true)
+            let lines: [str; 4] = ["To create a new account you need to", "go back to the main RuneScape webpage", "and choose the red 'create account'", "button at the top right of that page."]
+            for i in 0..4 { b12.centre_tagged(mut c.areas.title[BOX], lines[i], x, y - 35 + i.to_i32() * 15, WHITE, true) }
+            button.plot(mut c.areas.title[BOX], x - 73, y + 30)
+            b12.centre_tagged(mut c.areas.title[BOX], "Cancel", x, y + 55, WHITE, true)
+        }
+    }
+}
+
+priv fn stars(text: str) -> str { std.text.repeat("*", rsio.str_to_latin1(text).len()) }

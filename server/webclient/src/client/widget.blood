@@ -1,0 +1,335 @@
+namespace client
+
+/// More than anyone can count to, for what a player just has.
+priv const PLENTY: i32 = 999999999
+priv const USED_SKILLS: [bool; 25] = [
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    false, false, true, false, false, false, false,
+]
+
+/// Whether every comparison of the component holds.
+pub fn Client.is_active(c: Client, com: Component) -> bool {
+    if com.compares.is_empty() { return false }
+    for i in 0..com.compares.len() {
+        let (how, to) = com.compares[i]
+        let value = c.script_value(com, i)
+        let holds = match how { 2 => value < to, 3 => value > to, 4 => value != to, _ => value == to }
+        if !holds { return false }
+    }
+    true
+}
+
+/// How many of `obj` lie in interface `id`, in all and as whether any does.
+priv fn Client.count_in(c: Client, id: i32, obj: i32) -> (i32, bool) {
+    if !c.cast.lib.kinds.objs.has(obj) || c.cast.lib.kinds.objs.at(obj).members && !c.setup.members { return (0, false) }
+    let sum: i32 = 0
+    let any = false
+    for s in c.ui.all.at(id).slots {
+        if s.obj != obj + 1 { continue }
+        sum = add(sum, s.count)
+        any = true
+    }
+    (sum, any)
+}
+
+@overflow(wrap)
+priv fn add(a: i32, b: i32) -> i32 { a + b }
+
+/// The value of script `i` of a component: -2 when there is none, -1 when it is broken.
+@overflow(wrap)
+pub fn Client.script_value(c: Client, com: Component, i: u64) -> i32 {
+    if i >= com.scripts.len() { return -2 }
+    let code = com.scripts[i].clone()
+    let sum: i32 = 0
+    let pc: i32 = 0
+    let math: i32 = 0
+    while pc.to_u64() < code.len() {
+        let op = cell(code, pc)
+        let a = cell(code, pc + 1)
+        let b = cell(code, pc + 2)
+        pc += match op { 4 | 10 | 13 => 3, 1 | 2 | 3 | 5 | 6 | 7 | 14 | 20 => 2, _ => 1 }
+        if pc.to_u64() > code.len() { return -1 }
+        let next_math: i32 = 0
+        let value: i32 = 0
+        match op {
+            0 => return sum
+            1 => value = cell(c.stat_levels, a)
+            2 => value = cell(c.stat_bases, a)
+            3 => value = cell(c.stat_xp, a)
+            4 => value = c.count_in(a, b).0
+            5 => value = cell(c.cast.vars, a)
+            6 => value = cell(c.xp_table, cell(c.stat_bases, a) - 1)
+            7 => value = cell(c.cast.vars, a) * 100 / 46875
+            8 => value = c.own_level()
+            9 => { for k in 0..SKILLS { if USED_SKILLS[k] { value += c.stat_bases[k] } } }
+            10 => value = if c.count_in(a, b).1 { PLENTY } else { 0 }
+            11 => value = c.run_energy
+            12 => value = c.run_weight
+            13 => value = cell(c.cast.vars, a) >> (b & 31) & 1
+            14 => value = c.cast.lib.kinds.bits.at(a).read(c.cast.vars)
+            15 => next_math = 1
+            16 => next_math = 2
+            17 => next_math = 3
+            18 => { if c.me() is .Some(at) { value = (c.cast.players.slab.items[at].body.x >> 7) + c.base_x } }
+            19 => { if c.me() is .Some(at) { value = (c.cast.players.slab.items[at].body.z >> 7) + c.base_z } }
+            20 => value = a
+            _ => {}
+        }
+        if next_math != 0 {
+            math = next_math
+            continue
+        }
+        match math {
+            0 => sum += value
+            1 => sum -= value
+            2 => { if value != 0 { sum = div(sum, value) } }
+            _ => sum *= value
+        }
+        math = 0
+    }
+    -1
+}
+
+/// Starts the animations of an interface over.
+pub fn Client.restart_anims(mut c: Client, id: i32) {
+    let children = c.ui.all.at(id).children.clone()
+    for child in children {
+        if !c.ui.all.has(child.id) { continue }
+        c.ui.all.rows[child.id.to_u64()].anim_frame = 0
+        c.ui.all.rows[child.id.to_u64()].anim_cycle = 0
+    }
+}
+
+/// Runs the animations of an interface on, and returns whether one shows another frame.
+pub fn Client.animate_interface(mut c: Client, id: i32) -> bool {
+    let changed = false
+    let children = c.ui.all.at(id).children.clone()
+    for child in children {
+        let com: view Component = c.ui.all.at(child.id)
+        if com.kind != MODEL || com.anim == -1 && com.anim_on == -1 { continue }
+        let anim = if c.is_active(com) { com.anim_on } else { com.anim }
+        if anim == -1 { continue }
+        let s: view SeqType = c.cast.lib.kinds.seqs.at(anim)
+        let frame = com.anim_frame
+        let cycle = com.anim_cycle + c.world_update
+        while cycle > s.delay(c.cast.lib.frames, frame) {
+            cycle -= s.delay(c.cast.lib.frames, frame) + 1
+            frame += 1
+            if frame >= s.len() {
+                frame -= s.loops
+                if frame < 0 || frame >= s.len() { frame = 0 }
+            }
+            changed = true
+        }
+        c.ui.all.rows[child.id.to_u64()].anim_frame = frame
+        c.ui.all.rows[child.id.to_u64()].anim_cycle = cycle
+    }
+    changed
+}
+
+/// The first component with this client code, or -1.
+pub fn Components.with_code(ui: Components, code: i32) -> i32 {
+    for com in ui.all.rows { if com.client_code == code { return com.id } }
+    -1
+}
+
+/// Fills in a component whose content the client knows.
+pub fn Client.fill_in(mut c: Client, id: i32) {
+    let code = c.ui.all.at(id).client_code
+    let row = friend_row(code)
+    let at = id.to_u64()
+    if row != -1 {
+        let (text, live) = c.friend_text(code, row)
+        c.ui.all.rows[at].text = text
+        c.ui.all.rows[at].button = if live { BUTTON_OK } else { 0 }
+        return
+    }
+    if code >= CC_IGNORES_START && code <= CC_IGNORES_END {
+        let i = (code - CC_IGNORES_START).to_u64()
+        let known = c.friend_state != 0 && i < c.ignores.len()
+        c.ui.all.rows[at].text = if known { name_of(c.ignores[i]) } else if c.friend_state != 0 { "" } else { match i { 0 => "Loading ignore list", 1 => "Please wait...", _ => "" } }
+        c.ui.all.rows[at].button = if known { BUTTON_OK } else { 0 }
+        return
+    }
+    match code {
+        CC_FRIENDS_SIZE | CC_IGNORES_SIZE => {
+            let count = if code == CC_IGNORES_SIZE { c.ignores.len() } else if c.friend_state == 2 { c.friends.len() } else { 0 }
+            c.ui.all.rows[at].scroll_height = max(count.to_i32() * 15 + 20, c.ui.all.rows[at].height + 1)
+        }
+        CC_DESIGN_PREVIEW => c.show_design(id)
+        CC_SWITCH_TO_MALE | CC_SWITCH_TO_FEMALE => {
+            if c.design_buttons[0] == -1 { c.design_buttons = [c.ui.all.rows[at].graphic, c.ui.all.rows[at].graphic_on] }
+            c.ui.all.rows[at].graphic = c.design_buttons[if c.design_male == (code == CC_SWITCH_TO_MALE) { 1u64 } else { 0 }]
+        }
+        CC_REPORT_INPUT => c.ui.all.rows[at].text = "${c.report_input}${if c.cast.cycle % 20 < 10 { "|" } else { " " }}"
+        CC_MOD_MUTE => {
+            if c.staff_level < 1 {
+                c.ui.all.rows[at].text = ""
+            } else {
+                c.ui.all.rows[at].colour = if c.report_mute { RED } else { WHITE }
+                c.ui.all.rows[at].text = "Moderator option: Mute player for 48 hours: <${if c.report_mute { "ON" } else { "OFF" }}>"
+            }
+        }
+        CC_LAST_LOGIN_INFO | CC_LAST_LOGIN_INFO2 => c.ui.all.rows[at].text = c.login_text()
+        CC_UNREAD_MESSAGES => {
+            c.ui.all.rows[at].colour = if c.unread == 0 { YELLOW } else { GREEN }
+            c.ui.all.rows[at].text = "${c.unread} unread message${if c.unread == 1 { "" } else { "s" }}"
+        }
+        CC_RECOVERY1 | CC_RECOVERY2 | CC_RECOVERY3 => c.ui.all.rows[at].text = c.recovery_text((code - CC_RECOVERY1).to_u64())
+        _ => {}
+    }
+}
+
+/// What a row of the friend list says, and whether it can be clicked.
+priv fn Client.friend_text(c: Client, code: i32, row: i32) -> (str, bool) {
+    let names = code <= CC_FRIENDS_END || code >= CC_FRIENDS2_START && code <= CC_FRIENDS2_END
+    if names && c.friend_state != 2 {
+        if code == CC_FRIENDS_START && c.friend_state == 0 { return ("Loading friend list", false) }
+        if code == CC_FRIENDS_START && c.friend_state == 1 { return ("Connecting to friendserver", false) }
+        if code == CC_FRIENDS_START + 1 { return ("Please wait...", false) }
+    }
+    if c.friend_state != 2 || row.to_u64() >= c.friends.len() { return ("", false) }
+    let f: view Friend = c.friends[row.to_u64()]
+    if names { return (f.name.clone(), true) }
+    let colour = if f.node == c.setup.node { "@gre@" } else { "@yel@" }
+    (if f.node == 0 { "@red@Offline" } else { "${colour}World-${f.node - 9}" }, true)
+}
+
+/// Bytes of an address with dots between.
+pub fn address_text(address: i32) -> str { "${address >> 24 & 255}.${address >> 16 & 255}.${address >> 8 & 255}.${address & 255}" }
+
+priv fn Client.login_text(c: Client) -> str {
+    if c.last_address == 0 { return "" }
+    let when = match c.login_days { 0 => "earlier today", 1 => "yesterday", _ => "${c.login_days} days ago" }
+    let address = address_text(c.last_address)
+    // The server gives a local address for someone who does not want it shown.
+    let from = if address.starts_with("127.") { "" } else { " from: ${if c.last_host.is_empty() { address } else { c.last_host.clone() }}" }
+    "You last logged in $when$from"
+}
+
+/// Line `line` of what the welcome screen says about password recovery. 200 days stand for never
+/// set, 201 for a page about something else.
+priv fn Client.recovery_text(c: Client, line: u64) -> str {
+    if c.recovery_days == 201 {
+        if c.members_warning != 1 { return "" }
+        return [
+            "@yel@This is a non-members world: @whi@Since you are a member we",
+            "@whi@recommend you use a members world instead. You may use",
+            "@whi@this world but member benefits are unavailable whilst here.",
+        ][line].clone()
+    }
+    if line == 2 { return "Do this from the 'account management' area on our front webpage" }
+    if c.recovery_days == 200 {
+        return if line == 0 { "You have not yet set any password recovery questions." } else { "We strongly recommend you do so now to secure your account." }
+    }
+    if line == 1 { return "If you do not remember making this change then cancel it immediately" }
+    "${match c.recovery_days { 0 => "Earlier today", 1 => "Yesterday", _ => "${c.recovery_days} days ago" }} you changed your recovery questions"
+}
+
+/// Closes the windows that are open, and tells the server.
+pub fn Client.close_modal(mut c: Client) {
+    c.send(OUT_CLOSE_MODAL)
+    if c.side_modal != -1 {
+        c.side_modal = -1
+        c.redraw_side = true
+        c.paused_button = false
+        c.redraw_tabs = true
+    }
+    if c.chat_modal != -1 {
+        c.chat_modal = -1
+        c.redraw_chat = true
+        c.paused_button = false
+    }
+    c.main_modal = -1
+}
+
+/// Asks for a line of text in the chat box.
+pub fn Client.ask(mut c: Client, kind: i32, header: str) {
+    c.redraw_chat = true
+    c.dialog_open = false
+    c.social_open = true
+    c.social_input = ""
+    c.social_kind = kind
+    c.social_header = header.clone()
+}
+
+/// Opens the window for reporting `name`.
+pub fn Client.open_report(mut c: Client, name: str) {
+    if c.main_modal != -1 {
+        c.add_line(LINE_GAME, "Please close the interface you have open before using 'report abuse'", "")
+        return
+    }
+    c.close_modal()
+    c.report_input = name.clone()
+    c.report_mute = false
+    let input = c.ui.with_code(CC_REPORT_INPUT)
+    if input == -1 { return }
+    c.main_modal = c.ui.all.at(input).layer
+    c.report_widget = c.main_modal
+}
+
+/// Does what the client itself does for a button, and returns whether the server hears of it too.
+pub fn Client.press_button(mut c: Client, code: i32) -> bool {
+    match code {
+        CC_ADD_FRIEND => { if c.friend_state == 2 { c.ask(ASK_ADD_FRIEND, "Enter name of friend to add to list") } }
+        CC_DEL_FRIEND => { if c.friend_state == 2 { c.ask(ASK_DEL_FRIEND, "Enter name of friend to delete from list") } }
+        CC_LOGOUT => {
+            c.logout_timer = 250
+            return true
+        }
+        CC_ADD_IGNORE => c.ask(ASK_ADD_IGNORE, "Enter name of player to add to list")
+        CC_DEL_IGNORE => c.ask(ASK_DEL_IGNORE, "Enter name of player to delete from list")
+        CC_SWITCH_TO_MALE | CC_SWITCH_TO_FEMALE => {
+            let male = code == CC_SWITCH_TO_MALE
+            if c.design_male == male { return false }
+            c.design_male = male
+            c.check_design()
+        }
+        CC_ACCEPT_DESIGN => {
+            c.send_design()
+            return true
+        }
+        CC_MOD_MUTE => c.report_mute = !c.report_mute
+        k if k >= CC_CHANGE_HEAD_L && k <= CC_CHANGE_FEET_R => c.change_part((k - CC_CHANGE_HEAD_L) / 2, k & 1 == 1)
+        k if k >= CC_RECOLOUR_HAIR_L && k <= CC_RECOLOUR_SKIN_R => c.change_colour(((k - CC_RECOLOUR_HAIR_L) / 2).to_u64(), k & 1 == 1)
+        k if k >= CC_REPORT_RULE1 && k <= CC_REPORT_RULE12 => {
+            c.close_modal()
+            if c.report_input.is_empty() { return false }
+            c.send(OUT_SEND_SNAPSHOT)
+            c.out.p8(rsio.to_base37(c.report_input))
+            c.out.p1(k - CC_REPORT_RULE1)
+            c.out.p1(if c.report_mute { 1 } else { 0 })
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Follows variable `id` where the client itself uses it.
+pub fn Client.var_changed(mut c: Client, id: i32) needs { webhost.Browser } {
+    let value = cell(c.cast.vars, id)
+    match c.cast.lib.kinds.varps.at(id).clientcode {
+        1 => {
+            if value >= 1 && value <= 4 { c.r.set_brightness(1.0 - value.to_f64() / 10.0) }
+            c.cast.lib.obj_icons.clear()
+            c.redraw_all = true
+        }
+        3 => c.set_music_volume(value)
+        4 => c.set_effect_volume(value)
+        5 => c.one_button = value
+        6 => c.chat_effects = value
+        8 => {
+            c.split_private = value
+            c.redraw_chat = true
+        }
+        9 => c.bank_mode = value
+        _ => {}
+    }
+}
+
+pub fn Client.set_var(mut c: Client, id: i32, value: i32) needs { webhost.Browser } {
+    if id.to_u64() >= c.cast.vars.len() || c.cast.vars[id.to_u64()] == value { return }
+    c.cast.vars[id.to_u64()] = value
+    c.var_changed(id)
+    c.redraw_side = true
+}

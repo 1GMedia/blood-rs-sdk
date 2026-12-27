@@ -104,17 +104,23 @@ export async function start(url, args = '', canvas = document.getElementById('ca
         return 1;
     }
 
+    const key = kind => ev => {
+        const bits = ev.ctrlKey | ev.shiftKey << 1 | (!ev.code && !ev.isTrusted) << 2;
+        if (send(kind, bits, 0, 0, utf8.encode(ev.key))) ev.preventDefault();
+    };
+
     const env = {
         host_log: (level, p, n) => (level ? console.warn : console.log)(str(p, n)),
         host_info(p, n) {
             const name = str(p, n);
             const touch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
-            return keep(utf8.encode(name === 'agent' ? navigator.userAgent : name === 'touch' ? touch ? '1' : ''
-                : name === 'hidden' ? document.hidden ? '1' : '' : location[name]));
+            const flags = { touch, hidden: document.hidden, fullscreen: document.fullscreenElement };
+            return keep(utf8.encode(name === 'agent' ? navigator.userAgent : name in flags ? flags[name] ? '1' : '' : location[name]));
         },
         host_take: (p, n) => bytes(p, n).set(pending),
         host_reply: (p, n) => { answer = JSON.parse(str(p, n)); },
         host_random: () => Math.random(),
+        host_now: () => performance.now(),
         host_open_url: (p, n) => { window.open(str(p, n), '_blank'); },
         host_copy_text: (p, n) => { navigator.clipboard?.writeText(str(p, n)).catch(console.warn); },
 
@@ -125,6 +131,12 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             ctx.putImageData(new ImageData(new Uint8ClampedArray(e.memory.buffer, p >>> 0, w * h * 4), w, h), x, y),
         host_canvas_fill: (p, n, x, y, w, h) => { ctx.fillStyle = str(p, n); ctx.fillRect(x, y, w, h); },
         host_canvas_stroke: (p, n, x, y, w, h) => { ctx.lineWidth = 1; ctx.strokeStyle = str(p, n); ctx.strokeRect(x, y, w, h); },
+        host_canvas_round(p, n, x, y, w, h, r) {
+            ctx.fillStyle = str(p, n);
+            ctx.beginPath();
+            ctx.roundRect(x, y, w, h, r);
+            ctx.fill();
+        },
         host_canvas_text(fp, fn, cp, cn, p, n, x, y) {
             ctx.font = str(fp, fn);
             ctx.fillStyle = str(cp, cn);
@@ -247,6 +259,16 @@ export async function start(url, args = '', canvas = document.getElementById('ca
                 if (send(DOM, tag, ev.clientX, ev.clientY, utf8.encode(ev.target.value ?? ''))) ev.preventDefault();
             });
         },
+        host_dom_keys(p, n) {
+            const el = byId(p, n);
+            for (const [name, kind] of [['keydown', KEY_DOWN], ['keyup', KEY_UP]]) el?.addEventListener(name, key(kind));
+            // Android names no keys while typing; it reports the text instead.
+            el?.addEventListener('input', ev => {
+                if (navigator.userAgent.includes('Android') && ev.inputType === 'insertText' && ev.data) {
+                    for (const kind of [KEY_DOWN, KEY_UP]) send(kind, 0, 0, 0, utf8.encode(ev.data));
+                }
+            });
+        },
         host_page_call: (p, n, value) => { window[str(p, n)]?.(value); },
     };
 
@@ -261,11 +283,7 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             const r = canvas.getBoundingClientRect();
             return new Uint8Array(new Float64Array([r.left, r.top, r.width, r.height, innerWidth, innerHeight, document.fullscreenElement ? 1 : 0]).buffer);
         };
-        const mouse = kind => ev => { if (send(kind, ev.button, ev.clientX, ev.clientY, bounds())) ev.preventDefault(); };
-        const key = kind => ev => {
-            const bits = ev.ctrlKey | ev.shiftKey << 1 | (!ev.code && !ev.isTrusted) << 2;
-            if (send(kind, bits, 0, 0, utf8.encode(ev.key))) ev.preventDefault();
-        };
+        const mouse = kind => ev => { if (send(kind, ev.button & 255 | (ev.pointerType && ev.pointerType !== 'mouse') << 8, ev.clientX, ev.clientY, bounds())) ev.preventDefault(); };
         const on = (target, kinds) => { for (const [name, run] of Object.entries(kinds)) target.addEventListener(name, run, { passive: false }); };
         on(canvas, {
             mousedown: mouse(MOUSE_DOWN), mouseup: mouse(MOUSE_UP),

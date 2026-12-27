@@ -1,0 +1,160 @@
+namespace client
+
+/// Client codes of the market's search interface.
+pub const SEARCH_FIELD: i32 = 30400
+pub const SEARCH_CLEAR: i32 = 30401
+/// Its text is the query the shown results answer.
+pub const SEARCH_RECEIPT: i32 = 30402
+pub const RESULT_BUTTON: i32 = 30410
+pub const RESULT_ICON: i32 = 30440
+priv const RESULTS: i32 = 12
+priv const PLACEHOLDER: str = "Type the name of an item..."
+priv const MAX_QUERY: u64 = 48
+/// How long typing must pause before the query goes to the server, in milliseconds.
+priv const SETTLE: f64 = 180.0
+
+/// Searching the market by typing. Its one timer is the game's turn, so closing the interface or
+/// logging out leaves nothing that could send later.
+pub struct Market {
+    /// The search field on the screen, or -1.
+    field: i32 = -1
+    root: i32 = -1
+    query: str = ""
+    changed: bool = false
+    changed_at: f64 = 0.0
+}
+
+/// What one is to send: a query, and the result chosen from its answer or 0.
+@derive(Eq)
+pub struct Search { pub query: str, pub item: i32 }
+
+/// The component with this client code that shows inside `root`, or -1.
+pub fn Components.find_shown(ui: Components, root: i32, code: i32) -> i32 { ui.find_within(root, code, 0) }
+
+priv fn Components.find_within(ui: Components, id: i32, code: i32, depth: i32) -> i32 {
+    let com: view Component = ui.all.at(id)
+    if com.id == -1 || depth > 12 || com.kind == LAYER && com.hide { return -1 }
+    if com.client_code == code { return id }
+    for child in com.children {
+        let found = ui.find_within(child.id, code, depth + 1)
+        if found != -1 { return found }
+    }
+    -1
+}
+
+/// The search that a click on component `id` would send for the item it shows.
+pub fn Components.shown_result(ui: Components, root: i32, id: i32) -> Option<Search> {
+    let i = ui.all.at(id).client_code - RESULT_BUTTON
+    if i < 0 || i >= RESULTS || ui.find_shown(root, SEARCH_FIELD) == -1 { return .None }
+    let icon = ui.find_shown(root, RESULT_ICON + i)
+    let receipt = ui.find_shown(root, SEARCH_RECEIPT)
+    if icon == -1 || receipt == -1 || ui.all.at(icon).slots.is_empty() { return .None }
+    let item = ui.all.at(icon).slots[0].obj - 1
+    if item <= 0 { return .None }
+    .Some(Search { query: ui.all.at(receipt).text.clone(), item })
+}
+
+/// Looks for the search field in the interface `root`, and returns what is due to be sent.
+pub fn Market.sync(mut m: Market, mut ui: Components, root: i32, off: bool, now: f64) -> Option<Search> {
+    let field = if off { -1 } else { ui.find_shown(root, SEARCH_FIELD) }
+    if field == -1 {
+        m.field = -1
+        m.changed = false
+        m.root = -1
+        return .None
+    }
+    if m.field == -1 {
+        let receipt = ui.find_shown(root, SEARCH_RECEIPT)
+        let text = ui.all.at(field).text.clone()
+        m.query = if receipt != -1 { ui.all.at(receipt).text.clone() } else if text == PLACEHOLDER { "" } else { move text }
+        m.changed = false
+    }
+    m.field = field
+    m.root = root
+    let due = if m.changed && now - m.changed_at >= SETTLE { m.flush() } else { .None }
+    m.paint(mut ui)
+    due
+}
+
+priv fn Market.paint(m: Market, mut ui: Components) {
+    if !ui.all.has(m.field) { return }
+    let n = m.query.len()
+    ui.all.rows[m.field.to_u64()].text = if n == 0 { PLACEHOLDER } else if n > 32 { "...${m.query[n - 32..]}*" } else { "${m.query}*" }
+}
+
+priv fn Market.flush(mut m: Market) -> Option<Search> {
+    if m.field == -1 || !m.changed { return .None }
+    m.changed = false
+    .Some(Search { query: m.query.clone(), item: 0 })
+}
+
+priv fn may_type(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == ' ' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '-'
+}
+
+/// Searches for `query` as if it had been typed, or returns `.None` when that is not possible now.
+pub fn Market.set_query(mut m: Market, mut ui: Components, query: str) -> Option<Search> {
+    if m.field == -1 || query.len() > MAX_QUERY { return .None }
+    for i in 0..query.len() { if !may_type(query.byte(i)) { return .None } }
+    m.query = query.clone()
+    m.changed = true
+    m.paint(mut ui)
+    m.flush()
+}
+
+pub fn Market.is_open(m: Market) -> bool { m.field != -1 }
+
+/// Handles a key while the search is open, so that none of them reach the chat.
+pub fn Market.key(mut m: Market, mut ui: Components, key: i32, now: f64) -> Option<Search> {
+    if key == KEY_ENTER || key == 13 { return m.flush() }
+    if key == KEY_BACK || key == 127 {
+        if m.query.is_empty() { return .None }
+        drop_last(mut m.query)
+    } else if key >= 32 && key <= 126 && may_type(key.to_u8()) && m.query.len() < MAX_QUERY {
+        m.query.push(char_text(key))
+    } else {
+        return .None
+    }
+    m.changed = true
+    m.changed_at = now
+    m.paint(mut ui)
+    .None
+}
+
+/// Handles a click on component `id`: whether that was the search's own, and what to send for it.
+pub fn Market.click(mut m: Market, mut ui: Components, id: i32) -> (bool, Vec<Search>) {
+    if m.field == -1 { return (false, []) }
+    let code = ui.all.at(id).client_code
+    let out: Vec<Search> = []
+    if code == SEARCH_FIELD { return (true, move out) }
+    if code == SEARCH_CLEAR {
+        m.query = ""
+        m.changed = true
+        if m.flush() is .Some(s) { out.push(Search { query: s.query.clone(), item: s.item }) }
+        m.paint(mut ui)
+        return (true, move out)
+    }
+    if m.flush() is .Some(s) { out.push(Search { query: s.query.clone(), item: s.item }) }
+    if code < RESULT_BUTTON || code >= RESULT_BUTTON + RESULTS { return (false, move out) }
+    if ui.shown_result(m.root, id) is .Some(s) && s.query == m.query { out.push(Search { query: s.query.clone(), item: s.item }) }
+    (true, move out)
+}
+
+pub fn Client.send_search(mut c: Client, s: Search) {
+    c.send(OUT_MARKET_SEARCH)
+    c.out.p1(s.query.len().to_i32() + 3)
+    c.out.pjstr(s.query)
+    c.out.p2(s.item)
+}
+
+/// Gives a click to the market's search, and returns whether it was for it.
+pub fn Client.click_market(mut c: Client, id: i32) -> bool {
+    c.sync_market()
+    let (mine, searches) = c.market.click(mut c.ui, id)
+    for s in searches { c.send_search(s) }
+    mine
+}
+
+pub fn Client.sync_market(mut c: Client) {
+    if c.market.sync(mut c.ui, c.main_modal, c.dialog_open, c.date) is .Some(s) { c.send_search(s) }
+}

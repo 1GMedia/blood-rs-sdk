@@ -1,0 +1,100 @@
+namespace client
+
+/// How long the map may take before that is reported, in milliseconds.
+priv const SLOW_SCENE: f64 = 360000.0
+
+
+/// Tells the player to wait, over whatever the game showed.
+pub fn Client.show_loading(mut c: Client) needs { webhost.Browser } {
+    c.fonts[P12].centre(mut c.areas.game, "Loading - please wait.", 257, 151, BLACK)
+    c.fonts[P12].centre(mut c.areas.game, "Loading - please wait.", 256, 150, WHITE)
+    show(c.areas.game, mut c.areas.scratch, 4, 4)
+}
+
+/// Builds the map once all of it is here, and the minimap whenever the level changes.
+pub fn Client.scene_turn(mut c: Client) needs { webhost.Browser } {
+    if c.setup.low_mem && c.scene_state == 2 && c.built_level != c.level {
+        c.show_loading()
+        c.scene_state = 1
+        c.scene_start = c.now
+    }
+    if c.scene_state == 1 {
+        let missing = c.check_scene()
+        if missing != 0 && c.now - c.scene_start > SLOW_SCENE {
+            webhost.log("glcfb $missing,${c.setup.low_mem},${c.demand.remaining()},${c.level},${c.centre_zone_x},${c.centre_zone_z}")
+            c.scene_start = c.now
+        }
+    }
+    if c.scene_state == 2 && c.level != c.minimap_level {
+        c.minimap_level = c.level
+        c.draw_minimap()
+    }
+}
+
+/// Builds the map if everything is here, or says what is missing.
+priv fn Client.check_scene(mut c: Client) -> i32 {
+    for p in c.map_parts {
+        if p.land.is_none() && p.land_file != -1 { return -1 }
+        if p.locs.is_none() && p.loc_file != -1 { return -2 }
+    }
+    let ready = true
+    for p in c.map_parts { if p.locs is .Some(src) && !map_ready(mut c.cast.lib, src, (p.square >> 8) * 64 - c.base_x, (p.square & 0xff) * 64 - c.base_z, c.setup.low_mem) { ready = false } }
+    if !ready { return -3 }
+    if c.awaiting_players { return -4 }
+    c.scene_state = 2
+    c.built_level = c.level
+    c.build_map()
+    c.send(OUT_MAP_BUILD_COMPLETE)
+    0
+}
+
+priv fn Client.build_map(mut c: Client) {
+    c.minimap_level = -1
+    c.cast.effects.clear()
+    c.cast.projectiles.clear()
+    c.cast.locs.clear()
+    c.r.drop_texels()
+    c.cast.lib.forget_models()
+    c.world.clear()
+    for w in mut c.walk { w.reset() }
+
+    let low = c.world.low_mem
+    // The underground pass is drawn in full.
+    for p in c.map_parts { if p.square >> 8 == 33 && p.square & 0xff >= 71 && p.square & 0xff <= 73 { low = false } }
+    let level = if low { c.level } else { 0 }
+    let build = MapBuild.new(low, level)
+    c.world.start_at(level)
+    let origin_x = (c.centre_zone_x - 6) * 8
+    let origin_z = (c.centre_zone_z - 6) * 8
+
+    c.send(OUT_NO_TIMEOUT)
+    for p in c.map_parts { if p.land is .Some(src) { build.read_ground(mut c.world, c.r, src, origin_x, origin_z, (p.square >> 8) * 64 - c.base_x, (p.square & 0xff) * 64 - c.base_z) } }
+    if c.centre_zone_z < 800 {
+        for p in c.map_parts { if p.land.is_none() { build.fade(mut c.world, (p.square >> 8) * 64 - c.base_x, (p.square & 0xff) * 64 - c.base_z, 64, 64) } }
+    }
+    c.send(OUT_NO_TIMEOUT)
+    for p in c.map_parts { if p.locs is .Some(src) { build.read_locs(mut c.world, mut c.cast, c.r, mut c.walk, src, (p.square >> 8) * 64 - c.base_x, (p.square & 0xff) * 64 - c.base_z) } }
+    c.send(OUT_NO_TIMEOUT)
+    build.finish(mut c.world, mut c.r, c.cast.lib.kinds.flos, mut c.walk, mut c.tint, mut c.cast.random)
+    c.send(OUT_NO_TIMEOUT)
+    for x in 0..AREA { for z in 0..AREA { c.show_objects(x, z) } }
+    c.renew_loc_changes()
+
+    c.cast.lib.loc_parts.clear()
+    if c.setup.low_mem { for i in 0..c.demand.count(0) { if c.demand.model_use(i) & 0x79 == 0 { c.cast.lib.files.drop(i.to_u64()) } } }
+    c.demand.clear_prefetches()
+    let (left, right, bottom, top) = if c.on_tutorial_island {
+        (49i32, 50i32, 49i32, 50i32)
+    } else {
+        ((c.centre_zone_x - 6) / 8 - 1, (c.centre_zone_x + 6) / 8 + 1, (c.centre_zone_z - 6) / 8 - 1, (c.centre_zone_z + 6) / 8 + 1)
+    }
+    for x in left..right + 1 {
+        for z in bottom..top + 1 {
+            if x != left && x != right && z != bottom && z != top { continue }
+            for kind in 0..2i32 {
+                let file = c.demand.map_file(x, z, kind)
+                if file != -1 { c.demand.prefetch(MAPS, file) }
+            }
+        }
+    }
+}

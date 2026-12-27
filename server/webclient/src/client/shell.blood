@@ -1,0 +1,378 @@
+namespace client
+
+/// Keys in `Shell.held` and the key queue that are not characters.
+pub const KEY_LEFT: i32 = 1
+pub const KEY_RIGHT: i32 = 2
+pub const KEY_UP: i32 = 3
+pub const KEY_DOWN: i32 = 4
+pub const KEY_CTRL: i32 = 5
+pub const KEY_BACK: i32 = 8
+pub const KEY_TAB: i32 = 9
+pub const KEY_ENTER: i32 = 10
+pub const KEY_HOME: i32 = 1000
+pub const KEY_F1: i32 = 1008
+
+/// Turns of the game a second of 256ths: how far one frame may catch up.
+priv const FULL: i32 = 256
+/// The pointer event came from a finger or a pen.
+priv const TOUCH: i32 = 256
+
+/// What the player does with the mouse and keys, and how fast the game runs.
+pub struct Shell {
+    /// Milliseconds a turn takes.
+    pub turn: i32 = 14
+    pub target_fps: i32 = 50
+    pub fps: i32 = 0
+    starts: [f64; 10] = [0.0; 10]
+    at: u64 = 0
+    ratio: i32 = 256
+    delta: i32 = 1
+    count: i32 = 0
+    began: f64 = 0.0
+
+    pub focus: bool = true
+    pub last_input: f64 = 0.0
+    pub mouse_x: i32 = 0
+    pub mouse_y: i32 = 0
+    /// The button that is down: 0 none, 1 left, 2 right.
+    pub button: i32 = 0
+    /// The click of this turn.
+    pub click: Click = Click {}
+    next_click: Click = Click {}
+    pub held: Vec<bool> = Vec.filled(128, false)
+    pub keys: Vec<i32> = []
+    next_key: u64 = 0
+
+    pub mobile: bool = false
+    touch: Touch = Touch {}
+    /// When to let go of the button after a tap, or 0.
+    release: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Click { pub button: i32 = 0, pub x: i32 = 0, pub y: i32 = 0, pub time: f64 = 0.0 }
+
+/// A finger on the screen: where it came down, where it was and where it is.
+@derive(Copy)
+priv struct Touch {
+    from_x: i32 = 0
+    from_y: i32 = 0
+    was_x: i32 = 0
+    was_y: i32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    time: f64 = 0.0
+    in_game: bool = false
+    in_side: bool = false
+    in_chat: bool = false
+    dragging: bool = false
+    panning: bool = false
+}
+
+priv fn Touch.moved(t: Touch, size: i32) -> bool { abs(t.from_x - t.x) > size || abs(t.from_y - t.y) > size }
+
+/// The next key that was pressed, or -1.
+pub fn Shell.poll_key(mut s: Shell) -> i32 {
+    if s.next_key >= s.keys.len() { return -1 }
+    s.next_key += 1
+    s.keys[s.next_key - 1]
+}
+
+pub fn Shell.set_fps(mut s: Shell, rate: i32) { s.turn = 1000 / max(rate, 1) }
+
+pub fn Shell.click_in(s: Shell, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
+    s.click.x >= x1 && s.click.x <= x2 && s.click.y >= y1 && s.click.y <= y2
+}
+
+pub fn Shell.mouse_in(s: Shell, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
+    s.mouse_x >= x1 && s.mouse_x <= x2 && s.mouse_y >= y1 && s.mouse_y <= y2
+}
+
+/// Starts the clock.
+pub fn Shell.start(mut s: Shell, now: f64) { s.starts = [now; 10] }
+
+/// Works out how many turns the next frame runs, and returns how long to wait before it.
+pub fn Shell.pace(mut s: Shell, now: f64) -> f64 {
+    let was_ratio = s.ratio
+    let was_delta = s.delta
+    s.ratio = 300
+    s.delta = 1
+    s.began = now
+    let start = s.starts[s.at]
+    if start == 0.0 {
+        s.ratio = was_ratio
+        s.delta = was_delta
+    } else if now > start {
+        s.ratio = ((s.turn * 2560).to_f64() / (now - start)).to_i32()
+    }
+    if s.ratio < 25 {
+        s.ratio = 25
+    } else if s.ratio > FULL {
+        s.ratio = FULL
+        s.delta = s.turn - ((now - start) / 10.0).to_i32()
+    }
+    s.delta = min(s.delta, s.turn)
+    s.starts[s.at] = now
+    s.at = (s.at + 1) % 10
+    if s.delta > 1 { for i in 0..10 { if s.starts[i] != 0.0 { s.starts[i] += s.delta.to_f64() } } }
+    s.delta = max(s.delta, 1)
+    s.delta.to_f64()
+}
+
+/// Takes the click that came since the last turn, and returns whether another turn is due.
+pub fn Shell.begin_turn(mut s: Shell) -> bool {
+    if s.count >= FULL {
+        s.count &= 0xff
+        s.fps = s.ratio * 1000 / (s.turn * FULL)
+        return false
+    }
+    s.click = s.next_click
+    s.next_click.button = 0
+    s.next_key = 0
+    true
+}
+
+pub fn Shell.end_turn(mut s: Shell) {
+    s.keys.clear()
+    s.next_key = 0
+    s.count += s.ratio
+}
+
+/// How long a slowed-down game rests after a frame.
+pub fn Shell.rest(s: Shell, now: f64) -> f64 {
+    if s.target_fps >= 50 { return 0.0 }
+    std.f64.max(0.0, 1000.0 / max(s.target_fps, 1).to_f64() - (now - s.began))
+}
+
+/// What a key means to the game: a character, one of the `KEY_` numbers, or 0.
+priv fn key_code(name: str, ctrl: bool) -> i32 {
+    let ch: i32 = match name {
+        "ArrowLeft" => return KEY_LEFT
+        "ArrowRight" => return KEY_RIGHT
+        "ArrowUp" => return KEY_UP
+        "ArrowDown" => return KEY_DOWN
+        "Control" => return KEY_CTRL
+        "Backspace" | "Delete" => return KEY_BACK
+        "Tab" => return KEY_TAB
+        "Enter" => return KEY_ENTER
+        "Home" => 1000
+        "End" => 1001
+        "PageUp" => 1002
+        "PageDown" => 1003
+        "£" => 163
+        _ => if name.len() == 1 { name.byte(0).to_i32() } else { named_key(name) }
+    }
+    if ctrl {
+        if ch >= 'A' && ch <= ']' || ch == '_' {
+            ch -= 64
+        } else if ch >= 'a' && ch <= 'z' {
+            ch -= 96
+        }
+    }
+    if ch < 30 { 0 } else { ch }
+}
+
+priv fn named_key(name: str) -> i32 {
+    if name.starts_with("F") {
+        let n = std.num.parse_u64(name[1..]) ?? 0
+        if n >= 1 && n <= 12 { return KEY_F1 + n.to_i32() - 1 }
+    }
+    65535
+}
+
+/// Handles a key, and returns whether to keep it from the browser.
+pub fn Shell.key(mut s: Shell, now: f64, name: str, bits: i32, down: bool) -> bool {
+    s.last_input = now
+    if bits & webhost.KEY_FAKE != 0 { return false }
+    let ch = key_code(name, bits & webhost.KEY_CTRL != 0)
+    if ch > 0 && ch < 128 { s.held[ch.to_u64()] = down }
+    if down && ch > 4 && s.keys.len() < 127 { s.keys.push(ch) }
+    name != "F11" && name != "F12"
+}
+
+priv fn Shell.release_arrows(mut s: Shell) { for i in 1..5 { s.held[i] = false } }
+
+/// Forgets a click that was under way.
+priv fn Shell.drop_click(mut s: Shell) {
+    s.next_click = Click { x: -1, y: -1, time: s.next_click.time }
+    s.button = 0
+}
+
+pub fn Client.pointer(mut c: Client, kind: webhost.EventKind, id: i32, a: f64, b: f64, data: [u8]) needs { webhost.Browser } {
+    if (a < 0.0 || b < 0.0) && kind != .MouseUp && kind != .PointerUp && kind != .PointerLeave { return }
+    let (x, y) = webhost.Bounds.of(data).to_canvas(a, b, c.width, c.height)
+    let touch = id & TOUCH != 0
+    match kind {
+        .MouseDown => {
+            c.shell.last_input = c.now
+            c.shell.mouse_x = x
+            c.shell.mouse_y = y
+            c.shell.button = if id & 255 == 2 { 2 } else { 1 }
+            c.shell.next_click = Click { button: c.shell.button, x, y, time: c.date }
+        }
+        .MouseUp => {
+            c.shell.last_input = c.now
+            c.shell.button = 0
+            c.shell.mouse_x = x
+            c.shell.mouse_y = y
+        }
+        .PointerEnter | .PointerMove if !touch => {
+            if kind == .PointerMove { c.shell.last_input = c.now }
+            c.shell.mouse_x = x
+            c.shell.mouse_y = y
+        }
+        .PointerLeave => {
+            c.shell.last_input = c.now
+            if touch {
+                c.shell.release_arrows()
+            } else {
+                c.shell.mouse_x = -1
+                c.shell.mouse_y = -1
+                c.shell.drop_click()
+            }
+        }
+        .PointerDown | .PointerEnter => {
+            if kind == .PointerDown && c.keyboard.covers(x, y) && !c.shell.touch.moved(20) { return }
+            if touch { c.touch_start(x, y, a.to_i32(), b.to_i32(), kind == .PointerDown) }
+        }
+        .PointerUp => {
+            if c.keyboard.covers(x, y) && !c.shell.touch.moved(20) {
+                let name = c.keyboard.press(x, y, c.now)
+                if !name.is_empty() {
+                    let _ = c.shell.key(c.now, name, 0, true)
+                    let _ = c.shell.key(c.now, name, 0, false)
+                }
+                return
+            }
+            if touch { c.touch_end(x, y, a.to_i32(), b.to_i32()) }
+        }
+        .PointerMove => c.touch_move(x, y, a.to_i32(), b.to_i32())
+        _ => {}
+    }
+}
+
+/// A finger that comes down is not a click yet: what it does next decides.
+priv fn Client.touch_start(mut c: Client, x: i32, y: i32, screen_x: i32, screen_y: i32, down: bool) {
+    c.shell.last_input = c.now
+    c.shell.drop_click()
+    c.shell.mouse_x = x
+    c.shell.mouse_y = y
+    let in_chat = if down { c.over_chat_scrollbar() } else { c.shell.touch.in_chat }
+    let t = c.shell.touch
+    c.shell.touch = Touch {
+        from_x: screen_x
+        from_y: screen_y
+        was_x: screen_x
+        was_y: screen_y
+        x: screen_x
+        y: screen_y
+        time: c.now
+        in_game: c.ingame && c.shell.mouse_in(4, 4, 516, 338)
+        in_side: c.ingame && c.shell.mouse_in(553, 205, 743, 466)
+        in_chat
+        dragging: t.dragging
+        panning: t.panning
+    }
+}
+
+priv fn Client.touch_move(mut c: Client, x: i32, y: i32, screen_x: i32, screen_y: i32) {
+    c.shell.last_input = c.now
+    c.shell.mouse_x = x
+    c.shell.mouse_y = y
+    c.shell.touch.x = screen_x
+    c.shell.touch.y = screen_y
+    let t = c.shell.touch
+    if !t.dragging {
+        let covered = c.main_modal != -1
+        if c.keyboard.covers(x, y) && t.moved(20) {
+            if c.keyboard.move_to(x, y, c.now) { c.redraw_all = true }
+        } else if t.in_game && !covered && t.moved(20) {
+            // Dragging the world turns the camera, as the arrow keys do.
+            c.shell.touch.panning = true
+            let dx = t.was_x - screen_x
+            let dy = t.was_y - screen_y
+            if dx != 0 {
+                c.shell.held[KEY_LEFT.to_u64()] = dx < 0
+                c.shell.held[KEY_RIGHT.to_u64()] = dx > 0
+            }
+            if dy != 0 {
+                c.shell.held[KEY_UP.to_u64()] = dy < 0
+                c.shell.held[KEY_DOWN.to_u64()] = dy > 0
+            }
+        } else if (t.in_side || t.in_chat || covered) && t.moved(5) {
+            c.shell.touch.dragging = true
+            c.shell.next_click = Click { button: 1, x, y, time: c.shell.next_click.time }
+            c.shell.button = 1
+        }
+    }
+    c.shell.touch.was_x = screen_x
+    c.shell.touch.was_y = screen_y
+}
+
+priv fn Client.touch_end(mut c: Client, x: i32, y: i32, page_x: i32, page_y: i32) needs { webhost.Browser } {
+    c.shell.last_input = c.now
+    c.shell.mouse_x = x
+    c.shell.mouse_y = y
+    if c.shell.touch.dragging {
+        c.shell.touch.dragging = false
+        c.shell.drop_click()
+    } else if c.shell.touch.panning {
+        c.shell.touch.panning = false
+        c.shell.release_arrows()
+    } else {
+        if !c.keyboard.is_shown() && c.over_text_input() {
+            c.keyboard.show(page_x, page_y)
+        } else if c.keyboard.is_shown() && !c.keyboard.covers(x, y) {
+            c.keyboard.hide()
+            c.redraw_all = true
+        }
+        c.shell.button = if c.now >= c.shell.touch.time + 500.0 { 2 } else { 1 }
+        c.shell.next_click = Click { button: c.shell.button, x, y, time: c.date }
+        c.shell.release = c.now + 40.0
+    }
+}
+
+/// Lets go of the button a while after a tap.
+pub fn Shell.settle(mut s: Shell, now: f64) {
+    if s.release != 0.0 && now >= s.release {
+        s.release = 0.0
+        s.button = 0
+    }
+}
+
+priv fn Client.over_chat_scrollbar(c: Client) -> bool { c.ingame && !c.dialog_open && !c.social_open && c.shell.mouse_in(480, 357, 496, 434) }
+
+/// Whether the mouse is over the box that asks for a number or a name.
+pub fn Client.over_chat_popup(c: Client) -> bool { c.ingame && (c.dialog_open || c.social_open) && c.shell.mouse_in(17, 357, 496, 453) }
+
+priv fn Client.over_text_input(c: Client) -> bool {
+    if !c.ingame { return c.login.screen == .Form && (c.shell.mouse_in(280, 233, 470, 264) || c.shell.mouse_in(280, 264, 558, 284)) }
+    let chat = c.chat_modal == -1 && !c.dialog_open && !c.social_open && c.shell.mouse_in(17, 434, 496, 460)
+    let report = c.main_modal != -1 && c.main_modal == c.report_widget && c.shell.mouse_in(87, 119, 435, 156)
+    chat || report || c.over_chat_popup()
+}
+
+pub fn Client.focus(mut c: Client, on: bool) {
+    c.shell.focus = on
+    if on { c.redraw_all = true } else { c.shell.held = Vec.filled(128, false) }
+}
+
+/// Where the mouse was at each twentieth of a second, for the server.
+pub struct MouseTrack {
+    /// Set once the server asks for it.
+    pub on: bool = false
+    pub points: Vec<(i32, i32)> = []
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub still: i32 = 0
+    /// When the player last clicked.
+    pub clicked: f64 = 0.0
+    pub focused: bool = false
+    last: f64 = 0.0
+}
+
+pub fn MouseTrack.record(mut t: MouseTrack, now: f64, x: i32, y: i32) {
+    if now - t.last < 50.0 { return }
+    t.last = if now - t.last < 1000.0 && t.last != 0.0 { t.last + 50.0 } else { now }
+    if t.points.len() < 500 { t.points.push((x, y)) }
+}

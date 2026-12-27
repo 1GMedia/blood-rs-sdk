@@ -1,0 +1,321 @@
+namespace client
+
+/// Handles a change to one square of the zone at (`zone_x`, `zone_z`).
+pub fn Client.zone_packet(mut c: Client, op: i32) {
+    let at = c.in.g1()
+    let x = c.zone_x + (at >> 4 & 7)
+    let z = c.zone_z + (at & 7)
+    let on_map = inside(x, z)
+    match op {
+        IN_LOC_ADD_CHANGE => {
+            let info = c.in.g1()
+            let id = c.in.g2()
+            if on_map { c.change_loc(x, z, layer_of(info >> 2), id, info >> 2, info & 3, 0, -1) }
+        }
+        IN_LOC_DEL => {
+            let info = c.in.g1()
+            if on_map { c.change_loc(x, z, layer_of(info >> 2), -1, info >> 2, info & 3, 0, -1) }
+        }
+        IN_LOC_ANIM => {
+            let info = c.in.g1()
+            let seq = c.in.g2()
+            if on_map && x < AREA - 1 && z < AREA - 1 { c.animate_loc(x, z, info >> 2, info & 3, seq) }
+        }
+        IN_OBJ_ADD => {
+            let id = c.in.g2()
+            let count = c.in.g2()
+            if on_map { c.drop_obj(x, z, id, count) }
+        }
+        IN_OBJ_REVEAL => {
+            let id = c.in.g2()
+            let count = c.in.g2()
+            let owner = c.in.g2()
+            if on_map && owner != c.self_slot { c.drop_obj(x, z, id, count) }
+        }
+        IN_OBJ_DEL => {
+            let id = c.in.g2() & 0x7fff
+            if !on_map { return }
+            let here = ground_at(c.level, x, z)
+            for i in 0..c.ground[here].len() {
+                if c.ground[here][i].id == id {
+                    let _ = c.ground[here].remove(i) ?? return
+                    break
+                }
+            }
+            c.show_objects(x, z)
+        }
+        IN_OBJ_COUNT => {
+            let id = c.in.g2() & 0x7fff
+            let old = c.in.g2()
+            let count = c.in.g2()
+            if !on_map { return }
+            for o in mut c.ground[ground_at(c.level, x, z)] {
+                if o.id == id && o.count == old {
+                    o.count = count
+                    break
+                }
+            }
+            c.show_objects(x, z)
+        }
+        IN_MAP_PROJANIM => c.launch(x, z)
+        IN_MAP_ANIM => {
+            let spot = c.in.g2()
+            let height = c.in.g1()
+            let delay = c.in.g2()
+            if !on_map { return }
+            let to_x = x * 128 + 64
+            let to_z = z * 128 + 64
+            let y = c.world.ground_height(to_x, to_z, c.level) - height
+            c.cast.effects.push(Effect { spot, level: c.level, x: to_x, z: to_z, y, start: c.cast.cycle + delay })
+        }
+        IN_P_LOCMERGE => c.merge_loc(x, z)
+        IN_SOUND_AREA => {
+            let id = c.in.g2()
+            let info = c.in.g1()
+            let radius = info >> 4
+            let .Some(me) = c.me() else { return }
+            let b: view Body = c.cast.players.slab.items[me].body
+            if abs(b.route_x[0] - x) <= radius && abs(b.route_z[0] - z) <= radius { c.queue_effect(id, info & 7, 0) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Client.drop_obj(mut c: Client, x: i32, z: i32, id: i32, count: i32) {
+    c.ground[ground_at(c.level, x, z)].push(GroundObj { id, count })
+    c.show_objects(x, z)
+}
+
+/// Shows the objects on a square, the most valuable on top.
+pub fn Client.show_objects(mut c: Client, x: i32, z: i32) {
+    let here = ground_at(c.level, x, z)
+    let best: i32 = -99999999
+    let top: u64 = 0
+    for i in 0..c.ground[here].len() {
+        let worth = c.worth(c.ground[here][i])
+        if worth > best {
+            best = worth
+            top = i
+        }
+    }
+    if best == -99999999 {
+        c.world.del_objects(c.level, x, z)
+        return
+    }
+    let first = c.ground[here][top]
+    for i in 0..top { c.ground[here][top - i] = c.ground[here][top - i - 1] }
+    c.ground[here][0] = first
+    let below = GroundObj { id: -1, count: 0 }
+    let between = below
+    for o in c.ground[here] {
+        if o.id == first.id { continue }
+        if below.id == -1 { below = o }
+        if between.id == -1 && o.id != below.id { between = o }
+    }
+    let y = c.world.ground_height(x * 128 + 64, z * 128 + 64, c.level)
+    c.world.set_objects(x, z, y, c.level, x + (z << 7) + 0x60000000, pile(first), pile(between), pile(below))
+}
+
+@overflow(wrap)
+priv fn Client.worth(c: Client, o: GroundObj) -> i32 {
+    let t: view ObjType = c.cast.lib.kinds.objs.at(o.id)
+    if t.stackable { t.cost * (o.count + 1) } else { t.cost }
+}
+
+priv fn pile(o: GroundObj) -> Shape { if o.id == -1 { .None } else { .Obj(o.id, o.count) } }
+
+priv fn Client.launch(mut c: Client, x: i32, z: i32) {
+    let end_x = x + c.in.g1b()
+    let end_z = z + c.in.g1b()
+    let target = c.in.g2s()
+    let spot = c.in.g2()
+    let from_height = c.in.g1() * 4
+    let to_height = c.in.g1() * 4
+    let start = c.in.g2() + c.cast.cycle
+    let end = c.in.g2() + c.cast.cycle
+    let angle = c.in.g1()
+    let startpos = c.in.g1()
+    if !inside(x, z) || !inside(end_x, end_z) { return }
+    let src_x = x * 128 + 64
+    let src_z = z * 128 + 64
+    let to_x = end_x * 128 + 64
+    let to_z = end_z * 128 + 64
+    let p = Projectile {
+        spot, level: c.level, src_x, src_z, src_y: c.world.ground_height(src_x, src_z, c.level) - from_height
+        dst_height: to_height, start, end, angle, startpos, target
+    }
+    p.aim(to_x, c.world.ground_height(to_x, to_z, c.level) - to_height, to_z, start)
+    c.cast.projectiles.push(move p)
+}
+
+/// Makes a loc part of a player's model for a while.
+priv fn Client.merge_loc(mut c: Client, x: i32, z: i32) {
+    let info = c.in.g1()
+    let shape = info >> 2
+    let angle = info & 3
+    let id = c.in.g2()
+    let start = c.in.g2()
+    let stop = c.in.g2()
+    let slot = c.in.g2()
+    let (a, b, d, e) = (c.in.g1b(), c.in.g1b(), c.in.g1b(), c.in.g1b())
+    let .Some(at) = c.cast.players.find(if slot == c.self_slot { SELF } else { slot }) else { return }
+    if !inside(x, z) { return }
+    let .Some(found) = c.cast.lib.loc_model(c.r, id, shape, angle, c.world.corners(c.level, x, z), -1) else { return }
+    let model = found.clone()
+    c.change_loc(x, z, layer_of(shape), -1, 0, 0, start + 1, stop + 1)
+    let l: view LocType = c.cast.lib.kinds.locs.at(id)
+    let sideways = angle == NORTH || angle == SOUTH
+    let mid_x = x * 128 + if sideways { l.length } else { l.width } * 64
+    let mid_z = z * 128 + if sideways { l.width } else { l.length } * 64
+    let mid_y = c.world.ground_height(mid_x, mid_z, c.level)
+    c.cast.players.slab.items[at].loc_model = .Some(move model)
+    c.cast.players.slab.items[at].loc_start = start + c.cast.cycle
+    c.cast.players.slab.items[at].loc_stop = stop + c.cast.cycle
+    c.cast.players.slab.items[at].loc_x = mid_x
+    c.cast.players.slab.items[at].loc_z = mid_z
+    c.cast.players.slab.items[at].loc_y = mid_y
+    c.cast.players.slab.items[at].min_tile_x = x + min(a, d)
+    c.cast.players.slab.items[at].max_tile_x = x + max(a, d)
+    c.cast.players.slab.items[at].min_tile_z = z + min(b, e)
+    c.cast.players.slab.items[at].max_tile_z = z + max(b, e)
+}
+
+/// Plays animation `seq` on the loc of a square.
+priv fn Client.animate_loc(mut c: Client, x: i32, z: i32, shape: i32, angle: i32, seq: i32) {
+    let y = c.world.corners(c.level, x, z)
+    match layer_of(shape) {
+        0 => {
+            let .Some(at) = c.world.wall(c.level, x, z) else { return }
+            let id = c.world.walls.items[at].code >> 14 & 0x7fff
+            if shape == WALL_L {
+                c.cast.set_anim(mut c.world.walls.items[at].shape1, id, shape, angle + 4, y, seq)
+                c.cast.set_anim(mut c.world.walls.items[at].shape2, id, shape, angle + 1 & 3, y, seq)
+            } else {
+                c.cast.set_anim(mut c.world.walls.items[at].shape1, id, shape, angle, y, seq)
+            }
+        }
+        1 => {
+            let .Some(at) = c.world.decor(c.level, x, z) else { return }
+            let id = c.world.decors.items[at].code >> 14 & 0x7fff
+            c.cast.set_anim(mut c.world.decors.items[at].shape, id, DECOR, 0, y, seq)
+        }
+        2 => {
+            let .Some(at) = c.world.scenery(c.level, x, z) else { return }
+            let id = c.world.props.items[at].code >> 14 & 0x7fff
+            c.cast.set_anim(mut c.world.props.items[at].shape, id, if shape == CENTREPIECE_DIAGONAL { CENTREPIECE } else { shape }, angle, y, seq)
+        }
+        _ => {
+            let .Some(at) = c.world.ground_decor(c.level, x, z) else { return }
+            let id = c.world.ground_decors.items[at].code >> 14 & 0x7fff
+            c.cast.set_anim(mut c.world.ground_decors.items[at].shape, id, GROUND_DECOR, angle, y, seq)
+        }
+    }
+}
+
+/// Turns what stands somewhere into loc `id` playing `seq`.
+priv fn Cast.set_anim(mut a: Cast, mut stands: Shape, id: i32, shape: i32, angle: i32, y: Corners, seq: i32) {
+    let anim = LocAnim { id, shape, angle, y }
+    anim.start(a.lib.kinds.seqs, a.lib.frames, mut a.random, seq, a.cycle, false)
+    if stands is .Loc(i) && i.to_u64() < a.locs.len() {
+        a.locs[i.to_u64()] = anim
+        return
+    }
+    a.locs.push(anim)
+    stands = .Loc(a.locs.len().to_i32() - 1)
+}
+
+/// Puts loc `id`, or nothing for -1, in a place from `start` to `end` turns from now. An `end` of -1
+/// is for good.
+priv fn Client.change_loc(mut c: Client, x: i32, z: i32, layer: i32, id: i32, shape: i32, angle: i32, start: i32, end: i32) {
+    let at = c.loc_changes.len()
+    for i in 0..c.loc_changes.len() {
+        let l = c.loc_changes[i]
+        if l.level == c.level && l.x == x && l.z == z && l.layer == layer { at = i }
+    }
+    if at == c.loc_changes.len() { c.loc_changes.push(c.world.note_old(LocChange { level: c.level, layer, x, z })) }
+    let l = c.loc_changes[at]
+    c.loc_changes[at] = LocChange { new_id: id, new_shape: shape, new_angle: angle, start, end, ..l }
+}
+
+/// The code of the loc in one of the four places of a square, or 0.
+priv fn World.code_in(w: World, layer: i32, level: i32, x: i32, z: i32) -> i32 {
+    match layer {
+        0 => w.wall_code(level, x, z)
+        1 => w.decor_code(level, x, z)
+        2 => w.scenery_code(level, x, z)
+        _ => w.ground_decor_code(level, x, z)
+    }
+}
+
+/// Records what is there now as what comes back.
+priv fn World.note_old(w: World, l: LocChange) -> LocChange {
+    let code = w.code_in(l.layer, l.level, l.x, l.z)
+    if code == 0 { return LocChange { old_id: -1, old_shape: 0, old_angle: 0, ..l } }
+    let info = w.info_of(l.level, l.x, l.z, code)
+    LocChange { old_id: code >> 14 & 0x7fff, old_shape: info & 31, old_angle: info >> 6 & 3, ..l }
+}
+
+/// Keeps the lasting changes after the map was built anew.
+pub fn Client.renew_loc_changes(mut c: Client) {
+    c.loc_changes.retain { l => l.end == -1 }
+    for i in 0..c.loc_changes.len() { c.loc_changes[i] = c.world.note_old(LocChange { start: 0, ..c.loc_changes[i] }) }
+}
+
+priv fn Client.loc_ready(mut c: Client, id: i32, shape: i32) -> bool { id < 0 || c.cast.lib.kinds.locs.at(id).ready(mut c.cast.lib.files, drawn_as(shape)) }
+
+/// Makes the changes to locs that are due.
+pub fn Client.loc_change_turn(mut c: Client) {
+    if c.scene_state != 2 { return }
+    let all: Vec<LocChange> = []
+    std.mem.swap(mut all, mut c.loc_changes)
+    for l in mut all {
+        if l.end > 0 { l.end -= 1 }
+        if l.end == 0 {
+            if c.loc_ready(l.old_id, l.old_shape) { c.put_loc(l, l.old_id, l.old_shape, l.old_angle) } else { c.loc_changes.push(l) }
+            continue
+        }
+        if l.start > 0 { l.start -= 1 }
+        if l.start == 0 && l.x >= 1 && l.z >= 1 && l.x <= 102 && l.z <= 102 && c.loc_ready(l.new_id, l.new_shape) {
+            c.put_loc(l, l.new_id, l.new_shape, l.new_angle)
+            l.start = -1
+            if l.old_id == l.new_id && (l.old_id == -1 || l.old_angle == l.new_angle && l.old_shape == l.new_shape) { continue }
+        }
+        c.loc_changes.push(l)
+    }
+}
+
+/// Replaces what is in the place of `at`.
+priv fn Client.put_loc(mut c: Client, at: LocChange, id: i32, shape: i32, angle: i32) {
+    let x = at.x
+    let z = at.z
+    let level = at.level
+    if x < 1 || z < 1 || x > 102 || z > 102 || c.setup.low_mem && level != c.level { return }
+    let floor = level.to_u64()
+    let code = c.world.code_in(at.layer, level, x, z)
+    if code != 0 {
+        let info = c.world.info_of(level, x, z, code)
+        let old_shape = info & 31
+        let old_angle = info >> 6 & 3
+        let l = solid(c.cast.lib.kinds.locs.at(code >> 14 & 0x7fff))
+        match at.layer {
+            0 => {
+                c.world.del_wall(level, x, z)
+                if l.blockwalk { c.walk[floor].wall(x, z, old_shape, old_angle, l.blockrange, false) }
+            }
+            1 => c.world.del_decor(level, x, z)
+            2 => {
+                c.world.del_scenery(level, x, z)
+                let size = max(l.width, l.length)
+                if x + size > 103 || z + size > 103 { return }
+                if l.blockwalk { c.walk[floor].scenery(x, z, l.width, l.length, old_angle, l.blockrange, false) }
+            }
+            _ => {
+                c.world.del_ground_decor(level, x, z)
+                if l.blockwalk && l.active { c.walk[floor].unblock_floor(x, z) }
+            }
+        }
+    }
+    if id < 0 { return }
+    let ground = if level < 3 && c.world.flag(1, x, z, BRIDGE) { level + 1 } else { level }
+    let _ = c.world.place(mut c.cast, c.r, mut c.walk, level, level, ground, x, z, id, shape, angle)
+}

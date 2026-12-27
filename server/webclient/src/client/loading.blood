@@ -1,0 +1,567 @@
+namespace client
+
+@derive(Copy, Eq)
+priv enum LoadStep {
+    Start
+    /// Finding out whether the browser keeps files.
+    Probe
+    AskSums
+    Sums
+    /// Counting down to the next try at `Loading.after`.
+    Wait
+    LookFile
+    FoundFile
+    AskFile
+    File
+    Picture
+    Connect
+    Music
+    Anims
+    AnimsComing
+    Models
+    ModelsComing
+    Maps
+    MapsComing
+    Media
+    Textures
+    Config
+    Sounds
+    Interfaces
+    Engine
+    Ready
+    Done
+}
+
+/// An archive the game needs before it starts.
+priv struct Need { shown: str, percent: i32, name: str, index: u64 }
+
+priv const NEEDS: [Need; 8] = [
+    Need { shown: "title screen", percent: 25, name: "title", index: 1 },
+    Need { shown: "config", percent: 30, name: "config", index: 2 },
+    Need { shown: "interface", percent: 35, name: "interface", index: 3 },
+    Need { shown: "2d graphics", percent: 40, name: "media", index: 4 },
+    Need { shown: "textures", percent: 45, name: "textures", index: 6 },
+    Need { shown: "chat system", percent: 50, name: "wordenc", index: 7 },
+    Need { shown: "sound effects", percent: 55, name: "sounds", index: 8 },
+    Need { shown: "update list", percent: 60, name: "versionlist", index: 5 },
+]
+priv const TITLE: u64 = 0
+priv const CONFIG: u64 = 1
+priv const INTERFACES: u64 = 2
+priv const MEDIA: u64 = 3
+priv const TEXTURE_FILE: u64 = 4
+priv const WORDS: u64 = 5
+priv const SOUNDS: u64 = 6
+priv const VERSIONS: u64 = 7
+
+/// The map squares around where new players start, and those of the tutorial.
+priv const FIRST_MAPS: [(i32, i32); 6] = [(47, 48), (48, 48), (49, 48), (47, 47), (48, 47), (48, 148)]
+priv const PROBE_KEY: str = "probe"
+
+/// How far the start of the game is.
+pub struct Loading {
+    pub percent: i32 = 0
+    pub text: str = ""
+    /// The checksums of the nine archives, which a login repeats.
+    pub sums: Vec<u32> = Vec.filled(9, 0)
+    /// Whether the title picture is still being decoded.
+    pub picture_due: bool = true
+    step: LoadStep = .Start
+    after: LoadStep = .Start
+    /// The browser's answer to `call`.
+    call: i32 = -1
+    answered: bool = false
+    status: i32 = 0
+    data: Vec<u8> = []
+    picture: Pix32 = Pix32 {}
+    /// Seconds to wait after the next failure, and those left of this one.
+    pause: i32 = 5
+    left: i32 = 0
+    failures: i32 = 0
+    error: str = ""
+    file: u64 = 0
+    files: Vec<rsio.Jagfile> = []
+    asked: u64 = 0
+}
+
+pub fn Client.is_loaded(c: Client) -> bool { c.load.step == .Done }
+
+/// Takes an answer from the browser that loading waits for. Returns false when it does not.
+pub fn Loading.receive(mut l: Loading, call: i32, status: i32, data: [u8]) -> bool {
+    if l.call == -1 || l.call != call { return false }
+    l.answered = true
+    l.status = status
+    l.data = data.to_vec()
+    true
+}
+
+pub fn Loading.receive_picture(mut l: Loading, call: i32, w: i32, h: i32, data: [u8]) -> bool {
+    if !l.receive(call, 0, []) { return false }
+    l.picture = Pix32.of_rgba(data, w, h)
+    true
+}
+
+priv fn Loading.wait_for(mut l: Loading, call: i32, step: LoadStep) {
+    l.call = call
+    l.answered = false
+    l.step = step
+}
+
+/// Notes a failure, after which `again` runs once the pause is over.
+priv fn Loading.fail(mut l: Loading, move error: str, again: LoadStep) {
+    l.error = move error
+    l.left = l.pause
+    l.pause = min(l.pause * 2, 60)
+    l.after = again
+    l.step = .Wait
+}
+
+priv fn Client.fail_loading(mut c: Client, move text: str) {
+    c.trouble = .Loading
+    c.trouble_text = move text
+}
+
+/// Goes on with loading, and returns how long to wait before the next step.
+pub fn Client.load_turn(mut c: Client) -> f64 needs { webhost.Browser } {
+    let step = c.load.step
+    match step {
+        .Start => {
+            if c.shell.mobile && c.setup.low_mem { c.shell.target_fps = 30 }
+            c.show_progress("Starting up", 20)
+            if !c.setup.origin.is_empty() && webhost.info("hostname") != c.setup.origin {
+                c.trouble = .Host
+                return 5.0
+            }
+            webhost.Browser.db_put(PROBE_KEY, b"1")
+            c.load.wait_for(webhost.Browser.db_get(PROBE_KEY), .Probe)
+        }
+        .Probe if c.load.answered => {
+            c.demand.stores = c.load.status == 1
+            c.load.step = .AskSums
+        }
+        .AskSums => {
+            c.show_progress("Connecting to web server", 20)
+            c.load.wait_for(webhost.Browser.fetch("/crc", ""), .Sums)
+        }
+        .Sums if c.load.answered => c.check_sums()
+        .Wait => return c.wait_a_second()
+        .LookFile => {
+            let need = NEEDS[c.load.file]
+            c.load.wait_for(webhost.Browser.db_get("0.${need.index}"), .FoundFile)
+        }
+        .FoundFile if c.load.answered => {
+            if c.load.status == 1 && c.has_sum(c.load.data) { c.keep_file() } else { c.load.step = .AskFile }
+        }
+        .AskFile => {
+            let need = NEEDS[c.load.file]
+            c.show_progress("Requesting ${need.shown}", need.percent)
+            c.load.wait_for(webhost.Browser.fetch("/${need.name}${c.load.sums[need.index].to_i32()}", ""), .File)
+        }
+        .File if c.load.answered => c.check_file()
+        .Picture if c.load.answered => {
+            let picture = Pix32 {}
+            std.mem.swap(mut picture, mut c.load.picture)
+            let jag = c.load.files[TITLE].clone()
+            c.set_title(move picture, jag)
+            c.load.picture_due = false
+            c.show_progress("Connecting to fileserver", 10)
+            c.light_flames()
+            c.load.step = .LookFile
+        }
+        .Connect => c.connect_demand()
+        .Music | .AnimsComing | .ModelsComing | .MapsComing => return c.wait_for_files(step)
+        .Anims => {
+            c.show_progress("Requesting animations", 65)
+            for i in 0..c.demand.count(1) { c.demand.request(ANIMS, i) }
+            c.await_files(.AnimsComing)
+        }
+        .Models => {
+            c.show_progress("Requesting models", 70)
+            for i in 0..c.demand.count(0) { if c.demand.model_use(i) & 1 != 0 { c.demand.request(MODELS, i) } }
+            c.await_files(.ModelsComing)
+        }
+        .Maps => {
+            if c.demand.stores {
+                c.show_progress("Requesting maps", 75)
+                for (x, z) in FIRST_MAPS { for kind in 0..2i32 { { let file = c.demand.map_file(x, z, kind); c.demand.request(MAPS, file) } } }
+            }
+            c.await_files(.MapsComing)
+        }
+        .Media => {
+            c.show_progress("Unpacking media", 80)
+            let jag = c.load.files[MEDIA].clone()
+            c.unpack_media(jag)
+            c.load.step = .Textures
+        }
+        .Textures => {
+            c.show_progress("Unpacking textures", 83)
+            c.r.load_textures(c.load.files[TEXTURE_FILE])
+            c.r.set_brightness(0.8)
+            c.load.step = .Config
+        }
+        .Config => {
+            c.show_progress("Unpacking config", 86)
+            c.cast.lib.kinds = Kinds.read(c.load.files[CONFIG], c.setup.members, mut c.cast.random)
+            c.load.step = .Sounds
+        }
+        .Sounds => {
+            if !c.setup.low_mem {
+                c.show_progress("Unpacking sounds", 90)
+                let p = config_file(c.load.files[SOUNDS], "sounds.dat")
+                c.sound.unpack(mut p)
+            }
+            c.load.step = .Interfaces
+        }
+        .Interfaces => {
+            c.show_progress("Unpacking interfaces", 95)
+            c.ui = Components.read(c.load.files[INTERFACES], c.load.files[MEDIA])
+            c.load.step = .Engine
+        }
+        .Engine => {
+            c.show_progress("Preparing game engine", 100)
+            c.prepare_engine()
+            c.load.files.clear()
+            c.load.step = .Done
+        }
+        .Done => return 0.0
+        _ => return 5.0
+    }
+    1.0
+}
+
+/// Reads the nine checksums and the one over them.
+@overflow(wrap)
+priv fn Client.check_sums(mut c: Client) {
+    let p = rsio.Packet.of(c.load.data)
+    let sums: Vec<u32> = [p.g4() for _ in 0..9]
+    let expected = p.g4()
+    let sum: u32 = 1234
+    for crc in sums { sum = (sum << 1) + crc }
+    if c.load.status != 200 {
+        c.load.failures += 1
+        c.load.fail("connection problem", .AskSums)
+    } else if expected != sum || sums[8] == 0 {
+        c.load.failures += 1
+        c.load.fail("checksum problem", .AskSums)
+    } else {
+        c.load.sums = move sums
+        c.load.failures = 0
+        c.load.pause = 5
+        c.load.step = .LookFile
+    }
+}
+
+/// One second of the pause after a failure. After too many, only a reload helps.
+priv fn Client.wait_a_second(mut c: Client) -> f64 needs { webhost.Browser } {
+    let sums = c.load.after == .AskSums
+    let percent = if sums { 10 } else { NEEDS[c.load.file].percent }
+    if c.load.failures >= if sums { 10 } else { 3 } {
+        c.show_progress("Game updated - please reload page", percent)
+        return 1000.0
+    }
+    if c.load.left <= 0 {
+        c.load.step = c.load.after
+        return 1.0
+    }
+    let error = c.load.error.clone()
+    if sums {
+        c.show_progress("$error - Will retry in ${c.load.left} secs.", percent)
+    } else {
+        c.show_progress("$error - Retrying in ${c.load.left}", percent)
+    }
+    c.load.left -= 1
+    1000.0
+}
+
+priv fn Client.has_sum(c: Client, data: [u8]) -> bool { std.hash.crc32(data) == c.load.sums[NEEDS[c.load.file].index] }
+
+priv fn Client.check_file(mut c: Client) needs { webhost.Browser } {
+    if c.load.status != 200 {
+        c.load.fail("Connection error", .AskFile)
+    } else if !c.has_sum(c.load.data) {
+        c.load.failures += 1
+        c.load.fail("Checksum error: ${std.hash.crc32(c.load.data).to_i32()}", .AskFile)
+    } else {
+        if c.demand.stores { webhost.Browser.db_put("0.${NEEDS[c.load.file].index}", c.load.data) }
+        c.keep_file()
+    }
+}
+
+/// Opens the archive that just came and goes on to the next.
+priv fn Client.keep_file(mut c: Client) needs { webhost.Browser } {
+    let parsed = rsio.Jagfile.parse(c.load.data) catch {
+        _ => {
+            c.fail_loading("loaderror - ${c.load.text} ${c.load.percent}%: ${NEEDS[c.load.file].name} is damaged")
+            return
+        }
+    }
+    c.load.files.push(move parsed)
+    c.load.failures = 0
+    c.load.pause = 5
+    let done = c.load.file
+    c.load.file += 1
+    c.load.step = if c.load.file == NEEDS.len() { .Connect } else { .LookFile }
+    if done != TITLE { return }
+
+    let jag: view rsio.Jagfile = c.load.files[TITLE]
+    let fonts: Vec<Font> = []
+    for (name, quill) in [("p11_full", false), ("p12_full", false), ("b12_full", false), ("q8_full", true)] {
+        let font = Font.read(jag, name, quill) catch { BadSprite.Missing => break, BadSprite.Truncated => break }
+        fonts.push(move font)
+    }
+    let picture = config_file(jag, "title.dat")
+    let bytes = picture.gdata(picture.len())
+    if fonts.len() < 4 || bytes.is_empty() {
+        c.fail_loading("loaderror - ${c.load.text} ${c.load.percent}%: the title screen is damaged")
+        return
+    }
+    c.fonts = move fonts
+    c.load.wait_for(webhost.Browser.image_decode("image/jpeg", bytes), .Picture)
+}
+
+priv fn Client.connect_demand(mut c: Client) needs { webhost.Browser } {
+    c.show_progress("Connecting to update server", 60)
+    let stores = c.demand.stores
+    c.demand = OnDemand.new(c.load.files[VERSIONS])
+    c.demand.stores = stores
+    c.cast.lib.files = ModelFiles.new(c.demand.count(0).to_u64())
+    if c.setup.low_mem {
+        c.load.step = .Anims
+        return
+    }
+    c.sound.song = c.int_param("music", 0)
+    c.sound.fading = true
+    c.demand.request(MIDIS, c.sound.song)
+    c.await_files(.Music)
+}
+
+priv fn Client.await_files(mut c: Client, step: LoadStep) {
+    c.load.asked = c.demand.remaining()
+    c.load.step = step
+}
+
+/// Waits for the files asked for last, and then goes on.
+priv fn Client.wait_for_files(mut c: Client, step: LoadStep) -> f64 needs { webhost.Browser } {
+    let (what, percent, next): (str, i32, LoadStep) = match step {
+        .Music => ("", 60, .Anims)
+        .AnimsComing => ("animations", 65, .Models)
+        .ModelsComing => ("models", 70, .Maps)
+        _ => ("maps", 75, .Media)
+    }
+    if c.demand.remaining() == 0 {
+        if step == .MapsComing { c.plan_prefetches() }
+        c.load.step = next
+        return 1.0
+    }
+    if c.demand.fail_count > 3 && (step == .Music || step == .AnimsComing) {
+        c.fail_loading("loaderror - ondemand")
+        return 1.0
+    }
+    let done = c.load.asked - c.demand.remaining()
+    if done > 0 && !what.is_empty() { c.show_progress("Loading $what - ${done * 100 / c.load.asked}%", percent) }
+    c.demand_turn()
+    if c.demand.remaining() == 0 { 1.0 } else { 100.0 }
+}
+
+/// Says which files to fetch in the background, and in which order.
+priv fn Client.plan_prefetches(mut c: Client) {
+    let order: [(i32, u8); 8] = [(1, 3), (8, 10), (0x20, 9), (0x10, 8), (0x40, 7), (0x80, 6), (2, 5), (4, 4)]
+    for i in 0..c.demand.count(0) {
+        let used = c.demand.model_use(i)
+        for (bit, priority) in order {
+            if used & bit != 0 {
+                c.demand.prefetch_priority(MODELS, i, priority)
+                break
+            }
+        }
+    }
+    c.demand.prefetch_maps(c.setup.members)
+    if c.setup.low_mem { return }
+    for i in 1..c.demand.count(2) { if c.demand.is_jingle(i) { c.demand.prefetch_priority(MIDIS, i, 1) } }
+}
+
+/// Hands out the files that came.
+pub fn Client.demand_turn(mut c: Client) needs { webhost.Browser } {
+    for id in c.cast.lib.files.wanted { c.demand.request(MODELS, id) }
+    c.cast.lib.files.wanted.clear()
+    c.demand.ingame = c.ingame
+    c.demand.step(c.now)
+    while true {
+        let .Some(got) = c.demand.next() else { return }
+        match got.archive {
+            MODELS => {
+                if got.data is .Some(bytes) { c.cast.lib.files.put(got.file.to_u64(), bytes.clone()) }
+                if c.demand.model_use(got.file) & 0x62 != 0 {
+                    c.redraw_side = true
+                    if c.chat_modal != -1 { c.redraw_chat = true }
+                }
+            }
+            ANIMS => { if got.data is .Some(bytes) { c.cast.lib.frames.add(bytes) } }
+            MIDIS => { if got.data is .Some(bytes) && c.sound.song == got.file { c.sound.play_music(bytes) } }
+            MAPS => c.take_map_file(got)
+            MAP_AHEAD => { if got.data is .Some(bytes) && c.demand.holds_locs(got.file) { for id in map_models(c.cast.lib.kinds, bytes) { c.demand.prefetch(MODELS, id) } } }
+            _ => {}
+        }
+    }
+}
+
+priv fn Client.take_map_file(mut c: Client, got: Delivery) {
+    if c.scene_state != 1 { return }
+    for part in mut c.map_parts {
+        if part.land_file == got.file {
+            part.land = got.data.clone()
+            if got.data.is_none() { part.land_file = -1 }
+            return
+        }
+        if part.loc_file == got.file {
+            part.locs = got.data.clone()
+            if got.data.is_none() { part.loc_file = -1 }
+            return
+        }
+    }
+}
+
+/// The sprite, or an empty one where the archive has none.
+pub fn pix8(jag: rsio.Jagfile, name: str, i: u64) -> Pix8 {
+    Pix8.read(jag, name, i) catch { BadSprite.Missing => Pix8 {}, BadSprite.Truncated => Pix8 {} }
+}
+
+pub fn pix32(jag: rsio.Jagfile, name: str, i: u64) -> Pix32 {
+    Pix32.read(jag, name, i) catch { BadSprite.Missing => Pix32 {}, BadSprite.Truncated => Pix32 {} }
+}
+
+/// The sprites called `name` from the first to the last there is, at most `limit`.
+priv fn all_pix32(jag: rsio.Jagfile, name: str, limit: u64) -> Vec<Pix32> {
+    let out: Vec<Pix32> = []
+    for i in 0..limit {
+        let p = Pix32.read(jag, name, i) catch { BadSprite.Missing => break, BadSprite.Truncated => break }
+        out.push(move p)
+    }
+    out
+}
+
+priv fn Client.unpack_media(mut c: Client, jag: rsio.Jagfile) {
+    c.art.side_back = pix8(jag, "invback", 0)
+    c.art.chat_back = pix8(jag, "chatback", 0)
+    c.art.map_back = pix8(jag, "mapback", 0)
+    c.art.base1 = pix8(jag, "backbase1", 0)
+    c.art.base2 = pix8(jag, "backbase2", 0)
+    c.art.hmid1 = pix8(jag, "backhmid1", 0)
+    c.art.side_icons = [pix8(jag, "sideicons", i) for i in 0..13]
+    c.art.compass = pix32(jag, "compass", 0)
+    c.art.map_edge = pix32(jag, "mapedge", 0)
+    c.art.map_edge.trim()
+    for i in 0..100 {
+        let p = Pix8.read(jag, "mapscene", i) catch { BadSprite.Missing => break, BadSprite.Truncated => break }
+        c.art.map_scenes.push(move p)
+    }
+    c.art.map_functions = all_pix32(jag, "mapfunction", 100)
+    c.art.hit_marks = all_pix32(jag, "hitmarks", 20)
+    c.art.head_icons = all_pix32(jag, "headicons", 20)
+    c.art.markers = [pix32(jag, "mapmarker", i) for i in 0..2]
+    c.art.crosses = [pix32(jag, "cross", i) for i in 0..8]
+    c.art.dots = [pix32(jag, "mapdots", i) for i in 0..4]
+    c.art.scroll_up = pix8(jag, "scrollbar", 0)
+    c.art.scroll_down = pix8(jag, "scrollbar", 1)
+    // Which of the three stones each tab has, and how it is mirrored.
+    let stones: [(str, bool, bool); 14] = [
+        ("redstone1", false, false), ("redstone2", false, false), ("redstone2", false, false), ("redstone3", false, false),
+        ("redstone2", true, false), ("redstone2", true, false), ("redstone1", true, false), ("redstone1", false, true),
+        ("redstone2", false, true), ("redstone2", false, true), ("redstone3", false, true), ("redstone2", true, true),
+        ("redstone2", true, true), ("redstone1", true, true),
+    ]
+    for (name, across, down) in stones {
+        let p = pix8(jag, name, 0)
+        if across { p.hflip() }
+        if down { p.vflip() }
+        c.art.redstones.push(move p)
+    }
+    c.art.mod_icons = [pix8(jag, "mod_icons", i) for i in 0..2]
+    let names: [str; 9] = ["backleft1", "backleft2", "backright1", "backright2", "backtop1", "backvmid1", "backvmid2", "backvmid3", "backhmid2"]
+    for name in names {
+        let p = pix32(jag, name, 0)
+        let area = Canvas.new(p.w, p.h)
+        p.stamp(mut area, 0, 0)
+        c.areas.frame.push(move area)
+    }
+
+    let r = c.cast.random.below(21) - 10
+    let g = c.cast.random.below(21) - 10
+    let b = c.cast.random.below(21) - 10
+    let all = c.cast.random.below(41) - 20
+    for p in mut c.art.map_functions { p.tint(r + all, g + all, b + all) }
+    for p in mut c.art.map_scenes { p.tint(r + all, g + all, b + all) }
+}
+
+priv fn Client.prepare_engine(mut c: Client) {
+    let back: view Pix8 = c.art.map_back
+    for y in 0..33i32 {
+        let (start, end) = gap(back, y, 0, 34, 0)
+        c.compass_mask.starts.push(start)
+        c.compass_mask.widths.push(end - start)
+    }
+    for y in 5..156i32 {
+        let (start, end) = gap(back, y, 25, 172, 34)
+        c.map_mask.starts.push(start - 25)
+        c.map_mask.widths.push(end - start)
+    }
+    let distances: Vec<i32> = []
+    for i in 0..9i32 {
+        let angle: i32 = i * 32 + 128 + 15
+        distances.push(((angle * 3 + 600) * c.r.sin[angle.to_u64()]) >> 16)
+    }
+    c.world.view.survey(c.r, distances, 500, 800, 512, 334)
+    c.words = try { .Some(rscache.WordEnc.load(c.load.files[WORDS])?) } catch { _ => .None }
+}
+
+/// Where the first hole of row `y` of `p` starts and ends, looking from column `from` to `to`. The
+/// corner of `skip` by `skip` pixels belongs to the compass.
+priv fn gap(p: Pix8, y: i32, from: i32, to: i32, skip: i32) -> (i32, i32) {
+    let start: i32 = 999
+    for x in from..to {
+        let at = (x + y * p.w).to_u64()
+        let hole = at < p.data.len() && p.data[at] == 0 && (skip == 0 || x > skip || y > skip)
+        if hole {
+            if start == 999 { start = x }
+        } else if start != 999 {
+            return (start, x)
+        }
+    }
+    (start, 0)
+}
+
+/// Draws what went wrong.
+pub fn Client.draw_trouble(mut c: Client) needs { webhost.Browser } {
+    c.shell.set_fps(1)
+    c.flames.on = false
+    webhost.Browser.canvas_fill("black", 0.0, 0.0, c.width.to_f64(), c.height.to_f64())
+    let y: f64 = match c.trouble {
+        .Loading => {
+            draw_lines(35.0, "yellow", 16, ["Sorry, an error has occured whilst loading RuneScape"], 30.0)
+            draw_lines(85.0, "white", 16, ["To fix this try the following (in order):"], 30.0)
+            draw_lines(135.0, "white", 12, [
+                "1: Try closing ALL open web-browser windows, and reloading"
+                "2: Try clearing your web-browsers cache"
+                "3: Try using a different game-world"
+                "4: Try rebooting your computer"
+                "5: Try selecting a different method from the play-game menu"
+            ], 30.0)
+            255.0
+        }
+        .Host => {
+            draw_lines(50.0, "white", 20, ["Error - unable to load game!", "To play RuneScape make sure you play from", "An approved domain"], 50.0)
+            150.0
+        }
+        .None => 0.0
+    }
+    if !c.trouble_text.is_empty() { draw_lines(y + 50.0, "red", 12, [c.trouble_text.clone()], 30.0) }
+}
+
+/// Draws lines `step` apart, starting `step` from the left unless that is more than a margin.
+priv fn draw_lines(top: f64, color: str, size: i32, lines: [str], step: f64) needs { webhost.Browser } {
+    let y = top
+    for line in lines {
+        webhost.Browser.canvas_text("bold ${size}px helvetica, sans-serif", color, line, step, y)
+        y += step
+    }
+}
