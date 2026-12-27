@@ -1,0 +1,31 @@
+namespace accounts
+
+priv fn track() -> Vec<TelemetrySample> {
+    [
+        TelemetrySample { epoch: 1_798_362_669, x: 3222, z: 3218, level: 0, xp: 1154 },
+        TelemetrySample { epoch: 1_798_362_699, x: 3220, z: 3300, level: 1, xp: 1254 },
+        TelemetrySample { epoch: 1_798_362_729, x: 3220, z: 3300, level: 1, xp: 1254 },
+        TelemetrySample { epoch: 1_798_362_759, x: 2500, z: 9800, level: 0, xp: 5_000_000_000 },
+    ]
+}
+
+test "telemetry segments written by the TypeScript server decode" {
+    let stored = std.enc.hex_decode_vec("636459bbe6f04db669929324199a38e5989730329d609463606060909bcf7d229571cb96f50b5401")?
+    assert decode_segment(stored)? == track()
+}
+
+test "telemetry segments round trip" {
+    assert decode_segment(encode_segment(track())?)? == track()
+    let one: Vec<TelemetrySample> = [track()[0]]
+    assert decode_segment(encode_segment(one)?)? == one
+}
+
+test "damaged telemetry segments are refused" {
+    assert (try decode_segment([])) == .Err(.Truncated)
+    assert (try decode_segment([255, 1, 2])) == .Err(.Truncated)
+    assert (try decode_segment(std.compress.deflate.deflate([9, 1]))) == .Err(.UnknownVersion { version: 9 })
+    assert (try decode_segment(std.compress.deflate.deflate([1, 0x80]))) == .Err(.Truncated)
+    // Claims a million samples and holds none of them.
+    assert (try decode_segment(std.compress.deflate.deflate([1, 0xc0, 0x84, 0x3d, 1, 1, 1, 1, 1]))) == .Err(.Truncated)
+    assert (try encode_segment([])) == .Err(.Empty)
+}

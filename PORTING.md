@@ -52,3 +52,8 @@ reference output. Print reference values from the original code and put them in 
 ## Differences
 
 - `rsio.gzip` writes different compressed bytes than zlib. The unpacked bytes are the same.
+- `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
+  `prisma/multiworld` files have no replacement.
+- `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
+  are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
+  one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
