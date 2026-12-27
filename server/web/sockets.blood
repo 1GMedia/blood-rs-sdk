@@ -63,7 +63,20 @@ pub enum SocketEvent {
     Data { id: u64 }
     /// A viewer sent a message.
     Message { id: u64, text: str }
-    Closed { id: u64 }
+    Closed { id: u64, end: SocketEnd }
+}
+
+/// How a connection ended.
+@derive(std.Eq)
+pub enum SocketEnd {
+    /// A WebSocket, whatever the reason.
+    Web
+    /// A plain connection that either side closed.
+    Tcp
+    /// A plain connection on which nothing was sent either way for too long.
+    Idle
+    /// A plain connection that broke, and what the system says of it.
+    Broken { why: str }
 }
 
 @derive(Copy, std.Eq)
@@ -115,7 +128,7 @@ pub struct Turn {
     /// From the hub: bytes and messages received, connections gone and queue lengths.
     pub received: Vec<(u64, Vec<u8>)> = []
     pub messages: Vec<(u64, str)> = []
-    pub gone: Vec<u64> = []
+    pub gone: Vec<(u64, SocketEnd)> = []
     pub queues: Vec<(u64, u64)> = []
     pub pressure: Pressure = Pressure {}
     /// From the board.
@@ -284,6 +297,7 @@ pub layer Sockets.On(x: Switchboard): Sockets {
                 b.lines.insert(flight, Line { kind: terms.kind })
                 put_event(mut b, terms.kind, .Opened { id: flight, address: if terms.address.is_empty() { peer.clone() } else { terms.address.clone() } })
             }
+            if terms.address.is_empty() { terms.address = peer.clone() }
             b.joined.push(Joined { id: flight, fd, early: early.to_vec(), terms })
             ring(b)
             true
@@ -360,10 +374,12 @@ priv fn settle(mut b: Board, mut turn: Turn) -> bool {
         news = true
     }
     for (id, queued) in turn.queues { let _ = b.lines.modify(id) { mut l => l.queued = queued } }
-    for id in turn.gone {
+    for (id, end) in std.mem.replace(mut turn.gone, []) {
         let .Some(line) = b.lines.remove(id) else { continue }
+        // The hub tells of what comes too late to be sent.
+        if !line.pending.is_empty() { b.orders.push((id, .Bytes(line.pending.clone()))) }
         if line.kind == .Feed && !line.released { b.viewers -= 1 }
-        put_event(mut b, line.kind, .Closed { id })
+        put_event(mut b, line.kind, .Closed { id, end: end.clone() })
         news = true
     }
     b.pressure = turn.pressure
@@ -373,7 +389,6 @@ priv fn settle(mut b: Board, mut turn: Turn) -> bool {
     }
     turn.received.clear()
     turn.messages.clear()
-    turn.gone.clear()
     turn.queues.clear()
     turn.joined = std.mem.replace(mut b.joined, [])
     turn.orders = std.mem.replace(mut b.orders, [])

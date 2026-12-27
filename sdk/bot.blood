@@ -443,9 +443,9 @@ pub fn Bot.send_action(mut b: Bot, action: Action) -> ActionResult needs { Link 
     }
 }
 
-/// A picture of the game as a `data:image/png;base64,` address. `.None` if the client can't make one
-/// or took too long.
-pub fn Bot.screenshot(mut b: Bot, timeout_ms: u64 = 10_000) -> Option<str> needs { Link } fails { Halt } {
+/// A picture of the game as a `data:image/png;base64,` address, or why there is none. Only the browser
+/// client can make one.
+pub fn Bot.screenshot(mut b: Bot, timeout_ms: u64 = 10_000) -> Result<str, str> needs { Link } fails { Halt } {
     if !b.is_connected() && !b.wait_for_connection()? { fail .NotConnected { why: b.last_error.clone() } }
     let id = b.new_id("ss")
     let m = SdkMessage {
@@ -454,8 +454,12 @@ pub fn Bot.screenshot(mut b: Bot, timeout_ms: u64 = 10_000) -> Option<str> needs
         screenshot_id: .Some(id.clone()),
     }
     match move b.ask(id, std.json.encode(m), timeout_ms)? {
-        .Some(.Screenshot(picture)) => .Some(picture),
-        _ => .None,
+        .Some(.Screenshot(picture)) => .Ok(picture),
+        .Some(.Failed { why }) => .Err(why),
+        .Some(.Result(_)) | .None => {
+            b.check_time()?
+            .Err("Screenshot request timed out")
+        }
     }
 }
 
@@ -498,11 +502,14 @@ pub fn Bot.wait_for_client(b: Bot, timeout_ms: u64) -> bool needs { Link } fails
 
 // --- Chat ---
 
-/// Player chat since the last call, oldest first. The first call returns all of it.
-pub fn Bot.new_chat(mut b: Bot, include_self: bool = false) -> Vec<GameMessage> {
+/// Chat since the last call that passes the filter, oldest first. The first call looks at all of it.
+///
+/// What the filter leaves out counts as read too.
+pub fn Bot.new_chat(mut b: Bot, filter: ChatFilter = ChatFilter {}) -> Vec<GameMessage> {
     let from = b.chat_read
     b.chat_read = b.chat.seen()
+    let text = Pattern.new(filter.text)
     let fresh = b.chat.since(from)
-    fresh.retain({ m => is_player_chat(m.kind) && (include_self || !m.from_self) })
+    fresh.retain({ m => filter.accepts(m, text) })
     fresh
 }

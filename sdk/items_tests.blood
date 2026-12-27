@@ -34,6 +34,33 @@ test "chopping counts only logs that the bot got" {
     }
 }
 
+/// What each of the actions with a usual target takes when it gets the empty name.
+test "the empty name is the usual target, not anything" {
+    let oak = r#"{"id":1281,"name":"Oak","x":3200,"z":3202,"distance":1}"#
+    let gate = r#"{"id":1551,"name":"Metal gate","x":3202,"z":3201,"distance":2,"optionsWithIndex":[{"text":"Open","opIndex":1}]}"#
+    let kit = "${thing(0, 590, "Tinderbox")},${thing(1, 526, "Bones")},${thing(2, 1521, "Oak logs")},${thing(3, 1759, "Ball of wool")},${thing(4, 1673, "Gold amulet")}"
+    provide { Link.Fake([rule_start(scene(1, kit, "", "$oak,$TREE_NEAR,$gate"))], "") } {
+        let config = test_config()
+        config.action_timeout = 10
+        let b = connect(config)?
+        let _ = b.chop_tree("")?
+        assert last_action().contains("\"locId\":1276")
+        let _ = b.burn_logs("")?
+        assert last_action().contains("\"sourceSlot\":0,\"targetSlot\":2")
+        let _ = b.string_amulet("")?
+        assert last_action().contains("\"sourceSlot\":3,\"targetSlot\":4")
+        let _ = b.open_door("")?
+        assert last_action().contains("\"locId\":1551")
+    }
+    provide { Link.Fake([rule_start(scene(1, thing(0, 590, "Tinderbox"), "", oak))], "") } {
+        let b = connect(test_config())?
+        assert b.chop_tree("")?.reason == "loc_not_found"
+        assert b.burn_logs("")?.reason == "item_not_found"
+        assert b.open_door("")?.reason == "door_not_found"
+        assert b.string_amulet("")?.message == "Amulet not found: amulet"
+    }
+}
+
 test "using an item shows by its effect, or fails" {
     let bucket = thing(0, 1925, "Bucket")
     let rules = [

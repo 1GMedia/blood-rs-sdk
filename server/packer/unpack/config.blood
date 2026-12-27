@@ -118,7 +118,7 @@ priv fn Names.name_model(mut n: Names, id: i32, what: str, base: str) -> str nee
 /// Moves a model's file to `path` below the models, without its extension.
 priv fn Names.move_model(mut n: Names, old: str, path: str, what: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
     let .Some(file) = n.model_files.get_cloned_str(old) else {
-        log(.Warn, "Model not found on filesystem $what $old")
+        rslog.log(.Warn, "Model not found on filesystem $what $old")
         return
     }
     let to = "${n.models_dir}/$path.ob2"
@@ -480,7 +480,7 @@ priv fn unpack_record(configs: PackedConfigs, id: u64, mut n: Names, cache: rsio
         // Where the operands of an unknown opcode end is unknown too.
         if !known { fail PackError { message: "[$name] has the unknown $kind code $code" } }
     }
-    if r.dat.overrun || r.dat.pos != bytes.len() { log(.Warn, "incomplete read of [$name]: ${r.dat.pos} != ${bytes.len()}") }
+    if r.dat.overrun || r.dat.pos != bytes.len() { rslog.log(.Warn, "incomplete read of [$name]: ${r.dat.pos} != ${bytes.len()}") }
     r.write_colours(n, cache, kind)
     let lines = move r.lines
     lines.sort_by_key({ line => line_group(kind, line) })
@@ -548,7 +548,7 @@ pub fn unpack_configs(revision: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.
         if old.has(0, 2) { old_jag = .Some(read_cache_jag(old, 2)?) }
         first_new_model = old.count(1).to_i32()
     }
-    log(.Info, "Unpacking rev $revision into $src/scripts")
+    rslog.log(.Info, "Unpacking rev $revision into $src/scripts")
 
     for kind in CLIENT_CONFIGS {
         let ids = Ids.load(kind, src)?
@@ -582,7 +582,7 @@ pub fn unpack_configs(revision: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.
         if old_jag is .Some(j) && j.has("$kind.idx") { old = .Some(PackedConfigs.read(j, kind)?) }
         let old_count = if old is .Some(o) { o.places.len() } else { 0 }
         if kind == "loc" { name_loc_models(configs, mut n, old_count)? }
-        log(.Info, "Unpacking ${configs.places.len()} $kind configs")
+        rslog.log(.Info, "Unpacking ${configs.places.len()} $kind configs")
         let out = ""
         let merge = ""
         for id in 0..configs.places.len() {
@@ -603,5 +603,5 @@ pub fn unpack_configs(revision: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.
         if !merge.is_empty() { write_bytes("$path.merge", merge)? }
     }
     n.model.save(src)?
-    log(.Info, "Done! Manual post processing may be required.")
+    rslog.log(.Info, "Done! Manual post processing may be required.")
 }

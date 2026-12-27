@@ -37,7 +37,7 @@ pub fn LedgerReader.release(move r: LedgerReader) needs { std.sys.Fs } {
     }
 }
 
-pub layer Market.Ledger(r: LedgerReader): Market needs { std.sys.Fs, std.sys.Clock } {
+pub layer Market.Ledger(r: LedgerReader): Market needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn catalog(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem> {
         r.inner.with { s => std.sync.Mutex.with(s.goods) { goods => goods.search.find(query, sort) } }
     }
@@ -46,19 +46,19 @@ pub layer Market.Ledger(r: LedgerReader): Market needs { std.sys.Fs, std.sys.Clo
     }
     fn overview(since: i64, now: i64) -> Option<Vec<MarketRow>> {
         r.inner.with { s => std.sync.Mutex.with(s.store) { mut store =>
-            let .Ok(rows) = (try store.overview(since, now)) else { return .None }
+            let rows = store.overview(since, now) catch { e => return read_failed("$e") }
             .Some([market_row(o.quote, o.reference_price) for o in rows])
         } }
     }
     fn quote(id: i64, since: i64) -> Option<MarketRow> {
         r.inner.with { s => std.sync.Mutex.with(s.store) { mut store =>
-            let .Ok(q) = (try store.quote(id, since)) else { return .None }
+            let q = store.quote(id, since) catch { e => return read_failed("$e") }
             .Some(market_row(q, .None))
         } }
     }
     fn history(id: i64, from: i64, to: i64, interval: i64) -> Option<Vec<accounts.MarketCandle>> {
         r.inner.with { s => std.sync.Mutex.with(s.store) { mut store =>
-            let .Ok(steps) = (try store.history(id, from, to, interval)) else { return .None }
+            let steps = store.history(id, from, to, interval) catch { e => return read_failed("$e") }
             .Some(steps)
         } }
     }
@@ -66,6 +66,12 @@ pub layer Market.Ledger(r: LedgerReader): Market needs { std.sys.Fs, std.sys.Clo
         let fresh = Goods.of(items)
         r.inner.with { s => std.sync.Mutex.with(s.goods) { mut goods => std.mem.swap(mut goods, mut fresh) } }
     }
+}
+
+/// Nothing, after telling why.
+priv fn read_failed<T>(why: str) -> Option<T> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[market] Read failed: $why")
+    .None
 }
 
 priv fn market_row(q: accounts.MarketQuote, reference_price: Option<i64>) -> MarketRow {

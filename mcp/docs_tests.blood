@@ -1,0 +1,72 @@
+namespace rsmcp
+
+// The Blood in the docs compiles. A whole program stands as it is, and anything else is compiled the
+// way `execute_code` compiles it.
+
+priv const DOCS: [str; 3] = ["sdk/README.md", "sdk/MARKET.md", "sdk/API.md"]
+
+/// The pieces of Blood in a text. The reference also shows bare declarations, so only its programs count.
+priv fn blood_samples(text: str, only_programs: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = text.split("```blood\n").map({ p => p.clone() })
+    for i in 1..parts.len() {
+        let end: Option<u64> = try parts[i].find("```")
+        let sample = parts[i][0..end ?? parts[i].len()].clone()
+        if !only_programs || sample.contains("fn main(") { out.push(sample) }
+    }
+    out
+}
+
+/// A sample as a file of the package `job`, under a name of its own.
+priv fn sample_file(sample: str, name: str) -> str {
+    match find_namespace(sample) {
+        .Some(space) if sample.contains("fn main(") => return sample.replace("namespace $space", "namespace job.$name"),
+        _ => (),
+    }
+    // This one makes the bot itself.
+    if sample.contains("let bot =") { return "namespace job\n\npriv fn $name() needs { sdk.Online } fails { sdk.Halt } {\n$sample}\n" }
+    "${BEFORE_CODE.replace("fn play(", "fn $name(")}$sample$AFTER_CODE"
+}
+
+test "samples are found and framed" {
+    let text = "a\n```blood\nlet x = 1\n```\n```sh\nls\n```\n```blood\nnamespace my\n\npub fn main() {}\n```\n"
+    let all = blood_samples(text, false)
+    assert all == ["let x = 1\n", "namespace my\n\npub fn main() {}\n"]
+    assert blood_samples(text, true).len() == 1
+    assert sample_file(all[0], "a1").contains("priv fn a1(mut bot: sdk.Bot")
+    assert sample_file(all[1], "a2") == "namespace job.a2\n\npub fn main() {}\n"
+}
+
+/// It compiles the SDK afresh, which can take minutes.
+@timeout(ms: 600_000)
+test "the code samples in the docs compile" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let folder = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-docs-test-${std.os.current_pid()}"
+        let shop = Workshop { root: ".", folder, workspace: "$folder/workspace", compiler: find_compiler() }
+        defer { shop.close() }
+        let _ = shop.lay_out(.Code { text: "" })?
+        let place = shop.workspace.clone()
+        let files = DOCS.to_vec()
+        for e in std.sys.Fs.list("learnings")? { if e.name.ends_with(".md") { files.push("learnings/${e.name}") } }
+        let count: u64 = 0
+        for file in files {
+            let short = file.replace("learnings/", "").replace(".md", "").replace("/", "_").replace("-", "_").lower()
+            let number: i32 = 0
+            for sample in blood_samples(std.sys.Fs.read_text(file)?, file == "sdk/API.md") {
+                number += 1
+                count += 1
+                let name = "${short}_$number"
+                std.sys.Fs.write("$place/job/$name.blood", std.bytes.of_str(sample_file(sample, name)))?
+            }
+        }
+        assert count > 70
+        let check = std.sys.command(shop.compiler)
+        check.args = ["check", "job"]
+        check.cwd = place
+        let errors: str = try { let _ = std.sys.Process.run(check)?; "" } catch {
+            std.sys.Nonzero { output } => "${std.text.from_utf8_lossy(output.stdout)}${std.text.from_utf8_lossy(output.stderr)}",
+            std.sys.IoError { kind, .. } => "could not start ${shop.compiler}: $kind",
+        }
+        assert errors == ""
+    }
+}

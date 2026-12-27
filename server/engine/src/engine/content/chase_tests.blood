@@ -1,0 +1,390 @@
+// Whole ticks of the world with players in it who send what clients sent once, checked against what
+// the TypeScript server did then: where everyone went, every byte that clients got and how often
+// the dice were filled.
+
+namespace engine
+
+/// Bytes on their way to and from clients, by connection, and the dice.
+pub struct Cable {
+    sent: Map<u64, Vec<u8>> = Map.new()
+    got: Map<u64, Vec<u8>> = Map.new()
+    seed: i64 = 1
+    fills: i32 = 0
+}
+
+/// Bytes of a simple series, which the recording server had too.
+pub layer SeriesRandom(cable: std.sync.Shared<std.sync.Mutex<Cable>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sync.Shared.with_mutex(cable, { mut c =>
+            c.fills += 1
+            let out: Vec<u8> = []
+            for _ in 0..n {
+                c.seed = (c.seed * 1_103_515_245 + 12_345) & 0x7fff_ffff
+                out.push((c.seed >> 16).to_u8())
+            }
+            out
+        })
+    }
+}
+
+/// Connections that never end.
+pub layer Replayed(cable: std.sync.Shared<std.sync.Mutex<Cable>>): web.Sockets {
+    fn game_event() -> Option<web.SocketEvent> { .None }
+    fn feed_event() -> Option<web.SocketEvent> { .None }
+    fn wait(_ms: u64) {}
+    fn available(id: u64) -> u64 { std.sync.Shared.with_mutex(cable, { mut c => (c.sent.get_cloned(id) ?? []).len() }) }
+    fn read(id: u64, count: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(cable, { mut c =>
+            let all = c.sent.get_cloned(id) ?? []
+            if all.len() < count { .None } else {
+                let _ = c.sent.insert(id, all[count..].to_vec())
+                .Some(all[..count].to_vec())
+            }
+        })
+    }
+    fn send(id: u64, bytes: [u8]) {
+        std.sync.Shared.with_mutex(cable, { mut c =>
+            let all = c.got.get_cloned(id) ?? []
+            all.push_bytes(bytes)
+            let _ = c.got.insert(id, all)
+        })
+    }
+    fn begin_batch() {}
+    fn end_batch() {}
+    fn close(_id: u64) {}
+    fn terminate(_id: u64) {}
+    fn to_ondemand(_id: u64) {}
+    fn send_text(_id: u64, _text: str) {}
+    fn dismiss(_id: u64, _code: u16, _reason: str) {}
+    fn buffered(_id: u64) -> u64 { 0 }
+    fn pressure() -> web.Pressure { web.Pressure {} }
+    fn expect(_terms: web.Terms) -> u64 { 0 }
+    fn join(_flight: u64, _fd: i32, _peer: str, _early: [u8]) -> bool { false }
+    fn viewers() -> u64 { 0 }
+    fn trade(mut _turn: web.Turn) {}
+    fn attach(move waker: Option<std.sys.Waker>) { if move waker is .Some(w) { w.release() } }
+    fn stop() {}
+}
+
+/// What clients sent, from the first tick on, by a server that lets clients find paths, so that
+/// players go straight for others. The number of a scene is what `Digest` makes of it.
+priv const STRAIGHT: str = r#"
+scene 1 101 4218556 follow a walking player
+login 1 ann 3222 3222 0 -
+login 1 bob 3225 3222 0 -
+send 4 ann 0d0002
+send 5 bob ea05000c990c9a
+send 9 bob ea05000c9d0c9a
+send 13 bob ea05000c9f0c99
+send 17 bob ea05000c9c0c99
+send 21 bob ea05000c9e0c9d
+send 24 ann 0d0002
+send 25 bob ea05000c990c9c
+send 29 bob ea05000c9a0ca0
+send 33 bob ea05000c980c9c
+send 37 bob ea05000c950c9f
+send 41 bob ea05000c910c9e
+scene 44 102 1375739200 trade with a walking player
+send 47 ann bd0002
+send 48 bob ea05000c8e0c96
+send 51 bob ea05000c8e0ca3
+send 54 bob ea05000c950c98
+send 57 bob ea05000c920c9a
+send 60 bob ea05000c900c97
+send 62 ann bd0002
+send 63 bob ea05000c8a0c90
+send 66 bob ea05000c960c94
+send 69 bob ea05000c900c94
+scene 77 103 -1011652266 stand under a player, trade, then follow
+send 77 bob ea05000c960c98
+login 89 cat 3230 3222 4 -
+send 92 cat 221374656c6520302c35302c35302c32322c32340a
+send 95 cat bd0002
+send 101 cat 221374656c6520302c35302c35302c32322c32340a
+send 103 cat 0d0002
+scene 108 104 -486274750 chase a chicken through the fence
+login 108 dan 3222 3295 0 bronze_sword=1
+send 111 dan 150b6c
+send 119 dan ea05000c940ce3
+send 126 dan 150b6c
+send 134 dan ea05000c950ce8
+send 141 dan 150b6c
+send 149 dan ea05000c950cdf
+scene 156 105 917122554 stand under a chicken and attack
+login 156 eve 3231 3295 4 -
+send 159 eve 221374656c6520302c35302c35312c33312c33320a
+send 160 eve 150b70
+send 168 eve 150b70
+send 175 eve 221374656c6520302c35302c35312c33302c33320a
+send 176 eve 150b70
+send 184 eve 150b70
+send 191 eve 221374656c6520302c35302c35312c33302c33320a
+send 192 eve 150b70
+send 200 eve 150b70
+scene 207 106 757369990 chase a man round the walls
+login 207 fay 3222 3218 4 -
+send 210 fay 150b2c
+send 222 fay ea05000c990c8a
+send 230 fay 150b27
+send 242 fay ea05000c9c0c88
+send 250 fay 150b1e
+send 262 fay ea05000c940c83
+send 270 fay 150b27
+send 282 fay ea05000c9b0c86
+scene 290 107 -768847777 doors
+login 290 gus 3208 3218 4 -
+send 293 gus 221274656c6520302c35302c35302c382c31380a
+send 295 gus 0a0c870c910600
+send 301 gus 221274656c6520302c35302c35302c362c31380a
+send 303 gus 4305000c870c91
+send 303 gus 0a0c870c910600
+send 309 gus 221274656c6520302c35302c35302c382c31360a
+send 311 gus 0a0c870c910600
+send 317 gus 221274656c6520302c35302c35302c362c31360a
+send 319 gus 4305000c870c91
+send 319 gus 0a0c870c910600
+send 325 gus 221274656c6520302c35302c35302c392c31370a
+send 327 gus 0a0c870c910600
+send 333 gus 221274656c6520302c35302c35302c372c31370a
+send 335 gus 4305000c870c91
+send 335 gus 0a0c870c910600
+scene 341 108 -999389621 a fight in the wilderness
+login 341 hal 3090 3540 0 -
+login 341 ivy 3094 3541 0 -
+send 345 hal 330009
+send 345 hal 330009
+send 348 ivy ea05000c110dd0
+send 355 ivy ea05000c160dcf
+send 357 hal 330009
+send 362 ivy ea05000c180dc9
+send 369 ivy ea05000c120dc8
+send 369 hal 330009
+send 376 ivy ea05000c0d0dcc
+send 381 hal 330009
+send 383 ivy ea05000c0a0dce
+send 390 ivy ea05000c0b0dc9
+send 393 hal 330009
+scene 395 110 -1849229018 stand under a player and attack
+login 395 jak 3100 3546 0 -
+login 395 kim 3100 3546 0 -
+send 399 jak 33000b
+send 411 kim 33000a
+"#
+
+/// The same by a server with `NODE_CLIENT_ROUTEFINDER=false`, where players find a way around.
+priv const AROUND: str = r#"
+scene 1 101 -424501564 follow a walking player
+login 1 ann 3222 3222 0 -
+login 1 bob 3225 3222 0 -
+send 4 ann 0d0002
+send 5 bob ea05000c990c9a
+send 9 bob ea05000c9d0c9a
+send 13 bob ea05000c9e0c95
+send 17 bob ea05000c9e0c94
+send 21 bob ea05000ca20c98
+send 24 ann 0d0002
+send 25 bob ea05000c9f0c94
+send 29 bob ea05000ca10c98
+send 33 bob ea05000c9f0c98
+send 37 bob ea05000c9c0c9b
+send 41 bob ea05000c990c99
+scene 44 102 -1941656332 trade with a walking player
+send 47 ann bd0002
+send 48 bob ea05000c9d0c8d
+send 51 bob ea05000ca00c98
+send 54 bob ea05000ca70c8d
+send 57 bob ea05000ca20c8f
+send 60 bob ea05000ca00c8d
+send 62 ann bd0002
+send 63 bob ea05000c980c88
+send 66 bob ea05000ca40c91
+send 69 bob ea05000c9e0c91
+scene 77 103 1779623155 stand under a player, trade, then follow
+send 77 bob ea05000c960c98
+login 89 cat 3230 3222 4 -
+send 92 cat 221374656c6520302c35302c35302c32322c32340a
+send 95 cat bd0002
+send 101 cat 221374656c6520302c35302c35302c32322c32340a
+send 103 cat 0d0002
+scene 108 104 -843581750 chase a chicken through the fence
+login 108 dan 3222 3295 0 bronze_sword=1
+send 111 dan 150b6c
+send 119 dan ea05000c940cdf
+send 126 dan 150b6c
+send 134 dan ea05000c950ce9
+send 141 dan 150b6c
+send 149 dan ea05000c950cdf
+scene 156 105 278562073 stand under a chicken and attack
+login 156 eve 3231 3295 4 -
+send 159 eve 221374656c6520302c35302c35312c33322c33320a
+send 160 eve 150b71
+send 168 eve 150b71
+send 175 eve 221374656c6520302c35302c35312c33322c33330a
+send 176 eve 150b71
+send 184 eve 150b71
+send 191 eve 221374656c6520302c35302c35312c33322c33330a
+send 192 eve 150b71
+send 200 eve 150b71
+scene 207 106 266398020 chase a man round the walls
+login 207 fay 3222 3218 4 -
+send 210 fay 150b1e
+send 222 fay ea05000c8d0c88
+send 230 fay 150b1d
+send 242 fay ea05000c970c90
+send 250 fay 150b1e
+send 262 fay ea05000c920c85
+send 270 fay 150b21
+send 282 fay ea05000c970c8f
+scene 290 107 -1081412962 doors
+login 290 gus 3208 3218 4 -
+send 293 gus 221274656c6520302c35302c35302c382c31380a
+send 295 gus 0a0c870c910600
+send 301 gus 221274656c6520302c35302c35302c362c31380a
+send 303 gus 4305000c870c91
+send 303 gus 0a0c870c910600
+send 309 gus 221274656c6520302c35302c35302c382c31360a
+send 311 gus 0a0c870c910600
+send 317 gus 221274656c6520302c35302c35302c362c31360a
+send 319 gus 4305000c870c91
+send 319 gus 0a0c870c910600
+send 325 gus 221274656c6520302c35302c35302c392c31370a
+send 327 gus 0a0c870c910600
+send 333 gus 221274656c6520302c35302c35302c372c31370a
+send 335 gus 4305000c870c91
+send 335 gus 0a0c870c910600
+scene 341 108 -180003962 a fight in the wilderness
+login 341 hal 3090 3540 0 -
+login 341 ivy 3094 3541 0 -
+send 345 hal 330009
+send 345 hal 330009
+send 348 ivy ea05000c110dd0
+send 355 ivy ea05000c160dcf
+send 357 hal 330009
+send 362 ivy ea05000c180dc9
+send 369 ivy ea05000c120dc8
+send 369 hal 330009
+send 376 ivy ea05000c0d0dcc
+send 381 hal 330009
+send 383 ivy ea05000c0a0dce
+send 390 ivy ea05000c0b0dc9
+send 393 hal 330009
+scene 395 110 -419910020 stand under a player and attack
+login 395 jak 3100 3546 0 -
+login 395 kim 3100 3546 0 -
+send 399 jak 33000b
+send 411 kim 33000a
+"#
+
+/// One number for many.
+priv struct Digest { value: i32 = 0 }
+
+@overflow(wrap)
+priv fn Digest.add(mut s: Digest, n: i32) { s.value = s.value * 31 + n }
+
+/// The number after a word, or 0.
+priv fn field(parts: [str], i: u64) -> i32 { (try std.num.parse_i32(parts[i])).ok() ?? 0 }
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let b = std.bytes.of_str(text)
+    [(std.enc.hex_nibble(b[i * 2]) ?? 0) * 16 + (std.enc.hex_nibble(b[i * 2 + 1]) ?? 0) for i in 0..b.len() / 2]
+}
+
+/// Lets a player in who did the tutorial and is fit to fight.
+priv fn Play.admit(mut g: Play, name: str, socket: u64, at: Coord, staff_level: i32, item: str) {
+    let me = Player.restore(g.d, name, accounts.SavedPlayer.fresh())
+    me.client = .Some(Client { socket, reader: PacketReader.new(), writer: PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0])) })
+    me.session = name.clone()
+    me.address = "127.0.0.1"
+    me.mob.at = at
+    me.staff_level = staff_level
+    me.vars[id_in(g.d.cache.varps, "tutorial").to_u64()] = 1000
+    for i in 0..7u64 {
+        me.stats[i] = 5_000_000
+        me.base_levels[i] = 50
+        me.levels[i] = 50
+    }
+    if item != "-" && g.d.cache.invs.get(g.d.cache.inv) is .Some(kind) {
+        let v = Inventory.of(kind)
+        let _ = v.add(g.d.cache.objs, g.obj(item), 1, 0)
+        me.invs.push(v)
+    }
+    g.w.arrivals.push(move me)
+}
+
+/// Plays a recording up to tick `last` and says in which scenes something else happened.
+priv fn replay(cable: std.sync.Shared<std.sync.Mutex<Cable>>, recording: str, client_routefinder: bool, last: i32) -> Vec<str>
+    needs { CycleServices, std.test.Asserts } fails { LoadFault, WorldFault } {
+    std.sync.Shared.with_mutex(cable, { mut c => c = Cable {} })
+    let wrong: Vec<str> = []
+    let g = Play.bare()?
+    g.d.config.node.client_routefinder = client_routefinder
+    g.w.load_maps(g.d)?
+    let names: Vec<str> = []
+    let lines = std.text.split(recording.trim(), "\n")
+    let next = 0u64
+    let scene = ""
+    let expected = 0i32
+    let digest = Digest {}
+    while g.w.tick <= last {
+        while next < lines.len() {
+            let f = std.text.split(lines[next], " ")
+            if field(f, 1) > g.w.tick { break }
+            next += 1
+            match f[0] {
+                "scene" => {
+                    if digest.value != expected { wrong.push(scene.clone()) }
+                    scene = lines[next - 1].clone()
+                    expected = field(f, 3)
+                    digest = Digest {}
+                    g.w.dice = Dice.new()
+                    std.sync.Shared.with_mutex(cable, { mut c => c.seed = field(f, 2).to_i64() })
+                }
+                "login" => {
+                    names.push(f[2].clone())
+                    g.admit(f[2], names.len(), Coord { level: 0, x: field(f, 3), z: field(f, 4) }, field(f, 5), std.text.split(f[6], "=")[0])
+                }
+                _ => {
+                    let id = (names.index_of(f[2]) ?? 0) + 1
+                    std.sync.Shared.with_mutex(cable, { mut c =>
+                        let all = c.sent.get_cloned(id) ?? []
+                        all.push_bytes(unhex(f[3]))
+                        let _ = c.sent.insert(id, all)
+                    })
+                }
+            }
+        }
+        g.w.cycle(g.d)?
+        let places = Digest {}
+        for n in g.w.npcs {
+            if n.listed {
+                places.add(n.mob.at.x)
+                places.add(n.mob.at.z)
+            }
+        }
+        digest.add(places.value)
+        digest.add(std.sync.Shared.with_mutex(cable, { mut c => c.fills }))
+        for i in 0..names.len() {
+            let p = g.w.player_by_name(rsio.to_base37(names[i])) ?? 0
+            let at = g.w.players[p].mob.at
+            let got = std.sync.Shared.with_mutex(cable, { mut c => c.got.remove(i + 1) ?? [] })
+            let bytes = Digest {}
+            for b in got { bytes.add(b.to_i32()) }
+            for n in [at.x, at.z, got.len().to_i32(), bytes.value] { digest.add(n) }
+        }
+    }
+    if digest.value != expected { wrong.push(scene.clone()) }
+    wrong
+}
+
+test "chases: players and npcs go after each other as they always did, whoever finds the paths" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Fixed, SeriesRandom(cable), std.sys.Stdio.Capture, ExchangeLedger.Closed, Replayed(cable)
+        web.World.None, web.Market.None, web.SpritePainter.None, web.Site.Live(web.Config {})
+    } {
+        assert WorldConfig {}.node.client_routefinder
+        assert replay(cable, STRAIGHT, true, 430)? == []
+        assert replay(cable, AROUND, false, 430)? == []
+    }
+}

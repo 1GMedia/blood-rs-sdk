@@ -111,7 +111,7 @@ export async function start(url, args = '', canvas = document.getElementById('ca
     }
 
     const key = kind => ev => {
-        const bits = ev.ctrlKey | ev.shiftKey << 1 | (!ev.code && !ev.isTrusted) << 2;
+        const bits = ev.ctrlKey | (!ev.code && !ev.isTrusted) << 2;
         if (send(kind, bits, 0, 0, utf8.encode(ev.key))) ev.preventDefault();
     };
 

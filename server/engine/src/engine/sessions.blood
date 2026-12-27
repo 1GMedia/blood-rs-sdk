@@ -35,7 +35,7 @@ priv fn Budget.is_spent(b: Budget) -> bool needs { std.sys.Clock } { b.done >= M
 
 /// Saves everyone together, with player `p` last. What a ledger that is too busy does not take is
 /// owed, and tried again next tick.
-pub fn World.checkpoint(mut w: World, d: GameData, p: Option<u64>) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.checkpoint(mut w: World, d: GameData, p: Option<u64>) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     let saves = w.player_saves(d, p)
     match (try ExchangeLedger.checkpoint(saves)) {
         .Ok(_) => {
@@ -51,14 +51,14 @@ pub fn World.checkpoint(mut w: World, d: GameData, p: Option<u64>) needs { Excha
                 let owner = w.players[i].username.clone()
                 for save in saves { if save.owner == owner { w.owed_saves.insert(owner.clone(), save.bytes.clone()) } }
             }
-            std.sys.Stdio.eprintln("Player checkpoint skipped, database busy: ${saves.len()} saves, ${w.owed_saves.len()} owed")
+            rslog.log(.Error, "Player checkpoint skipped, database busy: ${saves.len()} saves, ${w.owed_saves.len()} owed")
         }
         .Err(e) => fail WorldFault { why: "cannot save the world: $e" }
     }
 }
 
 /// Saves everyone who is online, here and on the login server.
-pub fn World.autosave(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.autosave(mut w: World, d: GameData) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     w.checkpoint(d, .None)?
     for p in w.online() { w.send_autosave(d, p) }
 }
@@ -70,7 +70,7 @@ priv fn World.send_autosave(mut w: World, d: GameData, p: u64) {
 // ---- leaving ----
 
 /// Takes a player out of the world. Its save goes first, so that a failure leaves the player here.
-pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     if w.players[p].slot == -1 { return }
     let username = w.players[p].username.clone()
     w.logouts.insert(username.clone(), LogoutWait { save: w.players[p].save_bytes(d.cache) })
@@ -78,7 +78,7 @@ pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { ExchangeLe
 
     std.sys.Stdio.eprintln("[LOGOUT DEBUG] Server removePlayer() called for $username")
     w.players[p].hang_up()
-    w.detach_client(p)
+    w.detach_client(p, w.players[p].session, false)
     let at = w.players[p].mob.at
     w.infos.remove_player(w.players[p].slot)
     w.ground.leave_player(at, w.players[p].slot)
@@ -107,8 +107,14 @@ pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { ExchangeLe
     w.ground.population = w.player_count()
 }
 
-/// Leaves a player without a client. What the client is still to get will be sent.
-priv fn World.detach_client(mut w: World, p: u64) { if w.players[p].client.take() is .Some(c) { w.leaving.push(c) } }
+/// Leaves a player without a client. What the client is still to get will be sent. How its connection
+/// ends goes in the log of `session`.
+priv fn World.detach_client(mut w: World, p: u64, session: str, replaced: bool) {
+    if w.players[p].client.take() is .Some(c) {
+        w.partings.insert(c.socket, Parting { session: session.clone(), at: w.players[p].mob.at, replaced })
+        w.leaving.push(c)
+    }
+}
 
 /// Answers a client that comes in and hangs up.
 priv fn World.turn_away(mut w: World, move p: Player, code: u8) {
@@ -117,6 +123,7 @@ priv fn World.turn_away(mut w: World, move p: Player, code: u8) {
         let client = move c
         client.out.push(code)
         client.closing = true
+        w.partings.insert(client.socket, Parting { session: arrival.session.clone(), at: arrival.mob.at })
         w.leaving.push(move client)
     }
 }
@@ -140,7 +147,7 @@ priv fn World.can_remove(w: World, p: u64) -> bool {
 /// ends duels, minigames and the like.
 priv fn World.run_logout_script(mut w: World, d: GameData, p: u64) -> bool needs { ScriptServices } {
     let .Some(script) = d.scripts.by_trigger_only(engine.trigger.LOGOUT, -1, -1) else {
-        std.sys.Stdio.eprintln("LOGOUT TRIGGER IS BROKEN!")
+        rslog.log(.Error, "LOGOUT TRIGGER IS BROKEN!")
         return false
     }
     let s = w.new_script(d, script, .Player(w.player_ref(p)), .None, [])
@@ -198,12 +205,12 @@ pub fn World.process_logouts(mut w: World, d: GameData) needs { ScriptServices }
 
 /// Takes out players that hold a slot but get no turns. They would never time out, and would fill
 /// the world for good.
-pub fn World.audit_slots(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.audit_slots(mut w: World, d: GameData) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     let live = [false; 2048]
     for p in w.online() { live[p] = true }
     for p in 1..LAST_PLAYER_SLOT + 1 {
         if live[p] || w.players[p].slot == -1 { continue }
-        std.sys.Stdio.eprintln("Reclaiming orphaned player slot $p ('${w.players[p].username}') - not in the player loop")
+        rslog.log(.Error, "Reclaiming orphaned player slot $p ('${w.players[p].username}') - not in the player loop")
         w.remove_player(d, p)?
     }
 }
@@ -374,7 +381,17 @@ priv fn World.swap_client(mut w: World, d: GameData, p: u64, mut newcomer: Playe
     w.send_autosave(d, p)
     w.checkpoint_due = true
     w.players[p].hang_up()
-    w.detach_client(p)
+    // One that the world hung up on a moment ago is no longer the player's either.
+    let old = w.players[p].session.clone()
+    for socket in w.partings.keys() {
+        let _ = w.partings.modify(socket) { mut parting =>
+            if parting.session == old {
+                parting.session = newcomer.session.clone()
+                parting.replaced = true
+            }
+        }
+    }
+    w.detach_client(p, newcomer.session, true)
     w.players[p].client = newcomer.client.take()
     w.players[p].address = newcomer.address.clone()
     w.players[p].session = newcomer.session.clone()

@@ -80,7 +80,7 @@ priv fn read_offers(rows: bsqlite.RowSet) -> Vec<GeOffer> {
 }
 
 priv fn all_offers(ledger: str) -> Vec<GeOffer> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(ledger)?
+    let db = accounts.open_db_to_read(ledger, 5000)?
     defer bsqlite.Database.close(move db)
     read_offers(accounts.db_query(mut db, "$OFFER_FIELDS ORDER BY owner", [])?)
 }
@@ -176,32 +176,32 @@ pub fn print_owners(objs: Vec<i32>, players: str, ledger: str)
             .Err(e) => skipped.push("  $name: ${e.message}")
         }
     }
-    packer.say("scanned ${names.len()} saves in $players; ${rows.len()} stacks, $total items total")
-    for row in rows { packer.say(row) }
+    rslog.say("scanned ${names.len()} saves in $players; ${rows.len()} stacks, $total items total")
+    for row in rows { rslog.say(row) }
     if !skipped.is_empty() {
-        packer.say("skipped ${skipped.len()}:")
-        for line in skipped { packer.say(line) }
+        rslog.say("skipped ${skipped.len()}:")
+        for line in skipped { rslog.say(line) }
     }
     if !packer.exists(ledger)? {
-        packer.say("\nGE db $ledger: there is no such file")
+        rslog.say("\nGE db $ledger: there is no such file")
         return
     }
-    try { print_offers(objs, ledger)? } catch { e => packer.say("\nGE db $ledger: $e") }
+    try { print_offers(objs, ledger)? } catch { e => rslog.say("\nGE db $ledger: $e") }
 }
 
 priv fn print_offers(objs: Vec<i32>, ledger: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let ids = std.text.join(["$id" for id in objs], ",")
-    let db = bsqlite.Database.open(ledger)?
+    let db = accounts.open_db_to_read(ledger, 5000)?
     defer bsqlite.Database.close(move db)
     let offers = read_offers(accounts.db_query(mut db, "$OFFER_FIELDS WHERE item IN ($ids) ORDER BY id", [])?)
-    packer.say("\nGE offers touching obj $ids: ${offers.len()}")
+    rslog.say("\nGE offers touching obj $ids: ${offers.len()}")
     let escrow: i64 = 0
     let boxed: i64 = 0
     for o in offers {
         if o.side == "sell" { escrow += o.held() } else { boxed += o.held() }
-        packer.say("  #${o.id} ${o.owner} ${o.side} slot=${o.slot} qty=${o.quantity} remaining=${o.remaining} filled=${o.filled} state=${o.state} itemsInBox=${o.items} coins=${o.coins} held=${o.held()}")
+        rslog.say("  #${o.id} ${o.owner} ${o.side} slot=${o.slot} qty=${o.quantity} remaining=${o.remaining} filled=${o.filled} state=${o.state} itemsInBox=${o.items} coins=${o.coins} held=${o.held()}")
     }
-    packer.say("sell escrow: $escrow, uncollected in buy boxes: $boxed")
+    rslog.say("sell escrow: $escrow, uncollected in buy boxes: $boxed")
     let trades = accounts.db_query(mut db, "SELECT COUNT(*), COALESCE(SUM(quantity),0) FROM trades WHERE item IN ($ids)", [])?
-    packer.say("GE trades ever: ${accounts.cell_int(trades, 0, 0)} (${accounts.cell_int(trades, 0, 1)} items)")
+    rslog.say("GE trades ever: ${accounts.cell_int(trades, 0, 0)} (${accounts.cell_int(trades, 0, 1)} items)")
 }

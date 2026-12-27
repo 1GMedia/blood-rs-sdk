@@ -27,3 +27,19 @@ test "commands: random events are off unless the configuration asks for them" {
         assert complaints() == ""
     }
 }
+
+test "commands: a start tells of songs that cannot be timed" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        std.sys.Stdio.Capture.clear_stdout()
+        g.d.report_songs()
+        g.d.cache.midis.missing = [7]
+        g.d.cache.midis.bad = [8, 9]
+        g.d.report_songs()
+        g.d.cache.midis = rscache.MidiLengths.new()
+        g.d.report_songs()
+        let lines: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.split("\n") { if !line.is_empty() { lines.push(line.split("\t ")[2].clone()) } }
+        assert lines == ["Missing midi id=7", "Failed to parse midi id=8", "Failed to parse midi id=9", "No MIDI data in cache."]
+    }
+}

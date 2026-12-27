@@ -20,27 +20,12 @@ pub struct Area {
 
 /// Whether a missile can fly from `from` to `to`. `extra` holds more flags that stop it.
 pub fn Collision.has_sight(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> bool {
-    walk_line(c, level, from, to, extra, true) { _ => {} }
+    walk_line(c, level, from, to, extra, true)
 }
 
 /// Whether something can walk in a straight line from `from` to `to`.
 pub fn Collision.has_walk(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> bool {
-    walk_line(c, level, from, to, extra, false) { _ => {} }
-}
-
-/// The tiles a missile crosses from `from` to `to`, without the first. Empty when something stops it.
-pub fn Collision.sight_line(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> Vec<Tile> {
-    line_tiles(c, level, from, to, extra, true)
-}
-
-/// The tiles of a straight walk from `from` to `to`, without the first. Empty when it is blocked.
-pub fn Collision.walk_tiles(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> Vec<Tile> {
-    line_tiles(c, level, from, to, extra, false)
-}
-
-priv fn line_tiles(c: Collision, level: i32, from: Area, to: Area, extra: u32, sight: bool) -> Vec<Tile> {
-    let out: Vec<Tile> = []
-    if walk_line(c, level, from, to, extra, sight, { t => out.push(t) }) { out } else { [] }
+    walk_line(c, level, from, to, extra, false)
 }
 
 /// The place in `a..a + size` nearest to `b`.
@@ -49,10 +34,10 @@ priv fn nearest(a: i32, b: i32, size: i32) -> i32 {
     if a >= b { a } else if a + size - 1 <= b { a + size - 1 } else { b }
 }
 
-/// Steps along the longer axis of the line, with the other in 16.16 fixed point, and visits each
-/// tile it enters. False as soon as one is blocked.
+/// Steps along the longer axis of the line, with the other in 16.16 fixed point. False as soon as a
+/// tile it enters is blocked.
 @overflow(wrap)
-priv fn walk_line(c: Collision, level: i32, from: Area, to: Area, extra: u32, sight: bool, visit: |Tile| -> ()) -> bool {
+priv fn walk_line(c: Collision, level: i32, from: Area, to: Area, extra: u32, sight: bool) -> bool {
     let start_x = nearest(from.x, to.x, from.width)
     let start_z = nearest(from.z, to.z, from.height)
     let end_x = nearest(to.x, from.x, to.width)
@@ -89,12 +74,10 @@ priv fn walk_line(c: Collision, level: i32, from: Area, to: Area, extra: u32, si
         let last = main == main_end && side == side_end
         if last { main_mask = main_mask & ~forgiven }
         if c.is_flagged(tile.0, tile.1, level, main_mask) { return false }
-        visit(tile_at(tile.0, tile.1))
         if next == side { continue }
         let turn = if along_x { (main, next) } else { (next, main) }
         if main == main_end && next == side_end { side_mask = side_mask & ~forgiven }
         if c.is_flagged(turn.0, turn.1, level, side_mask) { return false }
-        visit(tile_at(turn.0, turn.1))
     }
     true
 }
