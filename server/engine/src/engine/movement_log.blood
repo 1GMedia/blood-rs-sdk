@@ -1,0 +1,105 @@
+// Where players go, sampled for the map of their movements.
+
+namespace engine
+
+/// Who moved is logged every so many ticks, and everyone on every third of those.
+priv const SAMPLE_TICKS: i32 = 33
+priv const HEARTBEAT: i32 = 3
+/// How many corners of a player's way are logged between two samples, and how far it has to go straight
+/// for a turn to be one. Dodging about in a fight is not.
+priv const MOST_CORNERS: i32 = 6
+priv const LEAST_STRAIGHT: i32 = 3
+
+/// Notes corners and jumps, so that straight lines between the samples are the way the player went.
+priv fn World.track_movement(mut w: World, p: u64) {
+    let at = w.players[p].mob.at
+    let t = w.players[p].telemetry
+    w.players[p].telemetry.x = at.x
+    w.players[p].telemetry.z = at.z
+    if t.x == -1 { return }
+    let dx = at.x - t.x
+    let dz = at.z - t.z
+    if dx == 0 && dz == 0 { return }
+    let before = Coord { level: at.level, x: t.x, z: t.z }
+    if dx.abs() > 2 || dz.abs() > 2 {
+        // Both ends of a jump, so that no line is drawn between them.
+        w.sample_movement(p, before)
+        w.sample_movement(p, at)
+        w.players[p].telemetry.dir_x = 0
+        w.players[p].telemetry.dir_z = 0
+        w.players[p].telemetry.straight = 0
+        return
+    }
+    let turned = (t.dir_x != 0 || t.dir_z != 0) && (sign_of(dx) != t.dir_x || sign_of(dz) != t.dir_z)
+    if turned {
+        if t.corners_left > 0 && t.straight >= LEAST_STRAIGHT {
+            w.players[p].telemetry.corners_left -= 1
+            w.sample_movement(p, before)
+        }
+        w.players[p].telemetry.straight = 0
+    }
+    w.players[p].telemetry.straight += std.num.max(dx.abs(), dz.abs())
+    w.players[p].telemetry.dir_x = sign_of(dx)
+    w.players[p].telemetry.dir_z = sign_of(dz)
+}
+
+priv fn sign_of(n: i32) -> i32 { std.num.clamp(n, -1, 1) }
+
+priv fn World.sample_movement(mut w: World, p: u64, at: Coord) {
+    let me = w.players[p]
+    let total: i64 = 0
+    let levels = 0i32
+    for i in 0..STAT_COUNT {
+        if !engine.stat.is_enabled(i) { continue }
+        total += me.stats[i].to_i64()
+        levels += me.base_levels[i]
+    }
+    // Every skill only when a level changed: experience comes with every sample of a busy bot.
+    let skills: Option<str> = .None
+    if me.telemetry.level_sum != levels {
+        let all = std.json.object()
+        for i in 0..STAT_COUNT {
+            if !engine.stat.is_enabled(i) { continue }
+            let one = std.json.object()
+            one.push("xp", std.json.Value.from_i64(me.stats[i].to_i64()))
+            one.push("level", std.json.Value.from_i64(me.base_levels[i].to_i64()))
+            all.push(engine.stat.NAMES[i].lower(), (move one).finish())
+        }
+        skills = .Some(std.json.encode((move all).finish()))
+    }
+    w.journal.movement.push(accounts.MovementSample {
+        at: w.now, username: me.username.clone(), session: if me.session == "headless" { .None } else { .Some(me.session.clone()) },
+        x: at.x, z: at.z, level: at.level, ip: if me.session == "headless" { .None } else { .Some(me.address.clone()) }, total_xp: total, skills,
+    })
+    w.players[p].telemetry.level_sum = levels
+    w.players[p].telemetry.logged = at
+}
+
+/// Logs what happened in the tick: movements, sessions and wealth.
+pub fn World.send_journal(mut w: World) {
+    let online = w.online()
+    for p in online { w.track_movement(p) }
+    if w.tick % SAMPLE_TICKS == 0 && w.tick > 0 {
+        let everyone = w.tick % (SAMPLE_TICKS * HEARTBEAT) == 0
+        for p in online {
+            w.players[p].telemetry.corners_left = MOST_CORNERS
+            let at = w.players[p].mob.at
+            if everyone || w.players[p].telemetry.logged != at { w.sample_movement(p, at) }
+        }
+    }
+    if w.tick % SAMPLE_TICKS == 0 && !w.journal.movement.is_empty() {
+        w.logger_orders.push(.Movement { samples: std.mem.replace(mut w.journal.movement, []) })
+    }
+    if !w.journal.sessions.is_empty() { w.logger_orders.push(.Sessions { events: std.mem.replace(mut w.journal.sessions, []) }) }
+    let losses = std.mem.replace(mut w.journal.losses, [])
+    for loss in move losses { w.journal.wealth.push(loss) }
+    if !w.journal.wealth.is_empty() { w.logger_orders.push(.Wealth { events: std.mem.replace(mut w.journal.wealth, []) }) }
+}
+
+/// Sends what the player's client did with its mouse and window to the logger.
+pub fn World.send_input_reports(mut w: World, p: u64) {
+    let reports = std.mem.replace(mut w.players[p].input.ready, [])
+    for data in move reports {
+        w.logger_orders.push(.InputTrack { session: w.players[p].session.clone(), at: w.now, data })
+    }
+}

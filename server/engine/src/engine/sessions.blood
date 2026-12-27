@@ -1,0 +1,416 @@
+// Players coming into the world and leaving it.
+
+namespace engine
+
+/// Something that must not go on: the world saves everyone it can and stops.
+@derive(Show)
+pub struct WorldFault { pub why: str }
+
+/// How many ticks a player stays without a connection, and without a sign of life from its client.
+/// The long ones let a debugger or a browser tab in the background keep a player.
+priv const NO_CONNECTION_TICKS: i32 = 500
+priv const NO_RESPONSE_TICKS: i32 = 1000
+priv const DEBUG_TICKS: i32 = 60_000
+/// How often a final save is sent again while the login server does not answer.
+priv const LOGOUT_RETRY_MS: i64 = 15_000
+/// How many players may come or go in a tick. Each departure saves the whole world.
+priv const MAX_MOVES: i32 = 10
+
+/// Limits the comings or goings of one tick.
+@derive(Copy)
+priv struct Budget {
+    until: u64
+    done: i32 = 0
+}
+
+priv fn World.budget(w: World) -> Budget needs { std.sys.Clock } {
+    let ns = std.num.clamp(w.tick_ms.to_i64() * 1_000_000 / 6, 1_000_000, 50_000_000)
+    Budget { until: std.sys.Clock.now() + ns.to_u64() }
+}
+
+/// Whether to leave the rest for the next tick. The first always gets its turn.
+priv fn Budget.is_spent(b: Budget) -> bool needs { std.sys.Clock } { b.done >= MAX_MOVES || b.done > 0 && std.sys.Clock.now() >= b.until }
+
+// ---- saving ----
+
+/// Saves everyone together, with player `p` last. What a ledger that is too busy does not take is
+/// owed, and tried again next tick.
+pub fn World.checkpoint(mut w: World, d: GameData, p: Option<u64>) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+    let saves = w.player_saves(d, p)
+    match (try ExchangeLedger.checkpoint(saves)) {
+        .Ok(_) => {
+            w.checkpoint_due = false
+            w.owed_saves.clear()
+        }
+        // The ledger still holds its last saves, which fit together. Those who have left by the next
+        // try exist only here.
+        .Err(.Store(.Busy)) => {
+            w.checkpoint_due = true
+            for (owner, wait) in w.logouts.entries() { w.owed_saves.insert(owner.clone(), wait.save.clone()) }
+            if p is .Some(i) {
+                let owner = w.players[i].username.clone()
+                for save in saves { if save.owner == owner { w.owed_saves.insert(owner.clone(), save.bytes.clone()) } }
+            }
+            std.sys.Stdio.eprintln("Player checkpoint skipped, database busy: ${saves.len()} saves, ${w.owed_saves.len()} owed")
+        }
+        .Err(e) => fail WorldFault { why: "cannot save the world: $e" }
+    }
+}
+
+/// Saves everyone who is online, here and on the login server.
+pub fn World.autosave(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+    w.checkpoint(d, .None)?
+    for p in w.online() { w.send_autosave(d, p) }
+}
+
+priv fn World.send_autosave(mut w: World, d: GameData, p: u64) {
+    w.login_orders.push(.Autosave { username: w.players[p].username.clone(), save: w.players[p].save_bytes(d.cache) })
+}
+
+// ---- leaving ----
+
+/// Takes a player out of the world. Its save goes first, so that a failure leaves the player here.
+pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+    if w.players[p].slot == -1 { return }
+    let username = w.players[p].username.clone()
+    w.logouts.insert(username.clone(), LogoutWait { save: w.players[p].save_bytes(d.cache) })
+    w.checkpoint(d, .Some(p))?
+
+    std.sys.Stdio.eprintln("[LOGOUT DEBUG] Server removePlayer() called for $username")
+    w.players[p].hang_up()
+    w.detach_client(p)
+    let at = w.players[p].mob.at
+    w.infos.remove_player(w.players[p].slot)
+    w.ground.leave_player(at, w.players[p].slot)
+    let _ = w.uids.remove(w.players[p].uid)
+    for group in mut w.turns { group.retain { other => other != p } }
+    w.ground.block_mob(w.players[p].mob, at, .Remove)
+    w.log_session(p, .Moderator, "Logged out")
+    w.players[p].input.flush()
+    w.send_input_reports(p)
+
+    // A login of the same name that still waits was loaded from an older save. To let it in would
+    // bring back items that have changed hands since.
+    let waiting = std.mem.replace(mut w.arrivals, [])
+    for other in move waiting {
+        if other.username != username {
+            w.arrivals.push(other)
+            continue
+        }
+        if !other.is_connected() { continue }
+        w.log_visit(other.session.clone(), other.mob.at, .Engine, "Tried to log in - loaded before the previous session logged out")
+        w.turn_away(move other, ALREADY_ONLINE)
+    }
+    w.friend_orders.push(.Logout { username })
+    w.players[p] = Player.blank()
+    w.ground.population = w.player_count()
+}
+
+/// Leaves a player without a client. What the client is still to get will be sent.
+priv fn World.detach_client(mut w: World, p: u64) { if w.players[p].client.take() is .Some(c) { w.leaving.push(c) } }
+
+/// Answers a client that comes in and hangs up.
+priv fn World.turn_away(mut w: World, move p: Player, code: u8) {
+    let arrival = move p
+    if arrival.client.take() is .Some(c) {
+        let client = move c
+        client.out.push(code)
+        client.closing = true
+        w.leaving.push(move client)
+    }
+}
+
+/// Turns away a player whose account the login server already counts as online here.
+priv fn World.refuse_login(mut w: World, move p: Player, code: u8) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[LOGOUT DEBUG] Server forceLogout() called for ${p.username} (response=$code)")
+    w.login_orders.push(.ForceLogout { username: p.username.clone() })
+    w.turn_away(move p, code)
+}
+
+/// Whether nothing would be lost if the player went now: a script that waits, or one in line, may
+/// be in the middle of a death. Only a script that may be dropped on logout is in no one's way.
+priv fn World.can_remove(w: World, p: u64) -> bool {
+    if w.players[p].mob.delayed || !w.can_access(p) || !w.players[p].engine_queue.is_empty() { return false }
+    for q in w.players[p].queue { if q.kind != .Long || !(q.args.get_cloned(0) is .Some(.Int(1))) { return false } }
+    true
+}
+
+/// Runs the script that every way out of the world must run: it stores what is left of timers, and
+/// ends duels, minigames and the like.
+priv fn World.run_logout_script(mut w: World, d: GameData, p: u64) -> bool needs { ScriptServices } {
+    let .Some(script) = d.scripts.by_trigger_only(engine.trigger.LOGOUT, -1, -1) else {
+        std.sys.Stdio.eprintln("LOGOUT TRIGGER IS BROKEN!")
+        return false
+    }
+    let s = w.new_script(d, script, .Player(w.player_ref(p)), .None, [])
+    s.pointers |= engine.pointer.PROTECTED_PLAYER
+    w.execute(d, mut s)
+    true
+}
+
+/// Lets those leave who asked to, or who have not been heard from for too long.
+pub fn World.process_logouts(mut w: World, d: GameData) needs { ScriptServices } fails { WorldFault } {
+    let budget = w.budget()
+    let most_lost = if d.config.extra.debug_socket { DEBUG_TICKS } else { NO_CONNECTION_TICKS }
+    let most_silent = if d.config.extra.debug_socket { DEBUG_TICKS } else { NO_RESPONSE_TICKS }
+    for p in w.online() {
+        if w.players[p].slot == -1 { continue }
+        let name = w.players[p].username.clone()
+        let silent = w.tick - w.players[p].last_response
+        let lost = w.tick - w.players[p].last_connected
+        let force = w.is_shut_down() || silent >= most_silent
+        if force {
+            std.sys.Stdio.eprintln("[LOGOUT DEBUG] Server forcing logout for $name - shutdown=${w.is_shut_down()}, ticksSinceResponse=$silent, timeout=$most_silent")
+            w.players[p].logging_out = true
+        } else if lost >= most_lost {
+            std.sys.Stdio.eprintln("[LOGOUT DEBUG] Server requesting idle logout for $name - ticksSinceConnected=$lost, timeout=$most_lost")
+            w.players[p].request_idle_logout = true
+        }
+        if w.players[p].request_logout || w.players[p].request_idle_logout {
+            if w.tick >= w.players[p].prevent_logout_until {
+                w.players[p].logging_out = true
+            } else if w.players[p].request_logout && w.players[p].prevent_logout_message.take() is .Some(why) {
+                w.players[p].message_game(why)
+            }
+            w.players[p].request_logout = false
+            w.players[p].request_idle_logout = false
+        }
+        if !w.players[p].logging_out || !force && w.tick < w.players[p].prevent_logout_until { continue }
+        // Whoever has to wait still wants to leave on the next tick.
+        if !w.is_shut_down() && budget.is_spent() { continue }
+        w.close_modal(d, p, true)
+        if w.can_remove(p) && w.run_logout_script(d, p) {
+            w.remove_player(d, p)?
+            budget.done += 1
+        }
+    }
+
+    let now = wall_ms()
+    for name in w.logouts.keys() {
+        let .Some(wait) = w.logouts.get_cloned(name) else { continue }
+        if wait.sent_at >= now - LOGOUT_RETRY_MS { continue }
+        w.login_orders.push(.Logout { username: name.clone(), save: wait.save.clone() })
+        w.logouts.insert(name.clone(), LogoutWait { sent_at: now, ..wait })
+    }
+}
+
+/// Takes out players that hold a slot but get no turns. They would never time out, and would fill
+/// the world for good.
+pub fn World.audit_slots(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+    let live = [false; 2048]
+    for p in w.online() { live[p] = true }
+    for p in 1..LAST_PLAYER_SLOT + 1 {
+        if live[p] || w.players[p].slot == -1 { continue }
+        std.sys.Stdio.eprintln("Reclaiming orphaned player slot $p ('${w.players[p].username}') - not in the player loop")
+        w.remove_player(d, p)?
+    }
+}
+
+// ---- coming in ----
+
+/// Which of the eight groups of turns an address belongs to: its last byte tells.
+priv fn turn_group(address: str) -> u64 {
+    if address.contains(".") {
+        let parts = address.split(".")
+        if parts.len() < 4 { return 0 }
+        return (leading_number(parts[3], 10) & 7).to_u64()
+    }
+    if !address.contains(":") { return 0 }
+    let parts = address.split("%")[0].split(":")
+    (leading_number(parts[parts.len() - 1], 16) & 7).to_u64()
+}
+
+/// The digits a text starts with, as a number that wraps.
+@overflow(wrap)
+priv fn leading_number(text: str, base: u32) -> u32 {
+    let n = 0u32
+    for c in std.bytes.of_str(text) {
+        let .Some(nibble) = std.enc.hex_nibble(c) else { return n }
+        let digit = nibble.to_u32()
+        if digit >= base { return n }
+        n = n * base + digit
+    }
+    n
+}
+
+/// Counts players by address, to keep one machine from filling the world.
+priv struct Crowd { counts: Map<str, i32> = Map.new() }
+
+priv fn Crowd.of(w: World) -> Crowd {
+    let c = Crowd {}
+    for p in w.online() { c.add(w.players[p].address, 1) }
+    c
+}
+
+priv fn Crowd.count(c: Crowd, address: str) -> i32 { c.counts.get_cloned(address) ?? 0 }
+
+priv fn Crowd.add(mut c: Crowd, address: str, n: i32) { c.counts.insert(address.clone(), std.num.max(c.count(address) + n, 0)) }
+
+/// Moves a player to another address. False when that has too many players.
+priv fn Crowd.moves(mut c: Crowd, from: str, to: str, most: i32) -> bool {
+    if from == to { return true }
+    if c.count(to) >= most { return false }
+    c.add(from, -1)
+    c.add(to, 1)
+    true
+}
+
+/// Lets those in who logged in since the last tick.
+pub fn World.process_logins(mut w: World, d: GameData) needs { ScriptServices } {
+    if w.arrivals.is_empty() { return }
+    let budget = w.budget()
+    let crowd = Crowd.of(w)
+    let waiting = std.mem.replace(mut w.arrivals, [])
+    for player in move waiting {
+        if budget.is_spent() {
+            w.arrivals.push(player)
+            continue
+        }
+        budget.done += 1
+        if player.is_connected() { w.let_in(d, mut crowd, move player) }
+    }
+}
+
+priv fn World.let_in(mut w: World, d: GameData, mut crowd: Crowd, move player: Player) needs { ScriptServices } {
+    let me = move player
+    if w.logouts.contains(me.username) {
+        w.log_visit(me.session.clone(), me.mob.at, .Engine, "Tried to log in - old session is mid-logout")
+        w.turn_away(move me, ALREADY_ONLINE)
+        return
+    }
+    let most = d.config.extra.max_players_per_ip
+    if w.player_by_name(me.name37) is .Some(p) {
+        if !crowd.moves(w.players[p].address, me.address, most) {
+            let what = if me.reconnecting { "reconnect" } else { "take over session" }
+            w.log_visit(me.session.clone(), me.mob.at, .Engine, "Tried to $what - too many connections from ${me.address}")
+            w.refuse_login(move me, WORLD_FULL)
+            return
+        }
+        if me.reconnecting { w.reconnect(d, p, move me) } else { w.take_over(d, p, move me) }
+        return
+    }
+    if w.shuts_down_soon() {
+        w.log_visit(me.session.clone(), me.mob.at, .Engine, "Tried to log in - server is shutting down")
+        w.refuse_login(move me, SHUTTING_DOWN)
+        return
+    }
+    if crowd.count(me.address) >= most {
+        w.log_visit(me.session.clone(), me.mob.at, .Engine, "Tried to log in - too many connections from ${me.address}")
+        w.refuse_login(move me, WORLD_FULL)
+        return
+    }
+    let .Some(slot) = w.free_slot() else {
+        w.log_visit(me.session.clone(), me.mob.at, .Engine, "Tried to log in - world full")
+        w.refuse_login(move me, WORLD_FULL)
+        return
+    }
+    crowd.add(me.address, 1)
+    w.log_visit(me.session.clone(), me.mob.at, .Moderator, if me.reconnecting { "Logged in (client reports reconnecting)" } else { "Logged in" })
+    me.say_welcome()
+    w.add_player(d, slot, move me)
+}
+
+/// Tells the client that the login is good. From here on it gets the game's own packets.
+priv fn Player.say_welcome(mut p: Player) {
+    let staff = std.num.clamp(p.staff_level, 0, 2).to_u8()
+    // The last says that it may report the mouse.
+    p.answer([2, staff, 1])
+}
+
+/// Sends bytes that are no packet.
+priv fn Player.answer(mut p: Player, bytes: [u8]) {
+    if p.client.take() is .Some(c) {
+        let client = move c
+        client.out.push_bytes(bytes)
+        p.client = .Some(move client)
+    }
+}
+
+priv fn World.free_slot(w: World) -> Option<u64> {
+    for i in 1..LAST_PLAYER_SLOT + 1 { if w.players[i].slot == -1 { return .Some(i) } }
+    .None
+}
+
+/// Puts a player in the world and runs its login script.
+pub fn World.add_player(mut w: World, d: GameData, slot: u64, move player: Player) needs { ScriptServices } {
+    let me = move player
+    let number = slot.to_i32()
+    let at = me.mob.at
+    let played = me.playtime > 0
+    me.slot = number
+    me.serial = w.new_serial()
+    me.uid = w.new_uid(PlayerRef { slot, serial: me.serial })
+    me.mob.tele = true
+    me.move_click_request = false
+    if played { me.relogs += 1 }
+    w.turns[turn_group(if me.is_connected() { me.address } else { "127.0.0.1" })].push(slot)
+    w.players[slot] = move me
+    w.infos.add_player(number)
+    w.ground.population = w.player_count()
+    w.ground.enter_player(at, number)
+    // Items that had no room at its last logout come before anything else.
+    w.recover_items(d, slot)
+    w.on_login(d, slot)
+    if w.shutdown_tick != -1 { w.players[slot].write(.RebootTimer { ticks: w.shutdown_tick - w.tick }) }
+    w.announce_player(slot)
+}
+
+priv fn World.new_uid(mut w: World, r: PlayerRef) -> i32 {
+    loop {
+        w.last_uid = if w.last_uid == std.i32.MAX { 1 } else { w.last_uid + 1 }
+        if !w.uids.contains(w.last_uid) { break }
+    }
+    w.uids.insert(w.last_uid, r)
+    w.last_uid
+}
+
+/// Gives a player in the world the client of someone who logged in as it. The old client is logged
+/// out rather than cut off, or it would come back and the two would take the player from each other.
+priv fn World.swap_client(mut w: World, d: GameData, p: u64, mut newcomer: Player) {
+    // A browser that crashes and comes back at once never times out, so this is when it is saved.
+    w.send_autosave(d, p)
+    w.checkpoint_due = true
+    w.players[p].hang_up()
+    w.detach_client(p)
+    w.players[p].client = newcomer.client.take()
+    w.players[p].address = newcomer.address.clone()
+    w.players[p].session = newcomer.session.clone()
+}
+
+/// Gives a player back to its client, which lost its connection and still knows everything.
+priv fn World.reconnect(mut w: World, d: GameData, p: u64, move player: Player) needs { ScriptServices } {
+    let newcomer = move player
+    if w.players[p].is_connected() {
+        let old = w.players[p].session.clone()
+        w.log_visit(newcomer.session.clone(), newcomer.mob.at, .Moderator, "Logged to world ${d.config.node.id} replacing session $old")
+    }
+    w.swap_client(d, p, mut newcomer)
+    w.players[p].answer([15])
+    w.infos.clear_seen(w.players[p].slot)
+    w.on_reconnect(d, p)
+    w.announce_player(p)
+}
+
+/// Gives a player that is still in the world to a new client. The session goes on: a death, a duel or
+/// a fight in progress carries on under the new client, and no login or logout script runs.
+priv fn World.take_over(mut w: World, d: GameData, p: u64, move player: Player) needs { ScriptServices } {
+    let newcomer = move player
+    w.log_visit(newcomer.session.clone(), newcomer.mob.at, .Engine, "Taking over existing session")
+    w.log_session(p, .Engine, "Session taken over by a new login ${newcomer.session}")
+    w.swap_client(d, p, mut newcomer)
+    w.players[p].staff_level = newcomer.staff_level
+    w.players[p].low_memory = newcomer.low_memory
+    w.players[p].muted_until = newcomer.muted_until
+    w.players[p].members = newcomer.members
+    w.players[p].message_count = newcomer.message_count
+    // Whoever logs in means to play.
+    w.players[p].request_logout = false
+    w.players[p].request_idle_logout = false
+    w.players[p].logging_out = false
+    w.players[p].last_connected = w.tick
+    w.players[p].last_response = w.tick
+    w.players[p].say_welcome()
+    w.infos.clear_seen(w.players[p].slot)
+    w.on_takeover(d, p)
+    w.announce_player(p)
+}

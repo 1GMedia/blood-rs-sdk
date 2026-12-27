@@ -2,9 +2,14 @@ namespace engine
 
 /// What the server is run with. It changes only when the packed data is read again.
 pub struct GameData {
+    /// Where the packed data was read from.
+    pub pack_dir: str = PACK_DIR
     pub cache: rscache.Cache
     pub scripts: Scripts
+    /// How many scripts the packed data has.
+    pub script_count: i32 = 0
     pub config: WorldConfig
+    pub login: LoginRules = LoginRules {}
     /// Filters what players say to each other.
     pub words: rscache.WordEnc = rscache.WordEnc.new()
 }
@@ -76,6 +81,8 @@ pub struct World {
     pub tick_ms: i32
     /// Whether to read the packed data again after this tick, or to pack it first.
     pub reload_wanted: bool = false
+    /// Whether what the shops hold survives it.
+    pub reload_keeps_invs: bool = false
     pub rebuild_wanted: bool = false
 
     /// What the login server, the friend server and the logger are to be told.
@@ -87,6 +94,14 @@ pub struct World {
     pub chat_throttle: GlobalChatThrottle = GlobalChatThrottle.new()
     /// The number of the next private message. Clients ignore 0.
     pub next_pm: i32 = 1
+    /// Connections that have no player yet, by socket.
+    pub guests: std.OrderedMap<u64, Guest> = std.OrderedMap.new()
+    pub address_attempts: Attempts = Attempts.new(60_000)
+    pub device_attempts: Attempts = Attempts.new(15_000)
+    /// Whether to forget whom the login server was asked about.
+    pub logins_dropped: bool = false
+    pub outdated: OutdatedClients = OutdatedClients {}
+    pub figures: Figures = Figures.new()
     /// Final saves the login server has not confirmed yet, by name.
     pub logouts: std.OrderedMap<str, LogoutWait> = std.OrderedMap.new()
     /// Final saves that are owed to the ledger, which was too busy to take them.
@@ -232,3 +247,6 @@ pub fn Npc.enqueue(mut n: Npc, trigger: i32, delay: i32, last_int: i32) {
     n.queue.push(QueuedNpcScript { trigger, args: [], delay, last_int, ticket: n.next_ticket })
     n.next_ticket += 1
 }
+
+/// The time, in milliseconds since 1970. `World.now` has it for the tick.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
