@@ -1,0 +1,204 @@
+namespace client
+
+/// Everything that moves, and what it needs to be drawn.
+pub struct Cast {
+    pub lib: Library
+    pub players: Crew<Player> = Crew.new(2048)
+    pub npcs: Crew<Npc> = Crew.new(16384)
+    pub projectiles: Vec<Projectile> = []
+    pub effects: Vec<Effect> = []
+    /// Numbered by `Shape.Loc` until the next map.
+    pub locs: Vec<LocAnim> = []
+    /// The local player's variables.
+    pub vars: Vec<i32> = Vec.filled(2000, 0)
+    /// Client cycles of 20 ms since the start.
+    pub cycle: i32 = 0
+    pub random: JavaRandom
+}
+
+impl Actors for Cast {
+    fn pose(mut a: Cast, shape: Shape, r: Raster) -> Option<Model> {
+        match shape {
+            .Loc(i) => a.pose_loc(r, i.to_u64())
+            .Obj(id, count) => {
+                match a.lib.lit_obj(id, count) {
+                    .Some(at) => .Some(a.lib.obj_models.at(at).to_owned())
+                    .None => .None
+                }
+            }
+            .Player(i) => a.pose_player(r, i)
+            .Npc(i) => a.pose_npc(r, i)
+            .Projectile(i) => a.pose_projectile(r, i.to_u64())
+            .SpotAnim(i) => a.pose_effect(r, i.to_u64())
+            .Still(_) | .None => .None
+        }
+    }
+
+    fn height(a: Cast, shape: Shape) -> i32 {
+        match shape {
+            .Loc(i) => if i.to_u64() < a.locs.len() { a.locs[i.to_u64()].drawn_height } else { 0 }
+            .Obj(_, _) => 1000
+            .Player(i) => match a.players.find(i) { .Some(at) => a.players.slab.items[at].body.drawn_height, .None => 0 }
+            .Npc(i) => match a.npcs.find(i) { .Some(at) => a.npcs.slab.items[at].body.drawn_height, .None => 0 }
+            .Projectile(i) => if i.to_u64() < a.projectiles.len() { a.projectiles[i.to_u64()].drawn_height } else { 0 }
+            .SpotAnim(i) => if i.to_u64() < a.effects.len() { a.effects[i.to_u64()].drawn_height } else { 0 }
+            .Still(m) => m.height
+            .None => 0
+        }
+    }
+}
+
+/// What to stand in the world for a loc: a model, or a number in `locs` when it can change.
+pub fn Cast.loc_shape(mut a: Cast, r: Raster, id: i32, shape: i32, angle: i32, y: Corners) -> Shape {
+    let l: view LocType = a.lib.kinds.locs.at(id)
+    if l.anim == -1 && l.multi.is_none() {
+        return match move a.lib.loc_model(r, id, shape, angle, y, -1) {
+            .Some(m) => .Still(move m)
+            .None => .None
+        }
+    }
+    let anim = LocAnim { id, shape, angle, y }
+    anim.start(a.lib.kinds.seqs, a.lib.frames, mut a.random, l.anim, a.cycle, true)
+    a.locs.push(move anim)
+    .Loc(a.locs.len().to_i32() - 1)
+}
+
+/// Starts animation `seq`, at a random frame if it repeats and `anywhere` is set.
+pub fn LocAnim.start(mut l: LocAnim, seqs: Table<SeqType>, frames: Frames, mut random: JavaRandom, seq: i32, cycle: i32, anywhere: bool) {
+    l.anim = seq
+    l.frame = 0
+    l.since = cycle
+    if seq == -1 { return }
+    let s: view SeqType = seqs.at(seq)
+    if anywhere && s.loops != -1 {
+        l.frame = random.below(s.len())
+        l.since -= random.below(s.delay(frames, l.frame))
+    }
+}
+
+priv fn Cast.pose_loc(mut a: Cast, r: Raster, i: u64) -> Option<Model> {
+    if i >= a.locs.len() { return .None }
+    let frame = a.locs[i].frame_at(a.lib.kinds.seqs, a.lib.frames, a.cycle)
+    let id = a.locs[i].id
+    let multi: view Multi = a.lib.kinds.locs.at(id).multi
+    if !multi.is_none() { id = multi.choose(a.lib.kinds.bits, a.vars) }
+    if id == -1 { return .None }
+    let .Some(m) = a.lib.loc_model(r, id, a.locs[i].shape, a.locs[i].angle, a.locs[i].y, frame) else { return .None }
+    a.locs[i].drawn_height = m.height
+    .Some(m.clone())
+}
+
+/// Adds the effect playing on `b` to its model.
+priv fn Library.with_spot(mut lib: Library, r: Raster, b: Body, move m: Model) -> Model {
+    if b.spot == -1 || b.spot_frame == -1 { return m }
+    let .Some(found) = lib.spot_model(b.spot) else { return m }
+    let e = found.clone()
+    let s: view SpotType = lib.kinds.spots.at(b.spot)
+    e.shift(0, -b.spot_height, 0)
+    e.gather_labels()
+    if s.anim != -1 { e.pose(lib.frames, r, lib.kinds.seqs.at(s.anim).frame(b.spot_frame)) }
+    if s.resizeh != 128 || s.resizev != 128 { e.scale(s.resizeh, s.resizev, s.resizeh) }
+    e.light(s.ambient + 64, s.contrast + 850, -30, -50, -30)
+    Model.group([move m, move e])
+}
+
+priv fn Cast.pose_player(mut a: Cast, r: Raster, i: i32) -> Option<Model> {
+    let .Some(at) = a.players.find(i) else { return .None }
+    if !a.players.slab.items[at].ready { return .None }
+    match move a.lib.player_model(r, mut a.players.slab.items[at]) {
+        .Some(found) => {
+            let m = move found
+            a.players.slab.items[at].body.height = m.height
+            if !a.players.slab.items[at].low_memory {
+                m = a.lib.with_spot(r, a.players.slab.items[at].body, move m)
+                m = a.players.slab.items[at].with_loc(a.cycle, move m)
+            }
+            m.pick_box = true
+            a.players.slab.items[at].body.drawn_height = m.height
+            .Some(move m)
+        }
+        .None => .None
+    }
+}
+
+/// Adds the loc the player carries or sits in.
+@overflow(wrap)
+priv fn Player.with_loc(mut p: Player, cycle: i32, move m: Model) -> Model {
+    if cycle >= p.loc_stop { p.loc_model = .None }
+    if cycle < p.loc_start { return m }
+    let .Some(found) = p.loc_model else { return m }
+    let l = found.clone()
+    l.shift(p.loc_x - p.body.x, p.loc_y - p.y, p.loc_z - p.body.z)
+    let turns: i32 = match p.body.dst_yaw { 512 => 3, 1024 => 2, 1536 => 1, _ => 0 }
+    for _ in 0..turns { l.turn() }
+    Model.group([move m, move l])
+}
+
+priv fn Cast.pose_npc(mut a: Cast, r: Raster, i: i32) -> Option<Model> {
+    let .Some(at) = a.npcs.find(i) else { return .None }
+    let kind = a.npcs.slab.items[at].kind
+    let seen = a.seen_npc(kind)
+    if seen == -1 { return .None }
+    let (first, second) = a.npcs.slab.items[at].body.frames(a.lib.kinds.seqs)
+    let anim = a.npcs.slab.items[at].body.anim
+    match move a.lib.npc_model(r, seen, first, second, a.lib.kinds.seqs.at(anim).walkmerge.clone()) {
+        .Some(found) => {
+            a.npcs.slab.items[at].body.height = found.height
+            let m = a.lib.with_spot(r, a.npcs.slab.items[at].body, move found)
+            if a.lib.kinds.npcs.at(kind).size == 1 { m.pick_box = true }
+            a.npcs.slab.items[at].body.drawn_height = m.height
+            .Some(move m)
+        }
+        .None => .None
+    }
+}
+
+/// The type of npc the player sees for type `kind`, or -1 when it is hidden.
+pub fn Cast.seen_npc(a: Cast, kind: i32) -> i32 {
+    if kind == -1 { return -1 }
+    let multi: view Multi = a.lib.kinds.npcs.at(kind).multi
+    if multi.is_none() { kind } else { multi.choose(a.lib.kinds.bits, a.vars) }
+}
+
+priv fn Cast.pose_projectile(mut a: Cast, r: Raster, i: u64) -> Option<Model> {
+    if i >= a.projectiles.len() { return .None }
+    let s: view SpotType = a.lib.kinds.spots.at(a.projectiles[i].spot)
+    match move a.lib.spot_model(a.projectiles[i].spot) {
+        .Some(found) => {
+            let m = move found
+            if s.anim != -1 {
+                let frame = a.lib.kinds.seqs.at(s.anim).frame(a.projectiles[i].frame)
+                if frame != -1 {
+                    m.gather_labels()
+                    m.pose(a.lib.frames, r, frame)
+                }
+            }
+            if s.resizeh != 128 || s.resizev != 128 { m.scale(s.resizeh, s.resizev, s.resizeh) }
+            m.tip(r, a.projectiles[i].pitch)
+            m.light(s.ambient + 64, s.contrast + 850, -30, -50, -30)
+            a.projectiles[i].drawn_height = m.height
+            .Some(move m)
+        }
+        .None => .None
+    }
+}
+
+priv fn Cast.pose_effect(mut a: Cast, r: Raster, i: u64) -> Option<Model> {
+    if i >= a.effects.len() { return .None }
+    let s: view SpotType = a.lib.kinds.spots.at(a.effects[i].spot)
+    match move a.lib.spot_model(a.effects[i].spot) {
+        .Some(found) => {
+            let m = move found
+            if !a.effects[i].over && s.anim != -1 {
+                m.gather_labels()
+                m.pose(a.lib.frames, r, a.lib.kinds.seqs.at(s.anim).frame(a.effects[i].frame))
+            }
+            if s.resizeh != 128 || s.resizev != 128 { m.scale(s.resizeh, s.resizev, s.resizeh) }
+            if s.angle % 90 == 0 && s.angle < 360 { for _ in 0..s.angle / 90 { m.turn() } }
+            m.light(s.ambient + 64, s.contrast + 850, -30, -50, -30)
+            a.effects[i].drawn_height = m.height
+            .Some(move m)
+        }
+        .None => .None
+    }
+}

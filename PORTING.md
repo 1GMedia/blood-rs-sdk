@@ -134,3 +134,13 @@ reference output. Print reference values from the original code and put them in 
   JavaScript engine has. `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
 - `web` packs each WebSocket message by itself with its own encoder. The packed bytes differ from the
   original's; the messages are the same.
+- The world map page asks again when the map archive is damaged. The original stopped with a dead page. It
+  also refuses player positions and traces that make no sense, some of which hung the original.
+- The world map keeps time in steps of 14 ms, and one that falls behind skips what it missed. The original
+  guessed its speed from the last ten turns.
+- `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
+  its pictures were never quite the same twice. It always unpacks models on first use.
+- `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
+  server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
+- The world map leaves out place names when the archive has no fonts for them. The original drew them in a
+  system font. The shipped archive has the fonts.

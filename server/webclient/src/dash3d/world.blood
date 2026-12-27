@@ -145,6 +145,8 @@ pub struct World {
     /// The ground's height at each square's south-west corner, by level, x and z, with one row and
     /// column more than there are squares. Up is negative.
     pub heights: Vec<i32>
+    /// What the map says about each square, by level, x and z; see `flag`.
+    priv flags: Vec<u8>
     /// Colours instead of textures on the ground.
     pub low_mem: bool = false
     priv min_level: i32 = 0
@@ -168,13 +170,14 @@ pub fn World.new(size_x: i32, size_z: i32) -> World {
         size_x
         size_z
         heights: Vec.filled((LEVELS * (size_x + 1) * (size_z + 1)).to_u64(), 0)
+        flags: Vec.filled((LEVELS * size_x * size_z).to_u64(), 0)
         squares: Vec.filled((LEVELS * size_x * size_z).to_u64(), -1)
         occlusion: Occlusion.new((LEVELS * (size_x + 1) * (size_z + 1)).to_u64())
         view: View.new()
     }
 }
 
-/// Empties the world. Heights stay.
+/// Empties the world. Heights and flags stay.
 pub fn World.clear(mut w: World) {
     for s in mut w.squares { s = -1 }
     w.pool.clear()
@@ -211,6 +214,33 @@ pub fn World.set_height(mut w: World, level: i32, x: i32, z: i32, y: i32) {
 pub fn World.slot(w: World, level: i32, x: i32, z: i32) -> u64 {
     if x < 0 || z < 0 || x >= w.size_x || z >= w.size_z || level < 0 || level >= LEVELS { return w.squares.len() }
     ((level * w.size_x + x) * w.size_z + z).to_u64()
+}
+
+// What the map says about a square.
+pub const CLOSED: i32 = 1
+/// The floor below is a bridge's underside, and everything counts as one level lower.
+pub const BRIDGE: i32 = 2
+/// Standing here hides the roof.
+pub const UNDER_ROOF: i32 = 4
+/// Drawn with the lowest level.
+pub const SHOWN_BELOW: i32 = 8
+/// Left out in low detail.
+pub const DETAIL: i32 = 16
+
+@inline
+pub fn World.flag(w: World, level: i32, x: i32, z: i32, bits: i32) -> bool {
+    let at = w.slot(level, x, z)
+    at < w.flags.len() && w.flags[at].to_i32() & bits != 0
+}
+
+pub fn World.set_flags(mut w: World, level: i32, x: i32, z: i32, bits: i32) {
+    let at = w.slot(level, x, z)
+    if at < w.flags.len() { w.flags[at] = bits.to_u8() }
+}
+
+/// The level that must be shown for a square to be drawn.
+pub fn World.shown_from(w: World, level: i32, x: i32, z: i32) -> i32 {
+    if w.flag(level, x, z, SHOWN_BELOW) { 0 } else if level > 0 && w.flag(1, x, z, BRIDGE) { level - 1 } else { level }
 }
 
 /// The number of a square in `pool`, if anything is on it.
