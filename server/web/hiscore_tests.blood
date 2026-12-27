@@ -161,8 +161,13 @@ test "hiscores: nobody waits while old ranks are read again" {
             }
             assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
             while !b.inner.with({ s => s.refreshing.load(.SeqCst) }) { std.time.sleep(std.time.millis(1)) }
-            change(path, "UPDATE hiscore_large SET level = 300 WHERE account_id = 1")?
-            assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
+            // While the reader cannot get on, the old rank comes at once.
+            b.inner.with { s =>
+                Mutex.with(s.spare) { mut _d =>
+                    change(path, "UPDATE hiscore_large SET level = 300 WHERE account_id = 1") ?? ()
+                    assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
+                }
+            }
             let tries: i32 = 0
             while first_rank(page(b, "/hiscores/player/Alice")) != "1" {
                 tries += 1
