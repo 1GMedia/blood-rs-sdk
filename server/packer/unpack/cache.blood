@@ -1,0 +1,71 @@
+namespace packer
+
+/// Where the cache to take apart is put.
+pub const UNPACK_DIR: str = "data/unpack"
+
+/// The input of the unpackers: a client cache, and the content it goes into.
+pub struct Unpack {
+    pub settings: Settings
+    pub files: Files
+    pub cache: rsio.FileStream
+}
+
+pub fn Unpack.open() -> Unpack needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { PackError } {
+    let settings = Settings.load()?
+    let files = Files.scan(settings.src, "")?
+    Unpack { settings, files, cache: open_client_cache(UNPACK_DIR)? }
+}
+
+pub fn open_client_cache(dir: str) -> rsio.FileStream needs { std.sys.Fs } fails { PackError } {
+    if !exists("$dir/main_file_cache.dat")? { fail PackError { message: "Place a functional cache inside $dir to continue." } }
+    open_cache(dir)?
+}
+
+/// The Jagfile that is file `id` of the cache's first archive.
+pub fn read_cache_jag(cache: rsio.FileStream, id: u64) -> rsio.Jagfile fails { PackError } {
+    let .Some(bytes) = cache.read(0, id) else { fail PackError { message: "The cache has no archive 0.$id" } }
+    rsio.Jagfile.parse(bytes) catch { e => fail jag_error("Archive 0.$id", e) }
+}
+
+/// The file `name` of `jag`.
+pub fn read_entry(jag: rsio.Jagfile, name: str) -> rsio.Packet fails { PackError } {
+    rscache.read_jag(jag, name) catch { e => fail cache_error(name, e) }
+}
+
+pub fn Unpack.src(u: Unpack, name: str) -> str { "${u.settings.src}/$name" }
+
+/// The files below `dir` of the content that end in `ext`, by name without it. The first of a name counts.
+pub fn Unpack.by_name(u: Unpack, dir: str, ext: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for path in u.files.with_ext(u.src(dir), ext) {
+        let name = stem(path, ext)
+        if !out.contains_str(name) { out.insert(name, path.clone()) }
+    }
+    out
+}
+
+/// The name of `id`, which is given `other` when it has none.
+pub fn Ids.name_or_set(mut ids: Ids, id: i32, other: str) -> str {
+    let name = ids.name_of(id)
+    if !name.is_empty() { return name }
+    ids.set(id, other)
+    other.clone()
+}
+
+/// The name of `id`, or `<kind>_<id>`.
+pub fn Ids.name_or(ids: Ids, id: i32, kind: str) -> str {
+    let name = ids.name_of(id)
+    if name.is_empty() { "${kind}_$id" } else { name }
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } fails { PackError } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail io_error(e) }
+}
+
+pub fn rename_file(from: str, to: str) needs { std.sys.Fs } fails { PackError } {
+    std.sys.Fs.rename(from, to) catch { e => fail io_error(e) }
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } fails { PackError } {
+    std.sys.Fs.remove(path) catch { e => fail io_error(e) }
+}
