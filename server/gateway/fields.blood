@@ -1,0 +1,160 @@
+/// Which fields of the bot state carry the bytes, and how much of each repeats from one frame to the
+/// next. That is what a protocol that sends only changes would save.
+namespace gateway
+
+@derive(Copy)
+priv struct FieldCount {
+    bytes: u64 = 0
+    unchanged: u64 = 0
+}
+
+priv struct FieldStats {
+    pairs: u64 = 0
+    fields: Map<str, FieldCount> = Map.new()
+}
+
+/// Takes one frame in `every` from each bot, together with the frame after it.
+pub struct FieldSampler {
+    priv every: u64
+    priv countdown: Map<str, u64> = Map.new()
+    priv pending: Map<str, Map<str, str>> = Map.new()
+    priv stats: Map<str, FieldStats> = Map.new()
+}
+
+/// How many frames of a bot there are to one sample.
+pub const FIELD_SAMPLE_EVERY: u64 = 30
+
+pub fn FieldSampler.new(every: u64 = gateway.FIELD_SAMPLE_EVERY) -> FieldSampler { FieldSampler { every } }
+
+/// The members of a JSON object with their values as JSON text.
+priv fn members(json: str) -> Map<str, str> fails { std.json.Bad } {
+    let out: Map<str, str> = Map.new()
+    let at = std.json.Cursor.new(json)
+    while at.next_field()? is .Some(f) { out.insert(f.key_str()?, std.text.from_utf8_lossy(f.value.raw()?)) }
+    out
+}
+
+/// Counts `state`, a JSON object. A new bot's first sample is frame number `first`, which should be
+/// random so that bots that connect together aren't sampled together.
+pub fn FieldSampler.observe(mut s: FieldSampler, bot: str, state: str, first: u64) {
+    if s.pending.contains(bot) {
+        let previous = s.pending.take_or(bot, Map.new())
+        let i = s.stats.ensure(group_of(bot), FieldStats {})
+        s.stats.with_value_mut(i, { mut stats =>
+            stats.pairs += 1
+            for (name, json) in move (members(state) ?? Map.new()).into_entries() {
+                let same = previous.get_view(name) is .Some(old) && old == json
+                let at = stats.fields.ensure(name, FieldCount {})
+                stats.fields.with_value_mut(at, { mut c =>
+                    c.bytes += json.len()
+                    if same { c.unchanged += json.len() }
+                })
+            }
+        })
+        return
+    }
+    let left = s.countdown.get_cloned(bot) ?? first
+    if left > 1 {
+        s.countdown.insert(bot.clone(), left - 1)
+        return
+    }
+    s.countdown.insert(bot.clone(), s.every)
+    s.pending.insert(bot.clone(), members(state) ?? Map.new())
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FieldRow {
+    pub field: str
+    pub share_pct: f64
+    @std.Json(rename: "avgKB")
+    pub avg_kb: f64
+    pub unchanged_pct: f64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FieldSummary {
+    pub pairs: u64
+    @std.Json(rename: "avgFrameKB")
+    pub frame_kb: f64
+    pub unchanged_pct: f64
+    pub fields: Vec<FieldRow>
+}
+
+@derive(std.Json)
+pub struct GroupFields {
+    pub group: str
+    @std.Json(flatten: true)
+    pub summary: FieldSummary
+}
+
+@derive(std.Json)
+pub struct FieldReport {
+    pub all: FieldSummary
+    pub groups: Vec<GroupFields>
+}
+
+priv fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { rounded(100.0 * part.to_f64() / whole.to_f64(), 1) }
+}
+
+/// Kilobytes per frame.
+priv fn kilobytes(bytes: u64, frames: u64, places: u64) -> f64 {
+    if frames == 0 { 0.0 } else { rounded(bytes.to_f64() / frames.to_f64() / 1000.0, places) }
+}
+
+priv fn FieldStats.summary(s: FieldStats) -> FieldSummary {
+    let total = FieldCount {}
+    s.fields.for_each { _, c => total.bytes += c.bytes; total.unchanged += c.unchanged }
+    let fields: Vec<FieldRow> = []
+    s.fields.for_each { field, c =>
+        fields.push(FieldRow {
+            field: field.clone()
+            share_pct: percent(c.bytes, total.bytes)
+            avg_kb: kilobytes(c.bytes, s.pairs, 2)
+            unchanged_pct: percent(c.unchanged, c.bytes)
+        })
+    }
+    fields.sort_by { a, b => b.share_pct.cmp(a.share_pct) }
+    FieldSummary { pairs: s.pairs, frame_kb: kilobytes(total.bytes, s.pairs, 1), unchanged_pct: percent(total.unchanged, total.bytes), fields }
+}
+
+priv fn FieldSummary.weight(s: FieldSummary) -> f64 { s.pairs.to_f64() * s.frame_kb }
+
+pub fn FieldSampler.report(s: FieldSampler) -> FieldReport {
+    let all = FieldStats {}
+    let groups: Vec<GroupFields> = []
+    s.stats.for_each { group, stats =>
+        all.pairs += stats.pairs
+        stats.fields.for_each { name, c =>
+            let i = all.fields.ensure(name.clone(), FieldCount {})
+            all.fields.with_value_mut(i, { mut sum => sum.bytes += c.bytes; sum.unchanged += c.unchanged })
+        }
+        groups.push(GroupFields { group: group.clone(), summary: stats.summary() })
+    }
+    groups.sort_by { a, b => b.summary.weight().cmp(a.summary.weight()) }
+    FieldReport { all: all.summary(), groups }
+}
+
+/// How many groups, and fields of each, the text report shows.
+priv const TEXT_GROUPS: u64 = 12
+priv const TEXT_FIELDS: u64 = 10
+
+pub fn FieldReport.text(r: FieldReport) -> str {
+    let out = ""
+    push_summary(mut out, "ALL BOTS", r.all)
+    for i in 0..std.num.min(r.groups.len(), TEXT_GROUPS) {
+        out.push("\n")
+        push_summary(mut out, r.groups[i].group, r.groups[i].summary)
+    }
+    out
+}
+
+priv fn push_summary(mut out: str, name: str, s: FieldSummary) {
+    out.push("$name: ${s.pairs} sampled frames, avg ${number(s.frame_kb)} KB, ${number(s.unchanged_pct)}% of bytes unchanged from the previous frame\n")
+    for i in 0..std.num.min(s.fields.len(), TEXT_FIELDS) {
+        let f = s.fields[i]
+        out.push("    ${left(f.field, 22)}${right(number(f.share_pct), 6)}% of bytes ${right(number(f.avg_kb), 8)} KB/frame ${right(number(f.unchanged_pct), 6)}% unchanged\n")
+    }
+}

@@ -1,0 +1,119 @@
+namespace gateway
+
+priv const START: i64 = 1000000
+
+priv fn ewr() -> Label { Label { edge: "ewr", ip: "203.0.113.7" } }
+
+priv fn iad() -> Label { Label { edge: "iad", ip: "198.51.100.2" } }
+
+priv fn names(list: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in list { out.push(name.clone()) }
+    out
+}
+
+test "a swarm is the name without its trailing digits and separators" {
+    assert group_of("goo004") == "goo"
+    assert group_of("Kuro_12") == "kuro"
+    assert group_of("bunswarm03") == "bunswarm"
+    assert group_of("ChiefKeefer") == "chiefkeefer"
+    assert group_of("1234") == "1234"
+}
+
+test "rates cover only the requested window" {
+    let m = TrafficMeter.new(START)
+    m.record(.SdkOut, "goo004", "observe", ewr(), 5000000)
+    m.snapshot(START + 10000)
+    m.record(.SdkOut, "goo004", "observe", ewr(), 1000000)
+    m.snapshot(START + 20000)
+    let r = m.report(START + 20000, 10, names(["goo004", "goo005"]), [LiveSdk { bot: "goo004", mode: "observe" }])
+    assert r.window_sec == 10.0
+    assert r.totals.get_cloned("sdk_out") == .Some(0.1)
+}
+
+test "bytes belong to a swarm, mode, edge and source" {
+    let m = TrafficMeter.new(START)
+    for _ in 0..10 {
+        m.record(.BotIn, "goo004", "", ewr(), 40000)
+        m.record(.SdkOut, "goo004", "control", ewr(), 40000)
+        m.record(.SdkOut, "goo004", "observe", ewr(), 40000)
+        m.record(.SdkOut, "goo005", "observe", ewr(), 40000)
+        m.record(.SdkOut, "kuro01", "control", iad(), 20000)
+    }
+    m.record(.SdkOut, "ChiefKeefer", "control", iad(), 1000)
+    let sdks: Vec<LiveSdk> = [LiveSdk { bot: "goo004", mode: "control" }, LiveSdk { bot: "goo004", mode: "observe" }, LiveSdk { bot: "goo005", mode: "observe" }]
+    let r = m.report(START + 10000, 60, names(["goo004", "goo005", "kuro01", "kuro02", "ChiefKeefer"]), sdks)
+
+    // The most expensive swarm comes first.
+    let goo = r.groups[0]
+    assert goo.group == "goo" && goo.bots == 2
+    assert goo.subs.get_cloned("control") == .Some(1) && goo.subs.get_cloned("observe") == .Some(2)
+    assert goo.rates.in_mbps == 0.04 && goo.rates.out_mbps == 0.12 && goo.rates.frame_kb == 40.0
+    assert goo.sdk_out_by_mode.get_cloned("control") == .Some(0.04)
+    assert goo.sdk_out_by_mode.get_cloned("observe") == .Some(0.08)
+
+    assert !r.groups.any({ g => g.group == "chiefkeefer" })
+    assert r.groups.any({ g => g.group == "(single accounts: 1)" && g.bots == 1 })
+    assert r.edges.len() == 2 && r.edges[0].edge == "ewr" && r.edges[1].edge == "iad"
+    assert r.sources[0].ip == "203.0.113.7" && r.sources[0].groups == names(["goo"])
+
+    let text = r.text()
+    for part in ["goo", "ewr", "203.0.113.7", "single accounts", "control:1 observe:2"] { assert text.contains(part) }
+}
+
+test "only edges outside the machine's region pay for the hop" {
+    let m = TrafficMeter.new(START)
+    m.record(.SdkOut, "a01", "control", iad(), 1000000000)
+    m.record(.SdkOut, "b01", "control", ewr(), 1000000000)
+    m.record(.BotIn, "b01", "", ewr(), 1000000000)
+    let r = m.report(START + 10000, 10, names(["a01", "a02", "b01", "b02"]), [])
+    let per_month: f64 = 30.0 * 24.0 * 3600.0 / 10.0
+    assert r.groups[0].group == "b" && r.groups[0].rates.usd_per_month == (per_month * 0.032).round()
+    assert r.groups[1].group == "a" && r.groups[1].rates.usd_per_month == (per_month * 0.02).round()
+}
+
+test "ten minutes of snapshots are kept" {
+    let m = TrafficMeter.new(START)
+    m.record(.PendingIn, "", "", ewr(), 10)
+    let now = START
+    for _ in 0..100 {
+        now += 10000
+        m.record(.BotIn, "goo004", "", ewr(), 1000)
+        m.snapshot(now)
+    }
+    assert m.report(now, 3600, [], []).window_sec == 600.0
+    // The key that was silent for the whole history is gone.
+    assert m.counts.len() == 1
+}
+
+test "the report has the JSON shape scripts read" {
+    let m = TrafficMeter.new(START)
+    m.record(.SdkOut, "goo004", "observe", Label { ip: "10.0.0.1" }, 1234567)
+    let r = m.report(START + 10000, 60, names(["goo004", "goo005"]), [])
+    assert std.json.encode(r.groups) == r#"[{"group":"goo","bots":2,"subs":{},"inMBps":0.0,"outMBps":0.123,"avgOutFrameKB":1234.6,"estUsdPerMonth":8.0,"publishHzPerBot":0.0,"sdkOutMBpsByMode":{"observe":0.123}}]"#
+    assert std.json.encode(r.paths) == r#"[{"via":"relay","groups":["goo"],"inMBps":0.0,"outMBps":0.123,"avgOutFrameKB":1234.6,"estUsdPerMonth":8.0}]"#
+}
+
+test "field shares and repetition come from pairs of frames" {
+    let s = FieldSampler.new(3)
+    let bank = std.text.repeat("b", 900)
+    for tick in 0..9 {
+        s.observe("goo004", "{\"tick\":$tick,\"bank\":{\"items\":\"$bank\"},\"player\":{\"x\":$tick}}", 0)
+    }
+    let r = s.report()
+    assert r.all.pairs == 2
+    assert r.all.fields[0].field == "bank" && r.all.fields[0].unchanged_pct == 100.0
+    for f in r.all.fields { assert f.field == "bank" || f.unchanged_pct == 0.0 }
+    assert r.groups[0].group == "goo"
+    assert r.all.unchanged_pct > 95.0
+    assert r.text().contains("bank")
+}
+
+test "a pair is two frames of the same bot" {
+    let s = FieldSampler.new(2)
+    s.observe("a01", r#"{"v":1}"#, 0)
+    s.observe("b01", r#"{"v":1}"#, 0)
+    s.observe("a01", r#"{"v":1}"#, 0)
+    let r = s.report()
+    assert r.groups.len() == 1 && r.groups[0].group == "a" && r.groups[0].summary.unchanged_pct == 100.0
+}

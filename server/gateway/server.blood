@@ -1,0 +1,278 @@
+/// The event loop: it moves bytes between sockets and the `Gateway`, which decides everything.
+namespace gateway
+
+// Poll tokens. A link's token is its id, which is above all of these.
+priv const LISTENER: u64 = 1
+priv const PUBLIC_LISTENER: u64 = 2
+priv const LOGIN: u64 = 3
+/// The first of the lookups.
+priv const LOOKUPS: u64 = 1000
+
+/// How many clients one wake-up accepts, so the others get their turn.
+priv const ACCEPT_BATCH: u64 = 256
+/// How long no client is accepted after the machine ran out of descriptors.
+priv const ACCEPT_PAUSE_MS: u64 = 200
+
+/// The socket of a link.
+@derive(Copy)
+priv struct Conn {
+    fd: i32 = -1
+    reads: bool = true
+    writes: bool = false
+    /// The other end was told that nothing more comes.
+    ended: bool = false
+}
+
+/// The connection to the login server.
+priv struct Login {
+    fd: i32 = -1
+    connected: bool = false
+    ws: http.WsClient
+    addresses: Vec<std.sys.SocketAddr> = []
+    /// How many of them were tried.
+    tried: u64 = 0
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+}
+
+/// One question to the game server's management address.
+priv struct Lookup {
+    fd: i32 = -1
+    link: u64 = 0
+    connected: bool = false
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    rx: std.bytes.Bytes
+}
+
+pub struct Server {
+    g: Gateway
+    poll: std.sys.Poller
+    listeners: Vec<i32>
+    /// By link slot.
+    conns: Vec<Conn> = []
+    /// No client is accepted until then.
+    paused_until: u64 = 0
+    login: Login
+    lookups: Vec<Lookup> = []
+    engine: Option<http.Url>
+    engine_addresses: Vec<std.sys.SocketAddr> = []
+    memory: MemoryLog
+}
+
+/// Why the gateway can't start.
+@derive(std.Show)
+pub struct StartError {
+    pub why: str
+}
+
+/// Opens a listener. It doesn't accept yet.
+priv fn open_listener(host: str, port: u16) -> i32 needs { std.sys.Net, std.sys.Dns } fails { StartError } {
+    let found = addresses(host, port)
+    if found.is_empty() { fail StartError { why: "Unknown host $host" } }
+    let fd = std.sys.Net.listen(found[0], std.sys.ListenOptions { backlog: 512 }) catch { e => fail StartError { why: "Failed to listen on $host:$port: $e" } }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    std.os.into_raw(move fd)
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// Control characters would let a client fake log lines or drive the terminal.
+priv fn printable(text: str) -> str {
+    if !std.bytes.of_str(text).any({ b => b < 32 || b == 127 }) { return text.clone() }
+    let out = ""
+    for c in text.chars() { if c < 32 || c == 127 { out.push(" ") } else { out.push_scalar(c) } }
+    out
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("${printable(text)}\n")) ?? () }
+
+/// Runs the gateway until the process ends.
+pub fn serve(move config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { StartError } {
+    let listeners: Vec<i32> = [open_listener(config.hostname, config.port)?]
+    if config.public_port != 0 {
+        listeners.push(open_listener(config.hostname, config.public_port)?)
+        print_line("[Gateway] Public listener (permessage-deflate) on port ${config.public_port}")
+    }
+    let poll = std.sys.Poll.open() catch { e => fail StartError { why: "Failed to open the poller: $e" } }
+    for i in 0..listeners.len() {
+        std.sys.Poll.register(mut poll, listeners[i], std.sys.Token { raw: LISTENER + i }, std.sys.Interest.of(.Readable)) catch { e => fail StartError { why: "Failed to watch the listener: $e" } }
+    }
+    print_line("[Gateway] Gateway running at http://localhost:${config.port}")
+    print_line("[Gateway] Bot/SDK: ws://localhost:${config.port}")
+    print_line(if config.auth { "[Gateway] Authentication ENABLED (via login server)" } else { "[Gateway] Authentication DISABLED (set LOGIN_SERVER=true to enable)" })
+
+    let seed: u64 = 0
+    for b in std.sys.Random.bytes(8) ?? [] { seed = (seed << 8) | b.to_u64() }
+    let engine: Option<http.Url> = try {
+        let url = http.parse_url(config.engine_url)?
+        if url.scheme is .Http { .Some(url) } else { .None }
+    } catch { http.BadUrl { .. } => .None }
+    if engine.is_none() { print_line("[Gateway] ENGINE_MANAGEMENT_URL must start with http://, so refused clients are not explained") }
+    let memory = MemoryLog { dir: config.diagnostics_dir.clone() }
+    let s = Server {
+        g: Gateway.new(config, wall_ms(), now_ms(), seed ^ wall_ms().to_u64())
+        poll
+        listeners
+        login: Login { ws: http.WsClient.closed(), tx: std.bytes.Bytes.new() }
+        engine
+        memory
+    }
+    s.memory.sample(mut s.g)
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        s.settle()
+        let _ = std.sys.Poll.wait(mut s.poll, mut events, .Some(s.wait_ns())) ?? 0
+        s.g.set_time(wall_ms(), now_ms())
+        s.g.run_timers()
+        s.settle()
+        for e in events {
+            s.handle(e)
+            s.settle()
+        }
+        if s.paused_until != 0 && s.g.clock >= s.paused_until { s.watch_listeners(true) }
+    }
+}
+
+/// How long the next wait may take.
+pub fn Server.wait_ns(s: Server) -> u64 {
+    let due = s.g.timers.next() ?? s.g.clock + 1000
+    if s.paused_until != 0 { due = std.num.min(due, s.paused_until) }
+    if due <= s.g.clock { 0 } else { (due - s.g.clock) * 1000000 }
+}
+
+pub fn Server.handle(mut s: Server, e: std.sys.PollEvent) needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let token = e.token.raw
+    if token == LISTENER || token == PUBLIC_LISTENER {
+        s.accept(token == PUBLIC_LISTENER)
+    } else if token == LOGIN {
+        s.login_ready(e)
+    } else if token <= SLOT_MASK {
+        s.lookup_ready(token - LOOKUPS, e)
+    } else if s.g.slot(token) is .Some(slot) {
+        if e.writable && s.g.links[slot].unsent() > 0 { s.flush(token) }
+        if e.readable || e.hangup || e.error { s.read_link(token) }
+    }
+}
+
+pub fn Server.accept(mut s: Server, public: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let listener = s.listeners[if public { 1 } else { 0 }]
+    for _ in 0..ACCEPT_BATCH {
+        let l = std.os.from_raw(listener)
+        let got: Option<i32> = .None
+        let code: i32 = 0
+        let address = ""
+        try {
+            let fd = std.sys.Net.accept_nonblocking(l)?
+            address = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd) ?? 0).text()
+            got = .Some(std.os.into_raw(move fd))
+        } catch { e => { code = http.errno_of(e) } }
+        let _ = std.os.into_raw(move l)
+        let .Some(fd) = got else {
+            // A client that gave up while it waited says nothing about the next one.
+            if code == std.os.ECONNABORTED || code == std.os.EINTR { continue }
+            if code != std.os.EAGAIN {
+                s.g.say_error("Can't accept clients (error $code), waiting")
+                s.watch_listeners(false)
+            }
+            return
+        }
+        let id = s.g.connected(address, public)
+        let slot = id & SLOT_MASK
+        if slot == s.conns.len() { s.conns.push(Conn { fd }) } else { s.conns[slot] = Conn { fd } }
+        std.sys.Poll.register(mut s.poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => {
+            close_socket(fd)
+            s.g.release(id)
+        } }
+    }
+}
+
+/// Starts or stops waiting for clients.
+pub fn Server.watch_listeners(mut s: Server, on: bool) needs { std.sys.Poll } {
+    if on == (s.paused_until == 0) { return }
+    s.paused_until = if on { 0 } else { s.g.clock + ACCEPT_PAUSE_MS }
+    for i in 0..s.listeners.len() {
+        if on {
+            std.sys.Poll.register(mut s.poll, s.listeners[i], std.sys.Token { raw: LISTENER + i }, std.sys.Interest.of(.Readable)) ?? ()
+        } else {
+            std.sys.Poll.deregister(mut s.poll, s.listeners[i]) ?? ()
+        }
+    }
+}
+
+pub fn Server.read_link(mut s: Server, id: u64) needs { std.sys.Net } {
+    let .Some(slot) = s.g.slot(id) else { return }
+    match read_socket(s.conns[slot].fd, mut s.g.links[slot].rx) {
+        .Bytes(_) => s.g.received(id)
+        .Later => ()
+        .Gone => s.g.hung_up(id)
+    }
+}
+
+/// How much a client may send ahead while it waits for an answer.
+priv const READ_AHEAD: u64 = 65536
+
+/// Writes what a link's socket takes, and ends the link if its time has come.
+pub fn Server.flush(mut s: Server, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(slot) = s.g.slot(id) else { return }
+    let fd = s.conns[slot].fd
+    let total: u64 = 0
+    while s.g.links[slot].phase != .Dropped && s.g.links[slot].sent + total < s.g.links[slot].tx.len() {
+        match write_socket(fd, s.g.links[slot].tx, s.g.links[slot].sent + total) {
+            .Bytes(n) => { total += n }
+            .Later => break
+            .Gone => s.g.hung_up(id)
+        }
+    }
+    if s.g.links[slot].phase != .Dropped { s.g.wrote(id, total) }
+    let phase = s.g.links[slot].phase
+    if phase == .Dropped {
+        std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+        close_socket(fd)
+        s.conns[slot] = Conn {}
+        return s.g.release(id)
+    }
+    let unsent = s.g.links[slot].unsent() > 0
+    if phase == .Closing && !unsent && !s.conns[slot].ended {
+        s.conns[slot].ended = true
+        end_socket(fd)
+    }
+    let reads = phase != .Answering || s.g.links[slot].rx.len() < READ_AHEAD
+    if reads == s.conns[slot].reads && unsent == s.conns[slot].writes { return }
+    s.conns[slot].reads = reads
+    s.conns[slot].writes = unsent
+    watch_socket(mut s.poll, fd, id, reads, unsent)
+}
+
+/// Says what to wait for on a socket.
+priv fn watch_socket(mut p: std.sys.Poller, fd: i32, token: u64, reads: bool, writes: bool) needs { std.sys.Poll } {
+    let interest = std.sys.Interest.empty()
+    if reads { interest = interest.with(.Readable) }
+    if writes { interest = interest.with(.Writable) }
+    // Neither: wait for the answer to be ready. The poller doesn't take that, so ask for room to write
+    // only once something is there.
+    if !reads && !writes { return std.sys.Poll.deregister(mut p, fd) ?? () }
+    std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: token }, interest) catch { std.sys.IoError { .. } => {
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: token }, interest) ?? ()
+    } }
+}
+
+/// Carries out what the gateway decided, until there is nothing more to do.
+pub fn Server.settle(mut s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    loop {
+        for line in s.g.take_log() {
+            if line.is_error { std.sys.Stdio.eprintln(printable(line.text)) } else { print_line(line.text) }
+        }
+        if s.g.take_sample() { s.memory.sample(mut s.g) }
+        if s.g.take_reconnect() { s.login_connect() }
+        for text in s.g.take_logins() { s.login_send(text) }
+        for (link, name) in s.g.take_lookups() { s.lookup_start(link, name) }
+        for i in 0..s.lookups.len() { if s.lookups[i].fd >= 0 && !s.g.wants_lookup(s.lookups[i].link) { s.lookup_end(i) } }
+        let changed = s.g.take_changed()
+        if changed.is_empty() { break }
+        for id in changed { s.flush(id) }
+        s.g.relieve()
+    }
+}
