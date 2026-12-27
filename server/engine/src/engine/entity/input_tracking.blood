@@ -1,0 +1,52 @@
+namespace engine
+
+/// What a player does with mouse, camera and window, packed for the logs. Kept only while `active`.
+pub struct InputTracking {
+    pub active: bool = false
+    priv events: Vec<u8> = []
+    /// Full reports, for the world to send on.
+    pub ready: Vec<Vec<u8>> = []
+}
+
+/// How much a report holds, and how much it takes to send one without need.
+priv const REPORT_SIZE: u64 = 5000
+priv const SOFT_LIMIT: u64 = 1500
+
+/// Ends the report being made.
+pub fn InputTracking.flush(mut t: InputTracking) {
+    if t.active && !t.events.is_empty() { t.ready.push(std.mem.take(mut t.events)) }
+}
+
+/// To be called each tick.
+pub fn InputTracking.cycle(mut t: InputTracking) { if t.events.len() >= SOFT_LIMIT { t.flush() } }
+
+/// Records a camera, focus or mouse message. Others leave no record.
+pub fn InputTracking.record(mut t: InputTracking, message: ClientMessage) {
+    if !t.active { return }
+    let p = rsio.Packet.new()
+    match message {
+        .CameraPosition { pitch, yaw } => {
+            p.p1(1)
+            p.p2(pitch)
+            p.p2(yaw)
+        }
+        .AppletFocus { focus } => {
+            p.p1(2)
+            p.p1(focus)
+        }
+        .MouseClick { info } => {
+            p.p1(3)
+            p.p4(info.to_i32())
+        }
+        .MouseMove { data } => {
+            if data.is_empty() || data.len() > 160 { return }
+            p.p1(4)
+            p.p1(data.len().to_i32())
+            p.pdata(data)
+        }
+        _ => return
+    }
+    let size = if message is .MouseMove { data } { data.len() } else if message is .AppletFocus { .. } { 2 } else { 5 }
+    if t.events.len() + size >= REPORT_SIZE { t.flush() }
+    t.events.push_bytes(p.written())
+}

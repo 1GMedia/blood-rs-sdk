@@ -1,0 +1,149 @@
+namespace packer
+
+/// Writes the music to `songs` and `jingles`.
+pub fn unpack_midi() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+    let u = Unpack.open()?
+    let ids = Ids.load("midi", u.settings.src)?
+    make_dir(u.src("songs"))?
+    make_dir(u.src("jingles"))?
+    let known = u.by_name("jingles", ".mid")
+    let songs = u.by_name("songs", ".mid")
+    for name in songs.keys_view() {
+        if !known.contains_str(name) { known.insert(name.clone(), songs.get_cloned_str(name) ?? "") }
+    }
+    // Says of each whether it is a jingle, which the client fetches early.
+    let index = read_entry(read_cache_jag(u.cache, 5)?, "midi_index")?
+    let timer = std.time.Timer.start()
+    for id in 0..u.cache.count(3).to_i32() {
+        let name = ids.name_or_set(id, "midi_$id")
+        let folder = if index.g1() != 0 { "jingles" } else { "songs" }
+        let .Some(bytes) = u.cache.read_unpacked(3, id.to_u64()) else {
+            log(.Warn, "Missing midi id=$id")
+            continue
+        }
+        write_bytes(known.get_cloned_str(name) ?? u.src("$folder/$name.mid"), bytes)?
+    }
+    say("midis: ${timer.elapsed_ms()} ms")
+    ids.save(u.settings.src)?
+}
+
+/// Writes the models over the files of their names, and new ones to `models/_unpack`.
+pub fn unpack_models() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+    let u = Unpack.open()?
+    let ids = Ids.load("model", u.settings.src)?
+    let known = u.by_name("models", ".ob2")
+    make_dir(u.src("models/_unpack"))?
+    let uses = read_entry(read_cache_jag(u.cache, 5)?, "model_index")?
+    let count = uses.available().to_i32()
+    say("Extracting ${u.cache.count(1)} models")
+    for id in 0..=count {
+        let used = uses.available() > 0 && uses.g1() != 0
+        let name = ids.name_or_set(id, "model_$id")
+        if u.cache.read_unpacked(1, id.to_u64()) is .Some(bytes) {
+            write_bytes(known.get_cloned_str(name) ?? u.src("models/_unpack/$name.ob2"), bytes)?
+        } else if used {
+            log(.Warn, "Missing model $name")
+        } else {
+            log(.Debug, "Missing unreferenced model $name")
+        }
+    }
+    ids.save(u.settings.src)?
+}
+
+/// Writes the animation sets, and names the bases and frames in them. Files of single bases and
+/// frames, which the sets replace, are deleted.
+pub fn unpack_anims() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+    let u = Unpack.open()?
+    let sets = Ids.load("animset", u.settings.src)?
+    let bases = Ids.load("base", u.settings.src)?
+    let frames = Ids.load("anim", u.settings.src)?
+    let base_files = u.by_name("models", ".base")
+    let frame_files = u.by_name("models", ".frame")
+    for id in 0..u.cache.count(2).to_i32() {
+        let .Some(bytes) = u.cache.read_unpacked(2, id.to_u64()) else {
+            log(.Warn, "Missing anim set $id")
+            continue
+        }
+        sets.set(id, "anim_$id")
+        write_bytes(u.src("models/anim_$id.anim"), bytes)?
+        let base = bases.name_or_set(id, "base_$id")
+        if base_files.get_cloned_str(base) is .Some(path) { remove_file(path)? }
+        let set = rscache.AnimFrames {}
+        set.unpack(bytes) catch { e => fail cache_error("anim_$id", e) }
+        for frame in set.order {
+            let name = frames.name_or_set(frame, "anim_$frame")
+            if frame_files.get_cloned_str(name) is .Some(path) {
+                // Two sets can hold one frame.
+                if exists(path)? { remove_file(path)? }
+            }
+        }
+    }
+    sets.save(u.settings.src)?
+    bases.save(u.settings.src)?
+    frames.save(u.settings.src)?
+}
+
+/// Prints the flags of each animation frame in the version list.
+pub fn print_anim_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let index = read_entry(read_cache_jag(open_client_cache(UNPACK_DIR)?, 5)?, "anim_index")?
+    for i in 0..index.available() / 2 {
+        let flags = index.g2()
+        say("$i ${binary(flags)} $flags")
+    }
+}
+
+/// Prints which songs the client fetches early.
+pub fn print_midi_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let index = read_entry(read_cache_jag(open_client_cache(UNPACK_DIR)?, 5)?, "midi_index")?
+    let ids = Ids.load("midi", Settings.load()?.src)?
+    for i in 0..index.available().to_i32() { say("$i ${ids.name_of(i)} ${index.g1()}") }
+}
+
+/// What each bit of a model's entry in the version list says it is used for.
+priv const MODEL_USES: [str; 8] = ["tutorial", "dynamic", "static", "wornf2p", "worn", "invf2p", "inv", "player"]
+
+/// Writes what each model is used for to `model_index.txt`, beside the raw index.
+pub fn write_model_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let index = read_entry(read_cache_jag(open_client_cache(UNPACK_DIR)?, 5)?, "model_index")?
+    let ids = Ids.load("model", Settings.load()?.src)?
+    write_bytes("$UNPACK_DIR/model_index", index.data.view_of())?
+    let out = ""
+    for id in 0..index.available().to_i32() {
+        let flags = index.g1()
+        let uses = [MODEL_USES[bit].clone() for bit in 0..8 if flags >> bit.to_i32() & 1 != 0]
+        let name = ids.name_of(id)
+        out.push("${if name.is_empty() { "$id" } else { name }}=${if uses.is_empty() { "none" } else { std.text.join(uses, " ") }}, 0x${hex(flags, 2)} (0b${binary(flags)})\n")
+    }
+    write_bytes("$UNPACK_DIR/model_index.txt", out)?
+}
+
+/// `n` in base 2, with at least 8 digits.
+priv fn binary(n: i32) -> str {
+    let out = ""
+    for bit in 0i32..16 {
+        let shift = 15 - bit
+        if shift < 8 || n >> shift != 0 { out.push(if n >> shift & 1 != 0 { "1" } else { "0" }) }
+    }
+    out
+}
+
+/// `n` as unsigned lower-case hex, with at least `width` digits.
+priv fn hex(n: i32, width: u64) -> str { std.text.fmt_hex_u64((n.to_i64() & 0xffff_ffff).to_u64(), width) }
+
+/// Prints a world map's floor colours, beside the name of each floor, and its labels.
+pub fn print_worldmap() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()?
+    let flos = load_split_from<rscache.FloType>(s.out, "flo")?
+    let textures = Ids.load("texture", s.src)?
+    let map = read_jag("$UNPACK_DIR/worldmap.jag")?
+    let colours = read_entry(map, "floorcol.dat")?
+    for i in 0..std.num.min(colours.g2(), flos.count()) {
+        let (underlay, overlay) = (hex(colours.g4s(), 8), hex(colours.g4s(), 8))
+        let .Some(flo) = flos.get(i) else { continue }
+        let texture = if flo.texture != -1 { " texture=${textures.name_of(flo.texture)}" } else { "" }
+        say("[0x$underlay, 0x$overlay], // debugname=${flo.debugname} overlay=${flo.overlay} occlude=${flo.occlude} rgb=0x${hex(flo.rgb, 6)}$texture")
+    }
+    say("----")
+    let labels = read_entry(map, "labels.dat")?
+    for _ in 0..labels.g2() { say("=${labels.gjstr()},${labels.g2()},${labels.g2()},${labels.g1()}") }
+}

@@ -1,0 +1,46 @@
+namespace web
+
+/// Everything the web server asks of the game world. The engine provides it, and it must be safe to
+/// call from any thread at any time.
+pub shareable service World default World.None {
+    /// Players online on every world this one knows of.
+    fn player_count() -> u64;
+    /// The body of `/playerpositions`.
+    fn positions_json() -> str;
+    /// The forty bytes a client compares with its own archives.
+    fn cache_crcs() -> Vec<u8>;
+    /// The tick timings as a JSON object. `/tickstats` adds the web server's own figures to it.
+    fn tick_stats_json() -> str;
+    /// The outdated client that the account with this safe name last tried to log in with.
+    fn outdated_client(name: str) -> Option<OutdatedClient>;
+    /// Application metrics in the Prometheus text format.
+    fn metrics() -> str;
+    /// The memory report, or its recorded history, as JSON.
+    fn memory_json(history: bool) -> str;
+    /// Fills `flags` with the collision flags of the 64 tiles of the zone at `x`, `z`, by x and then
+    /// z, and says whether the zone is part of the world.
+    fn zone_flags(x: i32, z: i32, level: i32, mut flags: Vec<i32>) -> bool;
+    /// What the door scan needs to know about a loc, or none for an unknown id.
+    fn door_loc(id: i32) -> Option<DoorLoc>;
+}
+
+/// A login from a client of another revision than the server's.
+@derive(Copy)
+pub struct OutdatedClient {
+    pub revision: i32
+    /// When it happened, in milliseconds since 1970.
+    pub at: i64
+}
+
+/// The world before there is one: nobody online, nothing loaded.
+pub layer World.None: World {
+    fn player_count() -> u64 { 0 }
+    fn positions_json() -> str { "[]" }
+    fn cache_crcs() -> Vec<u8> { [] }
+    fn tick_stats_json() -> str { "{}" }
+    fn outdated_client(_name: str) -> Option<OutdatedClient> { .None }
+    fn metrics() -> str { "" }
+    fn memory_json(_history: bool) -> str { "{}" }
+    fn zone_flags(_x: i32, _z: i32, _level: i32, mut _flags: Vec<i32>) -> bool { false }
+    fn door_loc(_id: i32) -> Option<DoorLoc> { .None }
+}

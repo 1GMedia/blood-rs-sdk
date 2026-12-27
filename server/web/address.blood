@@ -1,0 +1,21 @@
+namespace web
+
+/// The client's address as our reverse proxy states it in `X-Real-IP`, when we are behind one.
+///
+/// Only that header counts: a client can send any other forwarding header itself, and so claim a
+/// new address for every connection and walk past the per-address login limit.
+pub fn trusted_ip(real_ip: Option<str>, trust_proxy: bool) -> Option<str> {
+    if !trust_proxy { return .None }
+    let .Some(header) = real_ip else { return .None }
+    let ip = header.trim()
+    if (try std.sys.IpAddr.parse_bytes(ip)) is .Err(_) { return .None }
+    .Some(ip)
+}
+
+/// The address at the other end of a connected IPv4 socket.
+pub fn peer_ip(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    match (try std.os.peer_addr(fd)) {
+        .Ok(bits) => std.sys.Ipv4Addr.from_bits(bits).text()
+        .Err(_) => "0.0.0.0"
+    }
+}

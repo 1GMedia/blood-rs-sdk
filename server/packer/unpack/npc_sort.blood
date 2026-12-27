@@ -1,0 +1,93 @@
+namespace packer
+
+/// The opcodes of the npc properties that only the server reads, which come after the client's.
+priv const NPC_SERVER_KEYS: [(str, i32); 21] = [
+    ("category", 18), ("wanderrange", 26), ("maxrange", 27), ("attack", 74), ("defence", 75), ("strength", 76),
+    ("hitpoints", 77), ("ranged", 78), ("magic", 79), ("huntrange", 202), ("timer", 203), ("respawnrate", 204),
+    ("moverestrict", 206), ("attackrange", 207), ("blockwalk", 208), ("huntmode", 209), ("defaultmode", 210),
+    ("members", 211), ("givechase", 213), ("regenrate", 214), ("param", 249),
+]
+
+/// The opcode of a server property, or -1.
+priv fn npc_server_opcode(key: str) -> i32 {
+    if is_numbered(key, "patrol") { return 212 }
+    for entry in NPC_SERVER_KEYS { if entry.0 == key { return entry.1 } }
+    -1
+}
+
+/// Whether `key` is `stem` and a number.
+priv fn is_numbered(key: str, stem: str) -> bool {
+    key.starts_with(stem) && key.len() > stem.len() && key.skip_bytes(stem.len()) { b => std.text.is_ascii_digit(b) } == key.len()
+}
+
+priv fn is_npc_recolour(key: str) -> bool {
+    (key.ends_with("s") || key.ends_with("d")) && is_numbered(key[..key.len() - 1], "recol")
+}
+
+/// The lines of `.npc` source, with each npc's properties in the order the game packs them.
+/// `path` is only for messages.
+pub fn sort_npcs(path: str, lines: Vec<str>) -> str fails { PackError } {
+    let out = ""
+    let at: u64 = 0
+    while at < lines.len() && !lines[at].starts_with("[") { at += 1 }
+    while at < lines.len() {
+        let end = at + 1
+        while end < lines.len() && !lines[end].starts_with("[") { end += 1 }
+        if !out.is_empty() { out.push("\n") }
+        out.push("${lines[at]}\n")
+        for line in sort_npc(path, lines.view_of()[at + 1..end])? { out.push("$line\n") }
+        at = end
+    }
+    if out.is_empty() { "\n" } else { out }
+}
+
+priv fn sort_npc(path: str, lines: [str]) -> Vec<str> fails { PackError } {
+    let names: Vec<str> = []
+    let plain: Vec<str> = []
+    let models: Vec<str> = []
+    let recolours: Vec<str> = []
+    let server: Vec<(i32, str)> = []
+    for line in lines {
+        let .Some(equals) = (try line.find("=")).ok() else { fail PackError { message: "$path: Invalid NPC property: $line" } }
+        let key = line[..equals].clone()
+        let opcode = npc_server_opcode(key)
+        if opcode != -1 {
+            server.push((opcode, line.clone()))
+        } else if is_numbered(key, "model") || is_numbered(key, "head") {
+            models.push(line.clone())
+        } else if is_npc_recolour(key) {
+            recolours.push(line.clone())
+        } else {
+            if key == "name" { names.push(line.clone()) }
+            plain.push(line.clone())
+        }
+    }
+    server.sort_by_key({ entry => entry.0 })
+    let out: Vec<str> = []
+    // Names go right before the description.
+    if !names.is_empty() && plain.any({ line => line.starts_with("desc=") }) {
+        plain.retain({ line => !line.starts_with("name=") })
+        for line in plain {
+            if line.starts_with("desc=") {
+                for name in names { out.push(name.clone()) }
+                names.clear()
+            }
+            out.push(line.clone())
+        }
+    } else {
+        out = move plain
+    }
+    out.append_move(move models)
+    out.append_move(move recolours)
+    for entry in server { out.push(entry.1.clone()) }
+    out
+}
+
+/// Sorts the properties of every npc in the content.
+pub fn sort_npc_files() needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { PackError } {
+    let settings = Settings.load()?
+    let files = Files.scan(settings.src, "")?
+    for path in files.with_ext("${settings.src}/scripts", ".npc") {
+        write_if_changed(path, sort_npcs(path, source_lines(path)?)?)?
+    }
+}

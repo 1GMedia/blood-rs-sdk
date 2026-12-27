@@ -1,0 +1,140 @@
+namespace engine
+
+/// Which items of an inventory share a slot.
+@derive(Copy, Eq, Show)
+pub enum Stacking {
+    /// Those that stack.
+    Normal
+    Always
+}
+
+/// Slots that hold items: a backpack, a bank, a shop.
+pub struct Inventory {
+    /// The id of its type.
+    pub inv: i32
+    pub stacking: Stacking = .Normal
+    /// One for each slot.
+    pub items: Vec<Option<Item>>
+    /// Whether anything changed this tick, and the slots that did, once each.
+    pub changed: bool = false
+    priv dirty: Vec<u64> = []
+}
+
+/// An empty inventory.
+pub fn Inventory.new(inv: i32, size: u64, stacking: Stacking) -> Inventory {
+    Inventory { inv, stacking, items: Vec.filled(size, Option<Item>.None) }
+}
+
+/// An inventory of a type, with the stock it starts with.
+pub fn Inventory.of(kind: rscache.InvType) -> Inventory {
+    let v = Inventory.new(kind.id, std.num.max(kind.size, 0).to_u64(), if kind.stackall { .Always } else { .Normal })
+    for i in 0..kind.stock.len() {
+        if i < v.items.len() { v.set(i, .Some(Item { id: kind.stock[i].obj, count: kind.stock[i].count })) }
+    }
+    v
+}
+
+pub fn Inventory.size(v: Inventory) -> i32 { v.items.len().to_i32() }
+
+/// The item in a slot. None for a slot that does not exist, too.
+pub fn Inventory.get(v: Inventory, slot: i32) -> Option<Item> { if v.is_slot(slot) { v.items[slot.to_u64()] } else { .None } }
+
+pub fn Inventory.is_slot(v: Inventory, slot: i32) -> bool { slot >= 0 && slot.to_u64() < v.items.len() }
+
+pub fn Inventory.has_at(v: Inventory, slot: i32, obj: i32) -> bool { if v.get(slot) is .Some(item) { item.id == obj } else { false } }
+
+/// Puts an item in a slot, or empties it.
+pub fn Inventory.set(mut v: Inventory, slot: u64, item: Option<Item>) {
+    v.items[slot] = item
+    v.mark(slot)
+}
+
+priv fn Inventory.mark(mut v: Inventory, slot: u64) {
+    if !v.dirty.contains(slot) { v.dirty.push(slot) }
+    v.changed = true
+}
+
+pub fn Inventory.clear(mut v: Inventory) {
+    for i in 0..v.items.len() { if v.items[i].is_some() { v.set(i, .None) } }
+}
+
+pub fn Inventory.free_slots(v: Inventory) -> i32 {
+    let n = 0i32
+    for item in v.items { if item.is_none() { n += 1 } }
+    n
+}
+
+/// How many of an item it holds.
+pub fn Inventory.count(v: Inventory, obj: i32) -> i32 {
+    let n = 0i64
+    for held in v.items { if held is .Some(item) { if item.id == obj { n += item.count.to_i64() } } }
+    std.num.min(n, STACK_LIMIT.to_i64()).to_i32()
+}
+
+/// The first slot from `start` that is free, or that holds `obj`.
+priv fn Inventory.find(v: Inventory, start: u64, obj: Option<i32>) -> Option<u64> {
+    for i in start..v.items.len() {
+        let held: Option<i32> = if v.items[i] is .Some(item) { .Some(item.id) } else { .None }
+        if held == obj { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds items, and returns how many fitted. New ones go in the first free slot, or the first from
+/// `start` on.
+pub fn Inventory.add(mut v: Inventory, objs: rscache.Configs<rscache.ObjType>, obj: i32, count: i32, start: i32) -> i32 {
+    let from = std.num.max(start, 0).to_u64()
+    let stackable = if objs.get(obj) is .Some(kind) { kind.stackable } else { false }
+    if stackable || v.stacking == .Always {
+        let slot = v.find(0, .Some(obj))
+        if slot.is_none() { slot = v.find(from, .None) }
+        let .Some(i) = slot else { return 0 }
+        let held = if v.items[i] is .Some(item) { item.count } else { 0 }
+        let total = std.num.min(held.to_i64() + count.to_i64(), STACK_LIMIT.to_i64())
+        v.set(i, .Some(Item { id: obj, count: total.to_i32() }))
+        return (total - held.to_i64()).to_i32()
+    }
+    let added = 0i32
+    for i in from..v.items.len() {
+        if v.items[i].is_some() { continue }
+        v.set(i, .Some(Item { id: obj, count: 1 }))
+        added += 1
+        if added >= count { break }
+    }
+    added
+}
+
+/// Takes items away, those in slots from `start` on first, and returns how many. What the
+/// inventory's `kind` stocks stays listed when none is left.
+pub fn Inventory.remove(mut v: Inventory, kind: rscache.InvType, obj: i32, count: i32, start: i32) -> i32 {
+    let stocked = false
+    for s in kind.stock { stocked = stocked || s.obj == obj }
+    let from = std.num.min(std.num.max(start, 0).to_u64(), v.items.len())
+    let removed = 0i32
+    for (low, high) in [(from, v.items.len()), (0u64, from)] {
+        // The second round is for a start past slot 0 that left some to remove.
+        if low == 0 && high == from && (from == 0 || removed >= count) { continue }
+        for i in low..high {
+            let .Some(item) = v.items[i] else { continue }
+            if item.id != obj { continue }
+            let n = std.num.min(item.count.to_i64(), count.to_i64() - removed.to_i64()).to_i32()
+            removed += n
+            let left = item.count - n
+            v.set(i, if left == 0 && !stocked { .None } else { .Some(Item { id: obj, count: left }) })
+            if removed >= count { break }
+        }
+    }
+    removed
+}
+
+/// The slots that changed this tick, in order.
+pub fn Inventory.dirty_slots(v: Inventory) -> Vec<u64> {
+    let out = v.dirty.clone()
+    out.sort()
+    out
+}
+
+pub fn Inventory.end_tick(mut v: Inventory) {
+    v.changed = false
+    v.dirty.clear()
+}

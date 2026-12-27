@@ -1,0 +1,94 @@
+namespace engine
+
+/// A script an npc runs later.
+pub struct QueuedNpcScript {
+    /// `engine.trigger.AI_QUEUE1` or one of the nineteen after it.
+    pub trigger: i32
+    pub args: Vec<ScriptArg>
+    /// Ticks left before it may run.
+    pub delay: i32
+    pub last_int: i32 = 0
+    /// Tells it from others in the queue.
+    pub ticket: u64
+}
+
+/// A monster or townsman. -1 stands for none in the numbers.
+pub struct Npc {
+    pub mob: Mob
+    pub serial: u64 = 0
+    /// Whether it has its id, which it keeps while it waits to come back.
+    pub listed: bool = false
+    /// Its id for clients, and with its type in the high bits, for scripts. -1 once it is gone for good.
+    pub nid: i32 = -1
+    pub uid: i32 = -1
+    /// What it is now, and when nothing has changed it.
+    pub kind: i32
+    pub base_kind: i32
+    pub start: Coord
+    /// Attack, defence, strength, hitpoints, ranged and magic, now and without boosts.
+    pub levels: [i32; 6] = [0; 6]
+    pub base_levels: [i32; 6] = [0; 6]
+    pub vars: Vec<i32> = []
+    pub text_vars: Vec<str> = []
+    pub hero_points: HeroPoints = HeroPoints {}
+
+    /// Ticks until it comes back, changes back or goes, or -1.
+    pub timer: i32 = -1
+    /// The tick `timer` was last set.
+    pub timer_set: i32 = -1
+    /// Whether changing back also resets its levels, variables and scripts.
+    pub reset_on_revert: bool = true
+
+    /// The script waiting for it, as for a [[Player]].
+    pub active_script: Option<ScriptState> = .None
+    pub active_script_id: u64 = 0
+    pub queue: Vec<QueuedNpcScript> = []
+    pub next_ticket: u64 = 1
+    /// How often `[ai_timer]` runs, and the ticks since it did.
+    pub script_interval: i32 = 0
+    pub script_clock: i32 = 0
+    /// How often its levels move towards their base, and the ticks since they did.
+    pub regen_interval: i32 = 0
+    pub regen_clock: i32 = 0
+
+    pub hunt_mode: i32 = -1
+    pub hunt_range: i32 = 0
+    pub hunt_clock: i32 = 0
+    pub hunt_target: Target = .None
+
+    pub patrol_point: u64 = 0
+    pub patrol_delay: i32 = -1
+    /// How long it has wandered without getting anywhere.
+    pub stuck: i32 = 0
+}
+
+/// An empty place for an npc.
+pub fn Npc.blank() -> Npc { Npc { mob: Mob.new(NOWHERE, .None, .Naive), kind: -1, base_kind: -1, start: NOWHERE } }
+
+/// An npc of a type, not yet in the world. It is at `at` once added.
+pub fn Npc.new(cache: rscache.Cache, at: Coord, kind: rscache.NpcType, life: LifeCycle) -> Npc {
+    let mob = Mob.new(at, BlockWalk.of(kind.blockwalk), .Naive)
+    mob.size = kind.size
+    mob.life = life
+    mob.target_op = kind.defaultmode
+    let n = Npc {
+        mob
+        kind: kind.id
+        base_kind: kind.id
+        start: at
+        levels: kind.stats
+        base_levels: kind.stats
+        vars: Vec.filled(cache.varns.all.len(), 0)
+        text_vars: Vec.filled(cache.varns.all.len(), "")
+        hunt_mode: kind.huntmode
+        hunt_range: kind.huntrange
+    }
+    n.set_script_timer(kind.timer)
+    n
+}
+
+/// Runs `[ai_timer]` every `interval` ticks. -1 changes nothing.
+pub fn Npc.set_script_timer(mut n: Npc, interval: i32) { if interval != -1 { n.script_interval = interval } }
+
+/// Whether other entities can find it and act on it.
+pub fn Npc.is_valid(n: Npc) -> bool { !n.mob.delayed && n.mob.active }
