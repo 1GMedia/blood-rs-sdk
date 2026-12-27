@@ -139,10 +139,10 @@ reference output. Print reference values from the original code and put them in 
   system font. The shipped archive has the fonts.
 - `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
   `prisma/multiworld` files have no replacement.
-- `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
+- `app.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
   are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
   one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
-- `accounts.migrate.main reset` prints its own text. It was not compared with Prisma's.
+- `app.migrate.main reset` prints its own text. It was not compared with Prisma's.
 - `accounts` opens its ledger and account database with `bsqlite`, which has no `EXPLAIN QUERY PLAN`. The
   tests check that the ranking indexes exist, not that a query uses them.
 - The login, friend and logger servers, and the game's links to them, each run one loop that waits for
@@ -154,9 +154,8 @@ reference output. Print reference values from the original code and put them in 
 - `accounts` logger skips a damaged part of a stored trace, and compacts only days whose file exists.
 - The hiscore pages live in `web`, and `app.services.main hiscores` serves them on their own port:
   - The markup has no indentation; everything a browser shows is the same.
-  - The first request after a ranking is too old waits while it is read again; the others get the old
-    one meanwhile. The original read it in a worker thread and gave everyone the old one. At most 200
-    rankings are kept.
+  - Runite boards and bank searches that are too old are read again in the background, like the rankings.
+    The original let requests for them wait. At most 200 rankings are kept.
   - A database that cannot be read gives a 500 with one line of text. What was read before stays good for
     30 seconds more.
   - `/crc` has the checksum of `wordenc`. The original sent 0, because its pack folder has no such file.
