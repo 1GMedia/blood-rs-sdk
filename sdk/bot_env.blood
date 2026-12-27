@@ -1,0 +1,48 @@
+/// `bots/NAME/bot.env`: a bot's login, its server and its settings, one `KEY=value` on each line.
+namespace sdk
+
+pub struct BotEnv {
+    pub values: Map<str, str> = Map.new()
+}
+
+/// Reads `KEY=value` lines. Blank lines, comments and lines without a key are skipped.
+pub fn BotEnv.parse(text: str) -> BotEnv {
+    let env = BotEnv {}
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("#") { continue }
+        let .Ok(pair) = try line.split_once("=") else { continue }
+        let key = pair.before.trim()
+        if !key.is_empty() { env.values.insert(key.clone(), pair.after.trim().clone()) }
+    }
+    env
+}
+
+/// The value, or empty text if there is none.
+pub fn BotEnv.get(e: BotEnv, key: str) -> str { e.values.get_cloned(key) ?? "" }
+
+/// Whether the file names the key, even without a value.
+pub fn BotEnv.names(e: BotEnv, key: str) -> bool { e.values.get_view(key) is .Some(_) }
+
+/// Reads `bots/NAME/bot.env` in this folder or the nearest one above it that has the file.
+pub fn BotEnv.find(name: str) -> Option<BotEnv> needs { std.sys.Fs } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") { return .None }
+    for up in 0..6 {
+        let text: Option<str> = try std.sys.Fs.read_text("${std.text.repeat("../", up)}bots/$name/bot.env")
+        match text { .Some(t) => return .Some(BotEnv.parse(t)), .None => () }
+    }
+    .None
+}
+
+/// Whether other players' chat is shown. It is unless `SHOW_CHAT` says `false`.
+pub fn shows_chat(value: str) -> bool { value.trim().lower() != "false" }
+
+/// `AUTO_LAUNCH_BROWSER`, or `.None` if it says nothing known.
+pub fn parse_launch_browser(value: str) -> Option<LaunchBrowser> {
+    match value.trim().lower() {
+        "true" => .Some(.IfMissing),
+        "false" => .Some(.Never),
+        "auto" => .Some(.Auto),
+        _ => .None,
+    }
+}
