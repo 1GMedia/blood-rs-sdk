@@ -581,7 +581,7 @@ priv fn run_timers(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random
 priv fn Hub.note_end(mut h: Hub, id: u64, end: SocketEnd) { let _ = h.links.modify(id) { mut l => if l.raw { l.end = end.clone() } } }
 
 /// Drops the slowest readers while all of them together have too much waiting.
-priv fn relieve(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn relieve(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     let total: u64 = 0
     let queues: Vec<(u64, u64)> = []
     h.links.for_each { id, l =>
@@ -608,14 +608,13 @@ priv fn relieve(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } 
 }
 
 /// Ends the connections that are due.
-priv fn reap(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn reap(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
     while !h.doomed.is_empty() {
         for (id, at_once) in std.mem.replace(mut h.doomed, []) {
             let .Some(l) = h.links.remove(id) else { continue }
             let _ = h.clients.remove(id)
             h.files.forget(id)
-            // One that was never registered fails here, and closing ends any registration too.
-            let _ = (try std.sys.Poll.deregister(mut h.poller, l.fd))
+            std.sys.Poll.deregister(mut h.poller, l.fd) catch { e => std.sys.Stdio.eprintln("[WebSocket] could not stop watching ${l.address}: $e") }
             close_fd(l.fd)
             if l.kind == .Game || l.kind == .Files || l.kind == .Feed { h.turn.gone.push((id, l.end.clone())) }
             if l.kind == .Game && !l.raw { h.leaving.push((id, l.address.clone())) }

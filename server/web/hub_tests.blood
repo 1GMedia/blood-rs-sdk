@@ -26,36 +26,43 @@ priv fn connect_client(terms: Terms) -> (u64, Far) needs { Sockets, std.sys.Net 
     (flight, Far { fd: raw })
 }
 
-priv fn Far.write(f: Far, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } {
+/// Waits until the connection can be used for `what`. False when that takes more than some seconds.
+priv fn Far.is_ready(f: Far, what: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    let .Ok(p) = (try std.sys.Poll.open()) else { return false }
+    defer { let _ = (try std.sys.Poll.close(mut p)) }
+    if !((try std.sys.Poll.register(mut p, f.fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(what))) is .Ok(_)) { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    (try std.sys.Poll.wait(mut p, mut events, .Some(5_000_000_000))) is .Ok(n) && n > 0
+}
+
+priv fn Far.write(f: Far, bytes: [u8]) needs { std.sys.Net, std.sys.Poll } {
     let tx = std.bytes.Bytes.new()
     tx.push_bytes(bytes)
     let sent: u64 = 0
-    for _ in 0..2000 {
-        if sent == bytes.len() { return }
+    while sent < bytes.len() {
         match send_some(f.fd, tx, sent) {
-            .Out(0) => std.time.sleep(std.time.millis(2))
+            .Out(0) => if !f.is_ready(.Writable) { return }
             .Out(n) => sent += n
             .Broken(_) => return
         }
     }
 }
 
-priv fn Far.send_frame(f: Far, first: u8, payload: [u8]) needs { std.sys.Net, std.sys.Clock } { f.write(client_frame(first, payload)) }
+priv fn Far.send_frame(f: Far, first: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll } { f.write(client_frame(first, payload)) }
 
 /// Waits for bytes. False when the connection ended, or nothing came for some seconds.
-priv fn Far.more(mut f: Far) -> bool needs { std.sys.Net, std.sys.Clock } {
-    for _ in 0..2500 {
+priv fn Far.more(mut f: Far) -> bool needs { std.sys.Net, std.sys.Poll } {
+    loop {
         match receive(f.fd, mut f.rx) {
             .Data => return true
             .Ended | .Broken(_) => return false
-            .Nothing => std.time.sleep(std.time.millis(2))
+            .Nothing => if !f.is_ready(.Readable) { return false }
         }
     }
-    false
 }
 
 /// The next frame from the server, or a frame of 0 when the connection ended.
-priv fn Far.next(mut f: Far) -> Frame needs { std.sys.Net, std.sys.Clock } {
+priv fn Far.next(mut f: Far) -> Frame needs { std.sys.Net, std.sys.Poll } {
     loop {
         let rx = f.rx.view_of()
         if rx.len() >= 2 {
@@ -80,7 +87,7 @@ priv fn Far.next(mut f: Far) -> Frame needs { std.sys.Net, std.sys.Clock } {
     }
 }
 
-priv fn Far.next_text(mut f: Far) -> str needs { std.sys.Net, std.sys.Clock } {
+priv fn Far.next_text(mut f: Far) -> str needs { std.sys.Net, std.sys.Poll } {
     let frame = f.next()
     if frame.first == 0 { return "(ended)" }
     if frame.first & 0x0f != 1 { return "(opcode ${frame.first & 0x0f})" }
@@ -90,7 +97,7 @@ priv fn Far.next_text(mut f: Far) -> str needs { std.sys.Net, std.sys.Clock } {
 }
 
 /// Plays the gateway for the next connection: answers its upgrade.
-priv fn accept_gateway(listener: std.os.Fd) -> (str, Far) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn accept_gateway(listener: std.os.Fd) -> (str, Far) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let far = Far { fd: std.os.into_raw(std.sys.Net.accept(listener)?) }
     assert set_nonblocking(far.fd)
     while !std.text.from_utf8_lossy(far.rx.view_of()).contains("\r\n\r\n") { if !far.more() { break } }
@@ -103,7 +110,7 @@ priv fn accept_gateway(listener: std.os.Fd) -> (str, Far) needs { std.sys.Net, s
 }
 
 /// The messages the hub sent to the gateway, once there are `count` of them.
-priv fn gateway_texts(mut far: Far, mut peer: WsPeer, count: u64) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+priv fn gateway_texts(mut far: Far, mut peer: WsPeer, count: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll } {
     let got: Vec<WsMessage> = []
     loop {
         let bytes = far.rx.view_of().to_vec()
@@ -167,7 +174,7 @@ test "the world hears how a plain connection ended" {
             Sockets.send(broken, [1, 2, 3])
             assert rude.more()
             Sockets.send(broken, [4])
-            std.time.sleep(std.time.millis(300))
+            assert rude.is_ready(.Readable)
             close_fd(rude.fd)
             assert next_end(broken) == .Some(.Broken { why: "read ECONNRESET" })
         }

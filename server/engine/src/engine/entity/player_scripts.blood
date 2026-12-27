@@ -3,11 +3,24 @@
 
 namespace engine
 
-/// Runs a script for a player until it ends or waits, which nobody then sees to. False when it needs protected access and there
-/// is none, unless `force`.
-pub fn World.run_script(mut w: World, d: GameData, p: u64, mut s: ScriptState, protect: bool, force: bool) -> bool
+/// How a script gets at the player it runs for. Protected access keeps other scripts away meanwhile.
+@derive(Copy, Eq)
+pub enum Access {
+    Open
+    /// Protected, if nothing else has that and the player is not delayed.
+    Protected
+    /// Protected whatever else holds the player, for a script that they waited for.
+    Forced
+}
+
+priv fn access_of(protect: bool) -> Access { if protect { .Protected } else { .Open } }
+
+/// Runs a script for a player until it ends or waits, which nobody then sees to. False when it
+/// cannot have the access.
+pub fn World.run_script(mut w: World, d: GameData, p: u64, mut s: ScriptState, access: Access) -> bool
     needs { ScriptServices } {
-    if protect && !force && (w.players[p].protect || w.players[p].mob.delayed) { return false }
+    let protect = access != .Open
+    if access == .Protected && (w.players[p].protect || w.players[p].mob.delayed) { return false }
     if protect {
         s.pointers |= engine.pointer.PROTECTED_PLAYER
         w.players[p].protect = true
@@ -15,29 +28,29 @@ pub fn World.run_script(mut w: World, d: GameData, p: u64, mut s: ScriptState, p
     w.execute(d, mut s)
     if protect { w.players[p].protect = false }
     for side in 0..2u64 {
-        let access = engine.pointer.PROTECTED_PLAYER << side.to_u32()
-        if s.pointers & access == 0 { continue }
+        let protection = engine.pointer.PROTECTED_PLAYER << side.to_u32()
+        if s.pointers & protection == 0 { continue }
         let .Some(r) = s.players[side] else { continue }
-        s.pointers &= ~access
+        s.pointers &= ~protection
         if w.player(r) is .Some(held) { w.players[held].protect = false }
     }
     true
 }
 
 /// Runs a script for a player, and keeps it where it belongs when it has to wait. False when it
-/// needs protected access and there is none, unless `force`.
+/// cannot have the access.
 ///
 /// A script that waited for the player is taken out of `active_script` to run it again; its id stays
 /// there, which is how the chat box closes after the last line.
-pub fn World.run_player_script(mut w: World, d: GameData, p: u64, move script: ScriptState, protect: bool, force: bool) -> bool
+pub fn World.run_player_script(mut w: World, d: GameData, p: u64, move script: ScriptState, access: Access) -> bool
     needs { ScriptServices } {
     let s = move script
     // Now rather than later, so that weak scripts it queues are not dropped when the chat box closes.
     if s.id == w.players[p].active_script_id && w.players[p].modals & engine.modal.MAIN == 0 { w.players[p].weak_queue.clear() }
-    if !w.run_script(d, p, mut s, protect, force) { return false }
+    if !w.run_script(d, p, mut s, access) { return false }
     if s.execution != .Finished && s.execution != .Aborted {
         // The player it waits for stays protected meanwhile.
-        if w.keep_waiting(move s) is .Some(waiting) { w.players[waiting].protect = protect }
+        if w.keep_waiting(move s) is .Some(waiting) { w.players[waiting].protect = access != .Open }
         return true
     }
     if s.id == w.players[p].active_script_id {
@@ -82,7 +95,7 @@ pub fn World.wait(mut w: World, move s: ScriptState, delay: i32) { w.waiting.pus
 priv fn World.run_own_script(mut w: World, d: GameData, p: u64, script: ScriptRef, move args: Vec<ScriptArg>, protect: bool) -> bool
     needs { ScriptServices } {
     let s = w.new_script(d, script, .Player(w.player_ref(p)), .None, args)
-    w.run_player_script(d, p, move s, protect, false)
+    w.run_player_script(d, p, move s, access_of(protect))
 }
 
 // ---- interfaces that close ----

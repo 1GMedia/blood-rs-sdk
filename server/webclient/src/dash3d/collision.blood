@@ -53,8 +53,13 @@ pub fn Collision.unblock_floor(mut c: Collision, x: i32, z: i32) {
     if inside(x, z) { c.flags[(x * AREA + z).to_u64()] &= ~FLOOR }
 }
 
-/// Puts scenery down, or takes it away when `on` is false. `sight` is whether it blocks projectiles.
-pub fn Collision.scenery(mut c: Collision, x: i32, z: i32, width: i32, length: i32, angle: i32, sight: bool, on: bool) {
+/// What happens to something that blocks the way.
+@derive(Copy, Eq)
+pub enum Change { Add, Remove }
+
+/// Puts scenery down or takes it away. `sight` is whether it blocks projectiles.
+pub fn Collision.scenery(mut c: Collision, x: i32, z: i32, width: i32, length: i32, angle: i32, sight: bool, change: Change) {
+    let on = change == .Add
     let sideways = angle == NORTH || angle == SOUTH
     let bits = if sight { SCENERY | SCENERY << SIGHT } else { SCENERY }
     for tx in x..x + if sideways { length } else { width } {
@@ -62,8 +67,9 @@ pub fn Collision.scenery(mut c: Collision, x: i32, z: i32, width: i32, length: i
     }
 }
 
-/// Puts a wall up, or takes it down when `on` is false.
-pub fn Collision.wall(mut c: Collision, x: i32, z: i32, shape: i32, angle: i32, sight: bool, on: bool) {
+/// Puts a wall up or takes it down.
+pub fn Collision.wall(mut c: Collision, x: i32, z: i32, shape: i32, angle: i32, sight: bool, change: Change) {
+    let on = change == .Add
     if angle < 0 || angle > 3 { return }
     if shape == WALL_STRAIGHT {
         c.side(x, z, angle * 2 + W & 7, sight, on)
