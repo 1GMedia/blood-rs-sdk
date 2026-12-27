@@ -51,14 +51,20 @@ pub fn Client.read_packet(mut c: Client) -> bool needs { webhost.Browser } {
 
 priv fn bad_text(e: BadPeople) -> str { match e { .Extra => "too many people", .Unknown => "someone unknown", .Size => "wrong size" } }
 
+/// The component packet `op` is about, when that is not there.
+pub fn Client.missing_component(mut c: Client, op: i32) -> Option<i32> {
+    for about in ABOUT_COMPONENT {
+        if about != op { continue }
+        let id = c.in.g2()
+        c.in.pos = 0
+        return if c.ui.all.at(id).id == -1 { .Some(id) } else { .None }
+    }
+    .None
+}
+
 /// Skips a packet about a component that is not there, and tells the player once.
 priv fn Client.note_missing(mut c: Client, op: i32) -> bool needs { webhost.Browser } {
-    let about = false
-    for a in ABOUT_COMPONENT { if a == op { about = true } }
-    if !about { return false }
-    let id = c.in.g2()
-    c.in.pos = 0
-    if c.ui.all.at(id).id != -1 { return false }
+    let .Some(id) = c.missing_component(op) else { return false }
     webhost.warn("Ignoring interface update $op for missing component $id; reload the page to update the interface cache.")
     if !c.warned_reload {
         c.warned_reload = true

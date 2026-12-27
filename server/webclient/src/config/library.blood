@@ -58,7 +58,10 @@ pub fn Library.forget_models(mut lib: Library) {
 pub fn Library.loc_model(mut lib: Library, r: Raster, id: i32, shape: i32, angle: i32, y: Corners, frame: i32) -> Option<Model> {
     let .Some(at) = lib.flat_loc(r, id, shape, angle, frame) else { return .None }
     let m = lib.loc_models.at(at).to_owned()
-    if lib.kinds.locs.at(id).hillskew { m.lay_on(y) }
+    let l: view LocType = lib.kinds.locs.at(id)
+    // The original's copy for slopes and shared light forgets how far to raise objects.
+    if l.hillskew || l.sharelight { m.obj_raise = 0 }
+    if l.hillskew { m.lay_on(y) }
     .Some(move m)
 }
 
@@ -95,7 +98,7 @@ priv fn Library.flat_loc(mut lib: Library, r: Raster, id: i32, shape: i32, angle
         let .Some(at) = loc_part(mut lib.loc_parts, mut lib.files, file, flip) else { return .None }
         parts.push(lib.loc_parts.at(at).to_owned())
     }
-    let m = if parts.len() == 1 { parts.swap_remove(0) catch { _ => Model {} } } else { Model.join(parts) }
+    let m = if parts.len() == 1 { parts.swap_remove(0) ?? Model {} } else { Model.join(parts) }
     if frame != -1 {
         m.gather_labels()
         m.pose(lib.frames, r, frame)
