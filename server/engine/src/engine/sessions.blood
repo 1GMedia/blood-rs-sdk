@@ -35,7 +35,7 @@ priv fn Budget.is_spent(b: Budget) -> bool needs { std.sys.Clock } { b.done >= M
 
 /// Saves everyone together, with player `p` last. What a ledger that is too busy does not take is
 /// owed, and tried again next tick.
-pub fn World.checkpoint(mut w: World, d: GameData, p: Option<u64>) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.checkpoint(mut w: World, d: GameData, p: Option<u64>) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     let saves = w.player_saves(d, p)
     match (try ExchangeLedger.checkpoint(saves)) {
         .Ok(_) => {
@@ -51,14 +51,14 @@ pub fn World.checkpoint(mut w: World, d: GameData, p: Option<u64>) needs { Excha
                 let owner = w.players[i].username.clone()
                 for save in saves { if save.owner == owner { w.owed_saves.insert(owner.clone(), save.bytes.clone()) } }
             }
-            std.sys.Stdio.eprintln("Player checkpoint skipped, database busy: ${saves.len()} saves, ${w.owed_saves.len()} owed")
+            rslog.log(.Error, "Player checkpoint skipped, database busy: ${saves.len()} saves, ${w.owed_saves.len()} owed")
         }
         .Err(e) => fail WorldFault { why: "cannot save the world: $e" }
     }
 }
 
 /// Saves everyone who is online, here and on the login server.
-pub fn World.autosave(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.autosave(mut w: World, d: GameData) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     w.checkpoint(d, .None)?
     for p in w.online() { w.send_autosave(d, p) }
 }
@@ -70,7 +70,7 @@ priv fn World.send_autosave(mut w: World, d: GameData, p: u64) {
 // ---- leaving ----
 
 /// Takes a player out of the world. Its save goes first, so that a failure leaves the player here.
-pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     if w.players[p].slot == -1 { return }
     let username = w.players[p].username.clone()
     w.logouts.insert(username.clone(), LogoutWait { save: w.players[p].save_bytes(d.cache) })
@@ -140,7 +140,7 @@ priv fn World.can_remove(w: World, p: u64) -> bool {
 /// ends duels, minigames and the like.
 priv fn World.run_logout_script(mut w: World, d: GameData, p: u64) -> bool needs { ScriptServices } {
     let .Some(script) = d.scripts.by_trigger_only(engine.trigger.LOGOUT, -1, -1) else {
-        std.sys.Stdio.eprintln("LOGOUT TRIGGER IS BROKEN!")
+        rslog.log(.Error, "LOGOUT TRIGGER IS BROKEN!")
         return false
     }
     let s = w.new_script(d, script, .Player(w.player_ref(p)), .None, [])
@@ -198,12 +198,12 @@ pub fn World.process_logouts(mut w: World, d: GameData) needs { ScriptServices }
 
 /// Takes out players that hold a slot but get no turns. They would never time out, and would fill
 /// the world for good.
-pub fn World.audit_slots(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+pub fn World.audit_slots(mut w: World, d: GameData) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     let live = [false; 2048]
     for p in w.online() { live[p] = true }
     for p in 1..LAST_PLAYER_SLOT + 1 {
         if live[p] || w.players[p].slot == -1 { continue }
-        std.sys.Stdio.eprintln("Reclaiming orphaned player slot $p ('${w.players[p].username}') - not in the player loop")
+        rslog.log(.Error, "Reclaiming orphaned player slot $p ('${w.players[p].username}') - not in the player loop")
         w.remove_player(d, p)?
     }
 }

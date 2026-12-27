@@ -18,12 +18,12 @@ pub fn unpack_midi() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Li
         let name = ids.name_or_set(id, "midi_$id")
         let folder = if index.g1() != 0 { "jingles" } else { "songs" }
         let .Some(bytes) = u.cache.read_unpacked(3, id.to_u64()) else {
-            log(.Warn, "Missing midi id=$id")
+            rslog.log(.Warn, "Missing midi id=$id")
             continue
         }
         write_bytes(known.get_cloned_str(name) ?? u.src("$folder/$name.mid"), bytes)?
     }
-    say("midis: ${timer.elapsed_ms()} ms")
+    rslog.say("midis: ${timer.elapsed_ms()} ms")
     ids.save(u.settings.src)?
 }
 
@@ -35,16 +35,16 @@ pub fn unpack_models() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.
     make_dir(u.src("models/_unpack"))?
     let uses = read_entry(read_cache_jag(u.cache, 5)?, "model_index")?
     let count = uses.available().to_i32()
-    say("Extracting ${u.cache.count(1)} models")
+    rslog.say("Extracting ${u.cache.count(1)} models")
     for id in 0..=count {
         let used = uses.available() > 0 && uses.g1() != 0
         let name = ids.name_or_set(id, "model_$id")
         if u.cache.read_unpacked(1, id.to_u64()) is .Some(bytes) {
             write_bytes(known.get_cloned_str(name) ?? u.src("models/_unpack/$name.ob2"), bytes)?
         } else if used {
-            log(.Warn, "Missing model $name")
+            rslog.log(.Warn, "Missing model $name")
         } else {
-            log(.Debug, "Missing unreferenced model $name")
+            rslog.log(.Debug, "Missing unreferenced model $name")
         }
     }
     ids.save(u.settings.src)?
@@ -61,7 +61,7 @@ pub fn unpack_anims() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.L
     let frame_files = u.by_name("models", ".frame")
     for id in 0..u.cache.count(2).to_i32() {
         let .Some(bytes) = u.cache.read_unpacked(2, id.to_u64()) else {
-            log(.Warn, "Missing anim set $id")
+            rslog.log(.Warn, "Missing anim set $id")
             continue
         }
         sets.set(id, "anim_$id")
@@ -88,7 +88,7 @@ pub fn print_anim_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError 
     let index = read_entry(read_cache_jag(open_client_cache(UNPACK_DIR)?, 5)?, "anim_index")?
     for i in 0..index.available() / 2 {
         let flags = index.g2()
-        say("$i ${binary(flags)} $flags")
+        rslog.say("$i ${binary(flags)} $flags")
     }
 }
 
@@ -96,7 +96,7 @@ pub fn print_anim_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError 
 pub fn print_midi_index() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
     let index = read_entry(read_cache_jag(open_client_cache(UNPACK_DIR)?, 5)?, "midi_index")?
     let ids = Ids.load("midi", Settings.load()?.src)?
-    for i in 0..index.available().to_i32() { say("$i ${ids.name_of(i)} ${index.g1()}") }
+    for i in 0..index.available().to_i32() { rslog.say("$i ${ids.name_of(i)} ${index.g1()}") }
 }
 
 /// What each bit of a model's entry in the version list says it is used for.
@@ -141,9 +141,9 @@ pub fn print_worldmap() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } 
         let (underlay, overlay) = (hex(colours.g4s(), 8), hex(colours.g4s(), 8))
         let .Some(flo) = flos.get(i) else { continue }
         let texture = if flo.texture != -1 { " texture=${textures.name_of(flo.texture)}" } else { "" }
-        say("[0x$underlay, 0x$overlay], // debugname=${flo.debugname} overlay=${flo.overlay} occlude=${flo.occlude} rgb=0x${hex(flo.rgb, 6)}$texture")
+        rslog.say("[0x$underlay, 0x$overlay], // debugname=${flo.debugname} overlay=${flo.overlay} occlude=${flo.occlude} rgb=0x${hex(flo.rgb, 6)}$texture")
     }
-    say("----")
+    rslog.say("----")
     let labels = read_entry(map, "labels.dat")?
-    for _ in 0..labels.g2() { say("=${labels.gjstr()},${labels.g2()},${labels.g2()},${labels.g1()}") }
+    for _ in 0..labels.g2() { rslog.say("=${labels.gjstr()},${labels.g2()},${labels.g2()},${labels.g1()}") }
 }

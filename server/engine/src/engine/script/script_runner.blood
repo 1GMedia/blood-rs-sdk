@@ -34,27 +34,27 @@ pub fn World.execute(mut w: World, d: GameData, mut s: ScriptState) needs { Scri
     }
 }
 
-priv fn World.report_slow(mut w: World, d: GameData, s: ScriptState, micros: u64) needs { std.sys.Stdio } {
+priv fn World.report_slow(mut w: World, d: GameData, s: ScriptState, micros: u64) needs { std.sys.Clock, std.sys.Stdio } {
     if micros <= SLOW_MICROS { return }
     let text = "Warning [cpu time]: Script: ${d.scripts.get(s.script).name}, time: ${micros}us, opcount: ${s.op_count}"
-    if s.on is .Player(r) && w.player(r) is .Some(p) { w.players[p].message_wrapped(d.cache, text) } else { std.sys.Stdio.eprintln(text) }
+    if s.on is .Player(r) && w.player(r) is .Some(p) { w.players[p].message_wrapped(d.cache, text) } else { rslog.log(.Warn, text) }
 }
 
-priv fn World.report_fault(mut w: World, d: GameData, s: ScriptState, report: ScriptReport) needs { std.sys.Stdio } {
+priv fn World.report_fault(mut w: World, d: GameData, s: ScriptState, report: ScriptReport) needs { std.sys.Clock, std.sys.Stdio } {
     if s.on is .Player(r) && w.player(r) is .Some(p) {
-        std.sys.Stdio.eprintln("Player script error - username:${w.players[p].username}")
+        rslog.log(.Error, "Player script error - username:${w.players[p].username}")
         w.players[p].message_wrapped(d.cache, "script error: ${report.why}")
         w.players[p].message_wrapped(d.cache, "file: ${report.file}")
         w.players[p].message_wrapped(d.cache, "stack backtrace:")
         for line in report.trace { w.players[p].message_wrapped(d.cache, line) }
         if d.config.node.production {
-            std.sys.Stdio.eprintln("[LOGOUT DEBUG] Script error caused logout for ${w.players[p].username} - script: ${d.scripts.get(s.script).name}")
+            std.sys.Stdio.eprintln("[LOGOUT DEBUG] ScriptRunner: Script error caused logout for ${w.players[p].username} - script: ${d.scripts.get(s.script).name}")
             w.players[p].send_logout()
             w.players[p].logging_out = true
         }
     }
     if s.on is .Npc(r) && w.npc(r) is .Some(n) {
-        std.sys.Stdio.eprintln("NPC script error - nid:${w.npcs[n].nid} type:${w.npcs[n].kind}")
+        rslog.log(.Error, "NPC script error - nid:${w.npcs[n].nid} type:${w.npcs[n].kind}")
         if d.config.node.production { w.remove_npc(d, n, 0) }
     }
     std.sys.Stdio.eprintln("script error: ${report.why}")

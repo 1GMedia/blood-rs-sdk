@@ -122,6 +122,12 @@ The scene `grand-exchange` trades between two bots on a running local server, se
 [the SDK's tests](../sdk/README.md#tests):
 
 ```sh
+(cd server/engine && blood run previews.main)
+```
+
+This draws the exchange with the server and the client in one program. For the bots' trade:
+
+```sh
 blood build lite.runner.main -o lite-runner
 RS_LIVE_SERVER=localhost:8888 RS_LITE_RUNNER=./lite-runner blood run sdk.live.main -- grand-exchange
 ```

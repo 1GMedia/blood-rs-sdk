@@ -180,6 +180,14 @@ test "midi lengths follow tempo changes" {
     assert rscache.midi_length(riff.data).get()? == 2500
     assert rscache.midi_length(b"MThd").is_none()
     assert rscache.midi_length([]).is_none()
+
+    let files = rsio.FileStream.new()
+    assert rscache.MidiLengths.load(files).is_empty()
+    assert files.write(3, 0, rsio.gzip(file.data))
+    assert files.write(3, 2, rsio.gzip([1, 2]))
+    let songs = rscache.MidiLengths.load(files)
+    assert !songs.is_empty() && songs.get(0) == 2500
+    assert songs.missing == [1] && songs.bad == [2]
 }
 
 test "sprites survive packing in either pixel order" {
@@ -278,6 +286,25 @@ test "the filter masks words, domains and addresses and leaves ordinary text alo
             ("£k\tajymz Pan?Ties b?n ", "**\tajymz ******** b?n")
             ("xz Varrock(a)parisoffice Friend5<0<'", "xz Varrock(a)*********** Friend5<0<'")
         ] { assert w.filter(text) == want }
+        // The client exempts more words, and is stricter about look-alikes and addresses.
+        for (text, server, client) in [
+            ("Woops, read the FAQ noobs", "****s, read the *** ****s", "Woops, read the FAQ noobs")
+            ("i)amn it", "i)amn it", "********")
+            ("i3ugger off", "i3ugger off", "******* off")
+            ("buqqer off", "buqqer off", "****** off")
+            ("the quick guide (i) here", "the quick guide (i) here", "the quick guide (i) here")
+            ("Join 192.168.1.20 now", "Join 192.168.1.20 now", "Join ************ now")
+            ("10 20 30 400", "10 20 30 400", "10 20 30 400")
+            ("i have 3 4 5 6 of them", "i have 3 4 5 6 of them", "i have ******* of them")
+            ("sshee3ts and scrolls", "s******s and scrolls", "sshee3ts and scrolls")
+            ("www.save dot mmvv slash gold", "***.save dot mmvv slash gold", "***.************************")
+            ("journeycookz!117115", "journeycookz!117115", "journeycook*****115")
+        ] {
+            assert w.filter(text) == server
+            w.client = true
+            assert w.filter(text) == client
+            w.client = false
+        }
         w.censor = false
         assert w.filter("  fuck   tHE Duck ") == "fuck the Duck"
     }

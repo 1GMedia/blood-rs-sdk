@@ -1,0 +1,145 @@
+namespace previews
+
+/// The south-west corner of the area that is built: the map squares 49 and 50 by 53 and 54.
+priv const WEST: i32 = 49
+priv const SOUTH: i32 = 53
+/// Inside the bank, in squares from that corner.
+priv const BANK: (i32, i32, i32, i32) = (44, 41, 52, 55)
+/// The background of a picture of one thing.
+priv const BACKDROP: i32 = 0x38382e
+
+/// The id of `name` in one of the content's lists, which has lines of the form `id=name`.
+priv fn listed(list: str, name: str) -> i32 {
+    for line in list.lines() {
+        let parts = line.split("=")
+        if parts.len() == 2 && parts[1] == name { return (try std.num.parse_i64(parts[0])).ok().map({ move id => id.to_i32() }) ?? -1 }
+    }
+    -1
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { BadFiles } {
+    std.sys.Fs.read_text(path) catch { _ => fail BadFiles { why: "$path cannot be read" } }
+}
+
+/// The npcs that `map` puts inside the bank on the lowest level: x and z from the corner, and what
+/// they are.
+priv fn npcs_in_bank(map: str) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    let npcs = false
+    for line in map.lines() {
+        if line.starts_with("====") {
+            npcs = line.contains("NPC")
+            continue
+        }
+        if !npcs || !line.starts_with("0 ") { continue }
+        let n: Vec<i32> = [(try std.num.parse_i64(part)).ok().map({ move v => v.to_i32() }) ?? -1 for part in line.replace(":", "").split(" ")]
+        if n.len() < 4 || n[1] < BANK.0 || n[1] > BANK.2 || n[2] < BANK.1 || n[2] > BANK.3 { continue }
+        out.push((n[1], n[2], n[3]))
+    }
+    out
+}
+
+/// Draws the exchange's table, the bank's, the exchange's teller, and Varrock's west bank without its
+/// roof. Every picture comes from the packed data as the client reads it.
+pub fn bank_pictures(engine_dir: str) -> Vec<Picture> needs { std.sys.Fs } fails { BadFiles } {
+    let pack = "$engine_dir/data/pack"
+    let content = "$engine_dir/../content"
+    let locs = read_text("$content/pack/loc.pack")?
+    let out: Vec<Picture> = []
+
+    let archives: Vec<Vec<u8>> = []
+    for name in ["client/config", "client/textures", "client/versionlist", "ondemand.zip"] {
+        archives.push(std.sys.Fs.read("$pack/$name") catch { _ => fail BadFiles { why: "$pack/$name cannot be read" } })
+    }
+    let viewer = mapview.Viewer.new(archives[0], archives[1], archives[2], archives[3]) catch { _ => fail BadFiles { why: "the client's files are damaged" } }
+    for name in ["grand_exchange_booth", "bankbooth"] {
+        let .Some(p) = viewer.scenery(listed(locs, name), 256, 256, 256, 224, BACKDROP) else { fail BadFiles { why: "$name has no model" } }
+        out.push(Picture { name: name.clone(), image: client.Canvas { px: p.px.clone(), width: 256, height: 256 } })
+    }
+
+    let files = Files.open(pack)?
+    let random = client.JavaRandom.new(7)
+    let r = client.Raster.new(client.Canvas.new(800, 650))
+    r.load_textures(files.jag("textures")?)
+    r.set_brightness(0.8)
+    r.low_detail = false
+    let lib = files.library(mut random)?
+    let tint = client.MapTint.new(mut random)
+    tint.hue = 0
+    tint.light = 0
+    let cast = client.Cast { lib: move lib, random }
+    let scene = client.World.new(client.AREA, client.AREA)
+    // The original's picture has floors in one colour, as a client on a small machine drew them.
+    scene.low_mem = true
+    scene.start_at(0)
+    let walk = [client.Collision.new() for _ in 0..client.LEVELS]
+    let build = client.MapBuild.new(false, 0)
+
+    let grounds: Vec<(i32, i32, Vec<u8>)> = []
+    let things: Vec<(i32, i32, Vec<u8>)> = []
+    let index = files.jag("versionlist")?.read("map_index") catch { _ => fail BadFiles { why: "the version list has no maps" } }
+    while index.available() > 0 {
+        let square = index.g2()
+        let land = index.g2()
+        let loc = index.g2()
+        let _ = index.g1()
+        let x = (square >> 8) - WEST
+        let z = (square & 255) - SOUTH
+        if x < 0 || x > 1 || z < 0 || z > 1 { continue }
+        let (.Some(ground), .Some(stuff)) = (files.entry(4, land), files.entry(4, loc)) else { fail BadFiles { why: "map $square is not in the archive" } }
+        grounds.push((x * 64, z * 64, move ground))
+        things.push((x * 64, z * 64, move stuff))
+    }
+    for (x, z, src) in grounds { build.read_ground(mut scene, r, src, WEST * 64, SOUTH * 64, x, z) }
+    for (x, z, src) in things {
+        for id in client.map_models(cast.lib.kinds, src) { cast.lib.files.wanted.push(id) }
+        let _ = files.supply(mut cast.lib)
+        build.read_locs(mut scene, mut cast, r, mut walk, src, x, z)
+    }
+    build.finish(mut scene, mut r, cast.lib.kinds.flos, mut walk, mut tint, mut cast.random)
+
+    // The client's map has the exchange's table where the bank had one of its own.
+    let table = scene.scenery(0, 44, 51)
+    assert table.is_some()
+    assert (scene.props.items[table ?? 0].code >> 14 & 32767) == listed(locs, "grand_exchange_booth")
+
+    for (x, z, id) in npcs_in_bank(read_text("$content/maps/m${WEST}_$SOUTH.jm2")?) {
+        assert cast.lib.kinds.npcs.has(id)
+        if files.npc(mut cast.lib, r, id) is .Some(m) { let _ = scene.add_passing(0, x * 128 + 64, scene.height(0, x, z), z * 128 + 64, .Still(m.clone()), 1, 0, 60, false) }
+    }
+
+    let teller = listed(read_text("$content/pack/npc.pack")?, "grand_exchange_teller")
+    assert cast.lib.kinds.npcs.at(teller).name == "Grand Exchange teller"
+    assert cast.lib.kinds.npcs.at(teller).ops[0] == "Exchange"
+    let stage = client.Stage.new()
+    let .Some(m) = files.npc(mut cast.lib, r, teller) else { fail BadFiles { why: "the teller has no model" } }
+    let portrait = client.Canvas.new(180, 240)
+    portrait.rect(0, 0, 180, 240, BACKDROP)
+    r.swap(mut portrait)
+    r.centre()
+    m.draw(mut r, mut stage, 0, 0, 0, 0, 0, m.height / 2, (m.height.to_f64() * 512.0 / (240.0 * 0.8)).to_i32())
+    r.swap(mut portrait)
+    out.push(Picture { name: "teller", image: move portrait })
+
+    r.centre()
+    let distances: Vec<i32> = []
+    for i in 0..9i32 {
+        let angle = i * 32 + 143
+        distances.push(((angle * 3 + 600) * r.sin[angle.to_u64()]) >> 16)
+    }
+    scene.view.survey(r, distances, 500, 1200, 800, 650)
+    let middle = 48i32 * 128
+    scene.draw(mut r, mut stage, mut cast, middle, scene.height(0, 48, 48) - 1350, middle - 1350, 0, 0, 256)
+    let view = client.Canvas.new(0, 0)
+    r.swap(mut view)
+    out.push(Picture { name: "west-bank", image: move view })
+    out
+}
+
+/// An npc that stands still.
+priv fn Files.npc(f: Files, mut lib: client.Library, r: client.Raster, id: i32) -> Option<client.Model> {
+    loop {
+        if lib.npc_model(r, id, -1, -1, []) is .Some(m) { return .Some(m.clone()) }
+        if !f.supply(mut lib) { return .None }
+    }
+}

@@ -1,0 +1,24 @@
+namespace rslog
+
+test "each level is named, and only errors go to stderr" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let when = log_time()
+        log(.Debug, "a")
+        log(.Info, "b")
+        log(.Warn, "c")
+        log(.Error, "d")
+        say(headline("Ready", ": go"))
+        assert std.sys.Stdio.Capture.stdout_text()? == "$when\t DEBUG\t a\n$when\t INFO\t b\n$when\t WARN\t c\nReady: go\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "$when\t ERROR\t d\n"
+    }
+}
+
+test "a terminal gets colours" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let when = log_time()
+        log(.Info, "b")
+        assert std.sys.Stdio.Capture.stdout_text()? == "\x1b[35m$when\t\x1b[39m \x1b[32mINFO\t\x1b[39m b\n"
+        assert headline("Ready", ": go").contains("\x1b[1mReady\x1b[22m")
+    }
+}

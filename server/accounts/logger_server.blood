@@ -11,9 +11,11 @@ pub struct LoggerConfig {
     pub log_dir: str = ""
     /// `TELEMETRY_COMPACT_MIN_AGE_HOURS`.
     pub compact_age_hours: f64 = 1.0
-    /// `TELEMETRY_COMPACT_STARTUP_DELAY_MS`. Compaction must not meet the rush of players who
-    /// reconnect after a restart: its writes contend with their logins.
+    /// `TELEMETRY_COMPACT_STARTUP_DELAY_MS`: when to compact once besides every ten minutes.
+    /// Compaction must not meet the rush of players who reconnect after a restart: its writes
+    /// contend with their logins.
     pub compact_delay_ms: i64 = 900_000
+    pub log: QueryLog = QueryLog {}
 }
 
 priv const COMPACT_EVERY_MS: i64 = 600_000
@@ -24,26 +26,26 @@ priv const COMPACT_PAUSE_MS: i64 = 10
 /// Stores one message of the world: `session_log`, `wealth_event`, `player_telemetry`,
 /// `runite_mine`, `report` or `input_track`. Other types are ignored. A message that lacks a
 /// required value is refused whole.
-pub fn store_log_message(mut s: LogStore, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LogRefusal } {
+pub fn store_log_message(mut s: LogStore, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LogRefusal } {
     let msg = std.json.Value.parse(text) ?? fail LogRefusal { why: "not JSON" }
     try {
         s.roll()?
         match json_text(msg, "type") {
-            "session_log" => add_rows(mut s.current, "session_log", ["session_uuid", "timestamp", "coord", "event", "event_type"], json_items(msg, "logs"))?,
-            "wealth_event" => add_rows(mut s.current, "session_wealth", [
+            "session_log" => add_rows(mut s.current, QueryLog {}, "session_log", ["session_uuid", "timestamp", "coord", "event", "event_type"], json_items(msg, "logs"))?,
+            "wealth_event" => add_rows(mut s.current, QueryLog {}, "session_wealth", [
                 "session_uuid", "timestamp", "coord", "event_type", "account_items", "account_value",
                 "recipient_session", "recipient_items", "recipient_value",
             ], json_items(msg, "events"))?,
-            "player_telemetry" => add_rows(mut s.current, "player_telemetry", [
+            "player_telemetry" => add_rows(mut s.current, QueryLog {}, "player_telemetry", [
                 "timestamp", "username", "session_uuid", "x", "z", "level", "ip", "total_xp", "skills",
             ], json_items(msg, "events"))?,
             "runite_mine" => if msg.get_view("event") is .Some(event) {
-                add_rows(mut s.main, "runite_mine", ["timestamp", "profile", "username"], [event.to_owned()])?
+                add_rows(mut s.main, s.log, "runite_mine", ["timestamp", "profile", "username"], [event.to_owned()])?
             },
-            "report" => add_rows(mut s.main, "report", ["session_uuid", "timestamp", "coord", "offender", "reason"], [msg.clone()])?,
+            "report" => add_rows(mut s.main, s.log, "report", ["session_uuid", "timestamp", "coord", "offender", "reason"], [msg.clone()])?,
             "input_track" => {
                 let data = std.enc.base64_decode_vec(json_text(msg, "buf"), .Standard) ?? []
-                let _ = db_run(mut s.main, "INSERT INTO input_report (session_uuid, timestamp, data) VALUES (?, ?, ?)",
+                let _ = s.log.run(mut s.main, "INSERT INTO input_report (session_uuid, timestamp, data) VALUES (?, ?, ?)",
                     [json_cell(msg, "session_uuid"), json_date(msg, "timestamp"), bsqlite.OwnedVal.blob(data)])?
             }
             _ => {}
@@ -56,7 +58,7 @@ pub fn store_log_message(mut s: LogStore, text: str) needs { std.sys.Fs, std.sys
 pub struct LogRefusal { pub why: str }
 
 /// One row per item, all or none. Dates are turned into the stored form, and lists into JSON text.
-priv fn add_rows(mut db: bsqlite.Database, table: str, columns: Vec<str>, items: [std.json.Value]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn add_rows(mut db: bsqlite.Database, log: QueryLog, table: str, columns: Vec<str>, items: [std.json.Value]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     if items.len() == 0 { return }
     let marks = std.text.join(["?" for _ in 0..columns.len()], ",")
     let sql = "INSERT INTO $table (${std.text.join(columns, ",")}) VALUES ($marks)"
@@ -64,7 +66,7 @@ priv fn add_rows(mut db: bsqlite.Database, table: str, columns: Vec<str>, items:
         db_script(mut db, "BEGIN IMMEDIATE")?
         for item in items {
             let row: Vec<bsqlite.OwnedVal> = [if c == "timestamp" { json_date(item, c) } else { json_cell(item, c) } for c in columns]
-            let _ = db_run(mut db, sql, row)?
+            let _ = log.run(mut db, sql, row)?
         }
         db_script(mut db, "COMMIT")?
     }
@@ -140,14 +142,14 @@ priv fn pack_track(mut db: bsqlite.Database, rows: bsqlite.RowSet, track: [u64])
 pub fn run_logger(config: LoggerConfig)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
     let dir = log_directory(config.database, config.log_dir)
-    let store = LogStore.open(config.database, dir)?
+    let store = LogStore.open(config.database, dir, config.log)?
     defer LogStore.close(move store)
     let hub = Hub.listen(config.port)?
     defer Hub.close(mut hub)
     let web = Hub.listen_http(config.port + 1)?
     defer Hub.close(mut web)
-    std.sys.Stdio.eprintln("Logger server listening on port ${config.port}")
-    std.sys.Stdio.eprintln("Telemetry traces listening on port ${config.port + 1}")
+    rslog.log(.Info, "Logger server listening on port ${config.port}")
+    rslog.log(.Info, "Telemetry traces listening on port ${config.port + 1}")
     let jobs: std.sync.Channel<i64> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     let done: std.sync.Channel<TraceBuild> = std.sync.Channel.unbounded()
@@ -176,15 +178,24 @@ pub fn run_logger(config: LoggerConfig)
     }
 }
 
+/// The first time after `at` to compact, in milliseconds since the start: every ten minutes, and
+/// once at `delay_ms`.
+priv fn next_compaction(at: i64, delay_ms: i64) -> i64 {
+    let regular = (std.num.max(at, 0) / COMPACT_EVERY_MS + 1) * COMPACT_EVERY_MS
+    if delay_ms > at && delay_ms < regular { delay_ms } else { regular }
+}
+
 priv fn compact_forever(dir: str, age_hours: f64, delay_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
-    std.tasks.sleep(std.time.millis(delay_ms)) ?? return
+    let at: i64 = -1
     loop {
+        let next = next_compaction(at, delay_ms)
+        std.tasks.sleep(std.time.millis(next - at)) ?? return
+        at = next
         try {
             let (rows, segments) = compact_telemetry(dir, age_hours)?
-            if rows > 0 { std.sys.Stdio.eprintln("Telemetry compaction: $rows rows -> $segments segments") }
+            if rows > 0 { rslog.log(.Info, "Telemetry compaction: $rows rows -> $segments segments") }
         } catch {
             e => std.sys.Stdio.eprintln("Telemetry compaction failed: $e"),
         }
-        std.tasks.sleep(std.time.millis(COMPACT_EVERY_MS)) ?? return
     }
 }

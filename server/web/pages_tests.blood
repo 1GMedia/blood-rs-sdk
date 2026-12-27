@@ -83,16 +83,19 @@ test "sprite addresses have one spelling and refuse nonsense" {
 }
 
 test "sprites are drawn once, a missing one is remembered, and a failure is tried again" {
-    let c = SpriteCache.new(2)
-    let drawn: u64 = 0
-    for _ in 0..2 { assert c.get("a", { => drawn += 1; .Done(Sprite { width: 1, height: 1, pixels: [0xff0000] }) }).is_some() }
-    for _ in 0..2 { assert c.get("b", { => drawn += 1; .Nothing }).is_none() }
-    for _ in 0..2 { assert c.get("c", { => drawn += 1; .Failed("no") }).is_none() }
-    assert drawn == 4
-    let _ = c.get("a", { => .Nothing })
-    let _ = c.get("d", { => .Nothing })
-    assert c.len() == 2
-    assert c.get("a", { => .Nothing }).is_some()
+    provide { std.sys.Stdio.Capture } {
+        let c = SpriteCache.new(2)
+        let drawn: u64 = 0
+        for _ in 0..2 { assert c.get("a", { => drawn += 1; .Done(Sprite { width: 1, height: 1, pixels: [0xff0000] }) }).is_some() }
+        for _ in 0..2 { assert c.get("b", { => drawn += 1; .Nothing }).is_none() }
+        for _ in 0..2 { assert c.get("c", { => drawn += 1; .Failed("no") }).is_none() }
+        assert drawn == 4
+        assert std.sys.Stdio.Capture.stderr_text()? == "[sprites] render c failed: no\n[sprites] render c failed: no\n"
+        let _ = c.get("a", { => .Nothing })
+        let _ = c.get("d", { => .Nothing })
+        assert c.entries.len() == 2
+        assert c.get("a", { => .Nothing }).is_some()
+    }
 }
 
 test "the collision export lists tiles, zones and doors" {
@@ -134,5 +137,18 @@ test "files outside the public directory stay out of reach" {
         assert (public_file(c, Ask { path: "/bot/client.js" }) ?? http.Response.empty(0)).content_type == "application/javascript"
         assert public_file(c, Ask { path: "/../secret.png" }).is_none()
         assert public_file(c, Ask { path: "/img" }).is_none()
+    }
+}
+
+test "the bot page keeps the deployment token only when there is one" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, Market.None, Site.Live(Config {}) } {
+        std.sys.Fs.make_dir_all("/view")?
+        for name in ["bot.ejs", "client.ejs"] { std.sys.Fs.write("/view/$name", std.bytes.of_str("a<% if (per_deployment_token) { %>'per_deployment_token=\"<%= per_deployment_token %>\"'<% } %>b"))? }
+        let c = Config { view_dir: "/view" }
+        assert body_of(client_page(c, Ask { path: "/bot" }) ?? http.Response.empty(0)) == "ab"
+        c.deployment_token = "d444"
+        for at in ["/", "/bot", "/vanilla", "/rs2.cgi"] {
+            assert body_of(client_page(c, Ask { path: at.clone() }) ?? http.Response.empty(0)) == "a'per_deployment_token=\"d444\"'b"
+        }
     }
 }

@@ -18,27 +18,27 @@ test "hiscores: boards rank by level and time, and leave out staff, hidden names
         """)?
         let everyone = BoardFilter { profile: "main" }
         let shown = BoardFilter { profile: "main", hidden: ["ghost", "nobody"] }
-        assert [r.username.clone() for r in ranked_board(mut db, everyone, 1)?] == ["bob", "Ghost", "amy"]
-        let rows = ranked_board(mut db, shown, 1)?
+        assert [r.username.clone() for r in ranked_board(mut db, QueryLog {}, everyone, 1)?] == ["bob", "Ghost", "amy"]
+        let rows = ranked_board(mut db, QueryLog {}, shown, 1)?
         assert [r.username.clone() for r in rows] == ["bob", "amy"]
         // Amy's one relog costs her.
         assert rows[1].playtime == 206
-        assert [r.username.clone() for r in ranked_board(mut db, BoardFilter { profile: "main", ironman: true, hidden: shown.hidden.clone() }, 1)?] == ["amy"]
-        assert ranked_board(mut db, shown, 2)?.is_empty()
+        assert [r.username.clone() for r in ranked_board(mut db, QueryLog {}, BoardFilter { profile: "main", ironman: true, hidden: shown.hidden.clone() }, 1)?] == ["amy"]
+        assert ranked_board(mut db, QueryLog {}, shown, 2)?.is_empty()
 
-        assert board_player(mut db, "Ghost", shown.hidden)? is .None
-        assert board_player(mut db, "Ghost", [])? is .Some(_)
-        assert board_player(mut db, "staff", [])? is .None
-        let (amy, _) = board_player(mut db, "amy", shown.hidden)? ?? (0, "")
-        assert [s.level for s in scores_of(mut db, amy, "iron", [0, 1, 2])?] == [99]
+        assert board_player(mut db, QueryLog {}, "Ghost", shown.hidden)? is .None
+        assert board_player(mut db, QueryLog {}, "Ghost", [])? is .Some(_)
+        assert board_player(mut db, QueryLog {}, "staff", [])? is .None
+        let (amy, _) = board_player(mut db, QueryLog {}, "amy", shown.hidden)? ?? (0, "")
+        assert [s.level for s in scores_of(mut db, QueryLog {}, amy, "iron", [0, 1, 2])?] == [99]
 
-        assert [r.username.clone() for r in bank_board(mut db, shown, -1)?] == ["bob", "amy"]
-        assert [(r.username.clone(), r.ore) for r in runite_board(mut db, shown, .None, 10)?] == [("bob", 2), ("amy", 1)]
+        assert [r.username.clone() for r in bank_board(mut db, QueryLog {}, shown, -1)?] == ["bob", "amy"]
+        assert [(r.username.clone(), r.ore) for r in runite_board(mut db, QueryLog {}, shown, .None, 10)?] == [("bob", 2), ("amy", 1)]
         let since = std.time.Timestamp { ns: std.time.parse_rfc3339("2026-12-25T00:00:00Z")?.ns }
-        assert [r.ore for r in runite_board(mut db, shown, .Some(since), 10)?] == [1, 1]
+        assert [r.ore for r in runite_board(mut db, QueryLog {}, shown, .Some(since), 10)?] == [1, 1]
 
-        let bob = ironman_record(mut db, "bob", "bob", "main")?
+        let bob = ironman_record(mut db, QueryLog {}, "bob", "bob", "main")?
         assert bob is .Some(IronmanRecord { status: .Some(IronmanStatus { ironman: false, reason: "trade", .. }), .. })
-        assert ironman_record(mut db, "Ghost", "ghost", "main")? is .Some(IronmanRecord { status: .None, .. })
+        assert ironman_record(mut db, QueryLog {}, "Ghost", "ghost", "main")? is .Some(IronmanRecord { status: .None, .. })
     }
 }

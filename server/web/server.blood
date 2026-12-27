@@ -20,7 +20,7 @@ pub fn serve(config: Config)
     }
     let (site, door) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: config.port, config: SITE_LIMITS, max_conns: MAX_CONNECTIONS })?
     defer door.release()
-    std.sys.Stdio.eprintln("[web] listening on ${site.port()}, management on ${back_door.port()}")
+    rslog.say("[web] listening on ${site.port()}, management on ${back_door.port()}")
     scope {
         let hub = fork {
             if (try run_hub(config)) is .Err(e) { std.sys.Stdio.eprintln("[web] connections failed: $e") }
@@ -134,15 +134,8 @@ priv fn upgrade(config: Config, req: http.Request) -> http.Outcome needs { Socke
     if kind == .Feed && refuse_viewer(config.feed, ask) is .Some(refusal) { return .Reply(refusal) }
     let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
     if accept.is_empty() { return .Reply(plain_reply(400, "WebSocket upgrade failed")) }
-    let head = http.ResponseHead.new(101)
     let deflate = offers_deflate(req.header("sec-websocket-extensions") ?? "")
-    let _ = (try head.headers.set("Connection", "Upgrade"))
-    let _ = (try head.headers.set("Upgrade", "websocket"))
-    let _ = (try head.headers.set("Sec-WebSocket-Accept", accept))
-    if deflate { let _ = (try head.headers.set("Sec-WebSocket-Extensions", DEFLATE_TERMS)) }
-    if req.header("sec-websocket-protocol") is .Some(offered) {
-        let _ = (try head.headers.set("Sec-WebSocket-Protocol", offered.split(",")[0].trim()))
-    }
+    let head = upgrade_head(accept, deflate, req.header("sec-websocket-protocol")) catch { _ => return .Reply(plain_reply(400, "WebSocket upgrade failed")) }
     let ip = trusted_ip(ask.real_ip, config.trust_proxy) ?? ""
     let flight = Sockets.expect(Terms {
         kind
@@ -152,6 +145,17 @@ priv fn upgrade(config: Config, req: http.Request) -> http.Outcome needs { Socke
         max_viewers: config.feed.max_clients
     })
     .Upgrade { head, flight: http.FlightId.new(flight) }
+}
+
+/// The answer to an upgrade. `protocols` are the ones the client offers; the first is taken.
+priv fn upgrade_head(accept: str, deflate: bool, protocols: Option<str>) -> http.ResponseHead fails { http.InvalidHeader } {
+    let head = http.ResponseHead.new(101)
+    head.headers.set("Connection", "Upgrade")?
+    head.headers.set("Upgrade", "websocket")?
+    head.headers.set("Sec-WebSocket-Accept", accept)?
+    if deflate { head.headers.set("Sec-WebSocket-Extensions", DEFLATE_TERMS)? }
+    if protocols is .Some(offered) { head.headers.set("Sec-WebSocket-Protocol", offered.split(",")[0].trim())? }
+    head
 }
 
 /// Why a viewer may not have the world feed.

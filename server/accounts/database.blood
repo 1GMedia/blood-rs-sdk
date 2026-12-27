@@ -55,6 +55,45 @@ pub fn db_run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) ->
     db.exec_params(sql, params)?
 }
 
+/// `KYSELY_VERBOSE`: whether what is asked of the account database is printed, for whoever runs the
+/// server. The files of the logger are never part of it.
+@derive(Copy)
+pub struct QueryLog { pub on: bool = false }
+
+/// [[db_query]], and prints the statement when that is wanted.
+pub fn QueryLog.query(l: QueryLog, mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let rows = db_query(mut db, sql, params)?
+    if l.on { std.sys.Stdio.eprintln(query_text(sql, params)) }
+    rows
+}
+
+/// [[db_run]], and prints the statement when that is wanted.
+pub fn QueryLog.run(l: QueryLog, mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let changed = db_run(mut db, sql, params)?
+    if l.on { std.sys.Stdio.eprintln(query_text(sql, params)) }
+    changed
+}
+
+/// A statement and, on a second line, its values. Password hashes are left out.
+priv fn query_text(sql: str, params: [bsqlite.OwnedVal]) -> str {
+    let values: Vec<str> = []
+    for p in params {
+        values.push(match p {
+            .Null => "null"
+            .Int(n) => "$n"
+            .Real(n) => "$n"
+            .Text(_) => {
+                let text = p.as_str() ?? ""
+                if is_bcrypt_hash(text) { "(a password hash)" } else { json_quote(text) }
+            }
+            .Blob(data) => "(${data.len()} bytes)"
+        })
+    }
+    "$sql\n[${std.text.join(values, ", ")}]"
+}
+
 /// A script of several statements, such as a schema.
 pub fn db_script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)

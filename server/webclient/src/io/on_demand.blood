@@ -294,9 +294,9 @@ priv fn OnDemand.order_missing(mut d: OnDemand, now: f64) needs { webhost.Browse
     d.urgent = 0
     d.extra = 0
     for o in d.pending { if o.urgent { d.urgent += 1 } else { d.extra += 1 } }
-    while d.urgent < AT_ONCE && !d.missing.is_empty() {
-        let id = d.missing[0]
-        let _ = d.missing.remove(0) ?? id
+    let next = d.missing[..std.num.min(d.missing.len(), std.num.max(AT_ONCE - d.urgent, 0).to_u64())].to_vec()
+    d.missing.drop_front(next.len())
+    for id in next {
         if d.priority(id) != 0 { d.loaded += 1 }
         d.order(id, true, now)
         d.urgent += 1

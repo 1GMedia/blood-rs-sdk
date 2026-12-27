@@ -12,6 +12,9 @@ pub struct WordEnc {
     priv fragments: Vec<i32> = []
     /// Whether to mask anything. Without it, a message only has its spacing and capitals tidied.
     pub censor: bool = true
+    /// Whether to judge like the game client. It knows more look-alikes than the server, exempts more
+    /// words, masks addresses made of numbers, and looks only once at a run of a word's first letter.
+    pub client: bool = false
 }
 
 priv struct BadWord {
@@ -26,6 +29,7 @@ priv struct Tld {
 }
 
 priv const WHITELIST: [str; 5] = ["cook", "cook's", "cooks", "seeks", "sheet"]
+priv const CLIENT_WHITELIST: [str; 5] = ["woop", "woops", "faq", "noob", "noobs"]
 priv const PERIOD: [u8; 3] = b"dot"
 priv const AMPERSAT: [u8; 3] = b"(a)"
 priv const SLASH: [u8; 5] = b"slash"
@@ -71,7 +75,9 @@ pub fn WordEnc.filter(w: WordEnc, text: str) -> str {
     if w.censor {
         let plain = chars.clone()
         chars = filter_domains(w, filter_bads(w, filter_tlds(w, move chars)))
+        if w.client { mask_numbers(mut chars) }
         for word in WHITELIST { restore(plain, word, mut chars) }
+        if w.client { for word in CLIENT_WHITELIST { restore(plain, word, mut chars) } }
     }
     // Capitals survive where nothing was masked, except after a lower-case letter in the same word.
     let start = true
@@ -184,29 +190,32 @@ priv fn starts(s: Scan, word: [u8]) -> u64 {
 }
 
 /// Walks a domain or TLD from `start`, allowing repeated letters, and symbols between letters.
-/// Returns where the match ends.
-priv fn walk(s: Scan, start: u64, word: [u8]) -> Option<u64> {
+/// Returns where the match ends, if there is one, and how often the first letter came. In the client
+/// a match takes in repeats of its last letter.
+priv fn walk(w: WordEnc, s: Scan, start: u64, word: [u8]) -> (Option<u64>, u64) {
     let i = start
     let n: u64 = 0
+    let firsts: u64 = 1
     while i < s.chars.len() {
-        let here = s.letters[word[n].to_u64()][i].to_u64()
+        let here: u64 = if n < word.len() { s.letters[word[n].to_u64()][i].to_u64() } else { 0 }
         if here > 0 {
             i += here
             n += 1
-            if n >= word.len() { return .Some(i) }
+            if n == word.len() && !w.client { break }
             continue
         }
-        if n == 0 { return .None }
+        if n == 0 { break }
         let again = s.letters[word[n - 1].to_u64()][i].to_u64()
         if again > 0 {
             i += again
-        } else if is_symbol(s.chars[i]) {
+            if n == 1 { firsts += 1 }
+        } else if n < word.len() && is_symbol(s.chars[i]) {
             i += 1
         } else {
-            return .None
+            break
         }
     }
-    .None
+    (if n == word.len() { .Some(i) } else { .None }, firsts)
 }
 
 /// How strongly the text before or after a match suggests an address: 0 not at all, 1 a symbol,
@@ -247,7 +256,7 @@ priv fn status_after(chars: [u32], at: u64, count: u64, spelled: [u32], marks: [
 
 /// A copy of `chars` with every spelling of `word` masked.
 priv fn without(w: WordEnc, chars: Vec<u32>, word: [u8]) -> Vec<u32> {
-    let scan = scan_of(chars.clone(), spells_letter)
+    let scan = scan_of(chars.clone(), letters_of(w))
     filter_word(w, mut scan, word, [])
     scan.chars
 }
@@ -262,7 +271,8 @@ priv fn filter_domains(w: WordEnc, move chars: Vec<u32>) -> Vec<u32> {
         let limit = starts(scan, word)
         let i: u64 = 0
         while i < limit {
-            if walk(scan, i, word) is .Some(end) {
+            let (found, firsts) = walk(w, scan, i, word)
+            if found is .Some(end) {
                 let before = status_before(scan.chars, i, 3, ampersat, ['@'])
                 let after = status_after(scan.chars, end, 3, period, ['.', ','])
                 if before > 2 || after > 2 {
@@ -270,7 +280,7 @@ priv fn filter_domains(w: WordEnc, move chars: Vec<u32>) -> Vec<u32> {
                     limit = starts(scan, word)
                 }
             }
-            i += 1
+            i += if w.client { firsts } else { 1 }
         }
     }
     scan.chars
@@ -286,23 +296,24 @@ priv fn filter_tlds(w: WordEnc, move chars: Vec<u32>) -> Vec<u32> {
         let limit = starts(scan, word)
         let i: u64 = 0
         while i < limit {
-            if walk(scan, i, word) is .Some(end) {
+            let (found, firsts) = walk(w, scan, i, word)
+            if found is .Some(end) {
                 let before = status_before(scan.chars, i, 3, period, [',', '.'])
                 let after = status_after(scan.chars, end, 5, slash, ['\\', '/'])
-                let found = match tld.kind {
+                let address = match tld.kind {
                     1 => before > 0 && after > 0
                     2 => (before > 2 && after > 0) || (before > 0 && after > 2)
                     3 => before > 0 && after > 2
                     _ => false
                 }
-                if found {
+                if address {
                     let from = if before > 2 { address_start(scan.chars, period, i, before == 4) } else { i }
                     let to = if after > 2 { address_end(scan.chars, slash, end, after == 4) } else { end }
                     mask(mut scan, from, to)
                     limit = starts(scan, word)
                 }
             }
-            i += 1
+            i += if w.client { firsts } else { 1 }
         }
     }
     scan.chars
@@ -349,7 +360,7 @@ priv fn address_end(chars: [u32], spelled: [u32], at: u64, slash: bool) -> u64 {
 }
 
 priv fn filter_bads(w: WordEnc, move chars: Vec<u32>) -> Vec<u32> {
-    let scan = scan_of(move chars, spells_letter)
+    let scan = scan_of(move chars, letters_of(w))
     for _ in 0..2 {
         for n in 0..w.bads.len() {
             let i = w.bads.len() - 1 - n
@@ -365,38 +376,64 @@ priv fn filter_word(w: WordEnc, mut scan: Scan, word: [u8], allowed: [(i32, i32)
     let limit = starts(scan, word)
     let start: u64 = 0
     while start < limit {
-        if spelling(scan, start, word) is .Some((end, spaced)) && is_bad(w, scan.chars, start, end, spaced, allowed) {
-            mask(mut scan, start, end)
-            limit = starts(scan, word)
+        let s = spelling(scan, start, word)
+        let step = if w.client { s.firsts } else { 1 }
+        if s.found && !is_innocent(w, scan.chars, start, s, allowed) {
+            if is_number(w, scan.chars[start..s.end]) {
+                step = 1
+            } else {
+                mask(mut scan, start, s.end)
+                limit = starts(scan, word)
+            }
         }
-        start += 1
+        start += step
     }
 }
 
-/// Whether the match `start..end` should be masked. A match that is mostly digits is a number.
-priv fn is_bad(w: WordEnc, chars: [u32], start: u64, end: u64, spaced: bool, allowed: [(i32, i32)]) -> bool {
-    if spaced {
-        if is_innocent_spacing(w, chars, start, end) { return false }
-    } else {
-        let before = neighbour(if start > 0 { chars[start - 1] } else { ' ' })
-        let after = neighbour(if end < chars.len() { chars[end] } else { ' ' })
-        if allowed.any({ pair => pair.0 == before && pair.1 == after }) { return false }
-    }
-    let digits: u64 = 0
-    let letters: u64 = 0
-    for i in start..end {
-        if is_digit(chars[i]) { digits += 1 }
-        if is_alpha(chars[i]) { letters += 1 }
-    }
-    digits <= letters
+/// Whether the match from `start` belongs to ordinary words.
+priv fn is_innocent(w: WordEnc, chars: [u32], start: u64, s: Spelling, allowed: [(i32, i32)]) -> bool {
+    if s.spaced { return is_innocent_spacing(w, chars, start, s.end) }
+    let before = neighbour(if start > 0 { chars[start - 1] } else { ' ' })
+    let after = neighbour(if s.end < chars.len() { chars[s.end] } else { ' ' })
+    allowed.any({ pair => pair.0 == before && pair.1 == after })
 }
 
-/// Matches a bad word from `start`. Returns where it ends and whether symbols split it.
-priv fn spelling(s: Scan, start: u64, word: [u8]) -> Option<(u64, bool)> {
+/// Whether a match is mostly digits. The client does not count what comes after the last letter.
+priv fn is_number(w: WordEnc, piece: [u32]) -> bool {
+    let digits: i64 = 0
+    let letters: i64 = 0
+    let tail: i64 = 0
+    for c in piece {
+        if is_digit(c) { digits += 1 }
+        if is_alpha(c) {
+            letters += 1
+            tail = 0
+        } else {
+            tail += 1
+        }
+    }
+    if w.client && letters > 0 { digits -= tail }
+    digits > letters
+}
+
+@derive(Copy)
+priv struct Spelling {
+    /// Whether the word is there, up to `end`.
+    found: bool
+    end: u64
+    /// Whether symbols split it.
+    spaced: bool
+    /// How often the first letter came.
+    firsts: u64
+}
+
+/// Matches a bad word from `start`.
+priv fn spelling(s: Scan, start: u64, word: [u8]) -> Spelling {
     let chars = s.chars.view_of()
     let i = start
     let n: u64 = 0
     let gaps: u64 = 0
+    let firsts: u64 = 1
     let spaced = false
     // Digits that stand for a letter, and digits that split the word: having both is just a number.
     let as_letter = false
@@ -413,6 +450,7 @@ priv fn spelling(s: Scan, start: u64, word: [u8]) -> Option<(u64, bool)> {
         let again = s.letters[word[n - 1].to_u64()][i].to_u64()
         if again > 0 {
             i += again
+            if n == 1 { firsts += 1 }
             continue
         }
         let c = chars[i]
@@ -423,7 +461,32 @@ priv fn spelling(s: Scan, start: u64, word: [u8]) -> Option<(u64, bool)> {
         gaps += 1
         if gaps * 100 / (i - start) > 90 { break }
     }
-    if n < word.len() || (as_letter && as_gap) { .None } else { .Some((i, spaced)) }
+    Spelling { found: n >= word.len() && !(as_letter && as_gap), end: i, spaced, firsts }
+}
+
+/// Masks four numbers up to 255 in a row, with nothing but symbols and rare letters between them.
+priv fn mask_numbers(mut chars: [u32]) {
+    let from: u64 = 0
+    let count: i32 = 0
+    let i: u64 = 0
+    while i < chars.len() {
+        if !is_digit(chars[i]) {
+            if !is_rare(chars[i]) { count = 0 }
+            i += 1
+            continue
+        }
+        if count == 0 { from = i }
+        let first = i
+        let value: u32 = 0
+        while i < chars.len() && is_digit(chars[i]) {
+            value = std.num.min(value * 10 + (chars[i] - '0'), 1000)
+            i += 1
+        }
+        count = if value <= 255 && i - first <= 8 { count + 1 } else { 0 }
+        if count < 4 { continue }
+        for at in from..i { chars[at] = '*' }
+        count = 0
+    }
 }
 
 /// Not a letter, or one so rare that it may just pad a word.
@@ -522,4 +585,15 @@ priv fn spells_letter(letter: u32, c: u32, next: u32) -> u8 {
         _ => false
     }
     if two { 2 } else { 0 }
+}
+
+priv fn letters_of(w: WordEnc) -> fn(u32, u32, u32) -> u8 { if w.client { spells_client_letter } else { spells_letter } }
+
+priv fn spells_client_letter(letter: u32, c: u32, next: u32) -> u8 {
+    match letter {
+        'b' if c == 'i' && next == '3' => 2
+        'd' if c == 'i' && next == ')' => 2
+        'g' if c == 'q' => 1
+        _ => spells_letter(letter, c, next)
+    }
 }

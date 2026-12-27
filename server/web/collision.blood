@@ -12,6 +12,7 @@ priv struct MapFiles {
 
 /// The collision of the whole world as `{tiles, zones, doors}`, or none when it cannot be read.
 priv fn export_collision(config: Config) -> Option<str> needs { World, std.sys.Fs, std.sys.Stdio } {
+    rslog.say("Exporting collision data...")
     let maps = MapFiles { dir: "${config.pack_dir}/server/maps", archive: .None }
     if read_file("${config.pack_dir}/.cache/maps-server.zip") is .Some(bytes) {
         match (try zip.Archive.from_bytes(bytes)) {
@@ -20,11 +21,13 @@ priv fn export_collision(config: Config) -> Option<str> needs { World, std.sys.F
         }
     }
     let squares = maps.squares()
-    std.sys.Stdio.eprintln("Exporting collision data for ${squares.len()} mapsquares...")
+    rslog.say("Found ${squares.len()} mapsquares (zip ∪ dir)")
 
     let w = std.json.Writer.with_capacity(1 << 20)
     let zones: Vec<(i32, i32, i32)> = []
     let flags: Vec<i32> = []
+    let tiles: u64 = 0
+    let doors: u64 = 0
     w.begin_object()
     w.key("tiles")
     w.begin_array()
@@ -37,7 +40,9 @@ priv fn export_collision(config: Config) -> Option<str> needs { World, std.sys.F
                 zones.push((level.to_i32(), x, z))
                 for i in 0..std.num.min(flags.len(), 64) {
                     let blocked = flags[i] & ROUTE_FLAGS
-                    if blocked != 0 { put_numbers(mut w, [level.to_i32(), x + (i.to_i32() >> 3), z + (i.to_i32() & 7), blocked]) }
+                    if blocked == 0 { continue }
+                    put_numbers(mut w, [level.to_i32(), x + (i.to_i32() >> 3), z + (i.to_i32() & 7), blocked])
+                    tiles += 1
                 }
             }
         }
@@ -47,16 +52,19 @@ priv fn export_collision(config: Config) -> Option<str> needs { World, std.sys.F
     w.begin_array()
     for (level, x, z) in zones { put_numbers(mut w, [level, x, z]) }
     w.end_array()
+    rslog.say("Exported $tiles tiles with collision, ${zones.len()} zones allocated")
     w.key("doors")
     w.begin_array()
     for (mx, mz) in squares {
         let .Some(locs) = maps.read("l${mx}_$mz") else { continue }
         for d in scan_doors(mx, mz, locs, maps.read("m${mx}_$mz") ?? [], { id => World.door_loc(id) }) {
             put_numbers(mut w, [d.level, d.x, d.z, d.shape, d.angle, if d.blockrange { 1 } else { 0 }])
+            doors += 1
         }
     }
     w.end_array()
     w.end_object()
+    rslog.say("Found $doors openable doors/gates")
     .Some((move w).finish())
 }
 

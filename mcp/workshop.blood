@@ -1,8 +1,8 @@
 /// Compiles the programs that `execute_code` runs.
 ///
-/// Each bot has a small workspace of its own with copies of the SDK's sources. So a mistake elsewhere in
-/// the repository can't stop a build, two bots can build at once, and the compiler's cache makes all
-/// but the first build short.
+/// They are built in a small workspace with copies of the SDK's sources, so a mistake elsewhere in the
+/// repository can't stop a build. The compiler keeps a large cache for each folder it builds in. That is
+/// why all bots share this one, and why it is still there for the next server.
 namespace rsmcp
 
 pub struct Workshop {
@@ -10,6 +10,8 @@ pub struct Workshop {
     pub root: str
     /// Holds a folder for each bot. Only this user can read it.
     pub folder: str
+    /// Where programs are built, one at a time.
+    pub workspace: str
     pub compiler: str
     /// What programs inherit.
     pub environment: Vec<(str, str)> = []
@@ -17,23 +19,69 @@ pub struct Workshop {
 
 pub struct Trouble { pub kind: ErrorKind, pub message: str }
 
-pub fn Workshop.open(root: str) -> Workshop needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+/// The right to build in `folder`, which no other server has. The folder is empty text if there is no
+/// place to keep one.
+pub linear struct Claim {
+    pub folder: str
+    lock: Option<std.sys.Fs.Lock>
+}
+
+/// How many servers can run for the same repository before the next ones build in a temporary folder.
+priv const WORKSPACES: u32 = 16
+
+/// Takes the first workspace of this repository that no other server is using.
+pub fn Claim.take(root: str) -> Claim needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? if home.is_empty() { "" } else { "$home/.cache" }
+    if cache.is_empty() { return Claim { folder: "", lock: .None } }
+    let base = "$cache/rs-mcp"
+    let made: Option<()> = try std.sys.Fs.make_dir_all(base)
+    if made is .None { return Claim { folder: "", lock: .None } }
+    for n in 0..WORKSPACES {
+        let folder = "$base/${folder_name(root)}-$n"
+        let got = try std.sys.Fs.try_lock_path(folder)
+        match move got {
+            .Ok(.Some(lock)) => return Claim { folder, lock: .Some(move lock) },
+            .Ok(.None) => (),
+            .Err(_) => return Claim { folder: "", lock: .None },
+        }
+    }
+    Claim { folder: "", lock: .None }
+}
+
+pub fn Claim.release(move c: Claim) needs { std.sys.Fs } {
+    let Claim { folder: _, lock } = move c
+    match move lock { .Some(l) => l.release(), .None => () }
+}
+
+/// A folder name for a path. Two paths may share one, since every build brings its files up to date.
+priv fn folder_name(path: str) -> str {
+    let out = ""
+    for i in std.num.max(path.len(), 100) - 100..path.len() {
+        let b = path.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        out.push(if plain { std.text.from_utf8_lossy([b]) } else { "-" })
+    }
+    out
+}
+
+/// `workspace` is where to build. If it is empty, that is a temporary folder.
+pub fn Workshop.open(root: str, workspace: str) -> Workshop needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
     let temp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
     let folder = "$temp/rs-mcp-${std.os.current_pid()}"
-    try {
-        std.sys.Fs.remove_tree(folder)?
-    } catch { _ => () }
+    // An earlier process with the same number may have left it. If it stays, it can't be made anew.
+    let _ = try std.sys.Fs.remove_tree(folder)
     std.sys.Fs.create_dir_mode(folder, 0o700) catch { err => fail Trouble { kind: .Exception, message: "$folder: $err" } }
     let environment: Vec<(str, str)> = []
     for e in std.sys.Env.vars_bytes() {
         environment.push((std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of())))
     }
-    Workshop { root: root.clone(), folder, compiler: find_compiler(), environment }
+    let place = if workspace.is_empty() { "$folder/workspace" } else { workspace.clone() }
+    Workshop { root: root.clone(), folder, workspace: place, compiler: find_compiler(), environment }
 }
 
-pub fn Workshop.close(w: Workshop) needs { std.sys.Fs } {
-    // What stays behind is in the folder for temporary files.
-    try { std.sys.Fs.remove_tree(w.folder)? } catch { _ => () }
+pub fn Workshop.close(w: Workshop) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(w.folder)? } catch { err => std.sys.Stdio.eprintln("[MCP Server] Could not clean up: $err") }
 }
 
 /// `BLOOD` names the compiler to use. Otherwise it is where Blood installs itself, or on the `PATH`.
@@ -45,7 +93,7 @@ priv fn find_compiler() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Where a bot's files are: `program`, and `run` with what the server and the program exchange.
-pub fn Workshop.place(w: Workshop, bot: str) -> str { "${w.folder}/${bot.lower()}" }
+pub fn Workshop.place(w: Workshop, bot: str) -> str { "${w.folder}/bot-${bot.lower()}" }
 
 /// What to compile: the code of a call, or a program in a file.
 pub enum Source {
@@ -56,9 +104,9 @@ pub enum Source {
 /// The packages that a program with a bot consists of, by folder.
 priv const PARTS: [str; 4] = ["sdk", "sdk/wire", "server/io", "server/routefinder"]
 
-/// Writes the workspace of a bot and returns the program's entry.
-pub fn Workshop.lay_out(w: Workshop, bot: str, source: Source) -> str needs { std.sys.Fs } fails { Trouble } {
-    let place = w.place(bot)
+/// Fills the workspace for one build and returns the program's entry.
+pub fn Workshop.lay_out(w: Workshop, source: Source) -> str needs { std.sys.Fs } fails { Trouble } {
+    let place = w.workspace.clone()
     let main = try {
         for part in PARTS { copy_sources("${w.root}/$part", "$place/$part")? }
         put_file("$place/workspace.blood", WORKSPACE)?

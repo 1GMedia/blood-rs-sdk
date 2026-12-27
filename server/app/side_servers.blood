@@ -16,14 +16,18 @@ pub struct SideServers {
 /// A port from the settings. One that cannot be is 0, which nobody can ask for.
 pub fn port_of(n: i32) -> u16 { if n > 0 && n < 65536 { n.to_u16() } else { 0 } }
 
+/// Whether the settings ask for every query of the account database to be printed.
+pub fn query_log(c: engine.WorldConfig) -> accounts.QueryLog { accounts.QueryLog { on: c.db.verbose } }
+
 /// Reads their settings. Only the main thread may do this, because it reads the environment.
 pub fn SideServers.of(c: engine.WorldConfig) -> SideServers needs { std.sys.Env } {
     let login = accounts.LoginServerConfig {
         port: port_of(c.login.port), database: ACCOUNTS_DB, members: c.node.members, website_registration: c.website.registration
         banned_words: c.extra.banned_words.clone(), auto_subscribe: c.node.auto_subscribe_members, hop_ms: c.node.hop_time.to_i64()
+        log: query_log(c)
     }
     if web.parse_int(std.sys.Env.var("LOGIN_TAKEOVER_MIN_MS") ?? "") is .Some(ms) { login.takeover_ms = ms }
-    let logger = accounts.LoggerConfig { port: port_of(c.logger.port), database: ACCOUNTS_DB, log_dir: std.sys.Env.var("LOG_DB_DIR") ?? "" }
+    let logger = accounts.LoggerConfig { port: port_of(c.logger.port), database: ACCOUNTS_DB, log_dir: std.sys.Env.var("LOG_DB_DIR") ?? "", log: query_log(c) }
     if (try std.num.parse_f64(std.sys.Env.var("TELEMETRY_COMPACT_MIN_AGE_HOURS") ?? "")) is .Ok(h) { logger.compact_age_hours = h }
     if web.parse_int(std.sys.Env.var("TELEMETRY_COMPACT_STARTUP_DELAY_MS") ?? "") is .Some(ms) { logger.compact_delay_ms = ms }
     SideServers { login, logger, friend_port: port_of(c.friend.port), profile: c.node.profile.clone() }
@@ -36,16 +40,16 @@ pub fn SideServers.run(s: SideServers, name: str) -> bool
     try {
         match name {
             "login" => run_login(s.login)?
-            "friend" => accounts.run_friend_server(s.friend_port, ACCOUNTS_DB, s.profile)?
+            "friend" => accounts.run_friend_server(s.friend_port, ACCOUNTS_DB, s.profile, s.login.log)?
             _ => accounts.run_logger(s.logger)?
         }
     } catch {
         std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("$name server error: $path: $kind")
+            rslog.log(.Error, "$name server worker error: $path: $kind")
             return false
         }
         e => {
-            std.sys.Stdio.eprintln("$name server error: $e")
+            rslog.log(.Error, "$name server worker error: $e")
             return false
         }
     }

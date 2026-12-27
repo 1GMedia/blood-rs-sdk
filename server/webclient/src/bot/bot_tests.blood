@@ -267,3 +267,57 @@ test "times and packets are written for people" {
     assert packet_line("01:02:03", 999, []).contains("UNKNOWN_999")
     assert grouped(-1234) == "-1,234" && grouped(999) == "999"
 }
+
+priv fn Client.page_says(mut c: Client, name: str, args: str = "[]") -> str { c.page_call(name, std.bytes.of_str(args)) ?? "no such call" }
+
+test "every name that pages may use has an answer, whatever the arguments" {
+    let c = test_bot()
+    let names: Vec<str> = [n.clone() for n in PAGE_WAITS]
+    for (name, _) in PAGE_FIELDS { names.push(name.clone()) }
+    for (name, _) in PAGE_METHODS { names.push(name.clone()) }
+    for name in names {
+        for args in ["[]", "[null]", "[-1e99,true]", "[{}]", "nonsense", ""] { assert c.page_call(name, std.bytes.of_str(args)).is_some() }
+    }
+    assert c.page_call("constructor", []) == .None
+}
+
+test "a page finds npcs by part of their name and talks to them" {
+    let c = test_bot()
+    assert c.page_says("findNpcByName", "[\"bank\"]") == "-1"
+    c.cast.npcs.put(7, Npc { kind: 0, body: standing(HERE + 1, HERE), ..Npc {} })
+    c.npc_ids.push(7)
+    assert c.page_says("findNpcByName", "[\"bANK\"]") == "7"
+    assert c.page_says("findNpcByName", "[\"Guide\"]") == "-1"
+    assert c.page_says("getNearbyNpcs") == "[{\"index\":7,\"name\":\"Banker\",\"options\":[\"Talk-to\",\"Bank\"]}]"
+
+    assert c.page_says("talkToNpc", "[-1]") == "{\"success\":false,\"reason\":\"invalid_target\"}"
+    assert c.page_says("talkToNpc", "[8]") == "{\"success\":false,\"reason\":\"target_not_found\"}"
+    c.out.reset()
+    assert c.page_says("talkToNpc", "[7]").starts_with("{\"success\":true,\"routed\":")
+    assert c.out.pos > 0
+    c.ingame = false
+    assert c.page_says("talkToNpc", "[7]") == "{\"success\":false,\"reason\":\"not_in_game\"}"
+}
+
+test "random looks can be asked for a man or a woman" {
+    let c = test_bot()
+    for male in [true, false] {
+        assert c.page_says("randomizeCharacterDesign", "[$male]") == "true"
+        assert c.design_male == male
+    }
+}
+
+test "a page reads the dialog and answers it" {
+    let c = test_bot()
+    assert [c.page_says("isDialogOpen"), c.page_says("getChatInterface"), c.page_says("getDialogOptions"), c.page_says("clickDialogOption", "[1]")] == ["false", "-1", "[]", "false"]
+    c.open_chat(9200)
+    assert [c.page_says("isDialogOpen"), c.page_says("getChatInterface"), c.page_says("isWaitingForDialog")] == ["true", "9200", "false"]
+    assert c.page_says("getDialogOptions") == "[{\"index\":1,\"text\":\"Yes\",\"componentId\":9201,\"buttonType\":1},{\"index\":2,\"text\":\"No\",\"componentId\":9202,\"buttonType\":1}]"
+    assert [c.page_says("clickDialogOption"), c.page_says("clickDialogOption", "[3]")] == ["false", "false"]
+    assert c.page_says("clickDialogOption", "[2]") == "true"
+    assert c.wrote([(OUT_IF_BUTTON, [9202])])
+    c.open_chat(9230)
+    assert c.page_says("clickDialogOption") == "true"
+    assert c.wrote([(OUT_RESUME_PAUSEBUTTON, [9230])])
+    assert [c.page_says("isWaitingForDialog"), c.page_says("clickDialogOption")] == ["true", "false"]
+}

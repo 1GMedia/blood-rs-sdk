@@ -25,13 +25,15 @@ pub fn BotEnv.get(e: BotEnv, key: str) -> str { e.values.get_cloned(key) ?? "" }
 pub fn BotEnv.names(e: BotEnv, key: str) -> bool { e.values.get_view(key) is .Some(_) }
 
 /// Reads `bots/NAME/bot.env` in this folder or the nearest one above it that has the file.
-pub fn BotEnv.find(name: str) -> Option<BotEnv> needs { std.sys.Fs } {
+pub fn BotEnv.find(name: str, repository: str = "") -> Option<BotEnv> needs { std.sys.Fs } {
     if name.is_empty() || name == "." || name == ".." || name.contains("/") { return .None }
     for up in 0..6 {
         let text: Option<str> = try std.sys.Fs.read_text("${std.text.repeat("../", up)}bots/$name/bot.env")
         match text { .Some(t) => return .Some(BotEnv.parse(t)), .None => () }
     }
-    .None
+    if repository.is_empty() { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text("$repository/bots/$name/bot.env")
+    match text { .Some(t) => .Some(BotEnv.parse(t)), .None => .None }
 }
 
 /// Whether other players' chat is shown. It is unless `SHOW_CHAT` says `false`.
