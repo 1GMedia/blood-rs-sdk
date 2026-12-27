@@ -4,8 +4,30 @@ namespace engine
 priv fn print_line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
 
 /// Runs the debugging command `op`. False when it is none.
-priv fn run_debug_op(op: i32, mut s: ScriptState) -> bool needs { std.sys.Clock, std.sys.Stdio } fails { ScriptFault } {
+pub fn World.run_debug_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
     match op {
+        engine.op.GE_OPEN => {
+            let at = Coord.unpack(s.pop_int())
+            if at.level == 0 { w.open_exchange(d, w.active_player(s)?, at.x, at.z) }
+        }
+        engine.op.IRONMAN_SHOP_BUY => {
+            let (paid, normal) = s.pop2()
+            w.players[w.active_player(s)?].ironman.buy(paid, normal)
+        }
+        engine.op.IRONMAN_SHOP_SELL => {
+            let (received, normal) = s.pop2()
+            w.players[w.active_player(s)?].ironman.sell(received, normal)
+        }
+        engine.op.IRONMAN_OBJ_USED => {
+            let p = w.active_player(s)?
+            let obj = w.active_obj(s)?.last
+            w.players[p].ironman.disqualify(obj.ironman_reason(d.cache, w.players[p].name37))
+        }
+        engine.op.IRONMAN_PVP_XP => {
+            let xp = s.pop_int()
+            if xp > 0 { w.players[w.active_player(s)?].ironman.add_pvp_xp(xp.to_i64() * d.config.node.xp_rate.to_i64()) }
+        }
+        engine.op.MAP_RANDOM_EVENTS => s.push_bool(d.config.extra.random_events)
         engine.op.ERROR => fail ScriptFault { why: s.pop_text() }
         engine.op.CONSOLE => print_line(s.pop_text())
         engine.op.TIMESPENT => s.stopwatch = std.sys.Clock.now()
@@ -17,4 +39,15 @@ priv fn run_debug_op(op: i32, mut s: ScriptState) -> bool needs { std.sys.Clock,
         _ => return false
     }
     true
+}
+
+/// Why taking or using this item costs the player called `name` their Iron Man standing.
+priv fn Obj.ironman_reason(o: Obj, cache: rscache.Cache, name: i64) -> i32 {
+    if o.life != .Despawn || o.owner == NOBODY || o.owner == name { return engine.ironman_reason.NONE }
+    if cache.objs.get(o.kind) is .Some(kind) && is_partner_quest_item(kind.debugname) { return engine.ironman_reason.NONE }
+    match o.origin {
+        .PvpLoot => engine.ironman_reason.PVP_LOOT
+        .PartyRoom => engine.ironman_reason.PARTY_ROOM
+        _ => engine.ironman_reason.GROUND_PICKUP
+    }
 }

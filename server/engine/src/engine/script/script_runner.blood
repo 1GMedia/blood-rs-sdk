@@ -21,7 +21,7 @@ priv const MOST_CALLS: u64 = 50
 
 /// Runs a script until it ends or waits, which `s.execution` then tells. One that fails ends, and
 /// whoever it ran for is told why.
-pub fn World.execute(mut w: World, d: GameData, mut s: ScriptState) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn World.execute(mut w: World, d: GameData, mut s: ScriptState) needs { ScriptServices } {
     if s.execution != .Running { s.history.push(s.execution) }
     s.execution = .Running
     let start = if d.config.node.debug_profile { std.sys.Clock.now() } else { 0 }
@@ -101,7 +101,7 @@ priv fn trace_line(scripts: Scripts, n: u64, script: ScriptRef, pc: i32) -> str 
 
 priv fn unhandled_command(op: i32) -> ScriptFault { ScriptFault { why: "Unhandled command ${engine.op.name(op) ?? "$op"}" } }
 
-priv fn World.interpret(mut w: World, d: GameData, mut s: ScriptState) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { ScriptFault } {
+priv fn World.interpret(mut w: World, d: GameData, mut s: ScriptState) needs { ScriptServices } fails { ScriptFault } {
     while s.execution == .Running {
         let script = s.script
         let file = d.scripts.get(script)
@@ -173,14 +173,13 @@ priv fn World.interpret(mut w: World, d: GameData, mut s: ScriptState) needs { s
                 engine.op.POP_VARN => w.pop_varn(d.cache, mut s)?
                 engine.op.PUSH_VARS => w.push_vars(d.cache, mut s)?
                 engine.op.POP_VARS => w.pop_vars(d.cache, mut s)?
-                engine.op.MAP_RANDOM_EVENTS => s.push_bool(d.config.extra.random_events)
                 _ => {
                     let known = match at.code / 100 {
                         40 | 41 | 42 | 44 | 47 => run_config_op(d.cache, at.code, mut s)?
                         45 => run_text_op(d.cache, at.code, mut s)?
                         46 => run_number_op(mut w.dice, at.code, mut s)
                         75 => run_db_op(d.cache, at.code, mut s)?
-                        100 => run_debug_op(at.code, mut s)?
+                        100 => w.run_debug_op(d, at.code, mut s)?
                         _ => false
                     }
                     if !known { fail unhandled_command(at.code) }

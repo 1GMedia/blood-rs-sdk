@@ -291,3 +291,64 @@ pub fn ScriptState.leave(mut s: ScriptState) {
     s.pc = f.pc
     s.script = f.script
 }
+
+/// What scripts need of the machine they run on.
+pub bundle ScriptServices = { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+
+/// The player at one side of a script. The second player of a command is that of `1 - s.side()`.
+pub fn World.held_player(w: World, s: ScriptState, side: u64) -> Option<u64> { w.player(s.players[side]?) }
+
+pub fn World.held_npc(w: World, s: ScriptState, side: u64) -> Option<u64> { w.npc(s.npcs[side]?) }
+
+/// The active player of the command that runs, and so on.
+pub fn World.active_player(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    if w.held_player(s, s.side()) is .Some(p) { return p }
+    fail ScriptFault { why: "Attempt to access null active_player" }
+}
+
+pub fn World.active_player2(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    if w.held_player(s, 1 - s.side()) is .Some(p) { return p }
+    fail ScriptFault { why: "Attempt to access null active_player" }
+}
+
+pub fn World.active_npc(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    if w.held_npc(s, s.side()) is .Some(n) { return n }
+    fail ScriptFault { why: "Attempt to access null active_npc" }
+}
+
+/// The active loc as it is, or as it last was if it is gone.
+pub fn World.active_loc(w: World, s: ScriptState) -> HeldLoc fails { ScriptFault } {
+    let .Some(held) = s.locs[s.side()] else { fail ScriptFault { why: "Attempt to access null active_loc" } }
+    HeldLoc { key: held.key, last: w.ground.loc(held.key) ?? held.last }
+}
+
+pub fn World.active_obj(w: World, s: ScriptState) -> HeldObj fails { ScriptFault } {
+    let .Some(held) = s.objs[s.side()] else { fail ScriptFault { why: "Attempt to access null active_obj" } }
+    HeldObj { key: held.key, last: w.ground.obj(held.key) ?? held.last }
+}
+
+/// Makes a player active for the commands on the side of the one that runs, and so on.
+pub fn ScriptState.hold_player(mut s: ScriptState, r: PlayerRef) {
+    s.players[s.side()] = .Some(r)
+    s.pointers |= engine.pointer.PLAYER << s.side().to_u32()
+}
+
+pub fn ScriptState.hold_npc(mut s: ScriptState, r: NpcRef) {
+    s.npcs[s.side()] = .Some(r)
+    s.pointers |= engine.pointer.NPC << s.side().to_u32()
+}
+
+pub fn World.hold_loc(w: World, mut s: ScriptState, key: LocKey) {
+    let .Some(last) = w.ground.loc(key) else { return }
+    s.locs[s.side()] = .Some(HeldLoc { key, last })
+    s.pointers |= engine.pointer.LOC << s.side().to_u32()
+}
+
+pub fn World.hold_obj(w: World, mut s: ScriptState, key: ObjKey) {
+    let .Some(last) = w.ground.obj(key) else { return }
+    s.objs[s.side()] = .Some(HeldObj { key, last })
+    s.pointers |= engine.pointer.OBJ << s.side().to_u32()
+}
+
+/// Whether the script may change what the player on this side does.
+pub fn ScriptState.is_protected(s: ScriptState, side: u64) -> bool { s.pointers & (engine.pointer.PROTECTED_PLAYER << side.to_u32()) != 0 }
