@@ -1,0 +1,177 @@
+// The searches scripts make for what is near a place, one result at a time.
+
+namespace engine
+
+/// What to look for. Those the search has yet to come to are judged when it does: a script may move
+/// or remove them as it goes. Zones furthest east come first, then those furthest north, and in a
+/// zone what came last.
+pub struct Search {
+    /// The tick it was made. It is no use in a later one.
+    pub tick: i32
+    pub at: Coord
+    /// How many tiles from `at`, or -1 for the whole zone `at` is in.
+    pub range: i32
+    /// One of `rscache.hunt.VIS_*`.
+    pub vis: i32 = rscache.hunt.VIS_OFF
+    /// The only type of npc to find, or -1.
+    pub npc: i32 = -1
+    /// Whether to find only npcs with a second option, which is how they are attacked.
+    pub attackable: bool = false
+    /// The next zone, and the furthest west, south and north.
+    priv x: i32
+    priv z: i32
+    priv west: i32
+    priv south: i32
+    priv north: i32
+    /// What is left of the zone before, the next last.
+    priv here: Vec<Target> = []
+}
+
+/// A search of the zone of a tile.
+pub fn World.search_zone(w: World, at: Coord) -> Search {
+    let (x, z) = (at.x >> 3, at.z >> 3)
+    Search { tick: w.tick, at, range: -1, x, z, west: x, south: z, north: z }
+}
+
+/// The last zone of the map each way.
+priv const LAST_ZONE: i32 = 2047
+
+/// A search around a tile.
+pub fn World.search_near(w: World, at: Coord, range: i32, vis: i32) -> Search {
+    let radius = if range < 0 { 0 } else { 1 + range / 8 }
+    let (x, z) = (at.x >> 3, at.z >> 3)
+    Search {
+        tick: w.tick, at, range, vis
+        x: std.num.min(x + radius, LAST_ZONE)
+        z: std.num.min(z + radius, LAST_ZONE)
+        west: std.num.max(x - radius, 0)
+        south: std.num.max(z - radius, 0)
+        north: std.num.min(z + radius, LAST_ZONE)
+    }
+}
+
+/// Which entities a search is for.
+@derive(Copy, Eq)
+pub enum Quarry { Player, Npc, Loc, Obj }
+
+/// Where an entity is, while a zone lists it.
+priv fn World.listed_at(w: World, t: Target) -> Option<Coord> {
+    match t {
+        .None => .None
+        .Player(r) => {
+            let p = w.player(r)?
+            if w.players[p].slot == -1 { .None } else { .Some(w.players[p].mob.at) }
+        }
+        .Npc(r) => {
+            let n = w.npc(r)?
+            if w.npcs[n].mob.active { .Some(w.npcs[n].mob.at) } else { .None }
+        }
+        .Loc(key) => .Some(w.ground.loc(key)?.at)
+        .Obj(key) => .Some(w.ground.obj(key)?.at)
+    }
+}
+
+/// Whether an entity that a zone lists can be found and acted on.
+priv fn World.can_be_found(w: World, t: Target) -> bool {
+    match t {
+        .None => false
+        .Player(r) => w.players[r.slot].is_valid()
+        .Npc(r) => w.npcs[r.slot].is_valid()
+        .Loc(key) => if w.ground.loc(key) is .Some(l) { l.active } else { false }
+        .Obj(key) => if w.ground.obj(key) is .Some(o) { o.is_valid() } else { false }
+    }
+}
+
+/// Whether the search is for this entity, which is at `there`.
+priv fn World.matches(w: World, cache: rscache.Cache, s: Search, t: Target, there: Coord) -> bool {
+    if s.attackable || s.npc != -1 {
+        let .Npc(r) = t else { return false }
+        let kind = w.npcs[r.slot].kind
+        if s.npc != -1 && kind != s.npc { return false }
+        if s.attackable && !has_npc_op(cache, kind, 2) { return false }
+    }
+    if s.range == -1 { return true }
+    if square_distance(s.at.x, s.at.z, there.x, there.z) > s.range { return false }
+    let (from, to) = if t is .Player(_) { (there, s.at) } else { (s.at, there) }
+    match s.vis {
+        rscache.hunt.VIS_LINEOFSIGHT => w.ground.is_line_of_sight(s.at.level, from.x, from.z, to.x, to.z)
+        rscache.hunt.VIS_LINEOFWALK => w.ground.is_line_of_walk(s.at.level, from.x, from.z, to.x, to.z)
+        _ => true
+    }
+}
+
+/// Whether npcs of a type have an option, the first of which is 1.
+priv fn has_npc_op(cache: rscache.Cache, npc: i32, op: i32) -> bool {
+    let .Some(kind) = cache.npcs.get(npc) else { return false }
+    if op < 1 || op.to_u64() > kind.op.len() { return false }
+    if kind.op[(op - 1).to_u64()] is .Some(text) { !text.is_empty() } else { false }
+}
+
+/// Takes the next zone to look through. False when there is none.
+priv fn World.enter_next_zone(w: World, mut s: Search, quarry: Quarry) -> bool {
+    if s.x < s.west { return false }
+    let zone = w.ground.zone(zone_index(Coord { level: s.at.level, x: s.x << 3, z: s.z << 3 }))
+    s.z -= 1
+    if s.z < s.south {
+        s.z = s.north
+        s.x -= 1
+    }
+    if zone is .Some(z) {
+        s.here = match quarry {
+            .Player => [.Player(w.player_ref(p.to_u64())) for p in z.players]
+            .Npc => [.Npc(w.npc_ref(n.to_u64())) for n in z.npcs]
+            .Loc => [.Loc(l) for l in z.locs]
+            .Obj => [.Obj(o) for o in z.objs]
+        }
+    }
+    true
+}
+
+/// Whether what is next in its zone has not left it since. True when there is nothing.
+priv fn World.is_next_listed(w: World, s: Search) -> bool { s.here.is_empty() || w.listed_at(s.here[s.here.len() - 1]).is_some() }
+
+/// What the search finds next.
+pub fn World.find_next(w: World, cache: rscache.Cache, mut s: Search, quarry: Quarry) -> Option<Target> fails { ScriptFault } {
+    // The game goes from each to the next in the zone's own list, and is lost when that one is gone.
+    if !w.is_next_listed(s) { s.here.clear() }
+    loop {
+        let .Some(t) = (try s.here.pop()).ok() else {
+            if !w.enter_next_zone(mut s, quarry) { return .None }
+            continue
+        }
+        let .Some(there) = w.listed_at(t) else { continue }
+        if !w.can_be_found(t) { continue }
+        if w.tick > s.tick {
+            let name = if s.attackable || quarry == .Player { "Hunt" } else if quarry == .Npc { "Npc" } else if quarry == .Loc { "Loc" } else { "Obj" }
+            fail ScriptFault { why: "[${name}Iterator] tried to use an old iterator. Create a new iterator instead." }
+        }
+        if !w.matches(cache, s, t, there) { continue }
+        while !w.is_next_listed(s) { let _ = (try s.here.pop()).ok() }
+        return .Some(t)
+    }
+}
+
+/// The same for a search a script holds, if it does.
+pub fn World.go_on(w: World, cache: rscache.Cache, mut held: Option<Search>, quarry: Quarry) -> Option<Target> fails { ScriptFault } {
+    let .Some(search) = std.mem.replace(mut held, .None) else { return .None }
+    let found = w.find_next(cache, mut search, quarry)?
+    held = .Some(move search)
+    found
+}
+
+/// The nearest npc that a search finds and `wanted` accepts, the last of several as near.
+pub fn World.nearest_npc(w: World, cache: rscache.Cache, move search: Search, wanted: (Npc) -> bool) -> Option<NpcRef> fails { ScriptFault } {
+    let s = move search
+    let best: Option<NpcRef> = .None
+    let least = 0i32
+    while w.find_next(cache, mut s, .Npc)? is .Some(.Npc(r)) {
+        if !wanted(w.npcs[r.slot]) { continue }
+        let at = w.npcs[r.slot].mob.at
+        let far = euclidean_squared(s.at.x, s.at.z, at.x, at.z)
+        if best.is_none() || far <= least {
+            best = .Some(r)
+            least = far
+        }
+    }
+    best
+}
