@@ -1,0 +1,255 @@
+// The scripts of a player: running them, those that wait in its queues and timers, and those of the
+// interfaces it closes.
+
+namespace engine
+
+/// Runs a script for a player until it ends or waits, which nobody then sees to. False when it needs protected access and there
+/// is none, unless `force`.
+pub fn World.run_script(mut w: World, d: GameData, p: u64, mut s: ScriptState, protect: bool, force: bool) -> bool
+    needs { ScriptServices } {
+    if protect && !force && (w.players[p].protect || w.players[p].mob.delayed) { return false }
+    if protect {
+        s.pointers |= engine.pointer.PROTECTED_PLAYER
+        w.players[p].protect = true
+    }
+    w.execute(d, mut s)
+    if protect { w.players[p].protect = false }
+    for side in 0..2u64 {
+        let access = engine.pointer.PROTECTED_PLAYER << side.to_u32()
+        if s.pointers & access == 0 { continue }
+        let .Some(r) = s.players[side] else { continue }
+        s.pointers &= ~access
+        if w.player(r) is .Some(held) { w.players[held].protect = false }
+    }
+    true
+}
+
+/// Runs a script for a player, and keeps it where it belongs when it has to wait. False when it
+/// needs protected access and there is none, unless `force`.
+///
+/// A script that waited for the player is taken out of `active_script` to run it again; its id stays
+/// there, which is how the chat box closes after the last line.
+pub fn World.run_player_script(mut w: World, d: GameData, p: u64, move script: ScriptState, protect: bool, force: bool) -> bool
+    needs { ScriptServices } {
+    let s = move script
+    // Now rather than later, so that weak scripts it queues are not dropped when the chat box closes.
+    if s.id == w.players[p].active_script_id && w.players[p].modals & engine.modal.MAIN == 0 { w.players[p].weak_queue.clear() }
+    if !w.run_script(d, p, mut s, protect, force) { return false }
+    if s.execution != .Finished && s.execution != .Aborted {
+        // The player it waits for stays protected meanwhile.
+        if w.keep_waiting(move s) is .Some(waiting) { w.players[waiting].protect = protect }
+        return true
+    }
+    if s.id == w.players[p].active_script_id {
+        w.players[p].drop_script()
+        if w.players[p].modals & engine.modal.MAIN == 0 { w.close_modal(d, p, false) }
+    }
+    true
+}
+
+/// Puts a script that waits with whom it waits for. Returns the player, if it is one.
+pub fn World.keep_waiting(mut w: World, move script: ScriptState) -> Option<u64> {
+    let s = move script
+    let side = s.side()
+    match s.execution {
+        .WorldSuspended => {
+            let delay = s.pop_int()
+            w.wait(move s, delay)
+            .None
+        }
+        .NpcSuspended => {
+            let .Some(r) = s.npcs[side] else { return .None }
+            let .Some(n) = w.npc(r) else { return .None }
+            w.npcs[n].active_script_id = s.id
+            w.npcs[n].active_script = .Some(move s)
+            .None
+        }
+        _ => {
+            let .Some(r) = s.players[side] else { return .None }
+            let .Some(p) = w.player(r) else { return .None }
+            w.players[p].active_script_id = s.id
+            w.players[p].active_script = .Some(move s)
+            .Some(p)
+        }
+    }
+}
+
+/// Lets a script go on in the world's queue after `delay` ticks.
+@overflow(wrap)
+pub fn World.wait(mut w: World, move s: ScriptState, delay: i32) { w.waiting.push(WaitingScript { state: s, at: w.tick + delay + 1 }) }
+
+/// Runs a script of the player's own from the start.
+priv fn World.run_own_script(mut w: World, d: GameData, p: u64, script: ScriptRef, move args: Vec<ScriptArg>, protect: bool) -> bool
+    needs { ScriptServices } {
+    let s = w.new_script(d, script, .Player(w.player_ref(p)), .None, args)
+    w.run_player_script(d, p, move s, protect, false)
+}
+
+// ---- interfaces that close ----
+
+/// Runs what an interface does when it closes.
+priv fn World.on_close(mut w: World, d: GameData, p: u64, com: i32)
+    needs { ScriptServices } {
+    if d.scripts.by_trigger(engine.trigger.IF_CLOSE, com, -1) is .Some(script) { let _ = w.run_own_script(d, p, script, [], false) }
+}
+
+pub fn World.close_tutorial(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    if w.players[p].modal_tutorial == -1 { return }
+    w.on_close(d, p, w.players[p].modal_tutorial)
+    w.players[p].modal_tutorial = -1
+    w.players[p].write(.TutOpen { com: -1 })
+}
+
+/// Closes the main, chat and side interfaces, and drops the scripts that waited for an answer there.
+pub fn World.close_modal(mut w: World, d: GameData, p: u64, clear_weak: bool)
+    needs { ScriptServices } {
+    if clear_weak { w.players[p].weak_queue.clear() }
+    if !w.players[p].mob.delayed { w.players[p].protect = false }
+    w.players[p].drop_dialog_script()
+    if w.players[p].modals == engine.modal.NONE { return }
+    w.players[p].modals = engine.modal.NONE
+
+    // A script that runs here may open or close interfaces itself, so each is looked at again.
+    let main = w.players[p].modal_main
+    if main != -1 {
+        w.on_close(d, p, main)
+        w.players[p].clear_com_listeners(d.cache, w.players[p].modal_main)
+        w.players[p].modal_main = -1
+    }
+    let chat = w.players[p].modal_chat
+    if chat != -1 {
+        w.on_close(d, p, chat)
+        w.players[p].clear_com_listeners(d.cache, w.players[p].modal_chat)
+        w.players[p].modal_chat = -1
+    }
+    let side = w.players[p].modal_side
+    if side != -1 {
+        w.on_close(d, p, side)
+        w.players[p].clear_com_listeners(d.cache, w.players[p].modal_side)
+        w.players[p].modal_side = -1
+    }
+    w.players[p].refresh_modal_close = true
+}
+
+/// Gives up what the player is after, and closes its interfaces. It walks on.
+pub fn World.clear_pending_action(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    w.players[p].mob.clear_interaction()
+    w.close_modal(d, p, true)
+}
+
+/// The same, and stops the player.
+pub fn World.stop_action(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    w.clear_pending_action(d, p)
+    w.players[p].unset_map_flag()
+}
+
+// ---- queues ----
+
+/// Drops the scripts with an id from a player's queues: the engine's, or the others.
+pub fn Player.unqueue(mut p: Player, scripts: Scripts, id: i32, from_engine: bool) {
+    if from_engine {
+        p.engine_queue.retain { q => scripts.get(q.script).id != id }
+        return
+    }
+    p.queue.retain { q => scripts.get(q.script).id != id }
+    p.weak_queue.retain { q => scripts.get(q.script).id != id }
+}
+
+priv fn Player.queue_of(p: Player, kind: QueueKind) -> view Vec<QueuedScript> {
+    match kind {
+        .Engine => p.engine_queue
+        .Weak => p.weak_queue
+        _ => p.queue
+    }
+}
+
+priv fn Player.edit_queue<R>(mut p: Player, kind: QueueKind, edit: (mut Vec<QueuedScript>) -> R) -> R {
+    match kind {
+        .Engine => edit(mut p.engine_queue)
+        .Weak => edit(mut p.weak_queue)
+        _ => edit(mut p.queue)
+    }
+}
+
+/// Runs the scripts of a queue that are due.
+///
+/// Which one is next is settled before a script runs. So a script that the last one queues waits for
+/// the next tick, one that an earlier script queues runs this tick, and when a script drops the next
+/// one, the rest wait too. The timing of the game's content rests on all three.
+@overflow(wrap)
+priv fn World.process_queue(mut w: World, d: GameData, p: u64, kind: QueueKind)
+    needs { ScriptServices } {
+    let at = 0u64
+    while at < w.players[p].queue_of(kind).len() {
+        let ticket = w.players[p].queue_of(kind)[at].ticket
+        let after = w.players[p].queue_of(kind).get_view(at + 1)
+        let next: Option<u64> = if after is .Some(q) { .Some(q.ticket) } else { .None }
+
+        let hurry = w.players[p].logging_out
+        let delay = w.players[p].edit_queue(kind, { list =>
+            if hurry && list[at].kind == .Long && list[at].args.get_cloned(0) is .Some(.Int(0)) { list[at].delay = 0 }
+            let before = list[at].delay
+            list[at].delay = before - 1
+            before
+        })
+        if delay <= 0 && w.can_access(p) {
+            let script = w.players[p].queue_of(kind)[at].script
+            let args = w.players[p].queue_of(kind)[at].args.clone()
+            // The first argument of a long one was for the queue.
+            if w.players[p].queue_of(kind)[at].kind == .Long && !args.is_empty() { args = args[1..].to_vec() }
+            // One of the engine's stays in line while it runs.
+            if kind != .Engine { w.players[p].edit_queue(kind, { list => list.retain { q => q.ticket != ticket } }) }
+            w.run_own_script(d, p, script, args, true)
+            if kind == .Engine { w.players[p].engine_queue.retain { q => q.ticket != ticket } }
+        }
+        let .Some(wanted) = next else { return }
+        let .Some(i) = w.players[p].queue_of(kind).find_index({ q => q.ticket == wanted }) else { return }
+        at = i
+    }
+}
+
+pub fn World.process_queues(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    let strong = w.players[p].queue.any({ q => q.kind == .Strong })
+    if strong || w.players[p].request_modal_close {
+        w.players[p].request_modal_close = false
+        w.close_modal(d, p, true)
+    }
+    w.process_queue(d, p, .Normal)
+    w.process_queue(d, p, .Weak)
+}
+
+pub fn World.process_engine_queue(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    w.process_queue(d, p, .Engine)
+}
+
+// ---- timers ----
+
+/// Stops the timer of the script with an id.
+pub fn Player.clear_timer(mut p: Player, scripts: Scripts, id: i32) { p.timers.retain { t => scripts.get(t.script).id != id } }
+
+/// Runs the timers that are due. Soft ones run even while the player is busy.
+@overflow(wrap)
+pub fn World.process_timers(mut w: World, d: GameData, p: u64, soft: bool)
+    needs { ScriptServices } {
+    let at = 0u64
+    while at < w.players[p].timers.len() {
+        let timer = w.players[p].timers[at]
+        if timer.soft != soft || w.tick < timer.clock + timer.interval || !soft && !w.can_access(p) {
+            at += 1
+            continue
+        }
+        let script = timer.script
+        let args = timer.args.clone()
+        let done: Vec<ScriptRef> = [t.script for t in w.players[p].timers[..at + 1]]
+        w.players[p].timers[at].clock = w.tick
+        w.run_own_script(d, p, script, args, !soft)
+        // The script may have started and stopped timers.
+        at = 0
+        while at < w.players[p].timers.len() && done.contains(w.players[p].timers[at].script) { at += 1 }
+    }
+}
