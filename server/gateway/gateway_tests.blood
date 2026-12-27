@@ -444,3 +444,35 @@ test "silent connections go away" {
     pass(mut g, PING_AFTER_MS * 2)
     assert !g.is_open(s)
 }
+
+test "a program that leaves while it is checked leaves nothing behind" {
+    let g = fresh(true)
+    g.login_opened()
+    let b = socket(mut g, false)
+    let gone = program(mut g, "bob", "control")
+    let stays = program(mut g, "bob", "control")
+    let ids: Vec<str> = []
+    for text in g.take_logins() { ids.push((std.json.decode<AuthReply>(text)?.reply_to ?? "").clone()) }
+    g.hung_up(gone)
+    g.release(gone)
+    g.login_message("{\"replyTo\":\"${ids[1]}\",\"success\":true}")
+    for (link, _) in g.take_lookups() { g.looked_up(link, .None) }
+    // The late answer can't displace the live controller.
+    g.login_message("{\"replyTo\":\"${ids[0]}\",\"success\":true}")
+    assert g.take_lookups().is_empty()
+    assert g.sdks.len() == 1 && g.sdks.contains(stays)
+    assert g.is_open(stays) && g.is_open(b)
+}
+
+test "a program that leaves during the lookup leaves nothing behind" {
+    let g = fresh(false)
+    let id = socket(mut g, false)
+    send(mut g, id, r#"{"type":"sdk_connect","username":"bob"}"#)
+    g.hung_up(id)
+    g.release(id)
+    // The next client gets the same slot.
+    let next = socket(mut g, false)
+    g.looked_up(id, .None)
+    assert g.sdks.is_empty() && g.slot(id).is_none() && g.is_open(next)
+    assert got(mut g, next).is_empty()
+}
