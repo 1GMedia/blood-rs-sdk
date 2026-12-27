@@ -1,0 +1,79 @@
+namespace web
+
+/// What the web server remembers between requests. Safe to use from every thread.
+pub shareable service Site {
+    /// When the server started, in milliseconds since 1970.
+    fn started_ms() -> i64;
+    /// A file of the game's cache.
+    fn cache_read(archive: u64, file: u64) -> Option<Vec<u8>>;
+    /// Reads the game's cache again, after the content was rebuilt.
+    fn reload_cache();
+    fn record(route: str, ms: u64);
+    fn stats() -> std.json.Value;
+    /// The sprite under `key`, drawing it when it is not at hand. None when there is no such sprite.
+    fn sprite(key: str, job: SpriteJob) -> Option<Vec<u8>>;
+    /// The collision export, made on first use.
+    fn collision() -> Option<str>;
+    /// The market's figures over some days, at most five seconds old.
+    fn market(days: i64) -> Option<MarketSnapshot>;
+}
+
+pub layer Site.Live(config: Config): Site needs { World, Market, SpritePainter, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let started: i64 = now_ms()
+    let cache: Mutex<rsio.FileStream> = locked_cache(config)
+    let routes: Mutex<RouteStats> = locked_stats(started)
+    let sprites: Mutex<SpriteCache> = locked_sprites(config)
+    let export: Mutex<Option<str>> = Mutex.new(.None)
+    let markets: Mutex<Vec<MarketSnapshot>> = Mutex.new([])
+
+    fn started_ms() -> i64 { started }
+    fn cache_read(archive: u64, file: u64) -> Option<Vec<u8>> { Mutex.with(cache) { files => files.read(archive, file) } }
+    fn reload_cache() {
+        let fresh = open_cache(config)
+        Mutex.with(cache) { mut files => files = fresh.clone() }
+    }
+    fn record(route: str, ms: u64) {
+        let now = now_ms()
+        Mutex.with(routes) { mut r => r.record(route, ms, now) }
+    }
+    fn stats() -> std.json.Value {
+        let now = now_ms()
+        Mutex.with(routes) { r => r.json(now) }
+    }
+    fn sprite(key: str, job: SpriteJob) -> Option<Vec<u8>> {
+        // Drawing holds the lock, so that a page full of sprites draws each of them once.
+        Mutex.with(sprites) { mut c => c.get(key) { SpritePainter.draw(job) } }
+    }
+    fn collision() -> Option<str> {
+        Mutex.with(export) { mut made =>
+            if made.is_none() { made = export_collision(config) }
+            made.clone()
+        }
+    }
+    fn market(days: i64) -> Option<MarketSnapshot> {
+        let now = now_ms()
+        Mutex.with(markets) { mut kept =>
+            for s in kept { if s.days == days && now - s.at < SNAPSHOT_MS { return .Some(s.clone()) } }
+            let .Some(rows) = Market.overview(now - days * DAY_MS, now) else { return .None }
+            let fresh = MarketSnapshot { days, at: now, rows }
+            kept.retain { s => s.days != days }
+            kept.push(fresh.clone())
+            .Some(fresh)
+        }
+    }
+}
+
+priv fn locked_cache(config: Config) -> Mutex<rsio.FileStream> needs { std.sys.Fs, std.sys.Stdio } { Mutex.new(open_cache(config)) }
+
+priv fn locked_stats(now: i64) -> Mutex<RouteStats> { Mutex.new(RouteStats.new(now)) }
+priv fn locked_sprites(config: Config) -> Mutex<SpriteCache> { Mutex.new(SpriteCache.new(config.sprite_cache_max)) }
+
+priv fn open_cache(config: Config) -> rsio.FileStream needs { std.sys.Fs, std.sys.Stdio } {
+    match (try rsio.FileStream.open(config.pack_dir)) {
+        .Ok(files) => files
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[web] cannot read the game's cache: $e")
+            rsio.FileStream.new()
+        }
+    }
+}

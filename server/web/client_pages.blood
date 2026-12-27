@@ -1,0 +1,60 @@
+namespace web
+
+/// The pages that hold the game client: `/` and `/bot`, `/vanilla`, and `/rs2.cgi`, where
+/// `?plugin=1` asks for the Java applet of a development server.
+priv fn client_page(config: Config, ask: Ask) -> Option<http.Response> needs { Site, std.sys.Fs } {
+    if ask.path == "/" || ask.is_at("/bot") { return .Some(client_view(config, ask, "bot.ejs")) }
+    if ask.is_at("/vanilla") { return .Some(client_view(config, ask, "client.ejs")) }
+    if ask.path == "/rs2.cgi" {
+        let applet = config.debug && parse_i32(query_text(ask.query, "plugin"), 0) == 1
+        return .Some(client_view(config, ask, if applet { "java.ejs" } else { "client.ejs" }))
+    }
+    .None
+}
+
+priv fn client_view(config: Config, ask: Ask, view_name: str) -> http.Response needs { Site, std.sys.Fs } {
+    let .Some(file) = read_file("${config.view_dir}/$view_name") else { return http.Response.empty(500) }
+    let fields: [(str, Field)] = [
+        ("nodeid", .Number(config.node_id.to_i64())),
+        ("lowmem", .Number(parse_i32(query_text(ask.query, "lowmem"), 0).to_i64())),
+        ("members", .Flag(config.members)),
+        ("geEnabled", .Flag(config.ge_enabled)),
+        ("maxMessageLength", .Number(config.max_message_length.to_i64())),
+        ("profanityFilter", .Flag(config.profanity_filter)),
+        // A new number after every start makes browsers fetch the client that belongs to this server.
+        ("cachebust", .Text(base36(Site.started_ms().to_u64()))),
+        ("per_deployment_token", .Text(config.deployment_token.clone())),
+        ("portoff", .Number((config.node_port - 43594).to_i64())),
+    ]
+    fresh_page(fill_template(std.text.from_utf8_lossy(file), fields))
+}
+
+/// The archives the client loads before it can log in. They match on the start of the path, because
+/// clients put a random number or a checksum behind the name.
+priv fn cache_file(config: Config, ask: Ask) -> Option<http.Response> needs { Site, World, std.sys.Fs } {
+    let path = ask.path
+    if path.starts_with("/crc") { return .Some(http.Response.bytes(200, World.cache_crcs())) }
+    let archives: [(str, u64); 8] = [
+        ("/title", 1), ("/config", 2), ("/interface", 3), ("/media", 4),
+        ("/versionlist", 5), ("/textures", 6), ("/wordenc", 7), ("/sounds", 8),
+    ]
+    for (name, file) in archives {
+        if path.starts_with(name) {
+            return .Some(match Site.cache_read(0, file) {
+                .Some(bytes) => http.Response.bytes(200, bytes)
+                .None => http.Response.empty(500)
+            })
+        }
+    }
+    if path.starts_with("/ondemand.zip") { return .Some(disk_file("${config.pack_dir}/ondemand.zip", "application/zip")) }
+    if path == "/worldmap.jag" { return .Some(disk_file("${config.pack_dir}/mapview/worldmap.jag", "application/octet-stream")) }
+    if path.starts_with("/build") { return .Some(disk_file("${config.pack_dir}/server/build", "application/octet-stream")) }
+    .None
+}
+
+priv fn disk_file(path: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => file_reply(path, bytes, content_type)
+        .Err(_) => http.Response.empty(500)
+    }
+}
