@@ -1,0 +1,140 @@
+// Players as their saves have them.
+
+namespace engine
+
+/// Inventories whose items belong to the player, but which are not saved themselves. What a preview
+/// shows is no one's, so its inventories are not here.
+priv const RECOVERABLE: [str; 8] = [
+    "tradeoffer", "dueloffer", "duelwinnings", "partyroom_tempinv", "deathkeep", "trail_rewardinv", "trawler_rewardinv",
+    "duelarrows",
+]
+
+/// A player as it was saved, not yet in the world.
+pub fn Player.restore(cache: rscache.Cache, name: str, save: accounts.SavedPlayer) -> Player {
+    let p = Player.new(cache, name, .Smart)
+    if save.x != 0 || save.z != 0 { p.mob = Mob.new(Coord { level: save.level, x: save.x, z: save.z }, .Player, .Smart) }
+    for i in 0..p.body.len() { p.body[i] = save.body[i] }
+    for i in 0..p.colors.len() { p.colors[i] = save.colors[i] }
+    p.gender = save.gender
+    p.run_energy = save.run_energy
+    p.playtime = save.playtime
+    p.playtime_ms = save.playtime_ms
+    for i in 0..STAT_COUNT {
+        p.stats[i] = save.xp[i]
+        p.levels[i] = save.levels[i]
+        p.base_levels[i] = save.base_levels[i]
+        p.level_playtime[i] = save.level_playtime[i]
+        p.level_playtime_ms[i] = save.level_playtime_ms[i]
+        p.level_relogs[i] = save.level_relogs[i]
+    }
+    p.relogs = save.relogs
+    for (id, value) in save.vars { if id >= 0 && id.to_u64() < p.vars.len() { p.vars[id.to_u64()] = value } }
+    for saved in save.invs {
+        let .Some(kind) = cache.invs.get(saved.type_id) else { continue }
+        let v = Inventory.of(kind)
+        for i in 0..std.num.min(saved.slots.len(), v.items.len()) {
+            if saved.slots[i] is .Some(obj) { v.set(i, .Some(Item { id: obj.id, count: obj.count })) }
+        }
+        p.invs.push(v)
+    }
+    for i in 0..std.num.min(save.afk_zones.len(), p.afk_zones.len()) { p.afk_zones[i] = save.afk_zones[i] }
+    p.last_afk_zone = save.last_afk_zone
+    p.public_chat = save.public_chat
+    p.private_chat = save.private_chat
+    p.trade_duel = save.trade_chat
+    p.last_login = save.last_login
+    p.recovery = [Item { id: obj.id, count: obj.count } for obj in save.recovery]
+    p.ironman = Ironman { eligible: save.ironman, reason: save.iron_loss.code(), pvp_xp: save.pvp_xp, shop_advantage: save.shop_advantage }
+    p.combat_level = p.work_out_combat_level()
+    p
+}
+
+/// What to save of a player. Items in a trade or the like are saved as items to give back.
+pub fn Player.saved(p: Player, cache: rscache.Cache) -> accounts.SavedPlayer {
+    let s = accounts.SavedPlayer {}
+    // Nobody is to come back inside an obstacle that a script was taking them over.
+    let at = if p.mob.delayed && p.safe_at.x != -1 { p.safe_at } else { p.mob.at }
+    s.x = at.x
+    s.z = at.z
+    s.level = at.level
+    for i in 0..p.body.len() { s.body[i] = p.body[i] }
+    for i in 0..p.colors.len() { s.colors[i] = p.colors[i] }
+    s.gender = p.gender
+    s.run_energy = p.run_energy
+    s.playtime = p.playtime
+    s.playtime_ms = p.playtime_ms
+    for i in 0..STAT_COUNT {
+        s.xp[i] = p.stats[i]
+        s.levels[i] = p.levels[i]
+        s.base_levels[i] = p.base_levels[i]
+        s.level_playtime[i] = p.level_playtime[i]
+        s.level_playtime_ms[i] = p.level_playtime_ms[i]
+        s.level_relogs[i] = p.level_relogs[i]
+    }
+    s.relogs = p.relogs
+    for id in 0..p.vars.len() {
+        if p.vars[id] == 0 { continue }
+        if cache.varps.get(id.to_i32()) is .Some(kind) && kind.scope == rscache.SCOPE_PERM { s.vars.push((id.to_i32(), p.vars[id])) }
+    }
+    for v in p.invs {
+        let .Some(kind) = cache.invs.get(v.inv) else { continue }
+        if kind.scope != rscache.SCOPE_PERM { continue }
+        let slots: Vec<Option<accounts.SavedObj>> = [if held is .Some(item) { .Some(accounts.SavedObj { id: item.id, count: item.count }) } else { .None } for held in v.items]
+        s.invs.push(accounts.SavedInv { type_id: v.inv, slots })
+    }
+    s.afk_zones = p.afk_zones.to_vec()
+    s.last_afk_zone = p.last_afk_zone
+    s.public_chat = p.public_chat
+    s.private_chat = p.private_chat
+    s.trade_chat = p.trade_duel
+    s.last_login = p.last_login
+    s.recovery = p.items_to_recover(cache)
+    s.ironman = p.ironman.eligible
+    s.iron_loss = accounts.IronLoss.of(p.ironman.reason)
+    s.pvp_xp = p.ironman.pvp_xp
+    s.shop_advantage = p.ironman.shop_advantage
+    s
+}
+
+/// The items to give back, those of a kind together, so that saving again and again never makes the
+/// list longer.
+priv fn Player.items_to_recover(p: Player, cache: rscache.Cache) -> Vec<accounts.SavedObj> {
+    let totals: Vec<(i32, i64)> = []
+    for item in p.recovery { add_total(mut totals, item) }
+    for name in RECOVERABLE {
+        let .Some(i) = p.inv_index(cache.invs.id_of(name)) else { continue }
+        for held in p.invs[i].items { if held is .Some(item) { add_total(mut totals, item) } }
+    }
+    let out: Vec<accounts.SavedObj> = []
+    for (id, total) in totals {
+        let left = total
+        while left > 0 {
+            let count = std.num.min(left, STACK_LIMIT.to_i64())
+            out.push(accounts.SavedObj { id, count: count.to_i32() })
+            left -= count
+        }
+    }
+    out
+}
+
+priv fn add_total(mut totals: Vec<(i32, i64)>, item: Item) {
+    if item.count <= 0 { return }
+    if totals.find_index({ t => t.0 == item.id }) is .Some(i) { totals[i].1 += item.count.to_i64() } else { totals.push((item.id, item.count.to_i64())) }
+}
+
+pub fn Player.save_bytes(p: Player, cache: rscache.Cache) -> Vec<u8> { accounts.write_save(p.saved(cache)) }
+
+/// The saves of everyone at one moment: those that are owed to the ledger or not yet confirmed by
+/// the login server, and fresh ones of everyone in the world, with player `p` last.
+pub fn World.player_saves(w: World, d: GameData, p: Option<u64>) -> Vec<accounts.PlayerSave> {
+    let saves: std.OrderedMap<str, Vec<u8>> = std.OrderedMap.new()
+    for (owner, bytes) in w.owed_saves.entries() { saves.insert(owner.clone(), bytes.clone()) }
+    for owner in w.logouts.keys() { if w.logouts.get_view(owner) is .Some(wait) { saves.insert(owner.clone(), wait.save.clone()) } }
+    for i in w.online() { saves.insert(w.players[i].username.clone(), w.players[i].save_bytes(d.cache)) }
+    if p is .Some(i) {
+        let owner = w.players[i].username.clone()
+        let _ = saves.remove(owner)
+        saves.insert(owner.clone(), w.players[i].save_bytes(d.cache))
+    }
+    [accounts.PlayerSave { owner: owner.clone(), bytes: saves.get_cloned(owner) ?? [] } for owner in saves.keys()]
+}

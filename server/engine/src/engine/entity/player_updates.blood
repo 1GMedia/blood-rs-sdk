@@ -1,0 +1,264 @@
+// What a player's client is sent every tick.
+
+namespace engine
+
+/// How many zones around the player's own the client knows the contents of, and how many its map
+/// reaches.
+priv const ACTIVE_ZONES: i32 = 3
+priv const MAP_ZONES: i32 = 6
+
+/// Makes the client start over with the zones, unless it kept them.
+pub fn BuildArea.clear(mut a: BuildArea) { a = BuildArea { last_build: a.last_build } }
+
+/// Sends the client a new map when the player nears the edge of the one it has, or in any case.
+pub fn World.rebuild_map(mut w: World, p: u64, anyway: bool) {
+    let at = w.players[p].mob.at
+    let origin_x = w.players[p].origin_x >> 3
+    let origin_z = w.players[p].origin_z >> 3
+    let zone_x = at.x >> 3
+    let zone_z = at.z >> 3
+    let near = zone_x >= origin_x - 4 && zone_x < origin_x + 5 && zone_z >= origin_z - 4 && zone_z < origin_z + 5
+    if near && !anyway { return }
+    w.players[p].area.squares.clear()
+    for x in zone_x - MAP_ZONES..zone_x + MAP_ZONES + 1 {
+        for z in zone_z - MAP_ZONES..zone_z + MAP_ZONES + 1 { w.players[p].area.squares.insert(((x >> 3) << 8) | (z >> 3)) }
+    }
+    w.players[p].write(.RebuildNormal { zone_x, zone_z })
+    w.players[p].origin_x = at.x
+    w.players[p].origin_z = at.z
+    w.players[p].area.loaded.clear()
+    w.players[p].area.zones_changed = true
+    w.players[p].area.last_build = w.tick
+}
+
+/// Works out which zones the client is to know now.
+priv fn Player.find_active_zones(mut p: Player) {
+    let x = p.mob.at.x >> 3
+    let z = p.mob.at.z >> 3
+    let origin_x = p.origin_x >> 3
+    let origin_z = p.origin_z >> 3
+    let key = Option.Some([x, z, origin_x, origin_z, p.mob.at.level])
+    if p.area.made_for == key { return }
+    p.area.made_for = key
+    p.area.zones_changed = true
+    p.area.active.clear()
+    for zx in x - ACTIVE_ZONES..x + ACTIVE_ZONES + 1 {
+        for zz in z - ACTIVE_ZONES..z + ACTIVE_ZONES + 1 {
+            if (zx - origin_x).abs() > MAP_ZONES || (zz - origin_z).abs() > MAP_ZONES { continue }
+            p.area.active.push(zone_index(Coord { level: p.mob.at.level, x: zx << 3, z: zz << 3 }))
+        }
+    }
+}
+
+/// Queues the script a place has for whoever enters or leaves it.
+priv fn Player.enqueue_named(mut p: Player, scripts: Scripts, name: str) { if scripts.by_name(name) is .Some(script) { p.enqueue(script, .Engine, 0, []) } }
+
+priv fn zone_name(at: Coord) -> str { "${at.level}_${at.x >> 6}_${at.z >> 6}_${at.x & 0x38}_${at.z & 0x38}" }
+
+/// Sends camera moves that waited for the map, and queues the scripts of the places the player left
+/// and came to.
+pub fn World.update_map(mut w: World, d: GameData, p: u64) {
+    for cue in std.mem.take(mut w.players[p].camera_cues) {
+        let to = CameraMove { x: cue.x - zone_origin(w.players[p].origin_x), z: cue.z - zone_origin(w.players[p].origin_z), height: cue.height, rate: cue.speed, rate2: cue.multiplier }
+        w.players[p].write(if cue.look { .CamLookAt { to } } else { .CamMoveTo { to } })
+    }
+    let at = w.players[p].mob.at
+    let square = Coord { level: 0, x: (at.x >> 6) << 6, z: (at.z >> 6) << 6 }.pack()
+    let last_square = w.players[p].last_map_zone
+    if last_square != square {
+        if last_square != -1 {
+            let old = Coord.unpack(last_square)
+            w.players[p].enqueue_named(d.scripts, "[mapzoneexit,0_${old.x >> 6}_${old.z >> 6}]")
+        }
+        w.players[p].enqueue_named(d.scripts, "[mapzone,0_${at.x >> 6}_${at.z >> 6}]")
+        w.players[p].last_map_zone = square
+    }
+    let zone = Coord { level: at.level, x: (at.x >> 3) << 3, z: (at.z >> 3) << 3 }.pack()
+    let last_zone = w.players[p].last_zone
+    if last_zone == zone { return }
+    w.players[p].find_active_zones()
+    let was_multi = last_zone != -1 && w.ground.is_multiway(Coord.unpack(last_zone))
+    let multi = w.ground.is_multiway(at)
+    if was_multi != multi { w.players[p].write(.SetMultiway { multi }) }
+    if last_zone != -1 { w.players[p].enqueue_named(d.scripts, "[zoneexit,${zone_name(Coord.unpack(last_zone))}]") }
+    w.players[p].enqueue_named(d.scripts, "[zone,${zone_name(at)}]")
+    w.players[p].last_zone = zone
+}
+
+/// Sends which players and npcs are near and what they did.
+pub fn World.update_infos(mut w: World, p: u64) {
+    let last = w.players[p].mob.last_tick
+    let at = w.players[p].mob.at
+    let dx = (last.x - at.x).abs()
+    let dz = (last.z - at.z).abs()
+    let slot = w.players[p].slot
+    let new_level = last.level != at.level
+    w.players[p].write(.PlayerInfo { data: w.infos.player_info(w.players[p].last_packet(), slot, dx, dz, new_level) })
+    w.players[p].write(.NpcInfo { data: w.infos.npc_info(w.players[p].last_packet(), slot, dx, dz, new_level) })
+}
+
+/// The size of the last packet to the client, which counts towards the limit of the next info packet.
+priv fn Player.last_packet(p: Player) -> u64 { if p.client is .Some(c) { c.writer.last } else { 0 } }
+
+/// Sends the contents of zones the client is new to, and what changed in the others.
+pub fn World.update_zones(mut w: World, p: u64) {
+    if w.players[p].area.zones_changed {
+        let active = w.players[p].area.active.clone()
+        w.players[p].area.loaded.retain { zone => active.contains(zone) }
+    }
+    let news: std.Set<i32> = std.Set.new()
+    for zone in w.ground.tracked_zones() { let _ = news.insert(zone) }
+    let name = w.players[p].name37
+    let origin_x = w.players[p].origin_x
+    let origin_z = w.players[p].origin_z
+    for zone in w.players[p].area.active.clone() {
+        let known = w.players[p].area.loaded.contains(zone)
+        if known && !news.contains(zone) { continue }
+        if !known {
+            for message in w.ground.full_zone(zone, name, origin_x, origin_z) { w.players[p].write(message) }
+            let _ = w.players[p].area.loaded.insert(zone)
+        }
+        for message in w.ground.zone_news(zone, name, origin_x, origin_z) { w.players[p].write(message) }
+    }
+    w.players[p].area.zones_changed = false
+}
+
+/// Sends the inventories a player is shown that it has not seen yet, and the slots that changed.
+pub fn World.update_invs(mut w: World, d: GameData, p: u64) {
+    let changed = false
+    let first_seen = false
+    for i in 0..w.players[p].inv_listeners.len() {
+        let l = w.players[p].inv_listeners[i]
+        let .Some((owner, at)) = w.shown_inv(d, p, l) else { continue }
+        let v = w.inv_at(owner, at)
+        let news = v.changed
+        if l.first_seen {
+            let items = v.items.clone()
+            let room = if d.cache.components.get(l.com) is .Some(com) { std.num.max(com.width * com.height, 0).to_u64() } else { 0 }
+            w.players[p].write(.InvFull { com: l.com, room, items })
+            w.players[p].inv_listeners[i].first_seen = false
+        } else if news {
+            let slots: Vec<(i32, Option<Item>)> = [(s.to_i32(), v.items[s]) for s in v.dirty_slots()]
+            w.players[p].write(.InvPartial { com: l.com, slots })
+        }
+        if l.source == -1 { continue }
+        first_seen = first_seen || l.first_seen
+        if (news || l.first_seen) && d.cache.invs.get(l.inv) is .Some(kind) && kind.runweight { changed = true }
+    }
+    if changed {
+        let old = w.players[p].run_weight
+        w.players[p].weigh(d.cache)
+        changed = old != w.players[p].run_weight
+    }
+    if changed || first_seen { w.players[p].write(.RunWeight { kg: w.players[p].run_weight / 1000 }) }
+}
+
+/// The inventory a listener shows, and the slot of the player to find it through.
+priv fn World.shown_inv(mut w: World, d: GameData, p: u64, l: InvListener) -> Option<(u64, InvPlace)> {
+    if l.source == -1 { return .Some((p, .Shared(w.shared_inv(d, l.inv)?))) }
+    let owner = w.player_by_uid(l.source)?
+    .Some((owner, w.find_inv(d, owner, l.inv)?))
+}
+
+pub fn Player.update_stats(mut p: Player) {
+    for i in 0..STAT_COUNT {
+        if p.stats[i] == p.last_stats[i] && p.levels[i] == p.last_levels[i] { continue }
+        p.write(.UpdateStat { stat: i.to_i32(), exp: p.stats[i], level: p.levels[i] })
+        p.last_stats[i] = p.stats[i]
+        p.last_levels[i] = p.levels[i]
+    }
+    if p.run_energy != p.last_run_energy {
+        p.write(.RunEnergy { energy: p.run_energy })
+        p.last_run_energy = p.run_energy
+    }
+}
+
+/// Everything a client is sent at the end of a tick.
+pub fn World.update_client(mut w: World, d: GameData, p: u64) {
+    w.update_map(d, p)
+    w.update_infos(p)
+    w.update_zones(p)
+    w.update_invs(d, p)
+    w.players[p].update_stats()
+    w.players[p].update_afk_zones()
+    w.players[p].send_interfaces()
+}
+
+// ---- a client that is new ----
+
+priv fn Player.send_vars(mut p: Player, cache: rscache.Cache) {
+    p.write(.ResetVarCache)
+    for kind in cache.varps.all { if kind.transmit && kind.id >= 0 && kind.id.to_u64() < p.vars.len() { p.write_var(kind.id, p.vars[kind.id.to_u64()]) } }
+}
+
+/// What every client is told first: who hears the player, and who its friends are, unless the friend
+/// server is to say.
+priv fn Player.send_social(mut p: Player, d: GameData) {
+    p.write(.ChatFilterSettings { public_chat: p.public_chat, private_chat: p.private_chat, trade_duel: p.trade_duel })
+    if d.config.friend.enabled {
+        p.write(.FriendListLoaded { status: 1 })
+    } else {
+        p.write(.FriendListLoaded { status: 2 })
+        p.write(.IgnoreList { names: [] })
+    }
+}
+
+/// Welcomes a player who has just come into the world. The order is the game's own.
+pub fn World.on_login(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    w.rebuild_map(p, false)
+    w.players[p].send_social(d)
+    w.players[p].write(.IfClose)
+    w.players[p].write(.UpdatePid { pid: w.players[p].slot, members: w.players[p].members })
+    w.players[p].send_vars(d.cache)
+    w.players[p].write(.ResetAnims)
+    if d.scripts.by_trigger_only(engine.trigger.LOGIN, -1, -1) is .Some(script) {
+        let s = w.new_script(d, script, .Player(w.player_ref(p)), .None, [])
+        let _ = w.run_player_script(d, p, move s, true, false)
+    }
+    w.players[p].mob.last_step_x = w.players[p].mob.at.x - 1
+    w.players[p].mob.last_step_z = w.players[p].mob.at.z
+    w.players[p].mob.active = true
+}
+
+/// Brings a client up to date that lost its connection and came back.
+pub fn World.on_reconnect(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    w.players[p].send_vars(d.cache)
+    w.rebuild_map(p, true)
+    if w.shutdown_tick - w.tick > -1 { w.players[p].write(.RebootTimer { ticks: w.shutdown_tick - w.tick }) }
+    w.close_modal(d, p, true)
+    w.players[p].send_everything()
+}
+
+priv fn Player.send_everything(mut me: Player) {
+    for tab in 0..14u64 { me.write(.IfSetTab { com: me.tabs[tab], tab: tab.to_i32() }) }
+    me.refresh_invs()
+    for i in 0..STAT_COUNT { me.write(.UpdateStat { stat: i.to_i32(), exp: me.stats[i], level: me.levels[i] }) }
+    me.write(.RunEnergy { energy: me.run_energy })
+    me.write(.ResetAnims)
+    me.mob.masks |= engine.player_mask.FACE_ENTITY | engine.player_mask.APPEARANCE
+    me.mob.speed = .Instant
+    me.mob.tele = true
+    me.mob.jump = true
+}
+
+/// Brings a new client up to date that takes over a player in the world. It knows nothing, but the
+/// login script must not run again: it moves clocks on, and takes players out of minigames.
+pub fn World.on_takeover(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    w.players[p].send_social(d)
+    w.players[p].write(.UpdatePid { pid: w.players[p].slot, members: w.players[p].members })
+    w.on_reconnect(d, p)
+    for op in 0..w.players[p].player_ops.len() {
+        if w.players[p].player_ops[op] is .Some(entry) { w.players[p].write(.SetPlayerOp { op: op.to_i32(), text: entry.text.clone(), primary: entry.primary }) }
+    }
+    w.players[p].write(.MinimapToggle { kind: w.players[p].minimap_state })
+    if w.ground.is_multiway(w.players[p].mob.at) { w.players[p].write(.SetMultiway { multi: true }) }
+    // Any that is open is sent again this tick.
+    w.players[p].last_overlay = -1
+    let .Some(sync) = d.scripts.by_name("[proc,login_client_sync]") else { return }
+    let has_combat_tab: i32 = if w.players[p].tabs[0] != -1 { 1 } else { 0 }
+    let s = w.new_script(d, sync, .Player(w.player_ref(p)), .None, [.Int(has_combat_tab)])
+    w.execute(d, mut s)
+}
