@@ -19,18 +19,26 @@ priv const MAX_HISTORY: u64 = 120
 priv const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024
 
 pub fn MemoryLog.new(role: str) -> MemoryLog needs { std.sys.Env } {
-    MemoryLog { role: role.clone(), dir: std.sys.Env.var("MEMORY_DIAGNOSTICS_DIR") ?? "", history: std.VecDeque.new() }
+    MemoryLog.in_dir(role, std.sys.Env.var("MEMORY_DIAGNOSTICS_DIR") ?? "")
+}
+
+/// For a thread, which cannot read the environment. An empty `dir` keeps the samples in memory only.
+pub fn MemoryLog.in_dir(role: str, dir: str) -> MemoryLog {
+    MemoryLog { role: role.clone(), dir: dir.clone(), history: std.VecDeque.new() }
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
-/// The bytes a line like `VmRSS:  123 kB` of a `/proc` file gives, or 0.
-priv fn proc_bytes(text: str, name: str) -> i64 {
+/// The number in a line like `Pid:  123` of a `/proc` file, or 0.
+priv fn proc_number(text: str, name: str) -> i64 {
     for line in text.split("\n") {
-        if line.starts_with("$name:") { return (leading_int(line[name.len() + 1..]) ?? 0).to_i64() * 1024 }
+        if line.starts_with("$name:") { return (leading_int(line[name.len() + 1..]) ?? 0).to_i64() }
     }
     0
 }
+
+/// The bytes a line like `VmRSS:  123 kB` gives.
+priv fn proc_bytes(text: str, name: str) -> i64 { proc_number(text, name) * 1024 }
 
 priv fn read_proc(path: str) -> str needs { std.sys.Fs } {
     let text: Option<str> = try std.sys.Fs.read_text(path)
@@ -45,7 +53,7 @@ priv fn MemoryLog.sample(l: MemoryLog, context: std.json.Value) -> std.json.Valu
     let process = std.json.object()
     process.push("at", std.json.Value.from_i64(now_ms()))
     process.push("role", .Str { value: l.role.clone() })
-    process.push("pid", std.json.Value.from_i64(std.os.current_pid().to_i64()))
+    process.push("pid", std.json.Value.from_i64(proc_number(status, "Pid")))
     process.push("rss", std.json.Value.from_i64(rss))
     let native = std.json.object()
     native.push("current", std.json.Value.from_i64(rss))

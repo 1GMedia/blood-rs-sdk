@@ -1,0 +1,71 @@
+/// The hiscores as a site of their own, with the pictures, files and cache archives their pages load.
+namespace web
+
+/// Serves the hiscores on `port`. `config` says where the files are.
+pub fn serve_hiscores(config: Config, boards: HiscoreBoards, port: u16)
+    needs { Site, World, OnlinePlayers, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, http.WorkerLimitExceeded, http.RouteConflict } {
+    let workers = std.num.min(HISCORE_WORKERS, http.WorkerPool.max_workers())
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 1024 }, max_response_bytes: MAX_RESPONSE })?
+    defer pool.release()
+    let (site, door) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, config: SITE_LIMITS, max_conns: 1024 })?
+    defer door.release()
+    std.sys.Stdio.eprintln("Hiscores server listening on port ${site.port()}")
+    scope {
+        let work = fork { provide { HiscoreWorker(config, boards), http.SseHub.None } { pool.run() } }
+        defer {
+            pool.close()
+            std.tasks.Task.join_ok(move work)
+        }
+        provide { HiscoreRoutes, http.WorkerLane.FromPool(pool), http.Ticker.None, http.SseHub.None, http.PipeLane.None } { site.run()? }
+    }
+}
+
+priv const HISCORE_WORKERS: u64 = 4
+
+/// Every page is made by a worker, so that a slow one holds up nobody else.
+priv layer HiscoreRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for m in EVERY_METHOD {
+            b.add_with_plan(m, "/", next_id(b), .Worker {})?
+            b.add_with_plan(m, "/*rest", next_id(b), .Worker {})?
+        }
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.Response.empty(404)) }
+}
+
+priv layer HiscoreWorker(config: Config, boards: HiscoreBoards): http.WorkerHandler
+    needs { Site, World, OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(hiscore_site_reply(config, boards, ask_of(req)))
+    }
+}
+
+pub fn hiscore_site_reply(config: Config, boards: HiscoreBoards, ask: Ask) -> http.Response
+    needs { Site, World, OnlinePlayers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if hiscore_reply(boards, ask) is .Some(r) { return r }
+    if sprite_reply(ask) is .Some(r) { return r }
+    if public_file(config, ask) is .Some(r) { return r }
+    if viewer_asset(config, ask) is .Some(r) { return r }
+    if viewer_file(config, ask) is .Some(r) { return r }
+    plain_reply(404, "Not found")
+}
+
+/// The archives the bank page's item viewer reads. Under a name with a checksum they never change.
+priv fn viewer_asset(config: Config, ask: Ask) -> Option<http.Response> needs { Site, World, std.sys.Fs } {
+    let path = ask.path
+    if path.starts_with("/wordenc") || path == "/worldmap.jag" || path.starts_with("/build") { return .None }
+    if path.starts_with("/crc") {
+        // One number for each archive, without the sum that the game client also gets.
+        return .Some(http.Response.bytes(200, Site.cache_crcs()[..36].to_vec()).with_header("Cache-Control", "public, max-age=60"))
+    }
+    let r = cache_file(config, ask)?
+    // What is missing here is no fault of the server.
+    if r.status >= 500 { return .Some(http.Response.empty(404)) }
+    let bare = false
+    for name in ["/config", "/textures", "/versionlist", "/title", "/interface", "/media", "/sounds"] { bare = bare || path == name }
+    let keep = if bare { "public, max-age=60" }
+        else if path.starts_with("/ondemand.zip") { "public, max-age=3600" }
+        else { "public, max-age=31536000, immutable" }
+    .Some(r.with_header("Cache-Control", keep))
+}

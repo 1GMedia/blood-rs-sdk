@@ -1,0 +1,68 @@
+/// Web requests of the programs in this package.
+namespace sdk.programs
+
+pub struct WebAnswer {
+    pub status: u16
+    /// Whether the server called it JSON. A gateway without the page asked for answers in plain text.
+    pub is_json: bool
+    pub body: str
+}
+
+/// The game's own servers may be local and without TLS.
+pub const WEB_POLICY: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// Sends a GET, or a POST of `json`. If the connection fails, it tries once more, but not if a POST
+/// got no answer in time: it may have worked.
+pub fn ask_web(url: str, json: Option<str>, timeout_ms: u64) -> WebAnswer needs { sdk.Link, http.Client } fails { sdk.LinkError } {
+    let options = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms,
+        }),
+        max_response_bytes: .Some(64 * 1024 * 1024),
+    }
+    let started = sdk.Link.now()
+    match try send_web(url, json, options) {
+        .Ok(answer) => return answer,
+        .Err(err) => { if json is .Some(_) && sdk.Link.now() - started >= timeout_ms { fail err } }
+    }
+    sdk.Link.sleep(500)
+    send_web(url, json, options)?
+}
+
+priv fn send_web(url: str, json: Option<str>, options: http.RequestOptions) -> WebAnswer needs { http.Client } fails { sdk.LinkError } {
+    let reply = try {
+        match json {
+            .Some(data) => http.Client.post(url, .Json { data: data.clone() }, options)?,
+            .None => http.Client.get(url, options)?,
+        }
+    } catch { err => fail sdk.LinkError { why: sdk.redact_credentials("$err") } }
+    WebAnswer {
+        status: reply.status,
+        is_json: (reply.headers.get("content-type") ?? "").contains("json"),
+        body: std.text.from_utf8_lossy(reply.body),
+    }
+}
+
+/// A gateway's address for web requests. It serves them on the port of its sockets.
+pub fn gateway_web(gateway_url: str) -> str {
+    let url = if gateway_url.starts_with("ws://") || gateway_url.starts_with("wss://") { "http${gateway_url[2..gateway_url.len()]}" }
+        else { gateway_url.clone() }
+    if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url }
+}
+
+/// A whole number of at least 1 from the command line, or `usual` if it isn't one.
+pub fn count_or(text: str, usual: u64) -> u64 {
+    let n: Option<u64> = try text.parse_u64()
+    match n { .Some(x) if x > 0 => x, _ => usual }
+}
+
+/// Explains that the gateway answered but nobody plays the character.
+pub fn no_state_text(username: str) -> str {
+    """
+        Error: No game state for '$username' (gateway is fine - answered OK)
+          Nothing is logged into the game as '$username', so there's no state to report.
+          This is also what you see after a server restart or when an idle client goes stale.
+          Fix: open the web client and log in as '$username', then re-run.
+          Headless: blood run lite.runner.main -- '$username' (bot programs do NOT launch a client).
+        """.trim_end()
+}

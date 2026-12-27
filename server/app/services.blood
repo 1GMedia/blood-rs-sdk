@@ -1,0 +1,97 @@
+/// The programs that run beside the game, set up by the same world.json and environment:
+/// `app.services.main login`, `friend`, `logger` or `hiscores`. The first three listen where the
+/// world's settings say the game looks for them.
+namespace app.services
+
+priv const USAGE: str = "usage: services login | friend | logger | hiscores"
+/// The account database, in the engine's working directory.
+priv const DATABASE: str = "db.sqlite"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } { start() }
+}
+
+priv fn start() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    let which = if args.len() == 1 { args[0].clone() } else { "" }
+    let c = engine.WorldConfig.load()
+    let samples = std.sys.Env.var("MEMORY_DIAGNOSTICS_DIR") ?? ""
+    try {
+        match which {
+            "login" | "friend" | "logger" => scope {
+                let watch = fork { watch_memory(which, samples) }
+                defer std.tasks.Task.cancel(watch)
+                if which == "login" { login(c)? } else if which == "logger" { logger(c)? } else {
+                    accounts.run_friend_server(port_of(c.friend.port), DATABASE, c.node.profile)?
+                }
+            }
+            "hiscores" => hiscores(c)?
+            _ => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => stopped(which, "$kind")
+        _ => stopped(which, "$DATABASE or data/pack cannot be read")
+    }
+}
+
+priv fn stopped(which: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$which stopped: $why")
+    1
+}
+
+/// Samples the memory in use until the program ends.
+priv fn watch_memory(role: str, dir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let log = engine.MemoryLog.in_dir(role, dir)
+    while !std.tasks.scope_cancelled() {
+        log.record(std.json.object().finish())
+        if (try std.tasks.sleep(std.time.millis(engine.MEMORY_SAMPLE_MS.to_i64()))) is .Err(_) { return }
+    }
+}
+
+/// A port from the settings. One that cannot be is 0, which no server is asked for.
+priv fn port_of(n: i32) -> u16 { if n > 0 && n < 65536 { n.to_u16() } else { 0 } }
+
+priv fn login(c: engine.WorldConfig)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsqlite.Error, rscache.CacheError } {
+    let config = accounts.LoginServerConfig {
+        port: port_of(c.login.port), database: DATABASE, members: c.node.members
+        website_registration: c.website.registration, banned_words: c.extra.banned_words.clone()
+        auto_subscribe: c.node.auto_subscribe_members, hop_ms: c.node.hop_time.to_i64()
+    }
+    if number_in("LOGIN_TAKEOVER_MIN_MS") is .Some(ms) { config.takeover_ms = ms }
+    accounts.run_login_server(config)?
+}
+
+priv fn logger(c: engine.WorldConfig)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsqlite.Error } {
+    let config = accounts.LoggerConfig { port: port_of(c.logger.port), database: DATABASE, log_dir: std.sys.Env.var("LOG_DB_DIR") ?? "" }
+    if (try std.num.parse_f64(std.sys.Env.var("TELEMETRY_COMPACT_MIN_AGE_HOURS") ?? "")) is .Ok(h) { config.compact_age_hours = h }
+    if number_in("TELEMETRY_COMPACT_STARTUP_DELAY_MS") is .Some(ms) { config.compact_delay_ms = ms }
+    accounts.run_logger(config)?
+}
+
+priv fn number_in(name: str) -> Option<i64> needs { std.sys.Env } { web.parse_int(std.sys.Env.var(name) ?? "") }
+
+priv fn hiscores(c: engine.WorldConfig)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsqlite.Error, http.WorkerLimitExceeded, http.RouteConflict } {
+    let boards = web.HiscoreBoards.open(DATABASE, app.hiscore_config(c))?
+    defer boards.release()
+    let site = web.Config { members: c.node.members }.with_env()
+    provide { web.World.None, web.Market.None, web.SpritePainter.None, web.OnlinePlayers.None, web.Site.Live(site) } {
+        web.serve_hiscores(site, boards, port_of(c.extra.hiscores_web_port))?
+    }
+}
+
+namespace app
+
+/// The world's settings as the hiscore pages need them.
+pub fn hiscore_config(c: engine.WorldConfig) -> web.HiscoreConfig needs { std.sys.Env } {
+    web.HiscoreConfig { hidden: c.extra.hidden_names.clone(), tick_ms: c.extra.tick_ms.to_i64(), profile: c.node.profile.clone() }.with_env()
+}
