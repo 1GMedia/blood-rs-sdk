@@ -64,6 +64,7 @@ COPY --from=build /opt/bin /opt/bin
 COPY --from=build /opt/server/content ./content
 COPY --from=build /opt/server/webclient/out ./webclient/out
 COPY --from=build /opt/server/engine/public ./engine/public
+COPY --from=build /opt/server/engine/view ./engine/view
 COPY --from=build /opt/server/engine/data ./engine/data
 
 EXPOSE 8080/tcp
