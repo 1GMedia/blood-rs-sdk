@@ -14,6 +14,7 @@ same commit that finishes the replacement.
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
 | `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
+| `web.painter` | `server/web/painter` | engine `src/web/sprites`: the player and item pictures, drawn with `mapview` |
 | `engine` | `server/engine` | the rest of engine `src` |
 | `packer` | `server/packer` | engine `tools` |
 | `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
@@ -83,6 +84,10 @@ reference output. Print reference values from the original code and put them in 
   guessed its speed from the last ten turns.
 - `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
   its pictures were never quite the same twice. It always unpacks models on first use.
+- `web.painter` draws on the thread that answers the request. The original kept a worker for it. The first
+  picture still waits for the models to load.
+- The page at `/mapview` starts `/client/mapview.wasm` through `/client/host.js`. A build puts both in
+  `out/standard` of the web client, where `mapview.js` was.
 - `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
