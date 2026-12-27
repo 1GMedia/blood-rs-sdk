@@ -7,6 +7,7 @@ priv const USAGE: str = """
     `pack` packs the content that changed instead.
     """
 
+priv const PUBLIC_KEY: str = "data/config/public.pem"
 /// How long the login server has to come up before it hears of this world.
 priv const ANNOUNCE_MS: u64 = 2000
 /// How long the game waits for clients at a time, so that answers of the login server are not left.
@@ -61,6 +62,13 @@ priv fn run_game(config: engine.WorldConfig) -> u8 needs { AppServices } {
     let window = engine.WorldWindow.new(engine.MemoryLog.new("engine"))
     defer window.release()
     let site = web_config(config).with_env()
+    if config.extra.websocket_token_protection {
+        let .Some(token) = deployment_token() else {
+            std.sys.Stdio.eprintln("WEB_SOCKET_TOKEN_PROTECTION is on, and $PUBLIC_KEY is no public key that can be read")
+            return 1
+        }
+        site.deployment_token = token
+    }
     let side = app.SideServers.of(config)
     let boards = web.HiscoreBoards.open(app.ACCOUNTS_DB, app.hiscore_config(config)) catch { e => {
         std.sys.Stdio.eprintln("Cannot open ${app.ACCOUNTS_DB}: $e")
@@ -104,6 +112,14 @@ priv fn run_threads(config: engine.WorldConfig, side: app.SideServers, window: e
         reader.join_ok()
         code
     }
+}
+
+/// The token that the game's page then keeps as a cookie.
+priv fn deployment_token() -> Option<str> needs { std.sys.Fs } {
+    let pem: Option<str> = try std.sys.Fs.read_text(PUBLIC_KEY)
+    let key: Option<rsio.RsaKey> = try rsio.RsaKey.from_pem(pem?)
+    let host: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/hostname")
+    .Some(key?.deployment_token(host?.trim()))
 }
 
 priv fn web_config(c: engine.WorldConfig) -> web.Config {
