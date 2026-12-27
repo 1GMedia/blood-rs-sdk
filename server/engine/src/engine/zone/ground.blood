@@ -25,8 +25,6 @@ pub struct Ground {
     pub multiway: std.Set<i32> = std.Set.new()
     pub free: std.Set<i32> = std.Set.new()
     priv zones: Map<i32, Zone> = Map.new()
-    /// The zones players are in, per level.
-    priv crowds: Vec<ZoneGrid> = []
     priv locs: std.SlotMap<Loc>
     priv objs: std.SlotMap<Obj>
     /// Everything with a timer running, in the order they were set.
@@ -43,7 +41,7 @@ priv const MAX_OBJS: u64 = 129
 pub const STACK_LIMIT: i32 = 0x7fff_ffff
 
 pub fn Ground.new(rules: GroundRules) -> Ground {
-    Ground { rules, collision: routefinder.Collision.new(), crowds: [ZoneGrid.new() for _ in 0..4], locs: std.SlotMap.new(), objs: std.SlotMap.new() }
+    Ground { rules, collision: routefinder.Collision.new(), locs: std.SlotMap.new(), objs: std.SlotMap.new() }
 }
 
 pub fn Ground.loc(g: Ground, id: LocKey) -> Option<Loc> { .Some(g.locs.values_view()[g.locs.index_of(id.key)?]) }
@@ -98,26 +96,15 @@ pub fn Ground.tracked_zones(g: Ground) -> [i32] { g.tracked }
 
 pub fn Ground.enter_player(mut g: Ground, at: Coord, slot: i32) {
     g.edit_zone(at) { mut z => z.players.push(slot) }
-    if at.level >= 0 && at.level < 4 { g.crowds[at.level.to_u64()].mark(at.x >> 3, at.z >> 3) }
 }
 
 pub fn Ground.leave_player(mut g: Ground, at: Coord, slot: i32) {
-    let empty = false
-    g.edit_zone(at) { mut z =>
-        z.players.retain { other => other != slot }
-        empty = z.players.is_empty()
-    }
-    if empty && at.level >= 0 && at.level < 4 { g.crowds[at.level.to_u64()].unmark(at.x >> 3, at.z >> 3) }
+    g.edit_zone(at) { mut z => z.players.retain { other => other != slot } }
 }
 
 pub fn Ground.enter_npc(mut g: Ground, at: Coord, slot: i32) { g.edit_zone(at) { mut z => z.npcs.push(slot) } }
 
 pub fn Ground.leave_npc(mut g: Ground, at: Coord, slot: i32) { g.edit_zone(at) { mut z => z.npcs.retain { other => other != slot } } }
-
-/// Whether a player is within `radius` zones of the zone of a tile.
-pub fn Ground.is_player_near(g: Ground, at: Coord, radius: i32) -> bool {
-    at.level >= 0 && at.level < 4 && g.crowds[at.level.to_u64()].is_marked_near(at.x >> 3, at.z >> 3, radius)
-}
 
 // ---- collision ----
 
