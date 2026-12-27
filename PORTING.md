@@ -189,6 +189,9 @@ reference output. Print reference values from the original code and put them in 
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
+- `/rs2.cgi?plugin=1`, which a server in debug mode answers with the page of the Java applet, has lost its
+  script. That played the applet's music through Internet Explorer's `bgsound`. No browser of today runs
+  applets, and the repository never had the `loader.jar` that the page names.
 - `client` is one WebAssembly module, `client.wasm`. The build writes a `client.js` of three lines, which makes
   the `Client` class of the pages from `pageClass` in `host.js`. That class has what the pages, the console
   helpers and the SDK's browser tests use (`client.PAGE_METHODS`), and not the original's other members.
