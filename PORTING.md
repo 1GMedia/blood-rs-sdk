@@ -275,8 +275,6 @@ its `data/pack` is the reference output. Print reference values from the origina
 - `lite.swarm` logs in up to eight bots at a time. `lite.bench` shows no JavaScript heap, and leaves out
   the check that clients share no interface parts, which can't happen here.
 - `bench-browser.ts` has no replacement. It measures the original client in Chrome.
-- `server/webclient/src/lite` keeps the runner, which `CLAUDE.md` and the SDK's messages name, and the
-  files the bot bridge's tests use.
 - `packer build`:
   - It keeps no `.stamps` files. Everything is made again when the `packer` program is newer than its
     output. The original did that per packer when one of its own files changed.
