@@ -208,15 +208,15 @@ test "clients keep their inventories apart" {
     let game = test_game()
     let a = test_client(game)
     let b = test_client(game)
-    a.give(game, BACKPACK, [(0, 1350), (1, 1510)])
-    b.give(game, BACKPACK, [(0, 994)])
-    assert a.ui.slots(BACKPACK).len() == 28
-    assert a.ui.slot(BACKPACK, 0) == Slot { item: 1351, count: 1 }
-    assert a.ui.slot(BACKPACK, 1) == Slot { item: 1511, count: 1 }
-    assert b.ui.slot(BACKPACK, 0) == Slot { item: 995, count: 1 }
-    assert b.ui.slot(BACKPACK, 1) == Slot {}
+    a.give(game, bridge.BACKPACK, [(0, 1350), (1, 1510)])
+    b.give(game, bridge.BACKPACK, [(0, 994)])
+    assert a.ui.slots(bridge.BACKPACK).len() == 28
+    assert a.ui.slot(bridge.BACKPACK, 0) == bridge.Slot { item: 1351, count: 1 }
+    assert a.ui.slot(bridge.BACKPACK, 1) == bridge.Slot { item: 1511, count: 1 }
+    assert b.ui.slot(bridge.BACKPACK, 0) == bridge.Slot { item: 995, count: 1 }
+    assert b.ui.slot(bridge.BACKPACK, 1) == bridge.Slot {}
     // An inventory the server never sent stays empty, and one it lacks is ignored.
-    assert b.ui.slots(EQUIPMENT).is_empty()
+    assert b.ui.slots(bridge.EQUIPMENT).is_empty()
     b.give(game, 77, [(0, 1)])
     assert b.ui.slots(77).is_empty()
 }
@@ -300,6 +300,31 @@ test "a packet may arrive in pieces" {
         let _ = c.receive(game, mut inbox, 0)
     }
     assert c.chat.len() == 1 && c.chat[0].text == "hello there"
+}
+
+test "public chat is one line from the player who said it, and the next packet is read" {
+    let game = test_game()
+    let c = test_client(game)
+    let body = rsio.Packet.new()
+    body.p8(rsio.to_base37("some_one"))
+    rscache.pack_words(mut body, "selling 28 raw lobsters, 200gp!", MAX_CHAT_CHARS)
+    let inbox = Inbox.new()
+    inbox.push([lite.server_prot.MESSAGE_PUBLIC.to_u8(), body.written().len().to_u8()])
+    inbox.push(body.written())
+    inbox.message("hello")
+    let _ = c.receive(game, mut inbox, 0)
+    assert c.bad_packets == 0 && c.broken is .None && !c.logged_out
+    assert c.packets_received == 2 && inbox.available() == 0
+    assert c.chat.len() == 2
+    assert c.chat[0].kind == bridge.CHAT_PUBLIC
+    assert c.chat[0].sender == "Some One"
+    // Half a byte was left over, which reads as a space.
+    assert c.chat[0].text == "Selling 28 raw lobsters, 200gp! "
+    assert c.chat[1].text == "hello"
+
+    let whole = rsio.Packet.of(body.written())
+    assert c.handle(game, lite.server_prot.MESSAGE_PUBLIC, mut whole)
+    assert whole.available() == 0
 }
 
 test "a tick reports the player where the server put them" {
@@ -446,4 +471,11 @@ test "spot animations end too, and a reset stops everyone" {
     assert c.get_packet(game, lite.server_prot.RESET_ANIMS, { mut _ => () })
     assert (c.npcs.get_view(7) ?? fail std.NotFound {}).body.anim.id == -1
     assert c.me.body.anim.id == -1
+}
+
+test "levels follow the server's own curve of experience" {
+    assert level_at(0) == 1
+    assert xp_for(98) == 998_458
+    assert level_at(998_457) == 98
+    assert level_at(998_458) == 99
 }

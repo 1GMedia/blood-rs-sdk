@@ -1,0 +1,150 @@
+namespace client
+
+/// What to walk to: a square, or a loc that can be used from around it.
+@derive(Copy)
+pub struct Goal {
+    pub x: i32
+    pub z: i32
+    /// Go next to the square when it can not be reached.
+    pub near: bool = false
+    /// The size of scenery, and a bit for each side it can not be used from.
+    pub width: i32 = 0
+    pub length: i32 = 0
+    pub closed: i32 = 0
+    /// The shape of a wall or a wall decoration, or -1.
+    pub shape: i32 = -1
+    pub angle: i32 = 0
+}
+
+/// The corners of a way, the last first, and whether it only leads next to the goal.
+pub struct Route { pub turns: Vec<(i32, i32)>, pub nearest: bool }
+
+/// A step, the bits that lead back, and what blocks the square it leads to.
+@derive(Copy)
+priv struct Stride { x: i32, z: i32, back: i32, blocked: i32 }
+
+priv const BACK_N: i32 = 1
+priv const BACK_E: i32 = 2
+priv const BACK_S: i32 = 4
+priv const BACK_W: i32 = 8
+priv const STRAIGHT_STEPS: [Stride; 4] = [
+    Stride { x: -1, z: 0, back: 2, blocked: 0x280108 },
+    Stride { x: 1, z: 0, back: 8, blocked: 0x280180 },
+    Stride { x: 0, z: -1, back: 1, blocked: 0x280102 },
+    Stride { x: 0, z: 1, back: 4, blocked: 0x280120 },
+]
+/// Each also needs both straight steps it is made of.
+priv const SLANTED_STEPS: [Stride; 4] = [
+    Stride { x: -1, z: -1, back: 3, blocked: 0x28010e },
+    Stride { x: 1, z: -1, back: 9, blocked: 0x280183 },
+    Stride { x: -1, z: 1, back: 6, blocked: 0x280138 },
+    Stride { x: 1, z: 1, back: 12, blocked: 0x2801e0 },
+]
+/// Where the search starts: nothing leads back from there.
+priv const START: i32 = 99
+/// The most turns one request has.
+priv const MAX_TURNS: u64 = 25
+
+priv fn Collision.arrives(c: Collision, x: i32, z: i32, g: Goal) -> bool {
+    if x == g.x && z == g.z { return true }
+    if g.shape != -1 {
+        if (g.shape < DECOR || g.shape == WALL_DIAGONAL) && c.reaches_wall(x, z, g.x, g.z, g.shape, g.angle) { return true }
+        if g.shape < WALL_DIAGONAL && c.reaches_decor(x, z, g.x, g.z, g.shape, g.angle) { return true }
+    }
+    g.width != 0 && g.length != 0 && c.reaches_scenery(x, z, g.x, g.z, g.width, g.length, g.closed)
+}
+
+/// The shortest way from a square to `g`, if there is one.
+pub fn Collision.route(c: Collision, from_x: i32, from_z: i32, g: Goal) -> Option<Route> {
+    if !inside(from_x, from_z) { return .None }
+    let area = (AREA * AREA).to_u64()
+    let back: Vec<i32> = Vec.filled(area, 0)
+    let far: Vec<i32> = Vec.filled(area, 99999999)
+    let queue: Vec<(i32, i32)> = [(from_x, from_z)]
+    back[(from_x * AREA + from_z).to_u64()] = START
+    far[(from_x * AREA + from_z).to_u64()] = 0
+    let end: Option<(i32, i32)> = .None
+    let next: u64 = 0
+    while next < queue.len() {
+        let (x, z) = queue[next]
+        next += 1
+        if c.arrives(x, z, g) {
+            end = .Some((x, z))
+            break
+        }
+        let cost = far[(x * AREA + z).to_u64()] + 1
+        let open: i32 = 0
+        for m in STRAIGHT_STEPS {
+            if c.at(x + m.x, z + m.z) & m.blocked != 0 { continue }
+            open |= m.back
+            visit(mut back, mut far, mut queue, x + m.x, z + m.z, m.back, cost)
+        }
+        for m in SLANTED_STEPS {
+            if open & m.back != m.back || c.at(x + m.x, z + m.z) & m.blocked != 0 { continue }
+            visit(mut back, mut far, mut queue, x + m.x, z + m.z, m.back, cost)
+        }
+    }
+    let nearest = false
+    if end.is_none() && g.near {
+        let least: i32 = 100
+        for x in g.x - 1..g.x + 2 {
+            for z in g.z - 1..g.z + 2 {
+                if !inside(x, z) || far[(x * AREA + z).to_u64()] >= least { continue }
+                least = far[(x * AREA + z).to_u64()]
+                end = .Some((x, z))
+                nearest = true
+            }
+        }
+    }
+    let .Some((x, z)) = end else { return .None }
+    let at_x = x
+    let at_z = z
+    let turns: Vec<(i32, i32)> = [(at_x, at_z)]
+    let was = back[(at_x * AREA + at_z).to_u64()]
+    while at_x != from_x || at_z != from_z {
+        let way = back[(at_x * AREA + at_z).to_u64()]
+        if way != was {
+            was = way
+            turns.push((at_x, at_z))
+        }
+        at_x += if way & BACK_E != 0 { 1 } else if way & BACK_W != 0 { -1 } else { 0 }
+        at_z += if way & BACK_N != 0 { 1 } else if way & BACK_S != 0 { -1 } else { 0 }
+    }
+    .Some(Route { turns: move turns, nearest })
+}
+
+priv fn visit(mut back: Vec<i32>, mut far: Vec<i32>, mut queue: Vec<(i32, i32)>, x: i32, z: i32, way: i32, cost: i32) {
+    let at = (x * AREA + z).to_u64()
+    if back[at] != 0 { return }
+    back[at] = way
+    far[at] = cost
+    queue.push((x, z))
+}
+
+/// Asks the server to walk to `g`: `op` says what was clicked, and `extra` how many bytes the caller
+/// adds. False when there is no way.
+pub fn Client.walk_to(mut c: Client, g: Goal, op: i32, extra: i32 = 0) -> bool {
+    let .Some(me) = c.me() else { return false }
+    let from_x = c.cast.players.slab.items[me].body.route_x[0]
+    let from_z = c.cast.players.slab.items[me].body.route_z[0]
+    c.walked_near = false
+    let .Some(route) = c.walk[c.level.to_u64()].route(from_x, from_z, g) else { return false }
+    c.walked_near = route.nearest
+    let count = std.num.min(route.turns.len(), MAX_TURNS)
+    let last = route.turns.len() - 1
+    let (first_x, first_z) = route.turns[last]
+    c.send(op)
+    c.out.p1(count.to_i32() * 2 + 3 + extra)
+    // The bots always run.
+    c.out.p1(1)
+    c.out.p2(first_x + c.base_x)
+    c.out.p2(first_z + c.base_z)
+    c.flag_x = route.turns[0].0
+    c.flag_z = route.turns[0].1
+    for i in 1..count {
+        let (x, z) = route.turns[last - i]
+        c.out.p1(x - first_x)
+        c.out.p1(z - first_z)
+    }
+    true
+}

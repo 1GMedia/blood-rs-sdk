@@ -36,10 +36,12 @@ out, so it also compiles to WebAssembly. Sockets, clocks and files are in `sessi
 | `assets`, `loc_index` | the game's files, and every loc and tile height in the world |
 | `stream`, `client_prot`, `server_prot`, `incoming`, `info`, `zone` | packets in and out |
 | `client`, `entity`, `scene`, `ui`, `chat` | what is known of the world |
-| `collision`, `route` | what blocks the way, and the way |
-| `actions`, `executor`, `special`, `market`, `queue`, `fast_kbd` | what a bot can do |
-| `state`, `view`, `combat_style` | the state a bot is told |
-| `bridge`, `bot_env`, `runner` | the gateway |
+| `actions`, `say`, `market`, `fast_kbd` | what a bot can do |
+| `avatar`, `view` | what `server/bridge` needs to play the client |
+| `bot_env`, `runner` | the gateway |
+
+`server/bridge` holds what this client shares with the browser client: the state a bot is told, how its
+actions are carried out and queued, what it can reach, and the talk with the gateway.
 
 ## Worth knowing
 

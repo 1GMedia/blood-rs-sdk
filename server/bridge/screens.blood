@@ -1,0 +1,223 @@
+namespace bridge
+
+/// How far down a client looks for components inside components.
+pub const MAX_DEPTH: i32 = 12
+/// How deep the reports about open interfaces look.
+priv const REPORT_DEPTH: i32 = 10
+
+/// What a placeholder shows when its value is unlimited.
+priv const UNLIMITED: i32 = 999_999_999
+
+/// Holds a snapshot of the Grand Exchange as JSON.
+priv const GE_STATE: i32 = 30403
+
+/// Damaged data can nest components in each other many times over. No real interface comes near this.
+priv const MAX_STEPS: i32 = 100_000
+
+/// Calls `f` for a component and everything inside it, parents first, with how deep each one is.
+/// It goes no deeper than `max_depth`, so components that contain each other end. `f` returns false
+/// to skip what is inside.
+pub fn walk<C: Avatar<W>, W>(c: C, w: W, id: i32, max_depth: i32, f: |Part, i32| -> bool) {
+    let left: Vec<(i32, i32)> = [(id, 0)]
+    let steps: i32 = 0
+    while left.try_pop() is .Some((at, depth)) {
+        steps += 1
+        if steps > MAX_STEPS { return }
+        let .Some(part) = c.part(w, at) else { continue }
+        if !f(part, depth) || depth >= max_depth { continue }
+        for i in 0..part.children.len() { left.push((part.children[part.children.len() - 1 - i], depth + 1)) }
+    }
+}
+
+/// The buttons of the open dialog, numbered from 1.
+pub fn dialog_options<C: Avatar<W>, W>(c: C, w: W) -> Vec<sdk.DialogOption> {
+    let out: Vec<sdk.DialogOption> = []
+    let root = c.screens().chat
+    if root == -1 { return out }
+    walk(
+        c
+        w
+        root
+        REPORT_DEPTH
+        { part, _ =>
+            if (part.button == BUTTON_OK || part.button == BUTTON_PAUSE) && !part.label.is_empty() {
+                // The text names the product in skill dialogs. Next to it, on "Make 5" and such, it is
+                // only padding.
+                let shown = plain_text(c.text(w, part.id))
+                out.push(
+                    sdk.DialogOption {
+                        index: out.len().to_i32() + 1
+                        text: if shown.is_empty() { plain_text(part.label) } else { shown }
+                        component_id: .Some(part.id)
+                        button_type: .Some(part.button)
+                    }
+                )
+            }
+            true
+        }
+    )
+    out
+}
+
+/// The component that option `option` of the open dialog presses, and whether that continues the
+/// dialog instead of choosing something. 0 continues. Nothing when it can't be picked now.
+pub fn dialog_button<C: Avatar<W>, W>(c: C, w: W, option: i32) -> Option<(i32, bool)> {
+    let screens = c.screens()
+    if screens.chat == -1 { return .None }
+    let options = dialog_options(c, w)
+    let ok: Option<i32> = .Some(BUTTON_OK)
+    let component = screens.chat
+    if option != 0 {
+        if option < 0 || option.to_u64() > options.len() { return .None }
+        let picked = options[(option - 1).to_u64()].clone()
+        component = picked.component_id ?? -1
+        if picked.button_type == ok { return .Some((component, false)) }
+    }
+    // The server ignores "continue" while it waits for a choice, and nothing would then clear
+    // `waiting`. A second "continue" would repeat the last choice.
+    if screens.waiting || options.any({ o => o.button_type == ok }) { return .None }
+    .Some((component, true))
+}
+
+/// The lines of the open dialog, without its instructions.
+pub fn dialog_text<C: Avatar<W>, W>(c: C, w: W) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = c.screens().chat
+    if root == -1 { return out }
+    walk(
+        c
+        w
+        root
+        REPORT_DEPTH
+        { part, _ =>
+            if part.kind == TEXT {
+                let text = filled_text(c, w, part.id).trim()
+                if !text.is_empty() && text != "Please wait..." && text != "Click here to continue" && !text.starts_with("Select an Option") {
+                    let clean = strip_codes(text, true)
+                    if !clean.is_empty() { out.push(move clean) }
+                }
+            }
+            true
+        }
+    )
+    out
+}
+
+/// A component's text with `%1` to `%5` replaced by what its scripts compute.
+priv fn filled_text<C: Avatar<W>, W>(c: C, w: W, id: i32) -> str {
+    let text = c.text(w, id)
+    if !text.contains("%") { return text }
+    for i in 0u64..5 {
+        let mark = "%${i + 1}"
+        if !text.contains(mark) { continue }
+        let value = c.script(w, id, i)
+        text = text.replace(mark, if value < UNLIMITED { "$value" } else { "*" })
+    }
+    text
+}
+
+/// The buttons of the open interface, numbered from 1. With `unnamed`, one that only shows colours or
+/// spaces is called "Option" and its number instead of being left out.
+pub fn interface_options<C: Avatar<W>, W>(c: C, w: W, unnamed: bool) -> Vec<sdk.InterfaceOption> {
+    let out: Vec<sdk.InterfaceOption> = []
+    let root = c.screens().main
+    if root == -1 { return out }
+    walk(
+        c
+        w
+        root
+        REPORT_DEPTH
+        { part, _ =>
+            if part.kind == LAYER && c.hidden(w, part.id) { return false }
+            let clickable = part.button == BUTTON_OK || part.button == BUTTON_TARGET || part.button == BUTTON_SELECT
+            if clickable && part.width > 0 && part.height > 0 {
+                let raw = c.text(w, part.id)
+                let index = out.len().to_i32() + 1
+                let text = plain_text(raw)
+                if text.is_empty() { text = plain_text(part.label) }
+                if text.is_empty() && unnamed && !(raw.is_empty() && part.label.is_empty()) { text = "Option $index" }
+                if !text.is_empty() { out.push(sdk.InterfaceOption { index, text, component_id: part.id }) }
+            }
+            true
+        }
+    )
+    out
+}
+
+/// The exchange's own report of the player's offers, while it is open. Nothing is guessed from
+/// labels or icons.
+pub fn exchange<C: Avatar<W>, W>(c: C, w: W) -> Option<sdk.GeState> {
+    let found: Option<i32> = .None
+    let root = c.screens().main
+    if root == -1 { return .None }
+    walk(
+        c
+        w
+        root
+        MAX_DEPTH
+        { part, _ =>
+            if found is .None && part.client_code == GE_STATE { found = .Some(part.id) }
+            found is .None
+        }
+    )
+    let .Some(id) = found else { return .None }
+    read_exchange(c.text(w, id))
+}
+
+pub fn read_exchange(text: str) -> Option<sdk.GeState> {
+    let state: sdk.GeState = std.json.decode(text) catch { std.json.Bad { .. } => return .None }
+    // The type fills in what is missing, so make sure that the parts the server always sends are there.
+    let raw: Map<str, std.json.Value> = std.json.decode(text) catch { std.json.Bad { .. } => return .None }
+    for key in ["isOpen", "session", "revision", "actionRevision", "offers", "controls"] { if !raw.contains(key) { return .None } }
+    if state.is_open { .Some(state) } else { .None }
+}
+
+/// Tells one page of a dialog from the next. Servers reuse the same interface and buttons, so ids
+/// cannot.
+@derive(Default)
+pub struct Pages {
+    /// Makes the ids of two clients, or of one after a restart, differ.
+    pub prefix: str = ""
+    priv count: i32 = 0
+    /// What the current page shows. Empty when it has no id yet.
+    priv shown: str = ""
+}
+
+/// Forgets which page is open, so the next one gets a new id even if it looks the same.
+pub fn Pages.forget(mut p: Pages) { p.shown = "" }
+
+/// The id of the open dialog page. It changes whenever the page's text or buttons do. Asking after
+/// every change makes a page that changes and changes back a new one.
+pub fn Pages.current<C: Avatar<W>, W>(mut p: Pages, c: C, w: W) -> Option<str> {
+    let shown = page_contents(c, w)
+    if shown.is_empty() {
+        p.forget()
+        return .None
+    }
+    if shown != p.shown {
+        p.count += 1
+        p.shown = move shown
+    }
+    .Some("${p.prefix}:${p.count}")
+}
+
+priv fn page_contents<C: Avatar<W>, W>(c: C, w: W) -> str {
+    let screens = c.screens()
+    if screens.chat == -1 { return "" }
+    let out = std.bytes.Bytes.new()
+    walk(
+        c
+        w
+        screens.chat
+        MAX_DEPTH
+        { part, _ =>
+            let text = c.text(w, part.id)
+            // The length keeps text that holds digits and spaces from looking like another field.
+            out.push_bytes(std.bytes.of_str("${part.id} ${text.len()} $text ${c.hidden(w, part.id)} "))
+            true
+        }
+    )
+    if out.is_empty() { return "" }
+    out.push_bytes(std.bytes.of_str("${screens.waiting}"))
+    std.bytes.Bytes.into_str_lossy(move out)
+}

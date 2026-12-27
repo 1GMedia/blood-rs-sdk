@@ -8,25 +8,18 @@ Bronze bars require **1 copper ore + 1 tin ore** smelted at a furnace.
 
 Some furnace spots pair the real furnace with an inert, option-less decoy loc
 one tile away — a bare name match can pick the decoy and smelt nothing, with no
-error. Use `{withOption}` to get the real one. Using ore on the furnace is the
+error. Name the option to get the real one. Using ore on the furnace is the
 portable low-level fallback:
 
-```typescript
-const state = sdk.getState();
-if (!state) throw new Error("No world state");
-const copper = state.inventory.find((i) => /copper ore/i.test(i.name));
-const furnace = sdk.findNearbyLoc(/furnace/i, { withOption: /smelt/i });
-if (!copper || !furnace)
-  throw new Error("Copper ore and a usable nearby furnace are required");
-await sdk.sendUseItemOnLoc(copper.slot, furnace.x, furnace.z, furnace.id);
-await sdk.waitForCondition(
-  (next) => next.inventory.some((item) => /bronze bar/i.test(item.name)),
-  10_000,
-);
+```blood
+let copper = bot.item("copper ore") ?? fail .Stopped { why: "No copper ore" }
+let furnace = bot.loc("furnace", "smelt") ?? fail .Stopped { why: "No usable furnace nearby" }
+let _ = bot.send_use_item_on_loc(copper.slot, furnace.x, furnace.z, furnace.id)?
+let bar = bot.wait_for_item("bronze bar", 10_000)?
 ```
 
 - Use **copper** on furnace — it auto-consumes 1 tin from inventory
-- Low-level calls do not dismiss level-up dialogs; use `bot.dismissBlockingUI()`
+- Low-level calls do not dismiss level-up dialogs; use `bot.dismiss_blocking_ui()`
   when a modal interrupts a batch
 - Each bronze bar gives **155 xp** (at level 1-14 range, leveled from 1→14 with 10 bars = 1550 xp total, so ~155 xp per smelt)
 
@@ -49,12 +42,9 @@ Also anvils at (3188, 3424) and (3188, 3426) — same building, same id 2783.
 
 Prefer the high-level helper, which opens the interface and observes Smithing XP:
 
-```typescript
-const result = await bot.smithAtAnvil("dagger", {
-  barPattern: /bronze bar/i,
-  timeout: 10_000,
-});
-if (!result.success) console.warn(result.reason, result.message);
+```blood
+let r = bot.smith_at_anvil("dagger", "bronze bar")?
+if !r.success { log("${r.reason} ${r.message}") }
 ```
 
 **Requires hammer in inventory** (buy from Lumbridge General Store for 1gp).
@@ -85,5 +75,5 @@ if (!result.success) console.warn(result.reason, result.message);
 
 This is a long loop. Consider using Varrock West Bank (nearby anvils) to store bars between trips.
 
-Use `sdk/API.md` for the current `smithAtAnvil` product and option signature
+Use `sdk/API.md` for the current `smith_at_anvil` product and option signature
 rather than hard-coded interface component IDs.

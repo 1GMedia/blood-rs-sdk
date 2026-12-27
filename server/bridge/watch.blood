@@ -1,0 +1,658 @@
+namespace bridge
+
+/// How far around the player to look for locs and items, in tiles.
+pub const SCAN_RADIUS: i32 = 15
+
+priv const MAX_MESSAGES: u64 = 50
+priv const MAX_EVENTS: u64 = 50
+priv const EVENT_TICKS: i32 = 50
+
+/// How many cycles facing something counts as fighting it before the first hit lands.
+priv const FACING_CYCLES: i32 = 500
+
+/// Players are numbered from here in [[Body]]'s `facing`.
+priv const PLAYER_FACING: i32 = 32768
+
+/// Tiles along one side of the build area, in drawing units.
+priv const EDGE: i32 = SCENE_SIZE * 128
+
+pub const PRAYER_COUNT: u64 = 15
+priv const MAX_DIALOGS: u64 = 20
+
+priv const HITPOINTS: u64 = 3
+priv const PRAYER: u64 = 5
+
+priv const SKILL_NAMES: [str; 21] = [
+    "Attack", "Defence", "Strength", "Hitpoints", "Ranged", "Prayer", "Magic",
+    "Cooking", "Woodcutting", "Fletching", "Fishing", "Firemaking", "Crafting",
+    "Smithing", "Mining", "Herblore", "Agility", "Thieving", "Slayer", "Stat19",
+    "Runecraft",
+]
+
+/// Variables the server keeps settings in.
+pub const VAR_ATTACK_STYLE: i32 = 43
+priv const VAR_SKULL: i32 = 78
+priv const VAR_BANK_NOTES: i32 = 115
+priv const VAR_SHOP_BUYS_AT: i32 = 127
+priv const VAR_SHOP_SELLS_AT: i32 = 128
+priv const VAR_SHOP_HAGGLE: i32 = 129
+priv const VAR_NO_RETALIATE: i32 = 172
+
+priv const SHOP_TITLE: i32 = 3901
+
+/// The offer screen of a trade, and the screen that confirms it. The confirm screen has two layouts
+/// and the server fills the one with room for all the items.
+priv const TRADE_OFFER: i32 = 3323
+priv const TRADE_OFFER_MINE: i32 = 3415
+priv const TRADE_OFFER_THEIRS: i32 = 3416
+priv const TRADE_PARTNER: i32 = 3417
+priv const TRADE_OFFER_STATUS: i32 = 3431
+priv const TRADE_CONFIRM: i32 = 3443
+priv const TRADE_CONFIRM_MINE: [i32; 2] = [3542, 3538]
+priv const TRADE_CONFIRM_THEIRS: [i32; 2] = [3532, 3539]
+priv const TRADE_CONFIRM_STATUS: i32 = 3535
+
+/// The tick and the published revision of the first state that showed something. The revision is 0
+/// until one is published.
+@derive(Copy, std.Eq, std.Show, Default)
+pub struct Seen {
+    pub tick: Option<i32> = .None
+    pub revision: i64 = 0
+}
+
+pub fn Seen.mark(mut s: Seen, tick: i32, publish: bool, revision: i64) {
+    if s.tick is .None { s.tick = .Some(tick) }
+    if publish && s.revision == 0 { s.revision = revision }
+}
+
+priv struct DialogPage {
+    text: Vec<str>
+    interface_id: i32
+    first_seen: Seen = Seen {}
+}
+
+/// What has to be remembered from one state to the next.
+@derive(Default)
+pub struct Watch {
+    priv revision: i64 = 0
+    priv events: Vec<sdk.CombatEvent> = []
+    /// The newest hit seen in each slot.
+    priv my_hits: [i32; 4] = [0; 4]
+    priv npc_hits: Map<i32, [i32; 4]> = Map.new()
+    priv player_hits: Map<i32, [i32; 4]> = Map.new()
+    priv npc_combat: Map<i32, i32> = Map.new()
+    priv damage_tick: i32 = -1
+    priv facing: Option<i32> = .None
+    priv facing_since: i32 = 0
+    priv dead: Option<bool> = .None
+    /// 1 until the first death that a state shows, and 0 for a player first seen dead.
+    priv life: i32 = 0
+    priv respawns: i32 = 0
+    priv death_tick: Option<i32> = .None
+    priv feedback_tick: i32 = -1
+    priv flags_cleared: i32 = 0
+    priv flag_tick: i32 = -1
+    priv rejected: i32 = 0
+    priv rejected_tick: i32 = -1
+    priv tile_x: i32 = -1
+    priv tile_z: i32 = -1
+    /// When each chat line a state shows was first shown, by its key.
+    priv lines: Map<i64, Seen> = Map.new()
+    /// Earlier dialogs, newest last, and the interface of the last one.
+    priv dialogs: Vec<DialogPage> = []
+    priv last_dialog: i32 = -1
+    pub pages: Pages = Pages {}
+    /// Leaves out whether targets can be reached, which takes a search of the whole build area.
+    pub skip_reach: bool = false
+}
+
+/// What an entity faces.
+priv fn facing_target(facing: i32) -> (sdk.TargetType, i32) {
+    if facing < 0 { (.None, -1) } else if facing >= PLAYER_FACING { (.Player, facing - PLAYER_FACING) } else { (.Npc, facing) }
+}
+
+/// `prefix` starts the ids of dialog pages. Ids of different clients should not look alike.
+pub fn Watch.new(prefix: str = "") -> Watch { Watch { pages: Pages { prefix: prefix.clone() } } }
+
+/// Which tiles the player can walk to, on a level blocked by a map.
+priv struct Reach { map: CollisionMap, from: Flood }
+
+/// Nothing when that is unknown.
+priv fn Watch.reach<C: Avatar<W>, W>(w: Watch, mut c: C, world: W, me: Person) -> Option<Reach> {
+    if w.skip_reach || !in_scene(me.body.tile_x, me.body.tile_z) { return .None }
+    let .Some(map) = c.collision(world) else { return .None }
+    let from = flood(map, me.body.tile_x, me.body.tile_z, .None)
+    .Some(Reach { map, from })
+}
+
+priv fn can_reach(reach: Option<Reach>, goal: Goal) -> Option<bool> {
+    let .Some(r) = reach else { return .None }
+    .Some(r.from.reaches(r.map, goal))
+}
+
+/// The state SDK programs get. With `publish` it counts as sent to them, and gets the next revision.
+pub fn Watch.collect<C: Avatar<W>, W>(mut w: Watch, mut c: C, world: W, tick: i32, publish: bool = true) -> sdk.WorldState {
+    if publish { w.revision += 1 }
+    let me = c.me(world)
+    let people = c.people(world)
+    let npcs = c.npcs(world)
+    let facing = if me is .Some(m) { m.body.facing } else { -1 }
+    w.watch_combat(me, npcs, people, facing, tick)
+    let revision = w.revision
+    if publish { for e in mut w.events { if e.observation_id is .None { e.observation_id = .Some(revision) } } }
+    let vitals = c.vitals()
+    let place = c.place()
+    let state = sdk.WorldState {
+        tick
+        combat_target_telemetry_version: .Some(2)
+        revision: .Some(revision)
+        skills: [sdk.SkillState { name: SKILL_NAMES[i], level: at(vitals.levels, i), base_level: at(vitals.base_levels, i), experience: at(vitals.xp, i) } for i in 0..SKILL_NAMES.len()]
+        inventory: collect_items(c, world, BACKPACK)
+        equipment: collect_items(c, world, EQUIPMENT)
+        combat_style: .Some(combat_style(c, world))
+        menu_actions: c.menu()
+        shop: collect_shop(c, world)
+        bank: collect_bank(c, world)
+        trade: .Some(collect_trade(c, world))
+        ge: exchange(c, world)
+        in_game: c.in_game()
+        combat_events: w.events.clone()
+        prayers: collect_prayers(c, world, vitals)
+        is_skulled: .Some(c.setting(VAR_SKULL) > 0)
+        auto_retaliate_enabled: .Some(c.setting(VAR_NO_RETALIATE) == 0)
+        special_energy: .Some(special_energy(c, world))
+        special_active: .Some(special_on(c, world))
+        op_feedback: .Some(w.collect_feedback(me, vitals.map_flags_cleared, tick))
+    }
+    let name = ""
+    if me is .Some(m) {
+        let reach = w.reach(mut c, world, m)
+        name = m.name.clone()
+        state.player = .Some(w.collect_player(m, npcs, people, vitals, place, c.cycle(), tick))
+        state.nearby_npcs = w.collect_npcs(m.body, npcs, place, reach, c.cycle())
+        state.nearby_players = collect_players(c, world, m.body, people, place, reach)
+        state.nearby_locs = collect_locs(c, world, m.body, place, SCAN_RADIUS, reach)
+        state.ground_items = collect_ground(c, world, m.body, place, SCAN_RADIUS, reach)
+    }
+    state.game_messages = w.collect_messages(c, world, name, tick, publish)
+    state.recent_dialogs = w.collect_dialogs(tick, publish)
+    // The dialog that is open now joins the history in the next state.
+    w.capture_dialog(c, world)
+    let screens = c.screens()
+    state.dialog = sdk.DialogState {
+        is_open: screens.chat != -1
+        options: dialog_options(c, world)
+        is_waiting: screens.waiting
+        page_id: w.pages.current(c, world)
+        all_components: c.dialog_parts(world)
+    }
+    let open = screens.main != -1
+    state.interface = sdk.InterfaceState {
+        is_open: open
+        interface_id: screens.main
+        options: c.interface_options(world)
+        debug_info: if open { c.interface_lines(world) } else { [] }
+    }
+    state.modal_open = open
+    state.modal_interface = screens.main
+    state
+}
+
+priv fn seen_revision(s: Seen) -> Option<i64> { if s.revision == 0 { .None } else { .Some(s.revision) } }
+
+priv fn at(values: [i32], i: u64) -> i32 { if i < values.len() { values[i] } else { 0 } }
+
+/// The slots hit since `last`, which is brought up to date.
+priv fn new_hits(body: Body, mut last: [i32; 4]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0..last.len() {
+        if body.hit_until[i] > last[i] && body.hit_until[i] > 0 { out.push(body.hit_damage[i]) }
+        last[i] = body.hit_until[i]
+    }
+    out
+}
+
+/// Turns new hits into events. The server does not say who hit whom, so what the player faces is the
+/// best guess.
+priv fn Watch.watch_combat(mut w: Watch, me: Option<Person>, npcs: [Npc], people: [Person], facing: i32, tick: i32) {
+    w.events.retain({ e => tick - e.tick < EVENT_TICKS })
+    let (kind, target) = facing_target(facing)
+    if me is .Some(m) {
+        for damage in new_hits(m.body, mut w.my_hits) {
+            w.damage_tick = tick
+            w.events.push(sdk.CombatEvent { tick, kind: .DamageTaken, damage, source_type: if kind == .Player { .OtherPlayer } else { .Npc }, source_index: target, target_type: .Player })
+        }
+    }
+    for npc in npcs {
+        let last = w.npc_hits.get_cloned(npc.index) ?? [0; 4]
+        let mine = kind == .Npc && target == npc.index
+        for damage in new_hits(npc.body, mut last) {
+            w.npc_combat.insert(npc.index, tick)
+            w.events.push(sdk.CombatEvent { tick, kind: if mine { .DamageDealt } else { .DamageTaken }, damage, source_type: if mine { .Player } else { .OtherPlayer }, target_type: .Npc, target_index: npc.index })
+        }
+        w.npc_hits.insert(npc.index, last)
+    }
+    // A hit on a bystander says nothing about who dealt it, so only the target's are reported.
+    for p in people {
+        let last = w.player_hits.get_cloned(p.index) ?? [0; 4]
+        for damage in new_hits(p.body, mut last) {
+            if kind != .Player || target != p.index { continue }
+            w.events.push(sdk.CombatEvent { tick, kind: .DamageDealt, damage, source_type: .Player, target_type: .OtherPlayer, target_index: p.index })
+        }
+        w.player_hits.insert(p.index, last)
+    }
+    w.npc_hits.retain({ index, _ => npcs.any({ n => n.index == index }) })
+    w.npc_combat.retain({ index, _ => npcs.any({ n => n.index == index }) })
+    w.player_hits.retain({ index, _ => people.any({ p => p.index == index }) })
+    if w.events.len() > MAX_EVENTS { w.events.drop_front(w.events.len() - MAX_EVENTS) }
+}
+
+priv fn Watch.collect_player(mut w: Watch, me: Person, npcs: [Npc], people: [Person], vitals: Vitals, place: Place, cycle: i32, tick: i32) -> sdk.PlayerState {
+    let b = me.body
+    if w.facing != .Some(b.facing) {
+        // The first look finds something already faced, which is no sign of a new fight.
+        w.facing_since = cycle
+        w.facing = .Some(b.facing)
+    }
+    let hp = at(vitals.levels, HITPOINTS)
+    let max_hp = at(vitals.base_levels, HITPOINTS)
+    let dead = max_hp > 0 && hp <= 0
+    if w.dead is .Some(was) {
+        if !was && dead { w.death_tick = .Some(tick) }
+        if was && !dead {
+            w.respawns += 1
+            w.life += 1
+        }
+    } else if !dead {
+        w.life = 1
+    }
+    w.dead = .Some(dead)
+    let (kind, target) = w.fight_target(b, npcs, people, cycle)
+    sdk.PlayerState {
+        name: if me.name.is_empty() { "Unknown" } else { me.name.clone() }
+        combat_level: me.combat_level
+        hp
+        max_hp
+        x: b.x
+        z: b.z
+        world_x: place.base_x + (b.x >> 7)
+        world_z: place.base_z + (b.z >> 7)
+        level: place.level
+        run_energy: vitals.run_energy
+        run_weight: vitals.run_weight
+        anim_id: b.anim
+        spotanim_id: b.spotanim
+        combat: sdk.PlayerCombatState { in_combat: kind != .None || b.combat_until > cycle, target_index: target, target_type: kind, last_damage_tick: w.damage_tick }
+        is_dead: dead
+        life_id: w.life
+        respawn_count: w.respawns
+        last_death_tick: w.death_tick
+    }
+}
+
+/// What the player is fighting. A player keeps facing the last thing they used for as long as
+/// nothing else happens, so facing alone proves little.
+priv fn Watch.fight_target(w: Watch, me: Body, npcs: [Npc], people: [Person], cycle: i32) -> (sdk.TargetType, i32) {
+    let (kind, target) = facing_target(me.facing)
+    if kind == .None { return (.None, -1) }
+    let until: i32 = -1000
+    if kind == .Npc {
+        let can_attack = false
+        for npc in npcs {
+            if npc.index != target { continue }
+            can_attack = npc.can_attack
+            until = npc.body.combat_until
+        }
+        if !can_attack { return (.None, -1) }
+    } else {
+        for p in people { if p.index == target { until = p.body.combat_until } }
+    }
+    if me.combat_until > cycle || cycle - w.facing_since < FACING_CYCLES || until > cycle { (kind, target) } else { (.None, -1) }
+}
+
+pub fn item_name<C: Avatar<W>, W>(c: C, w: W, id: i32) -> str { if c.item(w, id) is .Some(item) { item.name.clone() } else { "Unknown" } }
+
+priv fn collect_items<C: Avatar<W>, W>(c: C, w: W, inventory: i32) -> Vec<sdk.InventoryItem> {
+    let out: Vec<sdk.InventoryItem> = []
+    let slots = c.slots(inventory)
+    for i in 0..slots.len() {
+        if slots[i].item <= 0 { continue }
+        let id = slots[i].item - 1
+        let item = c.item(w, id) ?? Item {}
+        out.push(sdk.InventoryItem { slot: i.to_i32(), id, name: item.name.clone(), count: slots[i].count, options_with_index: item.options.clone() })
+    }
+    out
+}
+
+/// Tiles between two drawn positions, counting diagonals as one.
+priv fn tiles_between(a: Body, b: Body) -> i32 { std.num.max((a.x - b.x).abs(), (a.z - b.z).abs()) >> 7 }
+
+priv fn option_texts(options: [sdk.MenuOption]) -> Vec<str> { [o.text.clone() for o in options] }
+
+priv fn Watch.collect_npcs(w: Watch, me: Body, npcs: [Npc], place: Place, reach: Option<Reach>, cycle: i32) -> Vec<sdk.NearbyNpc> {
+    let out: Vec<sdk.NearbyNpc> = []
+    for npc in npcs {
+        let b = npc.body
+        if b.x < 0 || b.x > EDGE || b.z < 0 || b.z > EDGE { continue }
+        let .Some(look) = npc.look else { continue }
+        // The server only tells an npc's health when it is hit, and it may have died since.
+        let fighting = b.combat_until > cycle
+        let known = fighting && b.max_health > 0
+        out.push(
+            sdk.NearbyNpc {
+                id: look.id
+                index: npc.index
+                name: look.name.clone()
+                combat_level: look.combat_level
+                x: place.base_x + (b.x >> 7)
+                z: place.base_z + (b.z >> 7)
+                tile_x: .Some(place.base_x + b.tile_x)
+                tile_z: .Some(place.base_z + b.tile_z)
+                size: .Some(look.size)
+                distance: tiles_between(b, me)
+                hp: if known { .Some(b.health) } else { .None }
+                max_hp: if known { .Some(b.max_health) } else { .None }
+                health_percent: if known { .Some((b.health * 200 + b.max_health) / (b.max_health * 2)) } else { .None }
+                target_index: b.facing
+                in_combat: b.facing != -1 || fighting
+                last_combat_tick: w.npc_combat.get_cloned(npc.index)
+                anim_id: b.anim
+                spotanim_id: b.spotanim
+                options: option_texts(look.options)
+                options_with_index: look.options.clone()
+                reachable: can_reach(reach, Goal.entity(b.tile_x, b.tile_z, look.size))
+            }
+        )
+    }
+    out.sort_by_key({ n => n.distance })
+    out
+}
+
+priv fn collect_players<C: Avatar<W>, W>(c: C, w: W, me: Body, people: [Person], place: Place, reach: Option<Reach>) -> Vec<sdk.NearbyPlayer> {
+    let out: Vec<sdk.NearbyPlayer> = []
+    for p in people {
+        if p.name.is_empty() { continue }
+        let b = p.body
+        let fighting = b.combat_until > c.cycle()
+        let (kind, target) = if fighting { facing_target(b.facing) } else { (sdk.TargetType.None, -1i32) }
+        let known = fighting && b.max_health > 0
+        out.push(
+            sdk.NearbyPlayer {
+                index: p.index
+                name: p.name.clone()
+                combat_level: p.combat_level
+                x: place.base_x + (b.x >> 7)
+                z: place.base_z + (b.z >> 7)
+                distance: tiles_between(b, me)
+                combat_target_type: .Some(kind)
+                combat_target_index: .Some(target)
+                in_combat: .Some(fighting)
+                anim_id: .Some(b.anim)
+                spotanim_id: .Some(b.spotanim)
+                weapon_id: if p.weapon >= 0 { .Some(p.weapon) } else { .None }
+                weapon_name: .Some(if p.weapon >= 0 { item_name(c, w, p.weapon) } else { "Unarmed" })
+                headicons: .Some(p.headicons)
+                hp: if known { .Some(b.health) } else { .None }
+                max_hp: if known { .Some(b.max_health) } else { .None }
+                reachable: can_reach(reach, Goal.entity(b.tile_x, b.tile_z, 1))
+            }
+        )
+    }
+    out.sort_by_key({ p => p.distance })
+    out
+}
+
+/// The tiles within `radius` of the player that are in the build area, west to east and then south
+/// to north, with how far each one is.
+priv fn tiles_near(me: Body, radius: i32) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    let (px, pz) = (me.x >> 7, me.z >> 7)
+    let r = std.num.min(radius, SCENE_SIZE)
+    for x in std.num.max(px - r, 0)..std.num.min(px + r, SCENE_SIZE - 1) + 1 {
+        for z in std.num.max(pz - r, 0)..std.num.min(pz + r, SCENE_SIZE - 1) + 1 { out.push((x, z, std.num.max((x - px).abs(), (z - pz).abs()))) }
+    }
+    out
+}
+
+/// Every named loc near the player, nearest first.
+pub fn Watch.scan_locs<C: Avatar<W>, W>(w: Watch, mut c: C, world: W, radius: i32) -> Vec<sdk.NearbyLoc> {
+    let .Some(me) = c.me(world) else { return [] }
+    let reach = w.reach(mut c, world, me)
+    collect_locs(c, world, me.body, c.place(), radius, reach)
+}
+
+priv fn collect_locs<C: Avatar<W>, W>(c: C, w: W, me: Body, place: Place, radius: i32, reach: Option<Reach>) -> Vec<sdk.NearbyLoc> {
+    let out: Vec<sdk.NearbyLoc> = []
+    for (x, z, distance) in tiles_near(me, radius) {
+        for loc in c.locs_at(w, x, z) {
+            if loc.name.is_empty() { continue }
+            let ore = if loc.scenery { rock_ore(loc.id) } else { "" }
+            out.push(
+                sdk.NearbyLoc {
+                    id: loc.id
+                    name: if ore.is_empty() { loc.name.clone() } else { "Rocks $ore ore" }
+                    x: place.base_x + x
+                    z: place.base_z + z
+                    level: place.level
+                    distance
+                    options: option_texts(loc.options)
+                    options_with_index: loc.options.clone()
+                    reachable: if loc.goal is .Some(goal) { can_reach(reach, goal) } else { .None }
+                }
+            )
+        }
+    }
+    out.sort_by_key({ l => l.distance })
+    out
+}
+
+/// What can be mined from a rock. They are all called just "Rocks".
+priv fn rock_ore(id: i32) -> str {
+    match id {
+        2090 | 2091 | 3042 => "copper"
+        2094 | 2095 | 3043 => "tin"
+        2092 | 2093 => "iron"
+        2096 | 2097 => "coal"
+        2098 | 2099 => "gold"
+        2100 | 2101 => "silver"
+        2102 | 2103 => "mithril"
+        2104 | 2105 => "adamantite"
+        2106 | 2107 => "runite"
+        2108 | 2109 => "clay"
+        2110 => "blurite"
+        2111 => "gem"
+        2491 => "rune essence"
+        _ => ""
+    }
+}
+
+/// Every item on the ground near the player, nearest first.
+pub fn Watch.scan_ground<C: Avatar<W>, W>(w: Watch, mut c: C, world: W, radius: i32) -> Vec<sdk.GroundItem> {
+    let .Some(me) = c.me(world) else { return [] }
+    let reach = w.reach(mut c, world, me)
+    collect_ground(c, world, me.body, c.place(), radius, reach)
+}
+
+priv fn collect_ground<C: Avatar<W>, W>(c: C, w: W, me: Body, place: Place, radius: i32, reach: Option<Reach>) -> Vec<sdk.GroundItem> {
+    let out: Vec<sdk.GroundItem> = []
+    for (sx, sz, distance) in tiles_near(me, radius) {
+        let stack = c.objects_at(sx, sz)
+        if stack.is_empty() { continue }
+        let reachable = can_reach(reach, Goal { x: sx, z: sz })
+        for obj in stack {
+            out.push(sdk.GroundItem { id: obj.id, name: item_name(c, w, obj.id), count: if obj.count == 0 { 1 } else { obj.count }, x: place.base_x + sx, z: place.base_z + sz, distance, reachable })
+        }
+    }
+    out.sort_by_key({ i => i.distance })
+    out
+}
+
+/// The newest chat lines, oldest first.
+priv fn Watch.collect_messages<C: Avatar<W>, W>(mut w: Watch, c: C, _world: W, name: str, tick: i32, publish: bool) -> Vec<sdk.GameMessage> {
+    let out: Vec<sdk.GameMessage> = []
+    let shown: Map<i64, Seen> = Map.new()
+    let me = strip_codes(name, false).lower()
+    let n: u64 = 0
+    while out.len() < MAX_MESSAGES {
+        let .Some(line) = c.line(n) else { break }
+        n += 1
+        if line.text.is_empty() { continue }
+        let seen = w.lines.get_cloned(line.key) ?? Seen {}
+        seen.mark(tick, publish, w.revision)
+        shown.insert(line.key, seen)
+        let sender = strip_codes(line.sender, false)
+        out.push(
+            sdk.GameMessage {
+                kind: line.kind
+                text: line.text.clone()
+                tick: seen.tick ?? tick
+                observation_id: seen_revision(seen)
+                from_self: line.kind == CHAT_PRIVATE_OUT || (!sender.is_empty() && sender.lower() == me)
+                sender
+            }
+        )
+    }
+    w.lines = move shown
+    out.reverse()
+    out
+}
+
+priv fn Watch.collect_dialogs(mut w: Watch, tick: i32, publish: bool) -> Vec<sdk.DialogEntry> {
+    let revision = w.revision
+    for d in mut w.dialogs { d.first_seen.mark(tick, publish, revision) }
+    let out = [sdk.DialogEntry { text: d.text.clone(), tick: d.first_seen.tick ?? tick, observation_id: seen_revision(d.first_seen), interface_id: d.interface_id } for d in w.dialogs]
+    out.reverse()
+    out
+}
+
+/// Remembers the open dialog's text, once per interface.
+priv fn Watch.capture_dialog<C: Avatar<W>, W>(mut w: Watch, c: C, world: W) {
+    let id = c.screens().chat
+    if id == -1 || id == w.last_dialog { return }
+    let text = dialog_text(c, world)
+    if text.is_empty() { return }
+    w.dialogs.push(DialogPage { text, interface_id: id })
+    if w.dialogs.len() > MAX_DIALOGS { w.dialogs.drop_front(1) }
+    w.last_dialog = id
+}
+
+/// The offer of a shop at its usual stock. It charges and pays a share of what an item is worth.
+priv fn shop_price(cost: i32, share: i32) -> i32 {
+    let price = cost.to_i64() * std.num.max(100, share).to_i64() / 1000
+    std.num.min(price, ALL.to_i64()).to_i32()
+}
+
+priv fn or_default(value: i32, default: i32) -> i32 { if value == 0 { default } else { value } }
+
+priv fn collect_shop<C: Avatar<W>, W>(c: C, w: W) -> sdk.ShopState {
+    if !c.shop_open() { return sdk.ShopState {} }
+    let config = sdk.ShopConfig { buy_multiplier: or_default(c.setting(VAR_SHOP_BUYS_AT), 60), sell_multiplier: or_default(c.setting(VAR_SHOP_SELLS_AT), 100), haggle: or_default(c.setting(VAR_SHOP_HAGGLE), 10) }
+    sdk.ShopState {
+        is_open: true
+        title: c.text(w, SHOP_TITLE)
+        shop_items: shop_items(c, w, SHOP_ITEMS, config)
+        player_items: shop_items(c, w, SHOP_BACKPACK, config)
+        shop_config: .Some(config)
+    }
+}
+
+priv fn shop_items<C: Avatar<W>, W>(c: C, w: W, inventory: i32, config: sdk.ShopConfig) -> Vec<sdk.ShopItem> {
+    let out: Vec<sdk.ShopItem> = []
+    for item in trade_items(c, w, inventory) {
+        let cost = if c.item(w, item.id) is .Some(i) { or_default(i.cost, 1) } else { 1 }
+        out.push(
+            sdk.ShopItem {
+                slot: item.slot
+                id: item.id
+                name: item.name.clone()
+                count: item.count
+                base_cost: cost
+                buy_price: std.num.max(shop_price(cost, config.sell_multiplier), 1)
+                sell_price: shop_price(cost, config.buy_multiplier)
+            }
+        )
+    }
+    out
+}
+
+priv fn collect_bank<C: Avatar<W>, W>(c: C, w: W) -> sdk.BankState {
+    let open = c.bank_open()
+    let items: Vec<sdk.BankItem> = []
+    if open {
+        let slots = c.slots(BANK_ITEMS)
+        for i in 0..slots.len() {
+            if slots[i].item <= 0 { continue }
+            let id = slots[i].item - 1
+            let known = c.item(w, id) ?? Item {}
+            let name = if known.name == "Unknown" { c.bank_name(id) } else { known.name.clone() }
+            items.push(sdk.BankItem { slot: i.to_i32(), id, name, count: slots[i].count })
+        }
+    }
+    sdk.BankState { is_open: open, items, note_mode: c.setting(VAR_BANK_NOTES) == 1 }
+}
+
+priv fn trade_items<C: Avatar<W>, W>(c: C, w: W, inventory: i32) -> Vec<sdk.TradeItem> {
+    let out: Vec<sdk.TradeItem> = []
+    let slots = c.slots(inventory)
+    for i in 0..slots.len() {
+        if slots[i].item > 0 { out.push(sdk.TradeItem { slot: i.to_i32(), id: slots[i].item - 1, name: item_name(c, w, slots[i].item - 1), count: slots[i].count }) }
+    }
+    out
+}
+
+/// The items in the layout of the confirm screen that is in use.
+priv fn confirm_items<C: Avatar<W>, W>(c: C, w: W, layouts: [i32; 2]) -> Vec<sdk.TradeItem> {
+    let small = trade_items(c, w, layouts[0])
+    if small.is_empty() { trade_items(c, w, layouts[1]) } else { small }
+}
+
+priv fn collect_trade<C: Avatar<W>, W>(c: C, w: W) -> sdk.TradeState {
+    let main = c.screens().main
+    let offering = main == TRADE_OFFER
+    if !offering && main != TRADE_CONFIRM { return sdk.TradeState {} }
+    let status = c.text(w, if offering { TRADE_OFFER_STATUS } else { TRADE_CONFIRM_STATUS }).lower()
+    sdk.TradeState {
+        is_open: true
+        screen: .Some(if offering { .Offer } else { .Confirm })
+        partner: trade_partner(c.text(w, TRADE_PARTNER))
+        my_offer: if offering { trade_items(c, w, TRADE_OFFER_MINE) } else { confirm_items(c, w, TRADE_CONFIRM_MINE) }
+        their_offer: if offering { trade_items(c, w, TRADE_OFFER_THEIRS) } else { confirm_items(c, w, TRADE_CONFIRM_THEIRS) }
+        my_accepted: status.contains("waiting for other player")
+        partner_accepted: status.contains("other player has accepted")
+    }
+}
+
+/// The name after "Trading With:".
+priv fn trade_partner(title: str) -> Option<str> {
+    let head = "trading with:"
+    if !title.lower().starts_with(head) { return .None }
+    let name = title[head.len()..].trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+priv fn collect_prayers<C: Avatar<W>, W>(c: C, w: W, vitals: Vitals) -> sdk.PrayerState {
+    let active = Vec.filled<bool>(PRAYER_COUNT, false)
+    let buttons = c.prayers(w)
+    for i in 0..buttons.len() { if i < PRAYER_COUNT { active[i] = c.setting(buttons[i].1) == 1 } }
+    sdk.PrayerState { active_prayers: active, prayer_points: at(vitals.levels, PRAYER), prayer_level: at(vitals.base_levels, PRAYER) }
+}
+
+/// Dates the server's "stop walking" packets. One that comes while the player stands still means
+/// that the server refused something. Only the first state of a tick counts.
+priv fn Watch.collect_feedback(mut w: Watch, me: Option<Person>, count: i32, tick: i32) -> sdk.OpFeedbackState {
+    let (x, z) = if me is .Some(m) { (m.body.x >> 7, m.body.z >> 7) } else { (0i32, 0i32) }
+    if tick != w.feedback_tick {
+        if w.feedback_tick != -1 && count > w.flags_cleared {
+            w.flag_tick = tick
+            if x == w.tile_x && z == w.tile_z {
+                w.rejected += count - w.flags_cleared
+                w.rejected_tick = tick
+            }
+        }
+        w.feedback_tick = tick
+        w.flags_cleared = count
+        w.tile_x = x
+        w.tile_z = z
+    }
+    sdk.OpFeedbackState { map_flag_unset_count: count, last_map_flag_unset_tick: w.flag_tick, op_rejected_count: w.rejected, last_op_rejected_tick: w.rejected_tick }
+}

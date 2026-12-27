@@ -105,6 +105,22 @@ test "the collision export lists tiles, zones and doors" {
     }
 }
 
+test "the map page starts the client's map module" {
+    provide { std.sys.Fs = std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/site/out/standard")?
+        std.sys.Fs.write("/site/out/standard/host.js", [1])?
+        std.sys.Fs.write("/site/out/standard/mapview.wasm", [2])?
+        let c = Config { public_dir: "/site/public", webclient_out: "/site/out" }
+        let page = static_page(Ask { path: "/mapview" }) ?? http.Response.empty(0)
+        assert page.status == 200 && page.content_type.starts_with("text/html")
+        for (path, kind) in [("/client/host.js", "application/javascript"), ("/client/mapview.wasm", "application/wasm")] {
+            assert body_of(page).contains("'$path'")
+            let file = public_file(c, Ask { path: path.clone() }) ?? http.Response.empty(0)
+            assert file.status == 200 && file.content_type == kind
+        }
+    }
+}
+
 test "files outside the public directory stay out of reach" {
     provide { std.sys.Fs = std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/site/public/img")?

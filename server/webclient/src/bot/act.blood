@@ -1,0 +1,243 @@
+namespace client
+
+// Doing what a bot asks. Unlike a click, this sends the packet even when no route was found: whether
+// something is in range is for the server to say.
+
+priv const OP_OBJ: [i32; 5] = [OUT_OPOBJ1, OUT_OPOBJ2, OUT_OPOBJ3, OUT_OPOBJ4, OUT_OPOBJ5]
+priv const OP_NPC: [i32; 5] = [OUT_OPNPC1, OUT_OPNPC2, OUT_OPNPC3, OUT_OPNPC4, OUT_OPNPC5]
+priv const OP_LOC: [i32; 5] = [OUT_OPLOC1, OUT_OPLOC2, OUT_OPLOC3, OUT_OPLOC4, OUT_OPLOC5]
+priv const OP_PLAYER: [i32; 5] = [OUT_OPPLAYER1, OUT_OPPLAYER2, OUT_OPPLAYER3, OUT_OPPLAYER4, OUT_OPPLAYER5]
+priv const OP_HELD: [i32; 5] = [OUT_OPHELD1, OUT_OPHELD2, OUT_OPHELD3, OUT_OPHELD4, OUT_OPHELD5]
+priv const OP_INV: [i32; 5] = [OUT_INV_BUTTON1, OUT_INV_BUTTON2, OUT_INV_BUTTON3, OUT_INV_BUTTON4, OUT_INV_BUTTON5]
+
+/// Where the cross of a walk goes when its end is not on the screen.
+priv const MIDDLE: (i32, i32) = (256, 166)
+priv const WALK_CROSS: i32 = 1
+priv const ACTION_CROSS: i32 = 2
+
+priv fn refused(reason: str) -> bridge.Sent { .Refused { reason: reason.clone() } }
+
+/// The packet for option `option` of five.
+priv fn pick(ops: [i32; 5], option: i32) -> i32 { ops[(std.num.clamp(option, 1, 5) - 1).to_u64()] }
+
+pub fn Client.send_all(mut c: Client, op: i32, values: [i32]) {
+    c.send(op)
+    for v in values { c.out.p2(v) }
+}
+
+/// In the game, with a character to walk.
+pub fn Client.plays(c: Client) -> bool { c.ingame && c.me().is_some() }
+
+/// The square of the loaded area for one of the world, if it has it.
+pub fn Client.square_of(c: Client, x: i32, z: i32) -> Option<(i32, i32)> {
+    let sx = x.to_i64() - c.base_x.to_i64()
+    let sz = z.to_i64() - c.base_z.to_i64()
+    let end = AREA.to_i64()
+    if sx < 0 || sz < 0 || sx >= end || sz >= end { return .None }
+    .Some((sx.to_i32(), sz.to_i32()))
+}
+
+pub fn Client.go_beside(mut c: Client, x: i32, z: i32, size: i32) -> bool { c.walk_to(Goal { x, z, width: size, length: size }, OUT_MOVE_OPCLICK) }
+
+/// Walks to a square of the world, or as far towards it as the loaded area goes.
+pub fn Client.bot_walk(mut c: Client, x: i32, z: i32) -> bridge.Walk {
+    if !c.plays() { return bridge.Walk {} }
+    let sx = x.to_i64() - c.base_x.to_i64()
+    let sz = z.to_i64() - c.base_z.to_i64()
+    // The outermost squares are always blocked.
+    let last = AREA.to_i64() - 2
+    let goal = Goal { x: std.num.clamp(sx, 1, last).to_i32(), z: std.num.clamp(sz, 1, last).to_i32(), near: true }
+    let moved = c.walk_to(goal, OUT_MOVE_GAMECLICK)
+    if moved { c.mark(c.spot_of(x, z) ?? MIDDLE, WALK_CROSS) }
+    bridge.Walk { moved, out_of_range: goal.x.to_i64() != sx || goal.z.to_i64() != sz }
+}
+
+// Crosses, which show whoever watches what the bot clicks.
+
+pub fn Client.mark(mut c: Client, spot: (i32, i32), mode: i32) {
+    c.cross_x = spot.0
+    c.cross_y = spot.1
+    c.cross_mode = mode
+    c.cross_cycle = 0
+}
+
+/// Where the middle of a square of the world is on the screen.
+pub fn Client.spot_of(c: Client, x: i32, z: i32) -> Option<(i32, i32)> {
+    let .Some((sx, sz)) = c.square_of(x, z) else { return .None }
+    c.on_screen(sx * 128 + 64, sz * 128 + 64, 0)
+}
+
+// People and npcs.
+
+pub fn Client.bot_use_npc(mut c: Client, index: i32, op: i32, extra: [i32]) -> bridge.Sent {
+    let .Some(at) = c.cast.npcs.find(index) else { return refused("target_not_found") }
+    let n: view Npc = c.cast.npcs.slab.items[at]
+    let size = c.cast.lib.kinds.npcs.at(n.kind).size
+    let (x, z) = (n.body.route_x[0], n.body.route_z[0])
+    let spot = c.on_screen(n.body.x, n.body.z, n.body.height / 2)
+    c.send_use(index, .Some(Goal { x, z, width: size, length: size }), spot, op, extra)
+}
+
+/// Without `approach` the player stays put, for what works from afar.
+pub fn Client.bot_use_player(mut c: Client, index: i32, approach: bool, op: i32, extra: [i32]) -> bridge.Sent {
+    let .Some(at) = c.cast.players.find(index) else { return refused("target_not_found") }
+    let b: view Body = c.cast.players.slab.items[at].body
+    let goal: Option<Goal> = if approach { .Some(Goal { x: b.route_x[0], z: b.route_z[0], width: 1, length: 1 }) } else { .None }
+    let spot = c.on_screen(b.x, b.z, b.height / 2)
+    c.send_use(index, goal, spot, op, extra)
+}
+
+priv fn Client.send_use(mut c: Client, index: i32, goal: Option<Goal>, spot: Option<(i32, i32)>, op: i32, extra: [i32]) -> bridge.Sent {
+    let ok = if goal is .Some(g) { c.walk_to(g, OUT_MOVE_OPCLICK) } else { false }
+    c.send_all(op, [index])
+    for v in extra { c.out.p2(v) }
+    if spot is .Some(p) { c.mark(p, ACTION_CROSS) }
+    bridge.routed(ok)
+}
+
+// Locs.
+
+/// Where to stand to use loc `id` on a square, or nothing when it is not there.
+pub fn Client.loc_goal(c: Client, x: i32, z: i32, id: i32) -> Option<bridge.Goal> {
+    for code in [c.world.wall_code(c.level, x, z), c.world.decor_code(c.level, x, z), c.world.scenery_code(c.level, x, z), c.world.ground_decor_code(c.level, x, z)] {
+        if code == 0 || code >> 14 & 0x7fff != id { continue }
+        let info = c.world.info_of(c.level, x, z, code)
+        if info != -1 { return .Some(c.shape_goal(x, z, id, info & 31, info >> 6 & 3)) }
+    }
+    .None
+}
+
+/// Walls are used across the edge they stand on, and everything else from around it.
+pub fn Client.shape_goal(c: Client, x: i32, z: i32, id: i32, shape: i32, angle: i32) -> bridge.Goal {
+    if shape != CENTREPIECE && shape != CENTREPIECE_DIAGONAL && shape != GROUND_DECOR { return bridge.Goal { x, z, wall: shape + 1, angle } }
+    let l: view LocType = c.cast.lib.kinds.locs.at(id)
+    let sideways = angle == NORTH || angle == SOUTH
+    let sides = l.forceapproach
+    bridge.Goal {
+        x
+        z
+        width: if sideways { l.length } else { l.width }
+        length: if sideways { l.width } else { l.length }
+        blocked_sides: if angle == 0 { sides } else { (sides << angle & 15) + (sides >> (4 - angle)) }
+    }
+}
+
+pub fn Client.act_on_loc(mut c: Client, x: i32, z: i32, id: i32, op: i32, extra: [i32]) -> bridge.Sent {
+    let .Some((sx, sz)) = c.square_of(x, z) else { return refused("out_of_scene") }
+    if !c.cast.lib.kinds.locs.has(id) { return refused("target_not_found") }
+    let g = c.loc_goal(sx, sz, id) ?? c.shape_goal(sx, sz, id, CENTREPIECE, 0)
+    let ok = c.walk_to(Goal { x: g.x, z: g.z, width: g.width, length: g.length, closed: g.blocked_sides, shape: g.wall - 1, angle: g.angle }, OUT_MOVE_OPCLICK)
+    c.send_all(op, [x, z, id])
+    for v in extra { c.out.p2(v) }
+    if c.spot_of(x, z) is .Some(p) { c.mark(p, ACTION_CROSS) }
+    bridge.routed(ok)
+}
+
+// Items.
+
+/// The item in a slot of an interface, or nothing when it is empty.
+pub fn Client.item_in(c: Client, inventory: i32, slot: i32) -> Option<i32> {
+    let slots: view Vec<Slot> = c.ui.all.at(inventory).slots
+    let at = slot.to_u64()
+    if slot < 0 || at >= slots.len() || slots[at].obj <= 0 { return .None }
+    let id = slots[at].obj - 1
+    if c.cast.lib.kinds.objs.has(id) { .Some(id) } else { .None }
+}
+
+/// Picks an option of the item in a slot. False when the slot is empty.
+pub fn Client.click_item(mut c: Client, ops: [i32; 5], inventory: i32, slot: i32, option: i32) -> bool {
+    if !c.ingame || !bridge.option_ok(option) { return false }
+    let .Some(item) = c.item_in(inventory, slot) else { return false }
+    c.send_all(pick(ops, option), [item, slot, inventory])
+    true
+}
+
+/// Shops sell 1, 5 or 10, and 1 when asked for anything else.
+priv fn shop_choice(amount: i32) -> i32 { match amount { 5 => 3, 10 => 4, _ => 2 } }
+
+// Chat.
+
+/// The size of a command goes in one byte.
+priv const MAX_COMMAND: u64 = 254
+
+/// How others see a message, and whether the censor changed it.
+pub fn Client.seen_as(c: Client, text: str) -> (str, bool) {
+    let cased = rscache.to_sentence_case(text)
+    let seen = c.censor(cased)
+    let filtered = seen != cased
+    (move seen, filtered)
+}
+
+/// Says something in public. Text that starts with `::` is a command.
+pub fn Client.bot_say(mut c: Client, message: str) -> bridge.Said {
+    let .Some(me) = c.me() else { return bridge.Said {} }
+    if !c.ingame { return bridge.Said {} }
+    if message.starts_with("::") {
+        let (command, truncated) = bridge.cut_text(message[2..], MAX_COMMAND)
+        if truncated { return bridge.Said {} }
+        c.send(OUT_CLIENT_CHEAT)
+        c.out.p1(0)
+        let start = c.out.pos
+        c.out.pjstr(command)
+        c.out.psize1(c.out.pos - start)
+        return bridge.Said { ok: true, text: message.clone() }
+    }
+    let (text, truncated) = bridge.cut_text(message, c.setup.max_message)
+    c.send(OUT_MESSAGE_PUBLIC)
+    c.out.p1(0)
+    let start = c.out.pos
+    c.out.p1(0)
+    c.out.p1(0)
+    rscache.pack_words(mut c.out, text, c.setup.max_message)
+    c.out.psize1(c.out.pos - start)
+    let (seen, filtered) = c.seen_as(text)
+    c.cast.players.slab.items[me].body.say(seen, 0, 0, 150)
+    c.add_line(LINE_PUBLIC, seen, c.own_name())
+    bridge.Said { ok: true, truncated, filtered, text: move seen }
+}
+
+/// Sends a private message. The other player need not be a friend.
+pub fn Client.bot_tell(mut c: Client, name: str, message: str) -> bridge.Said {
+    let to = rsio.to_base37(name)
+    if !c.ingame || to == 0 { return bridge.Said {} }
+    let (text, truncated) = bridge.cut_text(message, c.setup.max_message)
+    c.send(OUT_MESSAGE_PRIVATE)
+    c.out.p1(0)
+    let start = c.out.pos
+    c.out.p8(to)
+    rscache.pack_words(mut c.out, text, c.setup.max_message)
+    c.out.psize1(c.out.pos - start)
+    let (seen, filtered) = c.seen_as(text)
+    c.add_line(LINE_PRIVATE_SENT, seen, name_of(to))
+    bridge.Said { ok: true, truncated, filtered, text: move seen }
+}
+
+// The character's looks.
+
+/// Saves the looks and presses the button that leaves the design screen. Other interfaces have such a
+/// button too, so the one in the open interface comes first.
+pub fn Client.keep_design(mut c: Client) -> bool {
+    if !c.ingame { return false }
+    c.send_design()
+    let accept: i32 = -1
+    for com in c.ui.all.rows {
+        if com.client_code != CC_ACCEPT_DESIGN { continue }
+        if c.main_modal != -1 && (com.layer == c.main_modal || com.id == c.main_modal) {
+            accept = com.id
+            break
+        }
+        if accept == -1 { accept = com.id }
+    }
+    if accept != -1 { c.send_all(OUT_IF_BUTTON, [accept]) }
+    true
+}
+
+pub fn Client.shuffle_design(mut c: Client) {
+    c.design_male = c.cast.random.below(2) == 0
+    c.check_design()
+    for part in 0..7u64 {
+        let kits = [k for k in 0..c.cast.lib.kinds.idks.rows.len().to_i32() if c.fits(k, part.to_i32())]
+        if !kits.is_empty() { c.design_parts[part] = kits[c.cast.random.below(kits.len().to_i32()).to_u64()] }
+    }
+    for i in 0..COLOUR_COUNTS.len() { c.design_colours[i] = c.cast.random.below(COLOUR_COUNTS[i]) }
+}

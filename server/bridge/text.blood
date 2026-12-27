@@ -1,0 +1,66 @@
+namespace bridge
+
+pub fn name_or_unknown(name: Option<str>) -> str {
+    if name is .Some(n) && !n.is_empty() { n.clone() } else { "Unknown" }
+}
+
+/// Menu options with their numbers from 1, leaving out missing, empty and `hidden` ones.
+pub fn menu_options(ops: [Option<str>]) -> Vec<sdk.MenuOption> {
+    let out: Vec<sdk.MenuOption> = []
+    for i in 0..ops.len() {
+        if ops[i] is .Some(text) && !text.is_empty() && text.lower() != "hidden" {
+            out.push(sdk.MenuOption { text: text.clone(), op_index: i.to_i32() + 1 })
+        }
+    }
+    out
+}
+
+/// Removes colour and crown codes such as `@cr1@`. With `short`, only three-letter ones.
+pub fn strip_codes(text: str, short: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '@' {
+            let end = i + 1
+            while end < text.len() && is_word_byte(text.byte(end)) { end += 1 }
+            let size = end - i - 1
+            if end < text.len() && text.byte(end) == '@' && (if short { size == 3 } else { size > 0 }) {
+                i = end + 1
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn is_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// `text` without spaces at its ends, and with one wherever it has several.
+pub fn single_spaced(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let space = true
+    for c: u32 in text.chars() {
+        let blank = c == ' ' || c == '\n' || c == '\t'
+        if blank && space { continue }
+        let _ = out.push_scalar(c)
+        space = blank
+    }
+    (std.bytes.Bytes.into_str_lossy(move out)).trim()
+}
+
+/// Component text on one line, without colour codes.
+pub fn plain_text(text: str) -> str { single_spaced(strip_codes(text, true)) }
+
+/// Text cut to a number of characters, and whether anything was cut.
+pub fn cut_text(text: str, limit: u64) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for c: u32 in text.chars() {
+        if count == limit { return (std.bytes.Bytes.into_str_lossy(move out), true) }
+        let _ = out.push_scalar(c)
+        count += 1
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), false)
+}

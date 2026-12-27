@@ -1,0 +1,271 @@
+// The web server's view of the world. The world belongs to one thread and the web server has others,
+// so what these ask waits for the world's thread, which looks for questions many times a tick.
+
+namespace engine
+
+/// Where the web server's questions meet the world. Make one, provide [[Window]] with it, let the
+/// world's thread open and serve it, and release it at the end.
+pub struct WorldWindow { priv inner: std.sync.Shared<WindowState> }
+
+priv struct WindowState {
+    desk: Mutex<Desk>
+    memory: Mutex<MemoryLog>
+    bell: std.sync.Semaphore
+}
+
+priv struct Desk {
+    /// Whether the world's thread is there to answer.
+    open: bool = false
+    next: u64 = 1
+    asked: Vec<(u64, Question)> = []
+    answers: Map<u64, Answer> = Map.new()
+    online: u64 = 0
+    positions: str = "[]"
+    /// When the positions were made, in milliseconds since 1970.
+    positions_at: Option<i64> = .None
+    /// A copy of the map, there while someone reads it.
+    map: Option<MapCopy> = .None
+    /// The ticks since it was read.
+    map_idle: i32 = 0
+    /// When the last memory sample was taken, in milliseconds of the monotonic clock.
+    sampled_at: Option<u64> = .None
+}
+
+priv enum Question {
+    Positions
+    TickStats
+    Metrics
+    Memory { history: bool }
+    Outdated { name: str }
+    Ironman { name: str }
+    Map
+}
+
+priv enum Answer {
+    Text(str)
+    Outdated(Option<web.OutdatedClient>)
+    Ironman(Option<web.LiveIronman>)
+    /// It is on the desk.
+    Ready
+}
+
+/// What an export of the map needs.
+priv struct MapCopy {
+    collision: routefinder.Collision
+    locs: Vec<web.DoorLoc>
+}
+
+/// How long the positions stay good.
+priv const POSITIONS_MS: i64 = 1000
+/// How long a question may wait, in rounds of `ROUND_MS`. The world answers sooner unless it hangs.
+priv const ROUNDS: u64 = 500
+priv const ROUND_MS: i64 = 20
+/// How many ticks the copy of the map outlives its last use.
+priv const MAP_TICKS: i32 = 100
+
+pub fn WorldWindow.new(move memory: MemoryLog) -> WorldWindow {
+    WorldWindow { inner: std.sync.Shared.new(WindowState { desk: Mutex.new(Desk {}), memory: Mutex.new(move memory), bell: std.sync.Semaphore.new(0) }) }
+}
+
+pub fn WorldWindow.release(move x: WorldWindow) {
+    let WorldWindow { inner } = move x
+    inner.release_with { move state =>
+        let WindowState { desk, memory, bell: _ } = move state
+        let _ = Mutex.into_inner(move desk)
+        let _ = Mutex.into_inner(move memory)
+    }
+}
+
+priv fn at_desk<R: ?Discard>(x: WorldWindow, body: (mut Desk) -> R) -> R { x.inner.with { s => Mutex.with(s.desk, body) } }
+
+/// Lets the web server ask from here on. Until then, and after `close`, it hears of an empty world.
+pub fn WorldWindow.open(x: WorldWindow) { at_desk(x) { mut k => k.open = true } }
+
+pub fn WorldWindow.close(x: WorldWindow) { at_desk(x) { mut k => k.open = false } }
+
+/// The positions, unless they are too old or the clock went back since.
+priv fn Desk.fresh_positions(k: Desk, now: i64) -> Option<str> {
+    if k.positions_at is .Some(at) && now >= at && now - at < POSITIONS_MS { .Some(k.positions.clone()) } else { .None }
+}
+
+/// Asks the world's thread, and waits for its answer.
+priv fn ask_world(x: WorldWindow, question: Question) -> Option<Answer> {
+    let ticket: u64 = at_desk(x) { mut k =>
+        if !k.open { return 0 }
+        let n = k.next
+        k.next += 1
+        k.asked.push((n, question.clone()))
+        n
+    }
+    if ticket == 0 { return .None }
+    for _ in 0..ROUNDS {
+        // Someone else's bell may wake this one, and the other way round, so nobody sleeps for long.
+        let _ = x.inner.with { s => s.bell.acquire_timeout(1, std.time.millis(ROUND_MS)) }
+        let open = true
+        let answer = at_desk(x) { mut k =>
+            open = k.open
+            k.answers.remove(ticket)
+        }
+        if answer.is_some() || !open { return answer }
+    }
+    at_desk(x) { mut k =>
+        k.asked.retain { q => q.0 != ticket }
+        let _ = k.answers.remove(ticket)
+    }
+    .None
+}
+
+priv fn ask_for_text(x: WorldWindow, question: Question, other: str) -> str { if ask_world(x, question) is .Some(.Text(text)) { text } else { other.clone() } }
+
+/// Lets `read` look at the map, for which the world's thread makes a copy first. Without a world
+/// there is none to look at.
+priv fn read_map(x: WorldWindow, read: (MapCopy) -> ()) {
+    for _ in 0..2 {
+        let there = at_desk(x) { mut k =>
+            k.map_idle = 0
+            if k.map is .Some(map) { read(map) }
+            k.map.is_some()
+        }
+        if there || ask_world(x, .Map).is_none() { return }
+    }
+}
+
+priv fn positions_of(x: WorldWindow, now: i64) -> str {
+    let kept: Option<str> = at_desk(x) { k => k.fresh_positions(now) }
+    kept ?? ask_for_text(x, .Positions, "[]")
+}
+
+/// Puts the collision flags of the zone at a tile in `flags`, unless there is no such zone.
+priv fn read_zone(x: WorldWindow, west: i32, south: i32, level: i32, mut flags: Vec<i32>) -> bool {
+    let found = false
+    read_map(x) { m =>
+        if !m.collision.is_allocated(west, south, level) { return }
+        flags = [m.collision.get(west + (i >> 3), south + (i & 7), level).cast_signed() for i in 0i32..64]
+        found = true
+    }
+    found
+}
+
+priv fn read_door(x: WorldWindow, id: i32) -> Option<web.DoorLoc> {
+    let found: Option<web.DoorLoc> = .None
+    read_map(x) { m => if id >= 0 && id.to_u64() < m.locs.len() { found = .Some(m.locs[id.to_u64()]) } }
+    found
+}
+
+/// The world as the web server sees it through `x`.
+pub layer Window(x: WorldWindow): web.World needs { std.sys.Clock } {
+    fn player_count() -> u64 { at_desk(x) { k => k.online } }
+    fn positions_json() -> str { positions_of(x, wall_ms()) }
+    fn tick_stats_json() -> str { ask_for_text(x, .TickStats, "{}") }
+    fn outdated_client(name: str) -> Option<web.OutdatedClient> {
+        if ask_world(x, .Outdated { name: name.clone() }) is .Some(.Outdated(client)) { client } else { .None }
+    }
+    fn metrics() -> str { ask_for_text(x, .Metrics, "") }
+    fn memory_json(history: bool) -> str { ask_for_text(x, .Memory { history }, "{}") }
+    fn zone_flags(x_tile: i32, z: i32, level: i32, mut flags: Vec<i32>) -> bool { read_zone(x, x_tile, z, level, mut flags) }
+    fn door_loc(id: i32) -> Option<web.DoorLoc> { read_door(x, id) }
+}
+
+/// Who is online, likewise.
+pub layer WindowOnPlayers(x: WorldWindow): web.OnlinePlayers {
+    fn ironman(safe_name: str) -> Option<web.LiveIronman> {
+        if ask_world(x, .Ironman { name: safe_name.clone() }) is .Some(.Ironman(player)) { player } else { .None }
+    }
+}
+
+/// Notes how many are online, and forgets what nobody asks for any more. For once a tick.
+pub fn World.note_for_web(w: World, x: WorldWindow) {
+    let online = w.player_count().to_u64()
+    at_desk(x) { mut k =>
+        k.online = online
+        k.map_idle += 1
+        if k.map_idle > MAP_TICKS { k.map = .None }
+    }
+}
+
+/// Answers what the web server asked since the last time, and samples the memory when that is due.
+pub fn World.serve_web(w: World, d: GameData, x: WorldWindow, logins: std.sync.Shared<std.sync.Mutex<accounts.LoginTimes>>) needs { web.Sockets, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now() / 1_000_000
+    let sample = false
+    let asked = at_desk(x) { mut k =>
+        if k.sampled_at.is_none() || now - (k.sampled_at ?? 0) >= MEMORY_SAMPLE_MS {
+            k.sampled_at = .Some(now)
+            sample = true
+        }
+        std.mem.replace(mut k.asked, [])
+    }
+    if sample {
+        let context = w.memory_context()
+        x.inner.with { s => Mutex.with(s.memory) { mut log => log.record(context) } }
+    }
+    for (ticket, question) in asked {
+        let answer: Answer = match question {
+            .Positions => {
+                let text = w.positions_json()
+                let at = wall_ms()
+                at_desk(x) { mut k =>
+                    k.positions = text.clone()
+                    k.positions_at = .Some(at)
+                }
+                .Text(text)
+            }
+            .TickStats => {
+                let stats = w.tick_stats()
+                .Text("${stats[..stats.len() - 1]},\"rssMB\":${proc_bytes(read_proc("/proc/self/status"), "VmRSS") >> 20}}")
+            }
+            .Metrics => .Text("${w.figures.metrics.text(d.config.node.id)}${process_metrics(d.config.node.id)}\n${logins.with { s => Mutex.with(s) { t => t.metrics() } }}")
+            .Memory { history } => {
+                let context = w.memory_context()
+                .Text(x.inner.with { s => Mutex.with(s.memory) { log => log.json(context, history) } })
+            }
+            .Outdated { name } => .Outdated(w.outdated.get(name, wall_ms()))
+            .Ironman { name } => .Ironman(w.ironman_of(name))
+            .Map => {
+                let copy = MapCopy { collision: w.ground.collision.clone(), locs: [door_loc_of(l) for l in d.cache.locs.all] }
+                at_desk(x) { mut k => k.map = .Some(copy.clone()) }
+                .Ready
+            }
+        }
+        at_desk(x) { mut k => k.answers.insert(ticket, answer.clone()) }
+    }
+    if !asked.is_empty() { x.inner.with { s => s.bell.release(asked.len()) } }
+}
+
+priv fn door_loc_of(l: rscache.LocType) -> web.DoorLoc {
+    web.DoorLoc { blockwalk: l.blockwalk, blockrange: l.blockrange, width: l.width, length: l.length, opens: l.op.any({ o => o is .Some(text) && std.text.ascii_lower_str(text) == "open" }) }
+}
+
+/// Where everyone is, hidden or not.
+priv fn World.positions_json(w: World) -> str {
+    let rows: Vec<str> = []
+    for p in w.online() {
+        let who = w.players[p]
+        rows.push("{\"x\":${who.mob.at.x},\"z\":${who.mob.at.z},\"level\":${who.mob.at.level},\"name\":${std.json.encode(who.display_name)}}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// How a player who is online stands as an iron man.
+priv fn World.ironman_of(w: World, name: str) -> Option<web.LiveIronman> {
+    let who = w.players[w.player_by_name(rsio.to_base37(name))?]
+    .Some(web.LiveIronman {
+        username: who.username.clone(), staff_level: who.staff_level, ironman: who.ironman.eligible, reason: engine.ironman_reason.name(who.ironman.reason)
+        pvp_xp_tenths: who.ironman.pvp_xp.to_i64(), shop_advantage_gp: who.ironman.shop_advantage.to_i64()
+    })
+}
+
+/// What the world was doing, for the memory report.
+priv fn World.memory_context(w: World) -> std.json.Value needs { web.Sockets } {
+    let queues = web.Sockets.pressure()
+    let network = std.json.object()
+    for (name, n) in [
+        ("connections", queues.connections), ("bufferedBytes", queues.buffered_bytes),
+        ("peakBufferedBytes", queues.peak_buffered_bytes), ("closedForPressure", queues.closed_for_pressure),
+    ] { network.push(name, std.json.Value.from_i64(n.to_i64())) }
+    let o = std.json.object()
+    o.push("tick", std.json.Value.from_i64(w.tick.to_i64()))
+    o.push("players", std.json.Value.from_i64(w.player_count().to_i64()))
+    o.push("pendingLogins", std.json.Value.from_i64(w.arrivals.len().to_i64()))
+    o.push("network", (move network).finish())
+    (move o).finish()
+}

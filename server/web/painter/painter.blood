@@ -1,0 +1,51 @@
+namespace web.painter
+
+/// Draws with a `mapview.Viewer`, which it makes from the files in `pack_dir` for the first picture.
+/// Files that cannot be read are tried again for the next one.
+pub layer FromModels(pack_dir: str): web.SpritePainter needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ready: Mutex<Option<mapview.Viewer>> = Mutex.new(.None)
+
+    fn draw(job: web.SpriteJob) -> web.Drawing {
+        Mutex.with(ready) { mut v =>
+            if v.is_none() {
+                match open_viewer(pack_dir) {
+                    .Ok(made) => { v = .Some(made) }
+                    .Err(why) => return .Failed(why)
+                }
+            }
+            let .Some(viewer) = std.mem.replace(mut v, .None) else { return .Nothing }
+            let drawing = paint(mut viewer, job)
+            v = .Some(move viewer)
+            drawing
+        }
+    }
+}
+
+priv fn open_viewer(pack_dir: str) -> Result<mapview.Viewer, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let files: Vec<Vec<u8>> = []
+    for name in ["client/config", "client/textures", "client/versionlist", "ondemand.zip"] {
+        match (try std.sys.Fs.read("$pack_dir/$name")) {
+            .Ok(bytes) => files.push(bytes)
+            .Err(_) => return .Err("cannot read $pack_dir/$name")
+        }
+    }
+    match (try mapview.Viewer.new(files[0], files[1], files[2], files[3])) {
+        .Ok(v) => {
+            std.sys.Stdio.eprintln("[sprites] viewer ready in ${(std.sys.Clock.now() - start) / 1_000_000}ms")
+            .Ok(v)
+        }
+        .Err(_) => .Err("damaged client files in $pack_dir")
+    }
+}
+
+priv fn paint(mut v: mapview.Viewer, job: web.SpriteJob) -> web.Drawing {
+    let picture = match job {
+        .Player { look, width, height } => v.person(mapview.Look { gender: look.gender, colours: look.colors, slots: look.slots }, width, height)
+        .Item { id, count } => v.icon(id, count)
+    }
+    match picture {
+        .Some(p) => .Done(web.Sprite { width: p.w, height: p.h, pixels: p.px.clone() })
+        .None => .Nothing
+    }
+}

@@ -3,11 +3,11 @@ namespace web
 /// A trader who has plenty of everything.
 priv struct Trader { name: str }
 
-impl accounts.MarketAccount for Trader {
+impl accounts.MarketAccount<()> for Trader {
     fn owner(a: Self) -> str { a.name.clone() }
-    fn take(mut _a: Self, _item: i64, _quantity: i64) fails { accounts.MarketError } {}
-    fn give(mut _a: Self, _item: i64, quantity: i64) -> i64 { quantity }
-    fn saves(mut a: Self) -> Vec<accounts.PlayerSave> fails { accounts.MarketError } { [accounts.PlayerSave { owner: a.name.clone(), bytes: [] }] }
+    fn take(mut _a: Self, _about: (), _item: i64, _quantity: i64) fails { accounts.MarketError } {}
+    fn give(mut _a: Self, _about: (), _item: i64, quantity: i64) -> i64 { quantity }
+    fn saves(mut a: Self, _about: ()) -> Vec<accounts.PlayerSave> fails { accounts.MarketError } { [accounts.PlayerSave { owner: a.name.clone(), bytes: [] }] }
     fn rollback(mut _a: Self) {}
 }
 
@@ -25,8 +25,8 @@ test "the market pages see trades that the game makes later" {
             assert Market.overview(0, 1 << 50) is .Some(none) && none.is_empty()
             let seller = Trader { name: "ann" }
             let buyer = Trader { name: "bob" }
-            let _ = game.place(mut seller, 1511, .Sell, 10, 50, 995, .None)?
-            let _ = game.place(mut buyer, 1511, .Buy, 4, 60, 995, .None)?
+            let _ = game.place(mut seller, (), 1511, .Sell, 10, 50, 995, .None)?
+            let _ = game.place(mut buyer, (), 1511, .Buy, 4, 60, 995, .None)?
 
             let .Some(rows) = Market.overview(0, 1 << 50) else { assert false; return }
             assert rows.len() == 1
@@ -41,6 +41,8 @@ test "the market pages see trades that the game makes later" {
             assert Market.catalog("oak", .Relevance)[0].id == 1521
             assert [i.id for i in Market.catalog("", .Name)] == [1511i64, 1521]
             assert Market.item(995).is_none()
+            Market.renew([accounts.MarketItem { id: 995, name: "Coins", base_price: 1 }])
+            assert Market.item(995).is_some() && Market.item(1511).is_none() && Market.catalog("logs", .Name).is_empty()
         }
     }
 }

@@ -1,13 +1,11 @@
 namespace engine
 
-/// Where the grand exchange keeps its offers, what is in its hands and what it trades.
+/// Where the grand exchange keeps its offers and what is in its hands.
 ///
 /// `place` and `collect` change a player's inventory, the ledger and every stored save as one: if any
 /// of them fails, all are as they were.
 pub service ExchangeLedger default ExchangeLedger.Closed {
-    /// Whether players can use the exchange. The ledger may be open without: it also keeps the saves
-    /// that belong together.
-    fn is_trading() -> bool;
+    /// The offers in a player's slots, in the order of the slots.
     fn offers(owner: str) -> Vec<accounts.Offer> fails { accounts.MarketError };
     fn last_price(item: i32) -> Option<i64> fails { accounts.MarketError };
     fn place(mut w: World, d: GameData, p: u64, order: ExchangeOrder) -> accounts.Offer fails { accounts.MarketError };
@@ -18,9 +16,6 @@ pub service ExchangeLedger default ExchangeLedger.Closed {
     fn checkpoint(saves: [accounts.PlayerSave]) fails { accounts.MarketError };
     /// The save a player had at the last checkpoint.
     fn saved(owner: str) -> Option<Vec<u8>> fails { accounts.MarketError };
-    fn find(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem>;
-    /// The bank note of an item, or the item itself when it has none.
-    fn note_for(item: i32) -> i32;
 }
 
 pub struct ExchangeOrder {
@@ -35,7 +30,6 @@ priv fn closed() -> accounts.MarketError { accounts.MarketError.Refused { why: "
 
 /// No exchange and no ledger.
 pub layer ExchangeLedger.Closed: ExchangeLedger {
-    fn is_trading() -> bool { false }
     fn offers(_owner: str) -> Vec<accounts.Offer> fails { accounts.MarketError } { fail closed() }
     fn last_price(_item: i32) -> Option<i64> fails { accounts.MarketError } { fail closed() }
     fn place(mut _w: World, _d: GameData, _p: u64, _order: ExchangeOrder) -> accounts.Offer fails { accounts.MarketError } { fail closed() }
@@ -43,6 +37,121 @@ pub layer ExchangeLedger.Closed: ExchangeLedger {
     fn cancel(_owner: str, _offer: i64) fails { accounts.MarketError } { fail closed() }
     fn checkpoint(_saves: [accounts.PlayerSave]) fails { accounts.MarketError } {}
     fn saved(_owner: str) -> Option<Vec<u8>> fails { accounts.MarketError } { .None }
-    fn find(_query: str, _sort: accounts.MarketSort) -> Vec<accounts.MarketItem> { [] }
-    fn note_for(item: i32) -> i32 { item }
 }
+
+/// An open ledger. Provide `ExchangeLedger.Open` on it, and release it at the end.
+pub struct ExchangeBook { priv store: std.sync.Shared<std.sync.Mutex<accounts.MarketStore>> }
+
+pub fn ExchangeBook.open(path: str) -> ExchangeBook needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let store = accounts.MarketStore.open(path)?
+    ExchangeBook { store: std.sync.Shared.new(std.sync.Mutex.new(move store)) }
+}
+
+pub fn ExchangeBook.release(move b: ExchangeBook) needs { std.sys.Fs } {
+    let ExchangeBook { store } = move b
+    store.release_with { move held => accounts.MarketStore.close(std.sync.Mutex.into_inner(move held)) }
+}
+
+pub layer ExchangeLedger.Open(b: ExchangeBook): ExchangeLedger needs { std.sys.Fs, std.sys.Clock } {
+    fn offers(owner: str) -> Vec<accounts.Offer> fails { accounts.MarketError } {
+        let found: Result<Vec<accounts.Offer>, accounts.MarketError> = b.store.with { held => std.sync.Mutex.with(held) { mut store => try store.offers(owner) } }
+        found?
+    }
+    fn last_price(item: i32) -> Option<i64> fails { accounts.MarketError } {
+        let quote: Result<accounts.MarketQuote, accounts.MarketError> = b.store.with { held => std.sync.Mutex.with(held) { mut store => try store.quote(item.to_i64(), wall_ms()) } }
+        quote?.last_price
+    }
+    fn place(mut w: World, d: GameData, p: u64, order: ExchangeOrder) -> accounts.Offer fails { accounts.MarketError } {
+        w.trade = .Some(w.start_trade(d, p))
+        let coins = d.cache.objs.id_of("coins").to_i64()
+        let done: Result<accounts.Offer, accounts.MarketError> = b.store.with { held => std.sync.Mutex.with(held) { mut store =>
+            try store.place(mut w, d, order.item.to_i64(), order.side, order.quantity, order.price, coins, order.slot)
+        } }
+        w.trade = .None
+        done?
+    }
+    fn collect(mut w: World, d: GameData, p: u64, claims: [accounts.Claim]) -> accounts.Collected fails { accounts.MarketError } {
+        w.trade = .Some(w.start_trade(d, p))
+        let coins = d.cache.objs.id_of("coins").to_i64()
+        let done: Result<accounts.Collected, accounts.MarketError> = b.store.with { held => std.sync.Mutex.with(held) { mut store =>
+            try store.collect(mut w, d, claims, coins)
+        } }
+        w.trade = .None
+        done?
+    }
+    fn cancel(owner: str, offer: i64) fails { accounts.MarketError } {
+        let done: Result<(), accounts.MarketError> = b.store.with { held => std.sync.Mutex.with(held) { mut store => try store.cancel(owner, offer) } }
+        done?
+    }
+    fn checkpoint(saves: [accounts.PlayerSave]) fails { accounts.MarketError } {
+        let done: Result<(), accounts.MarketError> = b.store.with { held => std.sync.Mutex.with(held) { mut store => try store.checkpoint_all(saves) } }
+        done?
+    }
+    fn saved(owner: str) -> Option<Vec<u8>> fails { accounts.MarketError } {
+        let save: Result<Option<Vec<u8>>, accounts.MarketError> = b.store.with { held => std.sync.Mutex.with(held) { mut store => try store.saved(owner) } }
+        save?
+    }
+}
+
+/// The player whose goods the ledger is moving, and what to go back to when that fails.
+pub struct Trade {
+    player: u64
+    /// The type of the backpack, and what was in it.
+    inv: i32
+    bag: Vec<Option<Item>>
+    ironman: Ironman
+}
+
+priv fn World.start_trade(mut w: World, d: GameData, p: u64) -> Trade {
+    let bag = if w.find_inv(d, p, d.cache.inv) is .Some(at) { w.inv_at(p, at).items.clone() } else { [] }
+    Trade { player: p, inv: d.cache.inv, bag, ironman: w.players[p].ironman }
+}
+
+/// The world as the ledger sees it: the backpack of the player in `trade`, and everyone's saves.
+impl accounts.MarketAccount<GameData> for World {
+    fn owner(a: Self) -> str { if a.trade is .Some(t) { a.players[t.player].username.clone() } else { "" } }
+
+    /// Takes the items themselves first, then their notes.
+    fn take(mut a: Self, about: GameData, item: i64, quantity: i64) fails { accounts.MarketError } {
+        let .Some(p) = a.trader() else { fail closed() }
+        let id = item.to_i32()
+        let is_money = about.cache.objs.id_of("coins") == id
+        let note = about.items.note_for(id)
+        let ids: Vec<i32> = if is_money || note == id { [id] } else { [id, note] }
+        let (.Some(at), .Some(kind)) = (a.find_inv(about, p, about.cache.inv), about.cache.invs.get(about.cache.inv)) else { fail closed() }
+        let held = 0i64
+        for i in ids { held += a.inv_at(p, at).count(i).to_i64() }
+        if held < quantity {
+            fail accounts.MarketError.Refused { why: if is_money { "You don't have enough coins." } else { "You don't have enough of that item." } }
+        }
+        let left = quantity
+        for i in ids { if left > 0 { left -= a.change_inv(p, at, { v => v.remove(kind, i, left.to_i32(), -1) }).to_i64() } }
+        if left != 0 { fail accounts.MarketError.Refused { why: "Your inventory has changed. Please try again." } }
+    }
+
+    fn give(mut a: Self, about: GameData, item: i64, quantity: i64) -> i64 {
+        let .Some(p) = a.trader() else { return 0 }
+        let .Some(at) = a.find_inv(about, p, about.cache.inv) else { return 0 }
+        a.change_inv(p, at, { v => v.add(about.cache.objs, item.to_i32(), quantity.to_i32(), -1) }).to_i64()
+    }
+
+    /// Everyone is saved at once. An item that one player handed to another since the last save would
+    /// otherwise come back to the first when the second has offered it here.
+    fn saves(mut a: Self, about: GameData) -> Vec<accounts.PlayerSave> fails { accounts.MarketError } {
+        let .Some(p) = a.trader() else { fail closed() }
+        a.players[p].ironman.disqualify(engine.ironman_reason.GRAND_EXCHANGE)
+        a.player_saves(about, .Some(p))
+    }
+
+    fn rollback(mut a: Self) {
+        let .Some(t) = a.trade.take() else { return }
+        a.players[t.player].ironman = t.ironman
+        // Without a backpack there was nothing to take from it, or to put in it.
+        for v in mut a.players[t.player].invs {
+            if v.inv != t.inv { continue }
+            for i in 0..t.bag.len() { v.set(i, t.bag[i]) }
+        }
+    }
+}
+
+priv fn World.trader(w: World) -> Option<u64> { if w.trade is .Some(t) { .Some(t.player) } else { .None } }

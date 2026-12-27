@@ -1,0 +1,71 @@
+/// The programs that run beside the game, set up by the same world.json and environment:
+/// `app.services.main login`, `friend`, `logger` or `hiscores`. The first three listen where the
+/// world's settings say the game looks for them.
+namespace app.services
+
+priv const USAGE: str = "usage: services login | friend | logger | hiscores"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } { start() }
+}
+
+priv fn start() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    let which = if args.len() == 1 { args[0].clone() } else { "" }
+    let c = engine.WorldConfig.load()
+    match which {
+        "login" | "friend" | "logger" => {
+            let samples = std.sys.Env.var("MEMORY_DIAGNOSTICS_DIR") ?? ""
+            let servers = app.SideServers.of(c)
+            scope {
+                let watch = fork { watch_memory(which, samples) }
+                defer std.tasks.Task.cancel(watch)
+                if servers.run(which) { 0 } else { 1 }
+            }
+        }
+        "hiscores" => {
+            try { hiscores(c)? } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("hiscores stopped: $path: $kind")
+                    return 1
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("hiscores stopped: ${app.ACCOUNTS_DB} cannot be read")
+                    return 1
+                }
+            }
+            0
+        }
+        _ => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+    }
+}
+
+/// Samples the memory in use until the program ends.
+priv fn watch_memory(role: str, dir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let log = engine.MemoryLog.in_dir(role, dir)
+    while !std.tasks.scope_cancelled() {
+        log.record(std.json.object().finish())
+        if (try std.tasks.sleep(std.time.millis(engine.MEMORY_SAMPLE_MS.to_i64()))) is .Err(_) { return }
+    }
+}
+
+priv fn hiscores(c: engine.WorldConfig)
+    needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, bsqlite.Error, http.WorkerLimitExceeded, http.RouteConflict } {
+    let boards = web.HiscoreBoards.open(app.ACCOUNTS_DB, app.hiscore_config(c))?
+    defer boards.release()
+    let site = web.Config { members: c.node.members }.with_env()
+    provide { web.World.None, web.Market.None, web.painter.FromModels(site.pack_dir.clone()), web.OnlinePlayers.None, web.Site.Live(site) } {
+        web.serve_hiscores(site, boards, app.port_of(c.extra.hiscores_web_port))?
+    }
+}
+
+namespace app
+
+/// The world's settings as the hiscore pages need them.
+pub fn hiscore_config(c: engine.WorldConfig) -> web.HiscoreConfig needs { std.sys.Env } {
+    web.HiscoreConfig { hidden: c.extra.hidden_names.clone(), tick_ms: c.extra.tick_ms.to_i64(), profile: c.node.profile.clone() }.with_env()
+}

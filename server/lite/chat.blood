@@ -3,35 +3,12 @@ namespace lite
 /// The longest text a chat packet can carry.
 pub const MAX_CHAT_CHARS: u64 = 512
 
-/// The kinds of chat line a client shows.
-pub const CHAT_GAME: i32 = 0
-pub const CHAT_STAFF: i32 = 1
-pub const CHAT_PUBLIC: i32 = 2
-pub const CHAT_PRIVATE_IN: i32 = 3
-pub const CHAT_TRADE_REQUEST: i32 = 4
-pub const CHAT_PRIVATE_OUT: i32 = 6
-pub const CHAT_PRIVATE_STAFF: i32 = 7
-pub const CHAT_DUEL_REQUEST: i32 = 8
-
 pub struct ChatLine {
     pub kind: i32
     pub text: str
     pub sender: str
-    /// When a state first showed the line.
-    pub first_seen: Seen = Seen {}
-}
-
-/// The tick and the published revision of the first state that showed something. The revision is 0
-/// until one is published.
-@derive(Copy, Eq, Show, Default)
-pub struct Seen {
-    pub tick: Option<i32> = .None
-    pub revision: i64 = 0
-}
-
-pub fn Seen.mark(mut s: Seen, tick: i32, publish: bool, revision: i64) {
-    if s.tick is .None { s.tick = .Some(tick) }
-    if publish && s.revision == 0 { s.revision = revision }
+    /// Counts the lines of a session.
+    pub number: i64 = 0
 }
 
 /// Words the client's filter lets through besides the server's own list.
@@ -60,7 +37,7 @@ pub fn Game.censored(game: Game, text: str) -> str {
     let chars: Vec<u32> = []
     for c: u32 in out.chars() { chars.push(c) }
     let plain: Vec<u32> = []
-    for c: u32 in single_spaced(text).lower().chars() { plain.push(c) }
+    for c: u32 in bridge.single_spaced(text).lower().chars() { plain.push(c) }
     if plain.len() != chars.len() { return out }
     for word in ALSO_ALLOWED {
         if plain.len() < word.len() { continue }
@@ -75,42 +52,5 @@ pub fn Game.censored(game: Game, text: str) -> str {
     std.bytes.Bytes.into_str_lossy(move fixed)
 }
 
-priv fn single_spaced(text: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let space = true
-    for c: u32 in text.chars() {
-        let blank = c == ' ' || c == '\n' || c == '\t'
-        if blank && space { continue }
-        let _ = out.push_scalar(c)
-        space = blank
-    }
-    (std.bytes.Bytes.into_str_lossy(move out)).trim()
-}
-
 /// The display name for a packed user name.
 pub fn screen_name(hash: i64) -> str { rsio.to_title_case(rsio.from_base37(hash).replace("_", " ")) }
-
-/// Removes colour and crown codes such as `@cr1@`. With `short`, only three-letter ones.
-pub fn strip_codes(text: str, short: bool) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) == '@' {
-            let end = i + 1
-            while end < text.len() && is_word_byte(text.byte(end)) { end += 1 }
-            let size = end - i - 1
-            if end < text.len() && text.byte(end) == '@' && (if short { size == 3 } else { size > 0 }) {
-                i = end + 1
-                continue
-            }
-        }
-        out.push_byte(text.byte(i))
-        i += 1
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
-priv fn is_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
-
-/// Component text on one line, without colour codes.
-pub fn plain_text(text: str) -> str { single_spaced(strip_codes(text, true)) }

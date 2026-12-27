@@ -1,0 +1,241 @@
+namespace client
+
+/// Icons that stay where they are; others step aside to where one can stand.
+priv const FIXED_ICONS: [i32; 7] = [22, 29, 34, 36, 46, 47, 48]
+/// Where square (0, 103) is in the picture of the minimap.
+priv const MAP_RIM: i32 = 48
+
+/// Draws the picture the minimap shows a part of, for the player's level.
+pub fn Client.draw_minimap(mut c: Client) {
+    let to = Canvas.new(512, 512)
+    let level = c.level
+    for z in 1..AREA - 1 {
+        for x in 1..AREA - 1 {
+            let at = ((AREA - 1 - z) * 2048 + 24628 + (x - 1) * 4).to_u64()
+            if !c.world.flag(level, x, z, SHOWN_BELOW | DETAIL) { c.world.draw_map_floor(level, x, z, mut to.px, at, 512) }
+            if level < 3 && c.world.flag(level + 1, x, z, SHOWN_BELOW) { c.world.draw_map_floor(level + 1, x, z, mut to.px, at, 512) }
+        }
+    }
+    let r = c.cast.random.below(20) + 228
+    let g = c.cast.random.below(20) + 228
+    let plain = (r << 16) + (g << 8) + c.cast.random.below(20) + 228
+    let active = (c.cast.random.below(20) + 228) << 16
+    for z in 1..AREA - 1 {
+        for x in 1..AREA - 1 {
+            if !c.world.flag(level, x, z, SHOWN_BELOW | DETAIL) { c.draw_map_locs(mut to, level, x, z, plain, active) }
+            if level < 3 && c.world.flag(level + 1, x, z, SHOWN_BELOW) { c.draw_map_locs(mut to, level + 1, x, z, plain, active) }
+        }
+    }
+    c.minimap = Pix32.of_canvas(move to)
+    c.place_map_icons()
+    if c.count_cycle(3, 112) { c.out.p1(50) }
+}
+
+priv fn Client.place_map_icons(mut c: Client) {
+    c.map_icons.clear()
+    let walk = c.level.to_u64()
+    for x in 0..AREA {
+        for z in 0..AREA {
+            let code = c.world.ground_decor_code(c.level, x, z)
+            if code == 0 { continue }
+            let icon = c.cast.lib.kinds.locs.at(code >> 14 & 0x7fff).mapfunction
+            if icon < 0 { continue }
+            let to_x = x
+            let to_z = z
+            if !is_fixed(icon) {
+                for _ in 0..10 {
+                    let step = STRAIGHT_STEPS[[0u64, 1, 2, 3][c.cast.random.below(4).to_u64()]]
+                    if abs(to_x + step.x - x) > 3 || abs(to_z + step.z - z) > 3 || c.walk[walk].at(to_x + step.x, to_z + step.z) & step.blocked != 0 { continue }
+                    to_x += step.x
+                    to_z += step.z
+                }
+            }
+            c.map_icons.push((icon, to_x, to_z))
+        }
+    }
+}
+
+/// Draws the walls and marks of one square.
+priv fn Client.draw_map_locs(c: Client, mut to: Canvas, level: i32, x: i32, z: i32, plain: i32, active: i32) {
+    let wall = c.world.wall_code(level, x, z)
+    if wall != 0 && !c.draw_map_mark(mut to, wall, x, z) {
+        let info = c.world.info_of(level, x, z, wall)
+        draw_map_wall(mut to, info & 31, info >> 6 & 3, x, z, if wall > 0 { active } else { plain })
+    }
+    let scenery = c.world.scenery_code(level, x, z)
+    if scenery != 0 && !c.draw_map_mark(mut to, scenery, x, z) {
+        let info = c.world.info_of(level, x, z, scenery)
+        if info & 31 == WALL_DIAGONAL {
+            let rgb: i32 = if scenery > 0 { 0xee0000 } else { 0xeeeeee }
+            let rising = info >> 6 & 1 == 0
+            for i in 0..4i32 { to.set(x * 4 + MAP_RIM + i, (AREA - 1 - z) * 4 + MAP_RIM + if rising { 3 - i } else { i }, rgb) }
+        }
+    }
+    let floor = c.world.ground_decor_code(level, x, z)
+    if floor != 0 { let _ = c.draw_map_mark(mut to, floor, x, z) }
+}
+
+/// Draws the picture that stands for a loc on the map, or returns false when it has none.
+priv fn Client.draw_map_mark(c: Client, mut to: Canvas, code: i32, x: i32, z: i32) -> bool {
+    let l: view LocType = c.cast.lib.kinds.locs.at(code >> 14 & 0x7fff)
+    if l.mapscene == -1 { return false }
+    let at = l.mapscene.to_u64()
+    if at < c.art.map_scenes.len() {
+        let p: view Pix8 = c.art.map_scenes[at]
+        p.plot(mut to, x * 4 + MAP_RIM + (l.width * 4 - p.w) / 2, (AREA - z - l.length) * 4 + MAP_RIM + (l.length * 4 - p.h) / 2)
+    }
+    true
+}
+
+priv fn draw_map_wall(mut to: Canvas, shape: i32, angle: i32, x: i32, z: i32, rgb: i32) {
+    let left = x * 4 + MAP_RIM
+    let top = (AREA - 1 - z) * 4 + MAP_RIM
+    if shape == WALL_STRAIGHT || shape == WALL_L { draw_map_side(mut to, angle, left, top, rgb) }
+    if shape == WALL_L { draw_map_side(mut to, angle + 1 & 3, left, top, rgb) }
+    if shape == WALL_SQUARE_CORNER {
+        to.set(left + if angle == NORTH || angle == EAST { 3 } else { 0 }, top + if angle == EAST || angle == SOUTH { 3 } else { 0 }, rgb)
+    }
+}
+
+priv fn draw_map_side(mut to: Canvas, side: i32, left: i32, top: i32, rgb: i32) {
+    match side {
+        WEST => to.vline(left, top, 4, rgb)
+        NORTH => to.hline(left, top, 4, rgb)
+        EAST => to.vline(left + 3, top, 4, rgb)
+        _ => to.hline(left, top + 3, 4, rgb)
+    }
+}
+
+/// Draws the minimap around the player and shows it.
+pub fn Client.draw_map_area(mut c: Client) needs { webhost.Browser } {
+    let .Some(me) = c.me() else { return }
+    let to = Canvas.new(0, 0)
+    std.mem.swap(mut to, mut c.areas.map)
+    c.paint_map(mut to, me)
+    std.mem.swap(mut to, mut c.areas.map)
+    show(c.areas.map, mut c.areas.scratch, 550, 4)
+}
+
+priv fn Client.paint_map(c: Client, mut to: Canvas, me: u64) {
+    if c.minimap_state == 2 {
+        for i in 0..std.num.min(c.art.map_back.data.len(), to.px.len()) { if c.art.map_back.data[i] == 0 { to.px[i] = 0 } }
+        c.art.compass.plot_turned_rows(mut to, 0, 0, 33, 33, 25, 25, c.orbit.yaw, 256, c.compass_mask.starts, c.compass_mask.widths)
+        return
+    }
+    let crew: view Slab<Player> = c.cast.players.slab
+    let own_x = crew.items[me].body.x / 32
+    let own_z = crew.items[me].body.z / 32
+    let team = crew.items[me].team
+    let angle = (c.orbit.yaw + c.drift.map_angle) & 0x7ff
+    c.minimap.plot_turned_rows(mut to, 25, 5, 146, 151, own_x + 48, 464 - own_z, angle, c.drift.map_zoom + 256, c.map_mask.starts, c.map_mask.widths)
+    c.art.compass.plot_turned_rows(mut to, 0, 0, 33, 33, 25, 25, c.orbit.yaw, 256, c.compass_mask.starts, c.compass_mask.widths)
+
+    for (icon, x, z) in c.map_icons { if icon.to_u64() < c.art.map_functions.len() { c.map_dot(mut to, c.art.map_functions[icon.to_u64()], x * 4 + 2 - own_x, z * 4 + 2 - own_z) } }
+    if c.art.dots.len() >= 4 {
+        for x in 0..AREA {
+            for z in 0..AREA { if !c.ground[ground_at(c.level, x, z)].is_empty() { c.map_dot(mut to, c.art.dots[0], x * 4 + 2 - own_x, z * 4 + 2 - own_z) } }
+        }
+        for id in c.npc_ids {
+            let .Some(at) = c.cast.npcs.find(id) else { continue }
+            let n: view Npc = c.cast.npcs.slab.items[at]
+            let seen = c.cast.seen_npc(n.kind)
+            if seen != -1 && c.cast.lib.kinds.npcs.at(seen).minimap { c.map_dot(mut to, c.art.dots[1], n.body.x / 32 - own_x, n.body.z / 32 - own_z) }
+        }
+        for id in c.player_ids {
+            let .Some(at) = c.cast.players.find(id) else { continue }
+            let p: view Player = crew.items[at]
+            if !p.ready { continue }
+            let mate = if team != 0 && p.team != 0 { team == p.team } else { c.friend_online(p.name) }
+            c.map_dot(mut to, c.art.dots[if mate { 3u64 } else { 2 }], p.body.x / 32 - own_x, p.body.z / 32 - own_z)
+        }
+    }
+    if c.art.markers.len() >= 2 {
+        if c.hint.kind != 0 && c.cast.cycle % 20 < 10 && c.hint_place() is .Some((x, z)) { c.map_arrow(mut to, x - own_x, z - own_z) }
+        if c.flag_x != 0 { c.map_dot(mut to, c.art.markers[0], c.flag_x * 4 + 2 - own_x, c.flag_z * 4 + 2 - own_z) }
+    }
+    to.rect(97, 78, 3, 3, WHITE)
+}
+
+/// Whether the player of this name is a friend on some world.
+priv fn Client.friend_online(c: Client, name: str) -> bool {
+    let hash = rsio.to_base37(name)
+    for f in c.friends { if f.hash == hash && f.node != 0 { return true } }
+    false
+}
+
+/// Where the hint arrow points on the map, in quarters of a square.
+priv fn Client.hint_place(c: Client) -> Option<(i32, i32)> {
+    match c.hint.kind {
+        1 => match c.cast.npcs.find(c.hint.npc) { .Some(at) => .Some((c.cast.npcs.slab.items[at].body.x / 32, c.cast.npcs.slab.items[at].body.z / 32)), .None => .None }
+        2 => .Some(((c.hint.x - c.base_x) * 4 + 2, (c.hint.z - c.base_z) * 4 + 2))
+        10 => match c.cast.players.find(c.hint.player) { .Some(at) => .Some((c.cast.players.slab.items[at].body.x / 32, c.cast.players.slab.items[at].body.z / 32)), .None => .None }
+        _ => .None
+    }
+}
+
+/// Turns a distance from the player into one on the turned minimap.
+priv fn Client.map_turn(c: Client, dx: i32, dz: i32) -> (i32, i32) {
+    let angle = ((c.orbit.yaw + c.drift.map_angle) & 0x7ff).to_u64()
+    let sin = c.r.sin[angle] * 256 / (c.drift.map_zoom + 256)
+    let cos = c.r.cos[angle] * 256 / (c.drift.map_zoom + 256)
+    ((dz * sin + dx * cos) >> 16, (dz * cos - dx * sin) >> 16)
+}
+
+priv fn Client.map_dot(c: Client, mut to: Canvas, p: Pix32, dx: i32, dz: i32) {
+    if abs(dx) > 80 || abs(dz) > 80 { return }
+    let away = dx * dx + dz * dz
+    if away > 6400 { return }
+    let (x, y) = c.map_turn(dx, dz)
+    let left = x + 98 - p.full_w / 2
+    let top = 79 - y - p.full_h / 2
+    if away > 2500 { p.plot_masked(mut to, c.art.map_back, left, top) } else { p.plot(mut to, left, top) }
+}
+
+/// Draws the marker of what the hint points at, or an arrow at the rim towards it.
+priv fn Client.map_arrow(c: Client, mut to: Canvas, dx: i32, dz: i32) {
+    let away = dx.to_i64() * dx.to_i64() + dz.to_i64() * dz.to_i64()
+    if away <= 4225 || away >= 90000 {
+        c.map_dot(mut to, c.art.markers[1], dx, dz)
+        return
+    }
+    let (x, y) = c.map_turn(dx, dz)
+    let angle = std.f64.atan2(x.to_f64(), y.to_f64())
+    let right = (std.f64.sin(angle) * 63.0).to_i32()
+    let up = (std.f64.cos(angle) * 57.0).to_i32()
+    c.art.map_edge.plot_turned(mut to, right + 88, 63 - up, 20, 20, 15, 15, angle, 256)
+}
+
+/// Handles a click on the minimap.
+pub fn Client.click_map(mut c: Client) {
+    if c.minimap_state != 0 || c.shell.click.button != 1 { return }
+    let x = c.shell.click.x - 575
+    let y = c.shell.click.y - 9
+    if x < 0 || y < 0 || x >= 146 || y >= 151 { return }
+    let .Some(me) = c.me() else { return }
+    let dx = x - 73
+    let dy = y - 75
+    let angle = ((c.orbit.yaw + c.drift.map_angle) & 0x7ff).to_u64()
+    let sin = (c.r.sin[angle] * (c.drift.map_zoom + 256)) >> 8
+    let cos = (c.r.cos[angle] * (c.drift.map_zoom + 256)) >> 8
+    let own_x = c.cast.players.slab.items[me].body.x
+    let own_z = c.cast.players.slab.items[me].body.z
+    let to_x = (own_x + ((dy * sin + dx * cos) >> 11)) >> 7
+    let to_z = (own_z - ((dy * cos - dx * sin) >> 11)) >> 7
+    if !c.walk_to(Goal { x: to_x, z: to_z, near: true }, OUT_MOVE_MINIMAPCLICK, 14) { return }
+    c.out.p1(dx)
+    c.out.p1(dy)
+    c.out.p2(c.orbit.yaw)
+    c.out.p1(57)
+    c.out.p1(c.drift.map_angle)
+    c.out.p1(c.drift.map_zoom)
+    c.out.p1(89)
+    c.out.p2(own_x)
+    c.out.p2(own_z)
+    c.out.p1(if c.walked_near { 1 } else { 0 })
+    c.out.p1(63)
+}
+
+priv fn is_fixed(icon: i32) -> bool {
+    for i in FIXED_ICONS { if i == icon { return true } }
+    false
+}

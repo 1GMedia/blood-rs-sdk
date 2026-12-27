@@ -1,0 +1,32 @@
+namespace web.painter
+
+/// The four files with one object, whose model is not in the archive.
+fn files() -> [(str, Vec<u8>); 4] {
+    let config = rsio.Jagfile.new(true)
+    config.write("obj.dat", [0, 1, 1, 0, 0, 0])
+    config.write("obj.idx", [0, 1, 0, 4])
+    let versions = rsio.Jagfile.new(true)
+    versions.write("model_version", [0, 1])
+    [
+        ("/pack/client/config", config.encode())
+        ("/pack/client/textures", rsio.Jagfile.new(true).encode())
+        ("/pack/client/versionlist", versions.encode())
+        ("/pack/ondemand.zip", zip.Archive.new().to_bytes())
+    ]
+}
+
+test "the painter waits for its files and tells missing things from failures" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, FromModels("/pack") } {
+        let item: web.SpriteJob = .Item { id: 0, count: 1 }
+        assert web.SpritePainter.draw(item) is .Failed(_)
+        std.sys.Fs.make_dir_all("/pack/client")?
+        for (path, bytes) in files() { std.sys.Fs.write(path, bytes)? }
+        std.sys.Fs.write("/pack/client/config", [1, 2, 3])?
+        assert web.SpritePainter.draw(item) is .Failed(_)
+        std.sys.Fs.write("/pack/client/config", files()[0].1)?
+        assert web.SpritePainter.draw(item) is .Done(s) && s.width == 32 && s.height == 32 && s.pixels.len() == 1024
+        assert web.SpritePainter.draw(.Item { id: 1, count: 1 }) is .Nothing
+        let look = web.Appearance { gender: 0, colors: [0; 5], slots: [0; 12] }
+        assert !(web.SpritePainter.draw(.Player { look, width: 0, height: 130 }) is .Done(_))
+    }
+}
