@@ -1,0 +1,57 @@
+namespace gateway
+
+/// A state frame: the JSON the client sent, which goes on to SDK programs unchanged, and the few
+/// fields the gateway itself uses.
+pub struct BotState {
+    pub json: str
+    pub tick: i64 = 0
+    pub in_game: bool = false
+    pub player: Option<sdk.BotStatus.Player> = .None
+    /// Where the `revision` value is in `json`. Empty when there is none.
+    priv revision_from: u64 = 0
+    priv revision_to: u64 = 0
+}
+
+/// Reads a frame and the chat messages in it. `json` must be a valid JSON object. A field of an
+/// unexpected type counts as absent, so a newer client still works.
+pub fn BotState.read(move json: str) -> (BotState, Vec<sdk.GameMessage>) {
+    let s = BotState { json: "" }
+    let chat: Vec<sdk.GameMessage> = []
+    s.read_fields(json, mut chat) ?? ()
+    s.json = json
+    (s, chat)
+}
+
+priv fn BotState.read_fields(mut s: BotState, json: str, mut chat: Vec<sdk.GameMessage>) fails { std.json.Bad } {
+    let at = std.json.Cursor.new(json)
+    while at.next_field()? is .Some(f) {
+        let revision_len: u64 = 0
+        if f.key_eq("tick") {
+            s.tick = f.value.as_i64() ?? 0
+        } else if f.key_eq("inGame") {
+            s.in_game = f.value.as_bool() ?? false
+        } else if f.key_eq("player") {
+            s.player = f.value.decode<Option<sdk.BotStatus.Player>>() ?? .None
+        } else if f.key_eq("gameMessages") {
+            chat = f.value.decode<Vec<sdk.GameMessage>>() ?? []
+        } else if f.key_eq("revision") {
+            revision_len = f.value.raw()?.len()
+        }
+        if revision_len > 0 {
+            s.revision_to = at.offset()
+            s.revision_from = s.revision_to - revision_len
+        }
+    }
+}
+
+/// Whether SDK programs that got `previous` learn nothing from `next`.
+///
+/// A client publishes once per game tick and again right after each action. If the action changed
+/// nothing visible yet, only `revision` differs, and the next tick's frame follows soon anyway.
+/// A frame from a new tick always goes out.
+pub fn repeats_last(previous: BotState, next: BotState) -> bool {
+    if previous.tick != next.tick || previous.json.len() - previous.revision_to != next.json.len() - next.revision_to { return false }
+    let a = previous.json
+    let b = next.json
+    a[..previous.revision_from] == b[..next.revision_from] && a[previous.revision_to..] == b[next.revision_to..]
+}

@@ -12,12 +12,19 @@ same commit that finishes the replacement.
 | `routefinder` | `server/routefinder` | `server/vendor/rsmod-pathfinder`, engine `src/engine/routefinder` |
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
-| `engine` | `server/engine` | engine `src` |
+| `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
+| `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
+| `engine` | `server/engine` | the rest of engine `src` |
 | `packer` | `server/packer` | engine `tools` |
+| `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
 | `sdk` | `sdk` | `sdk` |
 | `gateway` | `server/gateway` | `server/gateway` |
 | `rsmcp` | `mcp` | `mcp` |
-| `client` | `server/webclient` | `server/webclient` |
+| `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
+| `lite` | `server/lite` | web client `src/lite` |
+| `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
+| `webhost` | `server/webhost` | the browser half of the web client: page, canvas, input, sockets, storage, audio |
+| `client` | `server/webclient` | the rest of `server/webclient` |
 | `wiki` | `wiki` | `wiki` |
 | `bots` | `bots` | `bots` |
 
@@ -63,3 +70,30 @@ reference output. Print reference values from the original code and put them in 
   - Code for client scripts, such as hooks, is left out. The original's server compiler never
     reaches it.
   - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
+- `server/webhost/host.js` (about 300 lines, 14 KB) is JavaScript. A browser starts WebAssembly only from
+  JavaScript and gives it no access to the page, so this file lends it canvas, input, sockets, storage and
+  audio. It holds no game logic. It replaces two workers of the original: files now download on the page's
+  own thread, and one worker only keeps time.
+- `rscache` refuses a varp, varbit, varn or vars record with an unknown opcode. The original printed
+  a line and read on from the wrong place.
+- `rscache` filters each chat message when asked. The original kept the last answer, because it
+  filtered once per listener; callers now filter once per message.
+- `rscache.unpack_sprites` compresses PNG files differently. The pixels are the same.
+- `routefinder` leaves out the route-blocker flags of the WASM build (`breakroutefinding`). The
+  engine's own copy had dropped them, and the SDK always passed false. The bots' long search
+  matches the WASM build, and everything else matches the engine's copy.
+- `routefinder` takes the random direction of a naive path as a number, so the caller owns the dice.
+- `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
+  the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
+- The engine's sound render tool used an older synthesiser that cannot read the current effects. The
+  `rsaudio` program uses the client's, so its WAV files hold what players hear.
+- Music plays two seconds ahead of the clock. The original rendered a whole song within seconds and kept
+  it. The samples are the same, apart from how much of a song's last notes ring into the next one.
+- The synthesiser stops at 512 notes sounding at once. The original grew without limit.
+- MIDI tracks merge in time order. The original could lose a track whose first message came late; no
+  shipped song depends on that.
+- `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
+  `prisma/multiworld` files have no replacement.
+- `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
+  are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
+  one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.

@@ -1,0 +1,73 @@
+namespace packer
+
+priv fn parse_param_line(key: str, value: str) -> Parsed {
+    match key {
+        "type" => parse_type(value)
+        "default" => .Value(.Text(value.clone()))
+        "autodisable" => parse_flag(value)
+        _ => .BadKey
+    }
+}
+
+priv fn pack_param(b: Build, mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let var_type = first_number(name, props, "type")?
+    for p in props {
+        match p.key {
+            "type" => out.op1(1, p.number())
+            "default" => {
+                let text = p.text()
+                let .Some(value) = lookup_value(b, var_type, text) else { fail PackError.in_record(name, "Invalid default value: $text") }
+                out.dat.p1(if value is .Str(_) { 5 } else { 2 })
+                out.value(value)
+            }
+            _ => out.op(4, p.is(false))
+        }
+    }
+}
+
+priv fn parse_enum_line(key: str, value: str) -> Parsed {
+    match key {
+        "inputtype" | "outputtype" => parse_type(value)
+        "default" | "val" => .Value(.Text(value.clone()))
+        _ => .BadKey
+    }
+}
+
+/// The first property called `key`.
+priv fn first_number(name: str, props: [Property], key: str) -> i32 fails { PackError } {
+    for p in props { if p.key == key { return p.number() } }
+    fail PackError.in_record(name, "Missing required property: $key")
+}
+
+priv fn pack_enum(b: Build, mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let input = first_number(name, props, "inputtype")?
+    let output = first_number(name, props, "outputtype")?
+    let counts_up = input == rscache.var_type.AUTOINT
+    let is_text = output == rscache.var_type.STRING
+    let vals: Vec<str> = []
+    for p in props {
+        match p.key {
+            "val" => vals.push(p.text())
+            "inputtype" => out.op1(1, if counts_up { rscache.var_type.INT } else { p.number() })
+            "outputtype" => out.op1(2, p.number())
+            _ => {
+                // The content relies on a default that names nothing being 0 (`stat_members`).
+                let value = lookup_value(b, output, p.text()) ?? if is_text { .Str("") } else { .Int(0) }
+                out.dat.p1(if is_text { 3 } else { 4 })
+                out.value(value)
+            }
+        }
+    }
+    out.op2(if is_text { 5 } else { 6 }, vals.len().to_i32())
+    for i in 0..vals.len() {
+        let (key, value) = split_comma(vals[i])
+        if counts_up {
+            out.dat.p4(i.to_i32())
+        } else {
+            let .Some(id) = lookup_value(b, input, key) else { fail PackError.in_record(name, "Invalid value-key: ${vals[i]}") }
+            out.value(id)
+        }
+        let .Some(v) = lookup_value(b, output, value) else { fail PackError.in_record(name, "Invalid value: ${vals[i]}") }
+        out.value(v)
+    }
+}

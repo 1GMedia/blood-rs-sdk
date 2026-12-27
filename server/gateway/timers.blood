@@ -1,0 +1,70 @@
+namespace gateway
+
+/// Something to do at a set time.
+@derive(Eq)
+pub enum Job {
+    /// The login server hasn't answered this request.
+    AuthTimeout { reply_to: str }
+    /// The game server hasn't said whether this link's bot has an outdated client.
+    LookupTimeout { link: u64 }
+    /// A replaced game client hasn't disconnected by itself.
+    TakeoverTimeout { bot: u64 }
+    /// The game server has had time to log the replaced client out.
+    TakeoverReady { bot: u64 }
+    /// A game client hasn't answered this chat message.
+    SayTimeout { action_id: str }
+    /// The next part of a long chat message can go out.
+    SayNext { say: u64 }
+    /// Connect to the login server again.
+    Reconnect
+    TrafficSnapshot
+    MemorySample
+    /// Look for silent connections.
+    Sweep
+}
+
+priv struct Slot {
+    /// 0 when the slot is free.
+    id: u64
+    job: Job
+}
+
+/// The jobs to do later. Times are milliseconds on the monotonic clock.
+pub struct Timers {
+    priv heap: std.sys.TimerHeap
+    priv slots: Vec<Slot> = []
+    priv free: Vec<u64> = []
+    priv made: u64 = 0
+}
+
+pub fn Timers.new() -> Timers { Timers { heap: std.sys.TimerHeap.new() } }
+
+/// Schedules `job` and returns the number that cancels it. Numbers aren't reused.
+pub fn Timers.add(mut t: Timers, due: u64, move job: Job) -> u64 {
+    let at = t.free.pop() ?? t.slots.len()
+    t.made += 1
+    let id = ((t.made & SLOT_MASK) << 32) | at
+    let slot = Slot { id, job }
+    if at == t.slots.len() { t.slots.push(slot) } else { t.slots[at] = slot }
+    t.heap.set(at, .Some(due))
+    id
+}
+
+/// Cancels a job. Does nothing if it already ran.
+pub fn Timers.cancel(mut t: Timers, id: u64) {
+    let at = id & SLOT_MASK
+    if id == 0 || at >= t.slots.len() || t.slots[at].id != id { return }
+    t.slots[at] = Slot { id: 0, job: .Sweep }
+    t.heap.set(at, .None)
+    t.free.push(at)
+}
+
+/// When the next job is due.
+pub fn Timers.next(t: Timers) -> Option<u64> { t.heap.next() }
+
+/// Takes the earliest job that is due at `now`.
+pub fn Timers.pop(mut t: Timers, now: u64) -> Option<Job> {
+    let .Some(at) = t.heap.pop_due(now) else { return .None }
+    t.free.push(at)
+    .Some(std.mem.replace(mut t.slots[at], Slot { id: 0, job: .Sweep }).job)
+}

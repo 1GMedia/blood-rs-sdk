@@ -1,0 +1,81 @@
+namespace lite
+
+/// The Grand Exchange catalogue marks its parts with client codes, as their ids can change.
+pub const SEARCH_FIELD: i32 = 30400
+pub const SEARCH_CLEAR: i32 = 30401
+pub const SEARCH_ACK: i32 = 30402
+pub const RESULT_BUTTON: i32 = 30410
+pub const RESULT_ICON: i32 = 30440
+priv const RESULT_COUNT: i32 = 12
+
+/// Holds a snapshot of the exchange as JSON.
+priv const GE_STATE: i32 = 30403
+
+/// The longest search the server takes.
+priv const MAX_QUERY: u64 = 48
+
+/// The first component with this client code that no hidden layer covers.
+pub fn Ui.find_visible(ui: Ui, game: Game, root: i32, code: i32) -> Option<i32> {
+    let found: Option<i32> = .None
+    walk(
+        game
+        root
+        MAX_DEPTH
+        { com, _ =>
+            let hidden = com.com_type == rscache.com_type.LAYER && ui.hidden(game, com.id)
+            if !hidden && found is .None && com.client_code == code { found = .Some(com.id) }
+            !hidden && found is .None
+        }
+    )
+    found
+}
+
+/// The search and item a result button stands for, if it is one and shows an item.
+pub fn Ui.search_result(ui: Ui, game: Game, root: i32, button: i32) -> Option<(str, i32)> {
+    let .Some(com) = game.components.get(button) else { return .None }
+    let index = com.client_code - RESULT_BUTTON
+    if index < 0 || index >= RESULT_COUNT || ui.find_visible(game, root, SEARCH_FIELD) is .None { return .None }
+    let .Some(icon) = ui.find_visible(game, root, RESULT_ICON + index) else { return .None }
+    let .Some(ack) = ui.find_visible(game, root, SEARCH_ACK) else { return .None }
+    let item = ui.slot(icon, 0).item - 1
+    if item <= 0 { return .None }
+    .Some((ui.text(game, ack), item))
+}
+
+pub fn valid_query(query: str) -> bool {
+    if query.len() > MAX_QUERY { return false }
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if (is_word_byte(b) && b != '_') || b == ' ' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '-' { continue }
+        return false
+    }
+    true
+}
+
+/// The exchange's own report of the player's offers, while it is open. Nothing is guessed from
+/// labels or icons.
+pub fn Ui.exchange(ui: Ui, game: Game, root: i32) -> Option<sdk.GeState> {
+    let found: Option<sdk.GeState> = .None
+    walk(
+        game
+        root
+        MAX_DEPTH
+        { com, _ =>
+            if found is .Some(_) { return false }
+            if com.client_code == GE_STATE {
+                found = read_exchange(ui.text(game, com.id))
+                return false
+            }
+            true
+        }
+    )
+    found
+}
+
+priv fn read_exchange(text: str) -> Option<sdk.GeState> {
+    let state: sdk.GeState = std.json.decode(text) catch { std.json.Bad { .. } => return .None }
+    // The type fills in what is missing, so make sure that the parts the server always sends are there.
+    let raw: Map<str, std.json.Value> = std.json.decode(text) catch { std.json.Bad { .. } => return .None }
+    for key in ["isOpen", "session", "revision", "actionRevision", "offers", "controls"] { if !raw.contains(key) { return .None } }
+    if state.is_open { .Some(state) } else { .None }
+}

@@ -1,0 +1,446 @@
+namespace gateway
+
+/// A gateway with a fixed clock, without I/O.
+priv fn fresh(auth: bool) -> Gateway { Gateway.new(Config { auth }, 1700000000000, 1000, 7) }
+
+/// Lets time pass, with the jobs that fall due.
+priv fn pass(mut g: Gateway, ms: u64) {
+    let target = g.clock + ms
+    while g.timers.next() is .Some(due) && due <= target {
+        g.set_time(g.now + (due - g.clock).to_i64(), due)
+        g.run_timers()
+    }
+    g.set_time(g.now + (target - g.clock).to_i64(), target)
+}
+
+/// A client that has switched to WebSocket.
+priv fn socket(mut g: Gateway, public: bool) -> u64 {
+    let id = g.connected("127.0.0.1", public)
+    let out = std.bytes.Bytes.new()
+    out.push_str("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n")
+    feed(mut g, id, out.view_of())
+    assert taken(mut g, id).starts_with("HTTP/1.1 101 ")
+    id
+}
+
+priv fn feed(mut g: Gateway, id: u64, bytes: [u8]) {
+    if g.slot(id) is .Some(s) { g.links[s].rx.push_bytes(bytes) }
+    g.received(id)
+}
+
+priv fn send(mut g: Gateway, id: u64, text: str) {
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, text, .Some([1, 2, 3, 4]))
+    feed(mut g, id, frame.view_of())
+}
+
+/// Everything unsent, as text.
+priv fn taken(mut g: Gateway, id: u64) -> str {
+    let .Some(s) = g.slot(id) else { return "" }
+    let text = std.text.from_utf8_lossy(g.links[s].tx.view_of()[g.links[s].sent..])
+    g.wrote(id, g.links[s].unsent())
+    text
+}
+
+/// The text messages a client got since the last call. A close frame reads as `close`.
+priv fn got(mut g: Gateway, id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(s) = g.slot(id) else { return out }
+    let bytes = g.links[s].tx.view_of()[g.links[s].sent..].to_vec()
+    g.wrote(id, bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let packed = bytes[at] & 0x40 != 0
+        if packed { bytes[at] = (bytes[at] & 0xb0) | http.WS_OPCODE_BINARY }
+        match http.ws_decode_frame(bytes[at..], MAX_MESSAGE) {
+            .Frame { frame, consumed } => {
+                at += consumed
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    out.push("close")
+                } else if packed {
+                    match finish_message(Partial { binary: false, packed: true, bytes: frame.payload }, MAX_MESSAGE) {
+                        .Text(text) => out.push(text)
+                        _ => out.push("bad compressed data")
+                    }
+                } else {
+                    out.push(std.text.from_utf8_lossy(frame.payload))
+                }
+            }
+            _ => {
+                assert at == bytes.len()
+                return out
+            }
+        }
+    }
+    out
+}
+
+/// A game client that logged in as `name`.
+priv fn bot(mut g: Gateway, name: str) -> u64 {
+    let id = socket(mut g, false)
+    send(mut g, id, "{\"type\":\"connected\",\"username\":\"$name\",\"clientId\":\"$name-1\",\"maxMessageLength\":80}")
+    id
+}
+
+priv fn program(mut g: Gateway, name: str, mode: str) -> u64 {
+    let id = socket(mut g, false)
+    send(mut g, id, "{\"type\":\"sdk_connect\",\"username\":\"$name\",\"clientId\":\"p\",\"mode\":\"$mode\"}")
+    for (link, _) in g.take_lookups() { g.looked_up(link, .None) }
+    id
+}
+
+priv fn state(tick: i64, revision: i64) -> str {
+    "{\"type\":\"state\",\"state\":{\"tick\":$tick,\"revision\":$revision,\"inGame\":true,\"player\":{\"name\":\"Bob\",\"worldX\":1,\"worldZ\":2},\"unknown\":[1.0,null]}}"
+}
+
+/// The answer to an HTTP request: its status and body.
+priv fn ask(mut g: Gateway, request: str) -> (str, str) {
+    let id = g.connected("127.0.0.1", false)
+    feed(mut g, id, request)
+    answer_of(taken(mut g, id))
+}
+
+priv fn answer_of(text: str) -> (str, str) {
+    if text.is_empty() { return ("", "") }
+    let cut = text.find("\r\n\r\n") ?? text.len() - 4
+    (text[9..12].clone(), text[cut + 4..].clone())
+}
+
+priv fn get(mut g: Gateway, path: str) -> (str, str) { ask(mut g, "GET $path HTTP/1.1\r\nHost: x\r\n\r\n") }
+
+priv fn post(path: str, body: str) -> str { "POST $path HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+test "a program gets the bot's state, live and on connect" {
+    let g = fresh(false)
+    let b = bot(mut g, "bob")
+    assert got(mut g, b) == [r#"{"type":"status","status":"Connected to gateway"}"#]
+    send(mut g, b, state(1, 1))
+    let p = program(mut g, "bob", "control")
+    let first = got(mut g, p)
+    assert first.len() == 2
+    assert first[0] == r#"{"type":"sdk_connected","success":true,"mode":"control","otherControllers":0,"maxMessageLength":80}"#
+    assert first[1].starts_with(r#"{"type":"sdk_state","state":{"tick":1,"revision":1,"#)
+    assert first[1].contains(r#""unknown":[1.0,null]}"#)
+    send(mut g, b, state(1, 2))
+    assert got(mut g, p).len() == 1
+    send(mut g, b, state(1, 3))
+    assert got(mut g, p).is_empty()
+    send(mut g, b, state(2, 4))
+    assert got(mut g, p).len() == 1
+}
+
+test "actions go to the bot and results to its programs" {
+    let g = fresh(false)
+    let b = bot(mut g, "bob")
+    let p = program(mut g, "bob", "control")
+    let watcher = program(mut g, "bob", "observe")
+    let _ = got(mut g, b)
+    let _ = got(mut g, p)
+    let _ = got(mut g, watcher)
+    send(mut g, p, r#"{"type":"sdk_action","username":"mallory","actionId":"a1","action":{"type":"walkTo","x":1,"z":2}}"#)
+    assert got(mut g, b) == [r#"{"type":"action","action":{"type":"walkTo","x":1,"z":2},"actionId":"a1"}"#]
+    send(mut g, b, r#"{"type":"actionResult","result":{"success":true,"message":"ok","extra":1}}"#)
+    let want = r#"{"type":"sdk_action_result","actionId":"a1","result":{"success":true,"message":"ok","extra":1}}"#
+    assert got(mut g, p) == [want.clone()]
+    assert got(mut g, watcher) == [want]
+    assert g.take_log().any({ l => l.text.contains("IDOR blocked") })
+}
+
+test "a watcher can only talk" {
+    let g = fresh(false)
+    let b = bot(mut g, "bob")
+    let w = program(mut g, "bob", "observe")
+    let _ = got(mut g, b)
+    let _ = got(mut g, w)
+    send(mut g, w, r#"{"type":"sdk_action","username":"bob","actionId":"a1","action":{"type":"walkTo"}}"#)
+    assert got(mut g, b).is_empty()
+    assert got(mut g, w)[0].contains("Observe mode can only send 'say' or 'privateMessage' actions (got 'walkTo')")
+    send(mut g, w, r#"{"type":"sdk_action","username":"bob","actionId":"a2","action":{"type":"say","message":"hi"}}"#)
+    assert got(mut g, b).len() == 1
+}
+
+test "a new controller replaces the old one" {
+    let g = fresh(false)
+    let one = program(mut g, "bob", "control")
+    let w = program(mut g, "bob", "observe")
+    let _ = got(mut g, one)
+    let _ = got(mut g, w)
+    let two = program(mut g, "bob", "control")
+    assert got(mut g, one) == [r#"{"type":"sdk_error","error":"Disconnected: another controller connected"}"#, "close"]
+    assert got(mut g, w).is_empty()
+    assert got(mut g, two).len() == 1
+    assert g.sdks.len() == 2
+    send(mut g, two, r#"{"type":"sdk_connect","username":"other"}"#)
+    assert got(mut g, two) == [r#"{"type":"sdk_error","error":"Already connected on this socket"}"#]
+}
+
+test "without the right password nobody gets in" {
+    let g = fresh(true)
+    assert g.take_reconnect()
+    let early = bot(mut g, "bob")
+    assert got(mut g, early) == [r#"{"type":"error","error":"Authentication failed: Login server not available"}"#, "close"]
+    g.login_opened()
+    let p = program(mut g, "bob", "control")
+    let b = socket(mut g, false)
+    send(mut g, b, r#"{"type":"connected","username":"bob","password":"pw"}"#)
+    let asked = g.take_logins()
+    assert asked.len() == 2 && asked[1].contains(r#""username":"bob","password":"pw","sentAt":1700000000000"#)
+    // Nothing works while the check runs.
+    send(mut g, b, state(1, 1))
+    send(mut g, p, r#"{"type":"sdk_action","username":"bob","action":{"type":"walkTo"}}"#)
+    assert got(mut g, p).is_empty() && got(mut g, b).is_empty()
+    assert g.bots.is_empty() && g.sdks.is_empty()
+    let id = std.json.decode<AuthReply>(asked[1])?.reply_to ?? ""
+    g.login_message("{\"replyTo\":\"$id\",\"success\":true}")
+    assert got(mut g, b).len() == 1 && g.bots.len() == 1
+    // A second answer to the same question does nothing.
+    g.login_message("{\"replyTo\":\"$id\",\"success\":true}")
+    pass(mut g, AUTH_TIMEOUT_MS)
+    assert got(mut g, p) == [r#"{"type":"sdk_error","error":"Authentication failed: Authentication timeout"}"#, "close"]
+    assert g.sdks.is_empty()
+}
+
+test "a refused password closes the socket" {
+    let g = fresh(true)
+    g.login_opened()
+    let p = program(mut g, "bob", "control")
+    let id = std.json.decode<AuthReply>(g.take_logins()[0])?.reply_to ?? ""
+    g.login_message("{\"replyTo\":\"$id\",\"success\":false,\"error\":\"Invalid credentials\"}")
+    assert got(mut g, p) == [r#"{"type":"sdk_error","error":"Authentication failed: Invalid credentials"}"#, "close"]
+    assert g.sdks.is_empty() && g.checks.is_empty()
+}
+
+test "a second game client waits for the first to leave" {
+    let g = fresh(false)
+    let one = bot(mut g, "bob")
+    let p = program(mut g, "bob", "control")
+    let _ = got(mut g, one)
+    let _ = got(mut g, p)
+    let two = bot(mut g, "bob")
+    assert got(mut g, one) == [r#"{"type":"save_and_disconnect","reason":"New session connecting"}"#]
+    assert got(mut g, two).is_empty()
+    g.hung_up(one)
+    assert got(mut g, p).is_empty()
+    pass(mut g, TAKEOVER_SETTLE_MS)
+    assert got(mut g, two).len() == 1
+    assert got(mut g, p).len() == 1
+    pass(mut g, TAKEOVER_TIMEOUT_MS)
+    assert g.bots[0].link == .Some(two)
+    g.hung_up(two)
+    assert got(mut g, p) == [r#"{"type":"sdk_error","error":"Bot disconnected"}"#]
+}
+
+test "a game client that won't leave is closed" {
+    let g = fresh(false)
+    let one = bot(mut g, "bob")
+    let two = bot(mut g, "bob")
+    let three = bot(mut g, "bob")
+    let _ = got(mut g, one)
+    pass(mut g, TAKEOVER_TIMEOUT_MS + TAKEOVER_SETTLE_MS)
+    assert got(mut g, one) == ["close"]
+    assert g.bots[0].link == .Some(three)
+    assert got(mut g, two).is_empty()
+}
+
+test "malformed messages get an answer and a close" {
+    for (text, why) in [
+        ("{", "malformed JSON"),
+        ("null", "expected a JSON object"),
+        ("[1]", "expected a JSON object"),
+        ("{}", "missing or non-string \"type\""),
+        (r#"{"type":5}"#, "missing or non-string \"type\""),
+        (r#"{"type":"sdk_connect","username":5}"#, "a field has the wrong type"),
+    ] {
+        let g = fresh(false)
+        let id = socket(mut g, false)
+        send(mut g, id, text)
+        let out = got(mut g, id)
+        assert out.len() == 2 && out[1] == "close"
+        assert out[0] == std.json.encode(sdk.SyncToBotMessage { kind: "error", error: .Some("Invalid message: $why") })
+    }
+}
+
+test "broken frames end the connection" {
+    let g = fresh(false)
+    let id = socket(mut g, false)
+    feed(mut g, id, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "{}", .None).view_of())
+    assert got(mut g, id) == ["close"]
+    let bad = socket(mut g, false)
+    feed(mut g, bad, http.ws_encode_frame(true, http.WS_OPCODE_TEXT, b"\xff\xfe", .Some([1, 2, 3, 4])).view_of())
+    assert got(mut g, bad) == ["close"]
+    let big = socket(mut g, false)
+    // Only the header: a socket that hasn't said who it is may not send this much.
+    feed(mut g, big, b"\x81\xff\x00\x00\x00\x00\x00\x20\x00\x00\x01\x02\x03\x04")
+    assert got(mut g, big) == ["close"]
+}
+
+test "a message can come in pieces" {
+    let g = fresh(false)
+    let id = socket(mut g, false)
+    let bytes = http.ws_encode_frame(false, http.WS_OPCODE_TEXT, r#"{"type":"conn"#, .Some([1, 2, 3, 4]))
+    bytes.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_PING, "x", .Some([1, 2, 3, 4])).view_of())
+    bytes.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_CONTINUATION, r#"ected","username":"bob"}"#, .Some([1, 2, 3, 4])).view_of())
+    for b in bytes.view_of().to_vec() { feed(mut g, id, [b]) }
+    assert got(mut g, id) == ["x", r#"{"type":"status","status":"Connected to gateway"}"#]
+}
+
+test "compressed messages work both ways" {
+    let g = fresh(false)
+    let id = socket(mut g, true)
+    assert g.slot(id) is .Some(s) && g.links[s].packs
+    let text = r#"{"type":"connected","username":"bob"}"#
+    let body = std.compress.deflate.deflate_level(text, 6)
+    body.push(0)
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, body, .Some([1, 2, 3, 4]))
+    frame.set(0, frame.byte(0) | 0x40)
+    for b in frame.view_of().to_vec() { feed(mut g, id, [b]) }
+    assert g.bots.len() == 1
+    let _ = got(mut g, id)
+    g.send_plain(id, "a long line that repeats, ".repeat(50))
+    if g.slot(id) is .Some(s) { assert g.links[s].unsent() < 200 }
+    assert got(mut g, id) == ["a long line that repeats, ".repeat(50)]
+    // A tiny message that unpacks to more than the limit.
+    let bomb = std.compress.deflate.deflate_level("a".repeat(MAX_MESSAGE + 1), 6)
+    bomb.push(0)
+    let bad = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bomb, .Some([1, 2, 3, 4]))
+    bad.set(0, bad.byte(0) | 0x40)
+    feed(mut g, id, bad.view_of())
+    assert got(mut g, id) == ["close"]
+}
+
+test "offers of compression" {
+    assert accept_deflate("") == ""
+    assert accept_deflate("x-webkit-deflate-frame") == ""
+    assert accept_deflate("permessage-deflate; server_max_window_bits=10") == ""
+    assert accept_deflate("permessage-deflate; server_max_window_bits=10, permessage-deflate") != ""
+    assert accept_deflate("permessage-deflate; client_max_window_bits; server_max_window_bits=15") != ""
+}
+
+test "a slow program misses states and is dropped in the end" {
+    let g = fresh(false)
+    let b = bot(mut g, "bob")
+    let p = program(mut g, "bob", "control")
+    let filler = "x".repeat(300000)
+    for i in 0..20 { send(mut g, b, "{\"type\":\"state\",\"state\":{\"tick\":$i,\"filler\":\"$filler\"}}") }
+    assert g.pressure.skipped_states == 19
+    let s = g.slot(p) ?? 0
+    assert g.links[s].unsent() < 400000
+    for _ in 0..8 { send(mut g, b, "{\"type\":\"screenshot_response\",\"dataUrl\":\"$filler\"}") }
+    assert g.links[s].phase == .Dropped && g.sdks.is_empty()
+    g.release(p)
+    assert g.slot(p).is_none()
+    let _ = got(mut g, b)
+    assert g.pressure.buffered == 0
+}
+
+test "a chat message goes out in parts" {
+    let g = fresh(false)
+    let b = bot(mut g, "bob")
+    let _ = got(mut g, b)
+    let id = g.connected("127.0.0.1", false)
+    let long = "word ".repeat(30)
+    feed(mut g, id, post("/say/bob", "{\"text\":\"$long\"}"))
+    let first = got(mut g, b)
+    assert first.len() == 1 && first[0].contains(r#""action":{"type":"say","message":"word word"#) && first[0].contains(r#""actionTimeoutMs":10000"#)
+    send(mut g, b, r#"{"type":"actionResult","result":{"success":true,"message":"Sent"}}"#)
+    assert got(mut g, b).is_empty()
+    pass(mut g, PART_GAP_MS)
+    assert got(mut g, b).len() == 1
+    assert taken(mut g, id) == ""
+    pass(mut g, 10000)
+    let (status, body) = answer_of(taken(mut g, id))
+    assert status == "502"
+    assert body.contains("\"ok\": false") && body.contains("Say timed out after 10000ms (game client did not answer)")
+    assert g.says.open.is_empty() && g.says.out.is_empty() && g.says.queues.is_empty()
+}
+
+test "a bot sends one chat part at a time" {
+    let g = fresh(false)
+    let b = bot(mut g, "bob")
+    let _ = got(mut g, b)
+    let one = g.connected("127.0.0.1", false)
+    let two = g.connected("127.0.0.1", false)
+    feed(mut g, one, post("/say/bob", r#"{"text":"one"}"#))
+    feed(mut g, two, post("/dm/bob", r#"{"text":"two","to":"Al"}"#))
+    assert got(mut g, b).len() == 1
+    send(mut g, b, r#"{"type":"actionResult","result":{"success":true,"message":"Sent","n":1}}"#)
+    let next = got(mut g, b)
+    assert next.len() == 1 && next[0].contains(r#"{"type":"privateMessage","targetName":"Al","message":"two","reason":"HTTP chat"}"#)
+    send(mut g, b, r#"{"type":"actionResult","result":{"success":true,"message":"Sent"}}"#)
+    let (s1, b1) = answer_of(taken(mut g, one))
+    let (s2, b2) = answer_of(taken(mut g, two))
+    assert s1 == "200" && s2 == "200"
+    assert b1 == "{\n  \"ok\": true,\n  \"results\": [\n    {\n      \"chunk\": \"one\",\n      \"success\": true,\n      \"message\": \"Sent\",\n      \"n\": 1\n    }\n  ]\n}"
+    assert b2.contains("\"to\": \"Al\"")
+}
+
+test "the pages" {
+    let g = fresh(false)
+    assert get(mut g, "/nothing").1.starts_with("Gateway Service (port 7780)\n\nEndpoints:\n")
+    let (missing, body) = get(mut g, "/state/bob")
+    assert missing == "404" && body.contains("\"botStatus\": \"dead\"") && body.contains("\"state\": null")
+    assert ask(mut g, post("/say/bob", r#"{"text":"x"}"#)).0 == "409"
+    let b = bot(mut g, "bob")
+    send(mut g, b, r#"{"type":"state","state":{"tick":4,"inGame":true,"player":{"name":"Bob","worldX":1,"worldZ":2},"gameMessages":[{"type":2,"text":"hi","sender":"Al","tick":4,"observationId":1},{"type":0,"text":"Welcome","sender":"","tick":4,"observationId":2}]}}"#)
+    assert get(mut g, "/chat/bob").1.contains("\"text\": \"hi\"") && !get(mut g, "/chat/bob").1.contains("Welcome")
+    assert get(mut g, "/chat/bob?system=1").1.contains("Welcome")
+    assert get(mut g, "/state/bob").1.contains("\"stateAge\": 0")
+    assert get(mut g, "/status").1.contains("\"clientId\": \"bob-1\"")
+    assert get(mut g, "/status/b%6Fb").1.contains("\"status\": \"active\"")
+    pass(mut g, 8001)
+    assert get(mut g, "/status/bob").1.contains("\"status\": \"stale\"")
+    assert get(mut g, "/traffic").0 == "200" && get(mut g, "/traffic/fields").0 == "200"
+}
+
+test "bad requests" {
+    let g = fresh(false)
+    assert get(mut g, "/status/%zz").0 == "400"
+    assert ask(mut g, post("/say/bob", "{")).0 == "400"
+    assert ask(mut g, post("/say/bob", "[]")).1.contains("Missing")
+    assert ask(mut g, post("/dm/bob", r#"{"text":"x","to":"abcdefghijklm"}"#)).0 == "400"
+    assert ask(mut g, "nonsense\r\n\r\n").0 == "400"
+    assert ask(mut g, "POST /say/bob HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n").0 == "413"
+    assert ask(mut g, "POST /say/bob HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"te\r\n8\r\nxt\":\"x\"}\r\n0\r\n\r\n").0 == "409"
+}
+
+test "the public listener hides who is connected" {
+    let g = fresh(false)
+    let id = g.connected("10.0.0.1", true)
+    feed(mut g, id, "GET /traffic HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert taken(mut g, id).starts_with("HTTP/1.1 404 ")
+}
+
+test "requests on one connection are answered in order" {
+    let g = fresh(false)
+    let id = g.connected("127.0.0.1", false)
+    feed(mut g, id, "GET /status/a HTTP/1.1\r\nHost: x\r\n\r\nGET /state/a HTTP/1.1\r\nHost: x\r\n\r\n")
+    let text = taken(mut g, id)
+    assert text.starts_with("HTTP/1.1 200 ") && text.contains("HTTP/1.1 404 ")
+}
+
+test "an outdated client is explained to the program" {
+    let g = fresh(false)
+    let id = socket(mut g, false)
+    send(mut g, id, r#"{"type":"sdk_connect","username":"bob"}"#)
+    assert g.take_lookups() == [(id, "bob")]
+    g.looked_up(id, .Some(Outdated { client: 1, server: 2 }))
+    let out = got(mut g, id)
+    assert out[0].contains("its headless client is revision 1, but the server now runs revision 2") && out[1] == "close"
+    let slow = socket(mut g, false)
+    send(mut g, slow, r#"{"type":"sdk_connect","username":"bob"}"#)
+    pass(mut g, LOOKUP_TIMEOUT_MS)
+    assert got(mut g, slow).len() == 1 && !g.wants_lookup(slow)
+}
+
+test "silent connections go away" {
+    let g = fresh(false)
+    let idle = g.connected("127.0.0.1", false)
+    let s = socket(mut g, false)
+    pass(mut g, PING_AFTER_MS + SWEEP_MS)
+    assert g.slot(idle) is .Some(i) && g.links[i].phase == .Dropped
+    assert got(mut g, s) == [""]
+    feed(mut g, s, http.ws_encode_frame(true, http.WS_OPCODE_PONG, "", .Some([1, 2, 3, 4])).view_of())
+    pass(mut g, PING_AFTER_MS + SWEEP_MS)
+    assert g.is_open(s)
+    pass(mut g, PING_AFTER_MS * 2)
+    assert !g.is_open(s)
+}

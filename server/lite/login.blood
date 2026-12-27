@@ -1,0 +1,182 @@
+namespace lite
+
+/// The game revision this client speaks.
+pub const CLIENT_VERSION: i32 = 289
+
+/// Why a login did not happen.
+@derive(std.Eq, std.Show)
+pub enum SessionError {
+    /// The server refused. `code` is its answer, or -1 when nothing was sent.
+    Refused { code: i32, message: str }
+    /// The server runs another revision, so trying again can't help.
+    Outdated { message: str }
+    Failed { message: str }
+}
+
+pub fn SessionError.text(e: SessionError) -> str {
+    match e {
+        .Refused { message, .. } => message.clone(),
+        .Outdated { message } => message.clone(),
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// `revision` is the server's, if it told.
+pub fn outdated(origin: str, revision: Option<i32>) -> SessionError {
+    let theirs = if revision is .Some(r) { "revision $r" } else { "a different revision" }
+    .Outdated {
+        message: "This lite client is revision $CLIENT_VERSION, but $origin runs $theirs. The game server was upgraded: update this checkout (git pull), rebuild the client and start it again."
+    }
+}
+
+/// What a server's answer to a login means.
+pub fn login_response(code: i32) -> str {
+    match code {
+        3 => "Invalid username or password",
+        4 => "Account disabled",
+        5 => "Account already logged in",
+        6 => "Client out of date (revision or archive CRC mismatch)",
+        7 => "World is full",
+        8 => "Login server offline",
+        9 => "Login limit exceeded",
+        10 => "Bad session id",
+        11 => "Login server rejected session",
+        12 => "Members account required",
+        13 => "Could not complete login",
+        14 => "Server is being updated",
+        15 => "Reconnecting",
+        16 => "Too many login attempts",
+        17 => "Members area - please subscribe",
+        18 => "Account locked",
+        _ => "Login rejected ($code)",
+    }
+}
+
+/// The key a server from this repository uses unless it is given another.
+pub const RSA_MODULUS: str = "7162900525229798032761816791230527296329313291232324290237849263501208207972894053929065636522363163621000728841182238772712427862772219676577293600221789"
+pub const RSA_EXPONENT: str = "58778699976184461502525193738213253649000149147835990136706041084440742975821"
+
+/// How long the server may take to answer each step.
+priv const LOGIN_TIMEOUT_MS: u64 = 30_000
+
+pub struct Login {
+    /// The game server's `ws://` or `wss://` address.
+    pub url: str
+    pub username: str
+    pub password: str
+    /// The nine archive checksums the server gave out.
+    pub checksums: Vec<i32>
+    /// The server's public key: two whole numbers.
+    pub rsa_modulus: str = RSA_MODULUS
+    pub rsa_exponent: str = RSA_EXPONENT
+    /// Resumes a game whose socket dropped.
+    pub reconnect: bool = false
+}
+
+/// A socket on which a player is in the game.
+pub struct LoggedIn {
+    pub socket: u64
+    pub inbox: Inbox
+    pub out: Outbox
+    pub staff_level: i32
+    pub mouse_tracked: bool
+}
+
+/// Which of the server's login servers holds an account.
+pub fn login_server(username: str) -> i32 { (rsio.to_base37(username) >> 16 & 0x1f).to_i32() }
+
+/// The second message of a login. `seed` keys the opcodes from then on.
+pub fn login_packet(login: Login, seed: [i32; 4], key: rsio.RsaKey) -> rsio.Packet {
+    let sealed = rsio.Packet.new()
+    sealed.p1(10)
+    for s in seed { sealed.p4(s) }
+    // The machine's id, which is the same for every client.
+    sealed.p4(1337)
+    sealed.pjstr(login.username)
+    sealed.pjstr(login.password)
+    sealed.rsaenc(key)
+
+    let out = rsio.Packet.new()
+    out.p1(if login.reconnect { 18 } else { 16 })
+    out.p1((sealed.written().len() + 40).to_i32())
+    out.p1(255)
+    out.p2(CLIENT_VERSION)
+    out.p1(0) // Set for clients that load less detail.
+    for crc in login.checksums { out.p4(crc) }
+    out.pdata(sealed.written())
+    out
+}
+
+/// Logs in. The caller closes the socket.
+pub fn log_in(login: Login) -> LoggedIn needs { Link, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let name_len = login.username.len()
+    if name_len < 1 || name_len > 12 { fail .Refused { code: -1, message: "Username must be 1-12 characters" } }
+    let pass_len = login.password.len()
+    if pass_len < 1 || pass_len > 20 { fail .Refused { code: -1, message: "Password must be 1-20 characters" } }
+    let key = rsio.RsaKey.public(login.rsa_modulus, login.rsa_exponent) catch {
+        rsio.BadKey {} => fail .Failed { message: "the server's public key must be two whole numbers" }
+    }
+    let socket = Link.open(login.url, .Some("binary"), LOGIN_TIMEOUT_MS) catch {
+        LinkError { why } => fail .Failed { message: "could not connect to ${login.url}: $why" }
+    }
+    let done = try shake_hands(login, key, socket)
+    match move done {
+        .Ok(r) => r,
+        .Err(err) => {
+            Link.close(socket)
+            fail err
+        }
+    }
+}
+
+priv fn shake_hands(login: Login, key: rsio.RsaKey, socket: u64) -> LoggedIn
+    needs { Link, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let inbox = Inbox {}
+    send(socket, [14u8, login_server(login.username).to_u8()])?
+    // Eight bytes that mean nothing come before the answer.
+    let _ = read(socket, mut inbox, 8)?
+    let answer = read_byte(socket, mut inbox)?
+    if answer != 0 { fail .Refused { code: answer, message: login_response(answer) } }
+
+    let nonce = read(socket, mut inbox, 8)?
+    let seed: [i32; 4] = [random_part()?, random_part()?, nonce.g4s(), nonce.g4s()]
+    send(socket, login_packet(login, seed, key).written())?
+    let code = read_byte(socket, mut inbox)?
+    if code != 2 { fail .Refused { code, message: login_response(code) } }
+    let staff_level = read_byte(socket, mut inbox)?
+    let mouse_tracked = read_byte(socket, mut inbox)? == 1
+    let out = Outbox { cipher: [rsio.Isaac.new(seed)] }
+    let theirs: [i32; 4] = [0; 4]
+    for i in 0..4 { theirs[i] = seed[i].wrapping_add(50) }
+    inbox.cipher = [rsio.Isaac.new(theirs)]
+    LoggedIn { socket, inbox, out, staff_level, mouse_tracked }
+}
+
+priv fn send(socket: u64, bytes: [u8]) needs { Link } fails { SessionError } {
+    Link.send(socket, bytes) catch { LinkError { why } => fail .Failed { message: "could not send to the game server: $why" } }
+}
+
+priv fn random_part() -> i32 needs { std.sys.Random } fails { SessionError } {
+    let bytes = std.sys.Random.bytes(4) catch { _ => fail .Failed { message: "this system gave no random numbers" } }
+    let p = rsio.Packet.of(bytes)
+    (p.g4() % 99_999_999).to_i32()
+}
+
+priv fn read_byte(socket: u64, mut inbox: Inbox) -> i32 needs { Link, std.sys.Clock } fails { SessionError } {
+    let p = read(socket, mut inbox, 1)?
+    p.g1()
+}
+
+priv fn read(socket: u64, mut inbox: Inbox, n: u64) -> rsio.Packet needs { Link, std.sys.Clock } fails { SessionError } {
+    let end = std.sys.Clock.now() / 1_000_000 + LOGIN_TIMEOUT_MS
+    loop {
+        if inbox.take(n) is .Some(p) { return p }
+        let now = std.sys.Clock.now() / 1_000_000
+        if now >= end { fail .Failed { message: "the game server did not answer the login" } }
+        match move Link.receive(socket, end - now) {
+            .Bytes(bytes) => inbox.push(bytes),
+            .Closed { why } => fail .Failed { message: "the game server hung up during the login: $why" },
+            .Text(_) | .Quiet => (),
+        }
+    }
+}

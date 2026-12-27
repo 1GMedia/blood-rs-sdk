@@ -1,0 +1,318 @@
+namespace sdk
+
+// One call per action. Each returns once the game client sent the action (or refused to). It doesn't
+// mean that the game server did anything: watch `state` for that, or use the calls that do.
+
+priv fn refused(reason: str, message: str) -> ActionResult {
+    ActionResult { success: false, message: message.clone(), reason: .Some(reason.clone()), phase: .Some(.Validation) }
+}
+
+pub fn Bot.send_walk(mut b: Bot, x: i32, z: i32, running: bool = true) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.WalkTo { x, z, running: .Some(running) })?
+}
+
+/// Picks option `option` (a `MenuOption.op_index`) of a piece of scenery.
+pub fn Bot.send_interact_loc(mut b: Bot, x: i32, z: i32, loc_id: i32, option: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.InteractLoc { x, z, loc_id, option_index: option })?
+}
+
+pub fn Bot.send_interact_npc(mut b: Bot, npc_index: i32, option: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.InteractNpc { npc_index, option_index: option })?
+}
+
+/// Option 2 attacks in the wilderness, 3 follows and 4 trades.
+pub fn Bot.send_interact_player(mut b: Bot, player_index: i32, option: i32 = 2, approach: Option<bool> = .None) -> ActionResult
+    needs { Link } fails { Halt } {
+    b.send_action(.InteractPlayer { player_index, option_index: option, approach })?
+}
+
+pub fn Bot.send_talk(mut b: Bot, npc_index: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.TalkToNpc { npc_index })?
+}
+
+pub fn Bot.send_pickup(mut b: Bot, x: i32, z: i32, item_id: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.PickupItem { x, z, item_id })?
+}
+
+/// Picks an option of an item: eat, wear, bury. `interface_id` is for an item that isn't in the
+/// inventory tab, such as one on the side of a bank.
+pub fn Bot.send_use_item(mut b: Bot, slot: i32, option: i32 = 1, interface_id: Option<i32> = .None) -> ActionResult
+    needs { Link } fails { Halt } {
+    b.send_action(.UseInventoryItem { slot, option_index: option, interface_id })?
+}
+
+pub fn Bot.send_use_equipment(mut b: Bot, slot: i32, option: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.UseEquipmentItem { slot, option_index: option })?
+}
+
+pub fn Bot.send_drop(mut b: Bot, slot: i32) -> ActionResult needs { Link } fails { Halt } { b.send_action(.DropItem { slot })? }
+
+/// Uses one inventory item on another.
+///
+/// It refuses while a shop, bank or trade is open. Those replace the inventory tab, and the server
+/// would drop the action without a word.
+pub fn Bot.send_use_item_on_item(mut b: Bot, source_slot: i32, target_slot: i32) -> ActionResult needs { Link } fails { Halt } {
+    let trading = match b.state.trade { .Some(t) => t.is_open, .None => false }
+    let open = if b.state.shop.is_open { "Shop" } else if b.state.bank.is_open { "Bank" } else if trading { "Trade" } else { "" }
+    if !open.is_empty() {
+        return refused("modal_open", "$open interface is open, which replaces the inventory tab - the server would silently drop this. Close it first.")
+    }
+    b.send_action(.UseItemOnItem { source_slot, target_slot })?
+}
+
+pub fn Bot.send_use_item_on_loc(mut b: Bot, item_slot: i32, x: i32, z: i32, loc_id: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.UseItemOnLoc { item_slot, x, z, loc_id })?
+}
+
+pub fn Bot.send_use_item_on_npc(mut b: Bot, item_slot: i32, npc_index: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.UseItemOnNpc { item_slot, npc_index })?
+}
+
+/// Picks a dialog option by its `DialogOption.index`, which counts from 1. With 0 it clicks
+/// "continue". `click_dialog` finds the option by its text.
+pub fn Bot.send_click_dialog(mut b: Bot, option: i32 = 0) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.ClickDialogOption { option_index: option })?
+}
+
+/// Picks the dialog option whose text matches.
+///
+/// The client refuses with `stale_dialog` if the dialog moved on meanwhile.
+pub fn Bot.click_dialog(mut b: Bot, text: str) -> ActionResult needs { Link } fails { Halt } {
+    let dialog = b.state.dialog.clone()
+    if !dialog.is_open { return refused("no_dialog", "No dialog open") }
+    let wanted = Pattern.new(text)
+    for o in dialog.options {
+        if !wanted.matches(o.text) { continue }
+        let guard = match (dialog.page_id, o.component_id) {
+            (.Some(page_id), .Some(component_id)) if !page_id.is_empty() => DialogGuard { page_id: page_id.clone(), component_id },
+            _ => return refused("unsupported_client", "Client does not support guarded dialogue clicks; update and reload/restart it"),
+        }
+        return b.send_action(.ClickDialogOption { option_index: o.index, guard: .Some(guard) })?
+    }
+    refused("no_match", "No dialog option matched $text. Available: ${quoted(dialog.options.map({ o => o.text.clone() }))}")
+}
+
+priv fn quoted(texts: Vec<str>) -> str {
+    if texts.is_empty() { "(none)" } else { std.text.join(texts.map({ t => "\"$t\"" }), ", ") }
+}
+
+/// Presses a plain button.
+pub fn Bot.send_click_component(mut b: Bot, component_id: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.ClickComponent { component_id })?
+}
+
+/// Picks an option on an item slot of an interface, as in smithing.
+pub fn Bot.send_click_component_option(mut b: Bot, component_id: i32, option: i32 = 1, slot: i32 = 0) -> ActionResult
+    needs { Link } fails { Halt } {
+    b.send_action(.ClickComponentWithOption { component_id, option_index: option, slot: .Some(slot) })?
+}
+
+/// Presses the button of the open interface whose text contains `text`.
+pub fn Bot.click_interface(mut b: Bot, text: str) -> ActionResult needs { Link } fails { Halt } {
+    let interface = b.state.interface.clone()
+    if !interface.is_open { return refused("no_interface", "No interface open") }
+    for o in interface.options { if contains_text(o.text, text) { return b.send_click_component(o.component_id)? } }
+    refused("no_match", "No interface option matched \"$text\". Available: ${quoted(interface.options.map({ o => o.text.clone() }))}")
+}
+
+pub fn Bot.send_accept_design(mut b: Bot) -> ActionResult needs { Link } fails { Halt } { b.send_action(.AcceptCharacterDesign {})? }
+pub fn Bot.send_randomize_design(mut b: Bot) -> ActionResult needs { Link } fails { Halt } { b.send_action(.RandomizeCharacterDesign {})? }
+
+pub fn Bot.send_shop_buy(mut b: Bot, slot: i32, amount: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.ShopBuy { slot, amount })?
+}
+pub fn Bot.send_shop_sell(mut b: Bot, slot: i32, amount: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.ShopSell { slot, amount })?
+}
+pub fn Bot.send_close_shop(mut b: Bot) -> ActionResult needs { Link } fails { Halt } { b.send_action(.CloseShop {})? }
+
+/// Closes whatever interface is open.
+pub fn Bot.send_close_modal(mut b: Bot) -> ActionResult needs { Link } fails { Halt } { b.send_action(.CloseModal {})? }
+
+/// Answers an "Enter amount" prompt.
+pub fn Bot.send_amount(mut b: Bot, value: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.SubmitCountDialog { value })?
+}
+
+/// An `amount` of -1 deposits all.
+pub fn Bot.send_bank_deposit(mut b: Bot, slot: i32, amount: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.BankDeposit { slot, amount })?
+}
+pub fn Bot.send_bank_withdraw(mut b: Bot, slot: i32, amount: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.BankWithdraw { slot, amount })?
+}
+
+/// Picks a style of the combat tab, 0 to 3.
+pub fn Bot.send_set_combat_style(mut b: Bot, style: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.SetCombatStyle { style })?
+}
+
+/// Switches the special attack on or off and waits until it is. Does nothing if it already is.
+///
+/// It fails with `no_special_attack` or `insufficient_energy`. The dragon battleaxe and Excalibur
+/// act at once and never stay on.
+pub fn Bot.send_special_attack(mut b: Bot, on: bool = true) -> ActionResult needs { Link } fails { Halt } {
+    let energy = b.state.special_energy ?? 0
+    let r = b.send_action(.SetSpecialAttack { on })?
+    if !r.success || !data_flag(r, "clicked") { return r }
+    // A second call before the server applied this one would switch it back.
+    let instant = data_flag(r, "instant")
+    let applied = b.wait_until(3_000, { s =>
+        if instant { (s.special_energy ?? energy) < energy } else { s.special_active == .Some(on) }
+    })?
+    if applied { return r }
+    ActionResult {
+        success: false,
+        message: "Clicked the special attack bar but the state did not change within 3s",
+        reason: .Some("not_confirmed"),
+        phase: .Some(.Dispatch),
+        data: r.data,
+    }
+}
+
+/// A boolean in a result's `data`.
+priv fn data_flag(r: ActionResult, name: str) -> bool {
+    match r.data {
+        .Some(.Object { keys, values }) => {
+            for i in 0..std.num.min(keys.len(), values.len()) {
+                if keys[i] == name { return values[i] is .Bool { value: true } }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn Bot.send_toggle_prayer(mut b: Bot, prayer: Prayer) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.TogglePrayer { prayer_index: prayer.index() })?
+}
+
+pub fn Bot.send_spell_on_npc(mut b: Bot, npc_index: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.SpellOnNpc { npc_index, spell_component: spell })?
+}
+pub fn Bot.send_spell_on_player(mut b: Bot, player_index: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.SpellOnPlayer { player_index, spell_component: spell })?
+}
+pub fn Bot.send_spell_on_item(mut b: Bot, slot: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.SpellOnItem { slot, spell_component: spell })?
+}
+pub fn Bot.send_spell_on_ground_item(mut b: Bot, x: i32, z: i32, item_id: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.SpellOnGroundItem { x, z, item_id, spell_component: spell })?
+}
+
+/// Casts on scenery, as in charging an orb at an obelisk.
+pub fn Bot.send_spell_on_loc(mut b: Bot, x: i32, z: i32, loc_id: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    for (name, value) in [("x", x), ("z", z), ("locId", loc_id), ("spellComponent", spell)] {
+        if value < 0 || value > 0xffff { return refused("invalid_argument", "Invalid $name: $value (expected an integer 0-65535)") }
+    }
+    b.send_action(.SpellOnLoc { x, z, loc_id, spell_component: spell })?
+}
+
+pub fn Bot.send_set_tab(mut b: Bot, tab: i32) -> ActionResult needs { Link } fails { Halt } { b.send_action(.SetTab { tab_index: tab })? }
+
+/// Has the client itself wait. `wait_ticks` only watches.
+pub fn Bot.send_wait(mut b: Bot, ticks: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.Wait { ticks: .Some(ticks) })?
+}
+
+// --- Chat ---
+
+/// Says one line in public chat. The server cuts it at `max_message_length` and filters words.
+/// `data` holds what became of it.
+pub fn Bot.send_say(mut b: Bot, message: str) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.Say { message: message.clone() })?
+}
+
+/// Sends one line to a player anywhere in the game. The server takes one chat line per tick.
+pub fn Bot.send_private_message(mut b: Bot, to: str, message: str) -> ActionResult needs { Link } fails { Halt } {
+    b.send_action(.PrivateMessage { target_name: to.clone(), message: message.clone() })?
+}
+
+/// Says a text of any length in public chat, as several lines if needed. One result per line.
+pub fn Bot.say(mut b: Bot, text: str) -> Vec<ActionResult> needs { Link } fails { Halt } { b.send_lines("", text)? }
+
+/// Like `say`, but privately to one player.
+pub fn Bot.dm(mut b: Bot, to: str, text: str) -> Vec<ActionResult> needs { Link } fails { Halt } { b.send_lines(to, text)? }
+
+priv fn Bot.send_lines(mut b: Bot, to: str, text: str) -> Vec<ActionResult> needs { Link } fails { Halt } {
+    let lines = chunk_message(text, b.max_message_length)
+    let results: Vec<ActionResult> = []
+    for i in 0..lines.len() {
+        if i > 0 {
+            // An observer must not make the client wait, because someone else is using it.
+            if b.config.mode is .Observe { b.pause(600)? } else { let _ = b.send_wait()? }
+        }
+        results.push(if to.is_empty() { b.send_say(lines[i])? } else { b.send_private_message(to, lines[i])? })
+    }
+    results
+}
+
+// --- Trading with a player ---
+
+/// The player's own items beside the trade, the offer, and the two accept buttons.
+pub const TRADE_SIDE_ITEMS: i32 = 3322
+pub const TRADE_OFFER: i32 = 3415
+pub const TRADE_ACCEPT: i32 = 3420
+pub const TRADE_CONFIRM: i32 = 3546
+
+/// The trade, or a closed one if there is none.
+pub fn Bot.trade_state(b: Bot) -> TradeState { b.state.trade.clone() ?? TradeState {} }
+
+/// Asks a player to trade. Asking someone who already asked you accepts, and opens the trade.
+pub fn Bot.send_trade_request(mut b: Bot, player_index: i32) -> ActionResult needs { Link } fails { Halt } {
+    b.send_interact_player(player_index, 4)?
+}
+
+/// Adds items of an inventory slot to the offer. An `amount` of -1 adds all.
+pub fn Bot.send_offer(mut b: Bot, slot: i32, amount: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_trade_amount(TRADE_SIDE_ITEMS, slot, amount)?
+}
+
+/// Takes items back out of the offer. Any change of an offer makes both players accept again.
+pub fn Bot.send_retract(mut b: Bot, slot: i32, amount: i32 = 1) -> ActionResult needs { Link } fails { Halt } {
+    b.send_trade_amount(TRADE_OFFER, slot, amount)?
+}
+
+priv fn Bot.send_trade_amount(mut b: Bot, component: i32, slot: i32, amount: i32) -> ActionResult needs { Link } fails { Halt } {
+    if amount == 0 || amount < -1 { return refused("invalid_amount", "Invalid trade amount: $amount") }
+    let option = match amount { 1 => 1, 5 => 2, 10 => 3, -1 | 2147483647 => 4, _ => 5 }
+    let r = b.send_click_component_option(component, option, slot)?
+    // Option 5 asks how many. The client waits for that prompt before it answers.
+    if r.success && option == 5 { b.send_amount(amount)? } else { r }
+}
+
+/// Accepts the trade screen that is open. Both players have to, on both screens.
+pub fn Bot.send_accept_trade(mut b: Bot) -> ActionResult needs { Link } fails { Halt } {
+    let trade = b.trade_state()
+    if !trade.is_open { return refused("not_open", "No trade screen is open") }
+    b.send_click_component(if trade.screen == .Some(.Confirm) { TRADE_CONFIRM } else { TRADE_ACCEPT })?
+}
+
+pub fn Bot.send_decline_trade(mut b: Bot) -> ActionResult needs { Link } fails { Halt } {
+    if !b.trade_state().is_open { return refused("not_open", "No trade screen is open") }
+    b.send_close_modal()?
+}
+
+/// Waits for a trade request and returns who sent it. `from` accepts only one sender.
+pub fn Bot.wait_for_trade_request(mut b: Bot, from: str = "", timeout_ms: u64 = 30_000) -> Option<str> needs { Link } fails { Halt } {
+    let filter = ChatFilter { from: from.clone(), text: "wishes to trade", kinds: [TRADE_REQUEST_CHAT_TYPE] }
+    match b.wait_for_chat(filter, timeout_ms)? { .Some(m) => .Some(m.sender.clone()), .None => .None }
+}
+
+// --- Scanning ---
+
+/// All scenery within `radius` tiles on this floor, nearest first. The state holds only the closest.
+pub fn Bot.scan_locs(mut b: Bot, radius: i32 = 15) -> Vec<NearbyLoc> needs { Link } fails { Halt } {
+    scanned<NearbyLoc>(b.send_action(.ScanNearbyLocs { radius: .Some(radius) })?)
+}
+
+/// All items on the ground within `radius` tiles, nearest first.
+pub fn Bot.scan_ground_items(mut b: Bot, radius: i32 = 15) -> Vec<GroundItem> needs { Link } fails { Halt } {
+    scanned<GroundItem>(b.send_action(.ScanGroundItems { radius: .Some(radius) })?)
+}
+
+priv fn scanned<T: std.Json>(r: ActionResult) -> Vec<T> {
+    let data = r.data.clone() ?? return []
+    if !r.success { return [] }
+    try { std.json.decode<Vec<T>>(std.json.encode(data))? } catch { std.json.Bad { .. } => [] }
+}

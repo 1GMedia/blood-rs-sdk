@@ -1,0 +1,57 @@
+namespace wiki
+
+/// One row of an index table in `wiki/README.md`.
+pub struct IndexRow {
+    pub name: str
+    pub file: str
+    pub detail: str
+}
+
+/// An index table and the sections it goes in front of, the first one present winning. With none
+/// present it goes at the end.
+pub struct IndexTable {
+    pub title: str
+    pub folder: str
+    pub header: Vec<str>
+    pub before: Vec<str>
+    pub noun: str
+}
+
+/// Replaces `table`'s section of `wiki/README.md` with one row per page, in dictionary order.
+pub fn update_readme(root: str, table: IndexTable, move rows: Vec<IndexRow>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = "$root/README.md"
+    if !std.sys.Fs.exists(path)? {
+        wiki.say("  No wiki/README.md; skipping index update")?
+        return
+    }
+    rows.sort_by { a, b => wiki.collate(a.name, b.name) }
+    let content = wiki.with_section(wiki.read_text(path)?, table, rows)
+    std.sys.write_text(path, content)?
+    wiki.say("  Updated README.md with ${rows.len()} ${table.noun} entries")?
+}
+
+pub fn with_section(readme: str, table: IndexTable, rows: Vec<IndexRow>) -> str {
+    let content = without_section(readme, table.title)
+    let section = "${table.title}\n\n"
+    for line in table.header {
+        section.push(line)
+        section.push("\n")
+    }
+    for row in rows { section.push("| [${row.name}](${table.folder}/${row.file}) | ${row.detail} |\n") }
+    for next in table.before {
+        let at = content.find(next) ?? continue
+        return "${content[0..at]}$section\n${content[at..]}"
+    }
+    "${content.trim_end()}\n\n$section"
+}
+
+/// `readme` without the section headed `title`, up to the next `## ` heading.
+priv fn without_section(readme: str, title: str) -> str {
+    let .Some((before, after)) = wiki.cut(readme, title) else { return readme.clone() }
+    match (try after.find("\n## ")).ok() {
+        .Some(at) => "$before${after[at + 1..]}"
+        .None => "${before.trim_end()}\n"
+    }
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }

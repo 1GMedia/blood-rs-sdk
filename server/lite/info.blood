@@ -1,0 +1,284 @@
+namespace lite
+
+// Movement is packed in bits, so one wrong bit spoils all that follows.
+
+/// What an update says about a player.
+priv const PLAYER_APPEARANCE: i32 = 0x1
+priv const PLAYER_ANIM: i32 = 0x2
+priv const PLAYER_FACE_ENTITY: i32 = 0x4
+priv const PLAYER_SAY: i32 = 0x8
+priv const PLAYER_HIT: i32 = 0x10
+priv const PLAYER_FACE_TILE: i32 = 0x20
+priv const PLAYER_CHAT: i32 = 0x40
+priv const PLAYER_BIG: i32 = 0x80
+priv const PLAYER_SPOTANIM: i32 = 0x100
+priv const PLAYER_EXACT_MOVE: i32 = 0x200
+priv const PLAYER_HIT2: i32 = 0x400
+
+/// What an update says about an npc.
+priv const NPC_HIT2: i32 = 0x1
+priv const NPC_ANIM: i32 = 0x2
+priv const NPC_FACE_ENTITY: i32 = 0x4
+priv const NPC_SAY: i32 = 0x8
+priv const NPC_HIT: i32 = 0x10
+priv const NPC_CHANGE_TYPE: i32 = 0x20
+priv const NPC_SPOTANIM: i32 = 0x40
+priv const NPC_FACE_TILE: i32 = 0x80
+
+/// Lists that never come up to these indexes end with them instead.
+priv const NO_PLAYER: i32 = 2047
+priv const NO_NPC: i32 = 16383
+
+priv const NONE: i32 = 65535
+
+/// A two-byte id where 65535 stands for none.
+pub fn read_opt(mut buf: rsio.Packet) -> i32 {
+    let id = buf.g2()
+    if id == NONE { -1 } else { id }
+}
+
+/// A tile offset in five bits.
+priv fn read_offset(mut buf: rsio.Packet) -> i32 {
+    let d = buf.gbit(5)
+    if d > 15 { d - 32 } else { d }
+}
+
+/// Whose details follow the movement part, and who may be gone.
+priv struct Pending {
+    updates: Vec<i32> = []
+    removals: Vec<i32> = []
+}
+
+/// Reads how one listed entity moved. False when it left the list.
+priv fn read_move(mut body: Entity, game: Game, index: i32, mut todo: Pending, mut buf: rsio.Packet) -> bool {
+    if buf.gbit(1) == 0 { return true }
+    let steps = buf.gbit(2)
+    if steps == 3 {
+        todo.removals.push(index)
+        return false
+    }
+    for _ in 0..steps { body.step(game, buf.gbit(3)) }
+    if steps == 0 || buf.gbit(1) == 1 { todo.updates.push(index) }
+    true
+}
+
+/// PLAYER_INFO. False when the packet was damaged.
+pub fn Client.read_players(mut c: Client, game: Game, mut buf: rsio.Packet) -> bool {
+    let todo = Pending {}
+    let cycle = c.cycle
+    buf.bit_start()
+    c.read_self(game, mut todo, mut buf)
+    let count = buf.gbit(8).to_u64()
+    if count > c.player_ids.len() { return false }
+    let ids = std.mem.take(mut c.player_ids)
+    for i in 0..ids.len() {
+        let index = ids[i]
+        if i >= count {
+            todo.removals.push(index)
+            continue
+        }
+        let player = c.players.remove(index) ?? Player {}
+        if read_move(mut player.body, game, index, mut todo, mut buf) {
+            player.body.seen = cycle
+            c.player_ids.push(index)
+        }
+        c.players.insert(index, move player)
+    }
+    while buf.bit_pos + 10 < buf.len() * 8 {
+        let index = buf.gbit(11)
+        if index == NO_PLAYER { break }
+        let player = c.players.remove(index) ?? c.returning_player(game, index)
+        player.body.seen = cycle
+        let dx = read_offset(mut buf)
+        let dz = read_offset(mut buf)
+        let jump = buf.gbit(1) == 1
+        player.body.teleport(game, jump, c.me.body.tile_x + dx, c.me.body.tile_z + dz)
+        if buf.gbit(1) == 1 { todo.updates.push(index) }
+        c.player_ids.push(index)
+        c.players.insert(index, move player)
+    }
+    buf.bit_end()
+    for index in todo.updates {
+        let mask = buf.g1()
+        if mask & PLAYER_BIG != 0 { mask += buf.g1() << 8 }
+        if index == SELF_INDEX {
+            let me = std.mem.replace(mut c.me, Player {})
+            c.update_player(game, mut me, index, mask, mut buf)
+            c.me = move me
+        } else {
+            let .Some(player) = c.players.remove(index) else { return false }
+            c.update_player(game, mut player, index, mask, mut buf)
+            c.players.insert(index, move player)
+        }
+    }
+    for index in todo.removals {
+        if c.players.get_view(index) is .Some(p) && p.body.seen != cycle { let _ = c.players.remove(index) }
+    }
+    !buf.overrun && buf.available() == 0
+}
+
+priv fn Client.read_self(mut c: Client, game: Game, mut todo: Pending, mut buf: rsio.Packet) {
+    if buf.gbit(1) == 0 { return }
+    let steps = buf.gbit(2)
+    if steps == 3 {
+        c.level = buf.gbit(2)
+        let x = buf.gbit(7)
+        let z = buf.gbit(7)
+        c.me.body.teleport(game, buf.gbit(1) == 1, x, z)
+    } else {
+        for _ in 0..steps { c.me.body.step(game, buf.gbit(3)) }
+    }
+    if steps == 0 || buf.gbit(1) == 1 { todo.updates.push(SELF_INDEX) }
+}
+
+priv fn Client.returning_player(c: Client, game: Game, index: i32) -> Player {
+    let player = Player {}
+    if c.looks.get_view(index) is .Some(look) { player.dress(game, look.view_range(0, look.len())) }
+    player
+}
+
+/// Reads who a player is and what they wear.
+pub fn Player.dress(mut p: Player, game: Game, look: [u8]) {
+    let buf = rsio.Packet.of(look)
+    let _ = buf.g1()
+    p.headicons = buf.g1()
+    p.team = 0
+    for part in 0..p.appearance.len() {
+        let high = buf.g1()
+        p.appearance[part] = if high == 0 { 0 } else { (high << 8) + buf.g1() }
+        if part == 0 && p.appearance[0] == NONE {
+            // Looks like an npc.
+            let _ = buf.g2()
+            break
+        }
+        if p.appearance[part] >= 512 && game.item(p.appearance[part] - 512) is .Some(item) && item.team != 0 { p.team = item.team }
+    }
+    // Five colours and seven animations.
+    buf.skip(19)
+    p.name = screen_name(buf.g8())
+    p.combat_level = buf.g1()
+}
+
+priv fn read_hit(mut body: Entity, cycle: i32, mut buf: rsio.Packet) {
+    let damage = buf.g1()
+    let _ = buf.g1()
+    let health = buf.g1()
+    let max_health = buf.g1()
+    body.hit(cycle, damage, health, max_health)
+}
+
+priv fn read_spotanim(mut body: Entity, cycle: i32, mut buf: rsio.Packet) {
+    let id = read_opt(mut buf)
+    let _ = buf.g2()
+    body.spotanim = Anim { id, delay: cycle + buf.g2() }
+}
+
+priv fn Client.update_player(mut c: Client, game: Game, mut p: Player, index: i32, mask: i32, mut buf: rsio.Packet) {
+    if mask & PLAYER_APPEARANCE != 0 {
+        let look = buf.gdata(buf.g1().to_u64())
+        p.dress(game, look)
+        c.looks.insert(index, move look)
+    }
+    if mask & PLAYER_ANIM != 0 {
+        let id = read_opt(mut buf)
+        p.body.play(game, id, buf.g1())
+    }
+    if mask & PLAYER_FACE_ENTITY != 0 { p.body.facing = read_opt(mut buf) }
+    if mask & PLAYER_SAY != 0 {
+        let text = buf.gjstr()
+        // What others are made to say stays over their heads, unless it starts with `~`.
+        if text.starts_with("~") {
+            c.add_chat(CHAT_PUBLIC, text[1..].clone(), p.name.clone())
+        } else if index == SELF_INDEX {
+            c.add_chat(CHAT_PUBLIC, move text, p.name.clone())
+        }
+    }
+    if mask & PLAYER_HIT != 0 { read_hit(mut p.body, c.cycle, mut buf) }
+    if mask & PLAYER_FACE_TILE != 0 { buf.skip(4) }
+    if mask & PLAYER_CHAT != 0 {
+        buf.skip(2)
+        let rank = buf.g1()
+        let length = buf.g1().to_u64()
+        let packed = rsio.Packet.from_vec(buf.gdata(length))
+        if !p.name.is_empty() && !buf.overrun { c.hear(game, rank, read_chat(mut packed, length, game), p.name) }
+    }
+    if mask & PLAYER_SPOTANIM != 0 { read_spotanim(mut p.body, c.cycle, mut buf) }
+    if mask & PLAYER_EXACT_MOVE != 0 { buf.skip(9) }
+    if mask & PLAYER_HIT2 != 0 { read_hit(mut p.body, c.cycle, mut buf) }
+}
+
+/// Adds public chat. Staff get a crown, and chat of their own.
+priv fn Client.hear(mut c: Client, game: Game, rank: i32, move text: str, name: str) {
+    match rank {
+        2 | 3 => c.add_chat(CHAT_STAFF, move text, "@cr2@$name")
+        1 => c.add_chat(CHAT_STAFF, move text, "@cr1@$name")
+        _ => c.add_chat(CHAT_PUBLIC, move text, name.clone())
+    }
+}
+
+/// NPC_INFO. False when the packet was damaged.
+pub fn Client.read_npcs(mut c: Client, game: Game, mut buf: rsio.Packet) -> bool {
+    let todo = Pending {}
+    let cycle = c.cycle
+    buf.bit_start()
+    let count = buf.gbit(8).to_u64()
+    if count > c.npc_ids.len() { return false }
+    let ids = std.mem.take(mut c.npc_ids)
+    for i in 0..ids.len() {
+        let index = ids[i]
+        if i >= count {
+            todo.removals.push(index)
+            continue
+        }
+        let npc = c.npcs.remove(index) ?? Npc {}
+        if read_move(mut npc.body, game, index, mut todo, mut buf) {
+            npc.body.seen = cycle
+            c.npc_ids.push(index)
+        }
+        c.npcs.insert(index, move npc)
+    }
+    while buf.bit_pos + 21 < buf.len() * 8 {
+        let index = buf.gbit(14)
+        if index == NO_NPC { break }
+        let npc = c.npcs.remove(index) ?? Npc {}
+        npc.body.seen = cycle
+        npc.become(game, buf.gbit(11))
+        let dx = read_offset(mut buf)
+        let dz = read_offset(mut buf)
+        let jump = buf.gbit(1) == 1
+        npc.body.teleport(game, jump, c.me.body.tile_x + dx, c.me.body.tile_z + dz)
+        if buf.gbit(1) == 1 { todo.updates.push(index) }
+        c.npc_ids.push(index)
+        c.npcs.insert(index, move npc)
+    }
+    buf.bit_end()
+    for index in todo.updates {
+        let .Some(npc) = c.npcs.remove(index) else { return false }
+        npc.update(game, cycle, mut buf)
+        c.npcs.insert(index, move npc)
+    }
+    for index in todo.removals {
+        if c.npcs.get_view(index) is .Some(n) && n.body.seen != cycle { let _ = c.npcs.remove(index) }
+    }
+    !buf.overrun && buf.available() == 0
+}
+
+pub fn Npc.become(mut n: Npc, game: Game, kind: i32) {
+    n.kind = kind
+    if game.npcs.get(kind) is .Some(t) { n.body.size = t.size }
+}
+
+priv fn Npc.update(mut n: Npc, game: Game, cycle: i32, mut buf: rsio.Packet) {
+    let mask = buf.g1()
+    if mask & NPC_HIT2 != 0 { read_hit(mut n.body, cycle, mut buf) }
+    if mask & NPC_ANIM != 0 {
+        let id = read_opt(mut buf)
+        n.body.play(game, id, buf.g1())
+    }
+    if mask & NPC_FACE_ENTITY != 0 { n.body.facing = read_opt(mut buf) }
+    if mask & NPC_SAY != 0 { let _ = buf.gjstr() }
+    if mask & NPC_HIT != 0 { read_hit(mut n.body, cycle, mut buf) }
+    if mask & NPC_CHANGE_TYPE != 0 { n.become(game, buf.g2()) }
+    if mask & NPC_SPOTANIM != 0 { read_spotanim(mut n.body, cycle, mut buf) }
+    if mask & NPC_FACE_TILE != 0 { buf.skip(4) }
+}

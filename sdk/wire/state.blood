@@ -1,0 +1,542 @@
+namespace sdk
+
+/// A snapshot of everything the game client knows. The client publishes one per game tick, and
+/// another after each action result.
+///
+/// Fields a client may leave out have defaults, so an older client's state still decodes.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WorldState {
+    pub tick: i32 = 0
+    /// Version of the nearby-player combat target fields.
+    @std.Json(omit_empty: true)
+    pub combat_target_telemetry_version: Option<i32> = .None
+    /// Counts publications, so it advances even when two states share a tick.
+    @std.Json(omit_empty: true)
+    pub revision: Option<i64> = .None
+    pub player: Option<PlayerState> = .None
+    pub skills: Vec<SkillState> = []
+    pub inventory: Vec<InventoryItem> = []
+    pub equipment: Vec<InventoryItem> = []
+    @std.Json(omit_empty: true)
+    pub combat_style: Option<CombatStyleState> = .None
+    pub nearby_npcs: Vec<NearbyNpc> = []
+    pub nearby_players: Vec<NearbyPlayer> = []
+    pub nearby_locs: Vec<NearbyLoc> = []
+    pub ground_items: Vec<GroundItem> = []
+    pub game_messages: Vec<GameMessage> = []
+    pub recent_dialogs: Vec<DialogEntry> = []
+    pub menu_actions: Vec<MenuAction> = []
+    pub shop: ShopState = ShopState {}
+    pub bank: BankState = BankState {}
+    /// Absent from clients older than trade support.
+    @std.Json(omit_empty: true)
+    pub trade: Option<TradeState> = .None
+    /// Set only while the Grand Exchange is open.
+    pub ge: Option<GeState> = .None
+    pub in_game: bool = false
+    pub combat_events: Vec<CombatEvent> = []
+    pub dialog: DialogState = DialogState {}
+    pub interface: InterfaceState = InterfaceState {}
+    pub modal_open: bool = false
+    pub modal_interface: i32 = -1
+    pub prayers: PrayerState = PrayerState {}
+    @std.Json(omit_empty: true)
+    pub is_skulled: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub auto_retaliate_enabled: Option<bool> = .None
+    /// Special attack energy in percent.
+    @std.Json(omit_empty: true)
+    pub special_energy: Option<i32> = .None
+    /// The special attack is switched on for the next hit.
+    @std.Json(omit_empty: true)
+    pub special_active: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub op_feedback: Option<OpFeedbackState> = .None
+    /// The tick on which the lite client already attacked the King Black Dragon by itself.
+    @std.Json(omit_empty: true)
+    pub fast_kbd_attack_tick: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub fast_kbd_prayer_on: Option<PrayerPackets> = .None
+    @std.Json(omit_empty: true)
+    pub fast_kbd_prayer_off: Option<PrayerPackets> = .None
+}
+
+/// A skill by its name. "hp" and "hitpoint" mean Hitpoints.
+pub fn WorldState.skill(s: WorldState, name: str) -> Option<SkillState> {
+    let asked = name.trim().lower()
+    let wanted = if asked == "hp" || asked == "hitpoint" { "hitpoints" } else { asked }
+    for k in s.skills { if k.name.lower() == wanted { return .Some(k.clone()) } }
+    .None
+}
+
+/// The experience in a skill, or 0 if the state doesn't have it.
+pub fn WorldState.xp(s: WorldState, name: str) -> i32 {
+    match s.skill(name) { .Some(k) => k.experience, .None => 0 }
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PrayerPackets {
+    pub tick: i32 = 0
+    pub prayer_indices: Vec<i32> = []
+}
+
+/// What an index refers to. NPC and player indexes are separate, so read both together.
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum TargetType {
+    None
+    Npc
+    Player
+}
+
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct PlayerCombatState {
+    pub in_combat: bool = false
+    /// The NPC or player being fought, or -1.
+    pub target_index: i32 = -1
+    pub target_type: TargetType = .None
+    /// When the player last took damage, or -1.
+    pub last_damage_tick: i32 = -1
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PlayerState {
+    pub name: str = ""
+    pub combat_level: i32 = 0
+    pub hp: i32 = 0
+    pub max_hp: i32 = 0
+    /// Position inside the loaded scene, 128 units to a tile. Use `world_x` and `world_z`.
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub world_x: i32 = 0
+    pub world_z: i32 = 0
+    /// The floor: 0 is the ground.
+    pub level: i32 = 0
+    pub run_energy: i32 = 0
+    pub run_weight: i32 = 0
+    /// The current animation, or -1.
+    pub anim_id: i32 = -1
+    pub spotanim_id: i32 = -1
+    pub combat: PlayerCombatState = PlayerCombatState {}
+    /// Hitpoints are zero.
+    pub is_dead: bool = false
+    /// Changes after each death and respawn. Zero from clients that don't report it.
+    pub life_id: i32 = 0
+    pub respawn_count: i32 = 0
+    pub last_death_tick: Option<i32> = .None
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SkillState {
+    pub name: str = ""
+    /// The current level, with boosts and drains.
+    pub level: i32 = 0
+    pub base_level: i32 = 0
+    pub experience: i32 = 0
+}
+
+/// Something a target offers in its menu. `op_index` (1 to 5) is what the `send_*` calls take.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MenuOption {
+    pub text: str = ""
+    pub op_index: i32 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct InventoryItem {
+    pub slot: i32 = 0
+    pub id: i32 = 0
+    pub name: str = ""
+    pub count: i32 = 0
+    pub options_with_index: Vec<MenuOption> = []
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct NearbyNpc {
+    /// Always `.Npc`.
+    pub kind: TargetType = .Npc
+    /// The NPC's type. Actions take `index`.
+    pub id: i32 = 0
+    pub index: i32 = 0
+    pub name: str = ""
+    pub combat_level: i32 = 0
+    /// Where the NPC is drawn. It trails a moving NPC by one to three tiles.
+    pub x: i32 = 0
+    pub z: i32 = 0
+    /// The south-west tile the NPC really stands on. Its drops appear here.
+    @std.Json(omit_empty: true)
+    pub tile_x: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub tile_z: Option<i32> = .None
+    /// Tiles along each side.
+    @std.Json(omit_empty: true)
+    pub size: Option<i32> = .None
+    pub distance: i32 = 0
+    /// Unknown until the NPC takes damage.
+    pub hp: Option<i32> = .None
+    pub max_hp: Option<i32> = .None
+    pub health_percent: Option<i32> = .None
+    pub target_index: i32 = -1
+    pub in_combat: bool = false
+    pub last_combat_tick: Option<i32> = .None
+    pub anim_id: i32 = -1
+    pub spotanim_id: i32 = -1
+    pub options_with_index: Vec<MenuOption> = []
+    pub options: Vec<str> = []
+    /// Whether the client can find a path to it. An interaction with a target that is
+    /// `.Some(false)` fails with `cant_reach` before anything is sent. `.None` means unknown.
+    @std.Json(omit_empty: true)
+    pub reachable: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct NearbyPlayer {
+    /// Always `.Player`.
+    pub kind: TargetType = .Player
+    pub index: i32 = 0
+    pub name: str = ""
+    pub combat_level: i32 = 0
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub distance: i32 = 0
+    @std.Json(omit_empty: true)
+    pub combat_target_type: Option<TargetType> = .None
+    @std.Json(omit_empty: true)
+    pub combat_target_index: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub in_combat: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub anim_id: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub spotanim_id: Option<i32> = .None
+    pub weapon_id: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub weapon_name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub headicons: Option<i32> = .None
+    pub hp: Option<i32> = .None
+    pub max_hp: Option<i32> = .None
+    /// See `NearbyNpc.reachable`.
+    @std.Json(omit_empty: true)
+    pub reachable: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct GroundItem {
+    pub id: i32 = 0
+    pub name: str = ""
+    pub count: i32 = 0
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub distance: i32 = 0
+    /// Whether you can stand on the item's tile. See `NearbyNpc.reachable`.
+    @std.Json(omit_empty: true)
+    pub reachable: Option<bool> = .None
+}
+
+/// A piece of scenery: a tree, a door, a furnace.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct NearbyLoc {
+    pub id: i32 = 0
+    pub name: str = ""
+    pub x: i32 = 0
+    pub z: i32 = 0
+    /// The floor it was seen on. After climbing, scan again instead of using an old one.
+    pub level: i32 = 0
+    pub distance: i32 = 0
+    pub options_with_index: Vec<MenuOption> = []
+    pub options: Vec<str> = []
+    /// See `NearbyNpc.reachable`. A door you can open from your side is reachable.
+    @std.Json(omit_empty: true)
+    pub reachable: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct GameMessage {
+    /// 0 is the game, 1 and 2 public chat, 3 and 7 a private message received, 4 a trade request,
+    /// 6 a private message sent.
+    @std.Json(rename: "type")
+    pub kind: i32 = 0
+    pub text: str = ""
+    /// Empty for the game's own messages.
+    pub sender: str = ""
+    pub tick: i32 = 0
+    /// The state revision that first showed this message.
+    @std.Json(omit_empty: true)
+    pub observation_id: Option<i64> = .None
+    /// This player sent it.
+    pub from_self: bool = false
+}
+
+/// The message types that are players talking, public or private.
+pub const PLAYER_CHAT_TYPES: [i32; 5] = [1, 2, 3, 6, 7]
+
+/// The message type of "X wishes to trade with you."
+pub const TRADE_REQUEST_CHAT_TYPE: i32 = 4
+
+pub fn is_player_chat(kind: i32) -> bool {
+    for t in sdk.PLAYER_CHAT_TYPES { if t == kind { return true } }
+    false
+}
+
+/// A dialog that was shown earlier.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DialogEntry {
+    pub text: Vec<str> = []
+    pub tick: i32 = 0
+    @std.Json(omit_empty: true)
+    pub observation_id: Option<i64> = .None
+    pub interface_id: i32 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DialogOption {
+    /// Counts from 1. `send_click_dialog` takes it.
+    pub index: i32 = 0
+    pub text: str = ""
+    @std.Json(omit_empty: true)
+    pub component_id: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub button_type: Option<i32> = .None
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DialogComponent {
+    pub id: i32 = 0
+    @std.Json(rename: "type")
+    pub kind: i32 = 0
+    pub button_type: i32 = 0
+    pub option: str = ""
+    pub text: str = ""
+    @std.Json(omit_empty: true)
+    pub scripts: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub script_operand: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DialogState {
+    pub is_open: bool = false
+    pub options: Vec<DialogOption> = []
+    pub is_waiting: bool = false
+    /// Identifies this page of the dialog, so a click can't land on the next one.
+    @std.Json(omit_empty: true)
+    pub page_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub text: Option<str> = .None
+    /// Every part of the dialog, clickable or not.
+    pub all_components: Vec<DialogComponent> = []
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct InterfaceOption {
+    /// A label that counts from 1, for people. Click by `component_id`.
+    pub index: i32 = 0
+    pub text: str = ""
+    pub component_id: i32 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct InterfaceState {
+    pub is_open: bool = false
+    pub interface_id: i32 = -1
+    pub options: Vec<InterfaceOption> = []
+    /// Every part of the interface as a line of text.
+    pub debug_info: Vec<str> = []
+}
+
+/// An entry of the client's right-click menu.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MenuAction {
+    pub option: str = ""
+    pub action_code: i32 = 0
+    pub param_a: i32 = 0
+    pub param_b: i32 = 0
+    pub param_c: i32 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ShopItem {
+    pub slot: i32 = 0
+    pub id: i32 = 0
+    pub name: str = ""
+    pub count: i32 = 0
+    pub base_cost: i32 = 0
+    /// What the shop charges you.
+    pub buy_price: i32 = 0
+    /// What the shop pays you.
+    pub sell_price: i32 = 0
+}
+
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct ShopConfig {
+    pub buy_multiplier: i32 = 0
+    pub sell_multiplier: i32 = 0
+    pub haggle: i32 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ShopState {
+    pub is_open: bool = false
+    pub title: str = ""
+    pub shop_items: Vec<ShopItem> = []
+    pub player_items: Vec<ShopItem> = []
+    @std.Json(omit_empty: true)
+    pub shop_config: Option<ShopConfig> = .None
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct BankItem {
+    pub slot: i32 = 0
+    pub id: i32 = 0
+    pub name: str = ""
+    pub count: i32 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct BankState {
+    pub is_open: bool = false
+    pub items: Vec<BankItem> = []
+    /// Withdrawals arrive as banknotes. Means nothing while the bank is closed.
+    pub note_mode: bool = false
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TradeItem {
+    pub slot: i32 = 0
+    pub id: i32 = 0
+    pub name: str = ""
+    pub count: i32 = 0
+}
+
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum TradeScreen {
+    /// The first screen, where offers can change.
+    Offer
+    /// The last screen, which shows the final offers.
+    Confirm
+}
+
+/// A trade with another player.
+///
+/// The second accept moves the trade on, so at most one of `my_accepted` and `partner_accepted` is
+/// ever set. The server clears both whenever an offer changes.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TradeState {
+    pub is_open: bool = false
+    pub screen: Option<TradeScreen> = .None
+    pub partner: Option<str> = .None
+    pub my_offer: Vec<TradeItem> = []
+    pub their_offer: Vec<TradeItem> = []
+    pub my_accepted: bool = false
+    pub partner_accepted: bool = false
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct CombatStyleOption {
+    /// What `send_set_combat_style` takes.
+    pub index: i32 = 0
+    /// The button's label, or "Style N" if the combat tab is unknown.
+    pub name: str = ""
+    /// "Accurate", "Aggressive", "Controlled", "Defensive", "Rapid", "Longrange" or "Unknown".
+    @std.Json(rename: "type")
+    pub kind: str = ""
+    /// The skills it trains besides Hitpoints. Empty if the combat tab is unknown.
+    pub trains_skills: Vec<str> = []
+    /// "Stab", "Slash", "Crush", "Ranged" or "Unknown".
+    pub damage_type: str = ""
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct CombatStyleState {
+    pub current_style: i32 = 0
+    pub weapon_name: str = ""
+    pub styles: Vec<CombatStyleOption> = []
+    pub tab_interface_id: i32 = -1
+    /// False when the client doesn't recognise the combat tab.
+    pub known: bool = false
+}
+
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "snake_case")
+pub enum CombatEventKind {
+    DamageTaken
+    DamageDealt
+    Kill
+}
+
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "snake_case")
+pub enum CombatParty {
+    Player
+    Npc
+    OtherPlayer
+}
+
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct CombatEvent {
+    pub tick: i32 = 0
+    @std.Json(omit_empty: true)
+    pub observation_id: Option<i64> = .None
+    @std.Json(rename: "type")
+    pub kind: CombatEventKind
+    pub damage: i32 = 0
+    pub source_type: CombatParty
+    /// -1 if unknown or this player.
+    pub source_index: i32 = -1
+    pub target_type: CombatParty
+    pub target_index: i32 = -1
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PrayerState {
+    /// One flag per `Prayer`, in its order.
+    pub active_prayers: Vec<bool> = []
+    pub prayer_points: i32 = 0
+    pub prayer_level: i32 = 0
+}
+
+/// Signs that the server dropped an action, which it does without a message.
+///
+/// The server also clears the map flag when a walk ends, so this is a strong hint and not proof.
+/// Compare `op_rejected_count` before and after sending.
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct OpFeedbackState {
+    pub map_flag_unset_count: i32 = 0
+    pub last_map_flag_unset_tick: i32 = -1
+    /// Map flags cleared while the player stood still. Counts packets, not interactions.
+    pub op_rejected_count: i32 = 0
+    pub last_op_rejected_tick: i32 = -1
+}

@@ -1,0 +1,57 @@
+namespace sdk
+
+priv fn said(tick: i32, text: str, observation_id: Option<i64> = .None) -> GameMessage {
+    GameMessage { kind: 2, text: text.clone(), sender: "partner", tick, observation_id }
+}
+
+priv fn texts(messages: Vec<GameMessage>) -> str { std.text.join(messages.map({ m => m.text.clone() }), ",") }
+
+test "chat history merges overlapping snapshots" {
+    let h = ChatHistory.new()
+    assert texts(h.record([said(10, "a"), said(11, "b1")])) == "a,b1"
+    assert h.record([said(10, "a"), said(11, "b1")]).is_empty()
+    // A message can arrive after the state that showed others from its tick.
+    assert texts(h.record([said(10, "a"), said(11, "b1"), said(11, "b2"), said(12, "c")])) == "b2,c"
+    // Spam can replace the whole window.
+    assert texts(h.record([said(20, "x")])) == "x"
+    assert h.record([]).is_empty()
+    assert texts(h.all()) == "a,b1,b2,c,x"
+    // The client restarted, so its clock did too.
+    assert texts(h.record([said(5, "new")])) == "new"
+}
+
+test "chat history tells repeated messages apart by publication" {
+    let h = ChatHistory.new()
+    h.record([said(11, "same", .Some(2))])
+    let fresh = h.record([said(11, "same", .Some(2)), said(11, "same", .Some(3))])
+    assert fresh.len() == 1 && fresh[0].observation_id == .Some(3)
+}
+
+test "chat history cursors survive trimming" {
+    let h = ChatHistory.new(3)
+    h.record([said(1, "a"), said(2, "b")])
+    let cursor = h.seen()
+    h.record([said(3, "c"), said(4, "d"), said(5, "e")])
+    assert texts(h.all()) == "c,d,e"
+    assert texts(h.since(cursor)) == "c,d,e"
+    assert texts(h.since(0)) == "c,d,e"
+    assert h.since(h.seen()).is_empty()
+    assert h.since(99).is_empty()
+}
+
+test "chunks split between words" {
+    assert sdk.chunk_message("hello there", 400) == ["hello there"]
+    assert sdk.chunk_message("  one\n two  three ", 8) == ["one two", "three"]
+    assert sdk.chunk_message("", 80).is_empty()
+}
+
+test "a long word is cut and stands alone" {
+    assert sdk.chunk_message("ab cdefghijk lm no", 4) == ["ab", "cdef", "ghij", "k", "lm", "no"]
+    assert sdk.chunk_message("abcd", 0) == ["a", "b", "c", "d"]
+}
+
+test "digits fill a packet before the character limit does" {
+    let digits = std.text.repeat("9", 400)
+    assert sdk.chunk_message(digits, 400).map({ c => c.len() }) == [240, 160]
+    assert sdk.chunk_message(std.text.repeat("e", 400), 400).len() == 1
+}

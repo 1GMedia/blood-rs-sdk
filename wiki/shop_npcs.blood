@@ -1,0 +1,45 @@
+namespace wiki
+
+/// An NPC config that owns a shop.
+pub struct ShopNpc {
+    pub config_name: str
+    pub name: str = ""
+    pub shop: str = ""
+    priv params: Map<str, str>
+}
+
+pub fn ShopNpc.param(npc: ShopNpc, key: str) -> str { npc.params.get_cloned(key) ?? "" }
+
+/// A price multiplier in thousandths, or `otherwise` when it is missing or zero.
+pub fn ShopNpc.multiplier(npc: ShopNpc, key: str, otherwise: i64) -> i64 {
+    let n = wiki.leading_int(npc.param(key)) ?? 0
+    if n == 0 { otherwise } else { n }
+}
+
+/// The NPCs in a config file that name an `owned_shop`.
+pub fn shop_npcs(content: str) -> Vec<ShopNpc> {
+    let out: Vec<ShopNpc> = []
+    for line in wiki.config_lines(content) {
+        match line {
+            .Section(name) => out.push(ShopNpc { config_name: name.clone(), params: Map.new() })
+            .Entry { key, value } => {
+                if out.is_empty() { continue }
+                let last = out.len() - 1
+                if key == "name" { out[last].name = value.clone() }
+                if key == "param" && wiki.cut(value, ",") is .Some((param, v)) {
+                    if param == "owned_shop" { out[last].shop = v.clone() }
+                    out[last].params.insert(param, v)
+                }
+            }
+        }
+    }
+    out.retain { npc => npc.params.contains("owned_shop") }
+    out
+}
+
+/// `cost` times `multiplier` thousandths, rounded down.
+pub fn price(cost: i64, multiplier: i64) -> i64 {
+    (cost.to_f64() * multiplier.to_f64() / 1000.0).floor().to_i64()
+}
+
+pub fn without_full_stop(title: str) -> str { title.strip_suffix(".") ?? title.clone() }
