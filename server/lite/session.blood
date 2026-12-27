@@ -82,6 +82,7 @@ pub fn EndReason.text(r: EndReason) -> str {
     }
 }
 
+@derive(Copy)
 pub enum Step {
     /// The server ended a game tick, and `client` shows the world as of then.
     Tick
@@ -131,9 +132,9 @@ priv fn server_revision(origin: str) -> Option<i32> needs { Link } {
 
 pub fn is_local(host: str) -> bool { host.starts_with("localhost") || host.starts_with("127.") }
 
-/// Loads the server's files if `depot` lacks them, and logs in.
-pub fn start_session(depot: Depot, o: SessionOptions) -> Started
-    needs { Link, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SessionError } {
+/// Logs in.
+pub fn start_session(o: SessionOptions) -> Started
+    needs { Link, GameFiles, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { SessionError } {
     let secured = o.secured ?? !is_local(o.host)
     let origin = if secured { "https://${o.host}" } else { "http://${o.host}" }
     let revision = server_revision(origin)
@@ -145,17 +146,17 @@ pub fn start_session(depot: Depot, o: SessionOptions) -> Started
         censor: o.censor,
         quiet: o.quiet,
     }
-    let assets = depot.load(files)?
+    let assets = GameFiles.load(files)?
     let first = try enter(o, secured, assets.checksums)
     match move first {
-        .Ok(player) => return begin(o, move player, move assets)?,
+        .Ok(player) => return begin(o, move player, move assets),
         .Err(err) => {
             let stale = assets.checksums.clone()
             Assets.release(move assets)
             if !(err is .Refused { code, .. } && code == REFUSED_OUTDATED) { fail err }
             // A server that restarted with new content refuses the old checksums the same way.
-            depot.forget()
-            let fresh = depot.load(files)?
+            GameFiles.forget()
+            let fresh = GameFiles.load(files)?
             if fresh.checksums == stale {
                 Assets.release(move fresh)
                 if revision is .None { fail outdated(origin, .None) }
@@ -164,7 +165,7 @@ pub fn start_session(depot: Depot, o: SessionOptions) -> Started
             complain("[lite] ${o.username}: stale archive CRCs after server redeploy, re-fetched /crc and retrying login")
             let second = try enter(o, secured, fresh.checksums)
             match move second {
-                .Ok(player) => begin(o, move player, move fresh)?,
+                .Ok(player) => begin(o, move player, move fresh),
                 .Err(again) => {
                     Assets.release(move fresh)
                     fail again
@@ -174,7 +175,7 @@ pub fn start_session(depot: Depot, o: SessionOptions) -> Started
     }
 }
 
-priv fn begin(o: SessionOptions, move player: LoggedIn, move assets: Assets) -> Started needs { std.sys.Clock, std.sys.Stdio } fails { SessionError } {
+priv fn begin(o: SessionOptions, move player: LoggedIn, move assets: Assets) -> Started needs { std.sys.Clock } {
     let Assets { checksums: _, game } = move assets
     let client = Client.new(o.username, std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now())
     client.chat_limit = o.chat_limit
@@ -202,7 +203,7 @@ priv fn enter(o: SessionOptions, secured: bool, checksums: [i32]) -> LoggedIn
 
 /// From 0 up to 1. Without random numbers a fleet only logs in at once.
 pub fn random_fraction() -> f64 needs { std.sys.Random } {
-    let bytes = std.sys.Random.bytes(4) catch { _ => return 0.0 }
+    let bytes = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => return 0.0 }
     let p = rsio.Packet.of(bytes)
     p.g4().to_f64() / 4_294_967_296.0
 }
@@ -232,7 +233,7 @@ priv fn Session.receive(mut s: Session, game: Game) -> bool needs { std.sys.Cloc
     s.client.receive(game, mut s.inbox, now)
 }
 
-priv fn Session.finish_cycle(mut s: Session, game: Game) -> Step needs { Link, std.sys.Clock, std.sys.Stdio } {
+priv fn Session.finish_cycle(mut s: Session, game: Game) -> Step needs { Link, std.sys.Stdio } {
     s.client.settle()
     s.cycles += 1
     if s.cycles % KEEPALIVE_CYCLES == 0 { s.client.out.op(lite.client_prot.NO_TIMEOUT) }

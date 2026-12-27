@@ -1,0 +1,381 @@
+namespace web
+
+/// The figures for one item: its open offers now, and its trades over some days. A price is none
+/// when nobody asked it or paid it.
+pub struct MarketRow {
+    pub item: i64
+    pub bid: Option<i64> = .None
+    pub ask: Option<i64> = .None
+    pub buy_quantity: i64 = 0
+    pub buy_value: i64 = 0
+    pub sell_quantity: i64 = 0
+    pub sell_value: i64 = 0
+    pub last_sell_at: Option<i64> = .None
+    pub volume: i64 = 0
+    pub gross: i64 = 0
+    pub tax: i64 = 0
+    pub trades: i64 = 0
+    pub last_price: Option<i64> = .None
+    pub last_trade_at: Option<i64> = .None
+    /// The last price before the period. Changes are measured from it.
+    pub reference_price: Option<i64> = .None
+}
+
+pub struct MarketSnapshot {
+    pub days: i64
+    pub at: i64
+    pub rows: Vec<MarketRow>
+}
+
+/// The market's ledger and its list of items. None means that the ledger cannot be read now.
+pub shareable service Market default Market.None {
+    /// The items that match a search, or every item when there is nothing to search for.
+    fn catalog(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem>;
+    /// An item the exchange trades.
+    fn item(id: i64) -> Option<accounts.MarketItem>;
+    /// Every item with an open offer or a trade, with its trades from `since` up to `now`.
+    fn overview(since: i64, now: i64) -> Option<Vec<MarketRow>>;
+    /// The figures for an item that nobody ever traded or offered are all zero.
+    fn quote(id: i64, since: i64) -> Option<MarketRow>;
+    fn history(id: i64, from: i64, to: i64, interval: i64) -> Option<Vec<accounts.MarketCandle>>;
+}
+
+pub layer Market.None: Market {
+    fn catalog(_query: str, _sort: accounts.MarketSort) -> Vec<accounts.MarketItem> { [] }
+    fn item(_id: i64) -> Option<accounts.MarketItem> { .None }
+    fn overview(_since: i64, _now: i64) -> Option<Vec<MarketRow>> { .None }
+    fn quote(_id: i64, _since: i64) -> Option<MarketRow> { .None }
+    fn history(_id: i64, _from: i64, _to: i64, _interval: i64) -> Option<Vec<accounts.MarketCandle>> { .None }
+}
+
+priv const DAY_MS: i64 = 86_400_000
+priv const HOUR_MS: i64 = 3_600_000
+priv const SNAPSHOT_MS: i64 = 5000
+priv const MAX_GP: i64 = 2_147_483_647
+priv const MAX_SAFE_INT: i64 = 9_007_199_254_740_991
+priv const NO_EXCHANGE: str = "Grand Exchange is not available on this server."
+
+/// Why a market request was refused. `BadAsk` is the client's fault.
+priv enum MarketRefusal {
+    BadAsk { why: str }
+    Unavailable
+}
+
+pub fn MarketRow.vwap(r: MarketRow) -> Option<f64> { if r.volume == 0 { .None } else { .Some(r.gross.to_f64() / r.volume.to_f64()) } }
+
+pub fn MarketRow.change(r: MarketRow) -> Option<i64> {
+    let last = r.last_price?
+    let reference = r.reference_price?
+    .Some(last - reference)
+}
+
+pub fn MarketRow.change_percent(r: MarketRow) -> Option<f64> {
+    let change = r.change()?
+    let reference = r.reference_price?
+    if reference == 0 { .None } else { .Some(change.to_f64() / reference.to_f64() * 100.0) }
+}
+
+/// What the listed stock is worth. Nobody knows how many of an item there are in all.
+pub fn MarketRow.market_cap(r: MarketRow) -> Option<i64> { .Some(r.last_price?.saturating_mul(r.sell_quantity)) }
+
+/// An item with its figures, as lists show it.
+priv struct Listing {
+    item: accounts.MarketItem
+    row: MarketRow
+    /// The place of its name among all names.
+    rank: u64
+}
+
+priv struct Ranking {
+    items: Vec<Listing>
+    at: i64
+    volume: i64
+    gross: i64
+    active: u64
+    total: u64
+    featured: Option<Listing>
+}
+
+priv fn is_market_sort(sort: str) -> bool {
+    match sort {
+        "relevance" | "name" | "name-desc" | "recent" | "rises" | "falls" => true
+        "marketCap" | "price" | "volume" | "value" | "buyValue" | "sellRecent" => true
+        _ => false
+    }
+}
+
+/// Finds, filters and sorts the items for a list.
+priv fn rank_market(query: str, sort: str, days: i64) -> Ranking needs { Site, Market } fails { MarketRefusal } {
+    let .Some(data) = Site.market(days) else { fail MarketRefusal.Unavailable }
+    let rows: std.Map<i64, MarketRow> = std.Map.new()
+    for r in data.rows { rows.insert(r.item, r.clone()) }
+    let every = Market.catalog("", .Name)
+    let ranks: std.Map<i64, u64> = std.Map.new()
+    for i in 0..every.len() { ranks.insert(every[i].id, i) }
+
+    let found = if query.is_empty() && sort == "name" { every.clone() } else { Market.catalog(query, accounts.MarketSort.parse(sort) ?? .Relevance) }
+    let items: Vec<Listing> = []
+    for item in found {
+        let l = Listing { item: item.clone(), row: rows.lookup(item.id) ?? MarketRow { item: item.id }, rank: ranks.lookup(item.id) ?? 0 }
+        if is_listed(l.row, sort) { items.push(l) }
+    }
+    if sort != "relevance" && sort != "name" && sort != "name-desc" {
+        items.sort_by { a, b =>
+            let order = compare_reals(sort_value(b.row, sort), sort_value(a.row, sort))
+            if sort == "falls" { order = order.reverse() }
+            order.then(a.rank.cmp(b.rank)).then(a.item.id.cmp(b.item.id))
+        }
+    }
+
+    let r = Ranking { items, at: data.at, volume: 0, gross: 0, active: 0, total: every.len(), featured: .None }
+    let most: i64 = 0
+    for row in data.rows {
+        let .Some(rank) = ranks.lookup(row.item) else { continue }
+        r.volume = r.volume.saturating_add(row.volume)
+        r.gross = r.gross.saturating_add(row.gross)
+        if row.volume > 0 { r.active += 1 }
+        if row.volume > most {
+            most = row.volume
+            r.featured = .Some(Listing { item: every[rank].clone(), row: row.clone(), rank })
+        }
+    }
+    r
+}
+
+priv fn compare_reals(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Whether a list sorted this way has a place for the item at all.
+priv fn is_listed(r: MarketRow, sort: str) -> bool {
+    match sort {
+        "rises" => (r.change_percent() ?? 0.0) > 0.0 && r.volume > 0
+        "falls" => (r.change_percent() ?? 0.0) < 0.0 && r.volume > 0
+        "marketCap" => (r.market_cap() ?? 0) > 0
+        "buyValue" => r.buy_value > 0
+        "sellRecent" => r.sell_quantity > 0 && r.last_sell_at.is_some()
+        "price" => r.last_price.is_some()
+        "recent" => r.last_trade_at.is_some()
+        "volume" | "value" => r.volume > 0
+        _ => true
+    }
+}
+
+priv fn sort_value(r: MarketRow, sort: str) -> f64 {
+    match sort {
+        "rises" | "falls" => r.change_percent() ?? 0.0
+        "marketCap" => (r.market_cap() ?? 0).to_f64()
+        "price" => (r.last_price ?? 0).to_f64()
+        "recent" => (r.last_trade_at ?? 0).to_f64()
+        "volume" => r.volume.to_f64()
+        "value" => r.gross.to_f64()
+        "buyValue" => r.buy_value.to_f64()
+        "sellRecent" => (r.last_sell_at ?? 0).to_f64()
+        _ => 0.0
+    }
+}
+
+/// The market's page and its read-only API.
+priv fn market_reply(config: Config, ask: Ask) -> Option<http.Response> needs { Site, Market, std.sys.Clock, std.sys.Stdio } {
+    let page = ask.is_at("/market")
+    let status = ask.path == "/api/market/status"
+    if !page && !status && ask.path != "/api/market" && !ask.path.starts_with("/api/market/") { return .None }
+    if status && ask.method is .Get {
+        let o = std.json.object()
+        o.push("enabled", .Bool { value: config.ge_enabled })
+        if !config.ge_enabled { o.push("message", .Str { value: NO_EXCHANGE.clone() }) }
+        return .Some(json_reply(200, (move o).finish().encode()).with_header("Cache-Control", "no-store"))
+    }
+    if !config.ge_enabled {
+        let o = std.json.object()
+        o.push("error", .Str { value: NO_EXCHANGE.clone() })
+        o.push("reason", .Str { value: "ge_unavailable" })
+        return .Some(json_reply(503, (move o).finish().encode()).with_header("Cache-Control", "no-store"))
+    }
+    if !(ask.method is .Get) {
+        return .Some(brief(json_reply(405, error_json("Market data is read-only. Trade at Varrock west bank."))).with_header("Allow", "GET"))
+    }
+    if page { return .Some(market_page(ask)) }
+    .Some(match (try market_api(ask)) {
+        .Ok(reply) => reply
+        .Err(.BadAsk { why }) => brief(json_reply(400, error_json(why)))
+        .Err(.Unavailable) => {
+            std.sys.Stdio.eprintln("[market] Read failed")
+            json_reply(503, error_json("Market temporarily unavailable")).with_header("Cache-Control", "no-store")
+        }
+    })
+}
+
+/// Lets browsers and proxies keep a reply for as long as the figures are kept here.
+priv fn brief(move r: http.Response) -> http.Response { r.with_header("Cache-Control", "public, max-age=5") }
+
+priv fn market_api(ask: Ask) -> http.Response needs { Site, Market, std.sys.Clock } fails { MarketRefusal } {
+    if ask.path == "/api/market/items" { return brief(json_reply(200, items_json(ask.query)?)) }
+    if !ask.path.starts_with("/api/market/items/") { return brief(json_reply(404, error_json("Not found"))) }
+    let rest = ask.path[18..]
+    let history = rest.ends_with("/history")
+    if history { rest = rest[..rest.len() - 8] }
+    if rest.is_empty() || !is_digits(rest) { return brief(json_reply(404, error_json("Not found"))) }
+    let id = digits(rest, 10) ?? 0
+    if id < 1 || id > MAX_GP { fail MarketRefusal.BadAsk { why: "Item must be a whole number from 1 to $MAX_GP." } }
+    let .Some(item) = Market.item(id) else { return brief(json_reply(404, error_json("Tradeable item not found"))) }
+    let now = now_ms()
+    if history {
+        let from = whole(ask.query, "from", now - 30 * DAY_MS, 0, MAX_SAFE_INT)?
+        let to = whole(ask.query, "to", now, 1, MAX_SAFE_INT)?
+        let interval = whole(ask.query, "interval", DAY_MS, HOUR_MS, DAY_MS)?
+        if (interval != HOUR_MS && interval != DAY_MS) || to <= from || to - from > 366 * DAY_MS || (to - from + interval - 1) / interval > 1000 {
+            fail MarketRefusal.BadAsk { why: "Use hour/day intervals, an increasing range up to 366 days, and at most 1000 buckets." }
+        }
+        let .Some(candles) = Market.history(id, from, to, interval) else { fail MarketRefusal.Unavailable }
+        return brief(json_reply(200, history_json(id, from, to, interval, candles)))
+    }
+    let days = whole_days(ask.query)?
+    brief(json_reply(200, item_json(item, item_row(id, days, now)?)))
+}
+
+priv fn is_digits(text: str) -> bool {
+    let bytes: [u8] = text
+    for b in bytes { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// The figures of one item, whether or not anybody ever traded it.
+priv fn item_row(id: i64, days: i64, now: i64) -> MarketRow needs { Site, Market } fails { MarketRefusal } {
+    let .Some(data) = Site.market(days) else { fail MarketRefusal.Unavailable }
+    for r in data.rows { if r.item == id { return r.clone() } }
+    let .Some(quote) = Market.quote(id, now - days * DAY_MS) else { fail MarketRefusal.Unavailable }
+    quote
+}
+
+priv fn items_json(query: str) -> str needs { Site, Market } fails { MarketRefusal } {
+    let q = query_text(query, "q")
+    if utf16_len(q) > 80 { fail MarketRefusal.BadAsk { why: "Search is limited to 80 characters." } }
+    let limit = whole(query, "limit", 25, 1, 100)?
+    let offset = whole(query, "offset", 0, 0, 100_000)?
+    let days = whole_days(query)?
+    let sort = query_value(query, "sort") ?? (if q.trim().is_empty() { "name" } else { "relevance" })
+    if !is_market_sort(sort) { fail MarketRefusal.BadAsk { why: "Invalid sort." } }
+    let r = rank_market(q, sort, days)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    let from = std.num.min(offset.to_u64(), r.items.len())
+    for i in from..std.num.min(from + limit.to_u64(), r.items.len()) { put_listing(mut w, r.items[i]) }
+    w.end_array()
+    put_int(mut w, "total", r.items.len().to_i64())
+    put_int(mut w, "offset", offset)
+    put_int(mut w, "limit", limit)
+    put_int(mut w, "days", days)
+    w.key("sort")
+    w.str(sort)
+    put_int(mut w, "updatedAt", r.at)
+    w.key("summary")
+    w.begin_object()
+    put_int(mut w, "totalItems", r.total.to_i64())
+    put_int(mut w, "volume", r.volume)
+    put_int(mut w, "gross", r.gross)
+    put_int(mut w, "activeItems", r.active.to_i64())
+    w.end_object()
+    w.key("featured")
+    if r.featured is .Some(l) { put_listing(mut w, l) } else { w.null() }
+    w.end_object()
+    (move w).finish()
+}
+
+priv fn item_json(item: accounts.MarketItem, row: MarketRow) -> str {
+    let w = std.json.Writer.new()
+    put_listing(mut w, Listing { item: item.clone(), row: row.clone(), rank: 0 })
+    (move w).finish()
+}
+
+priv fn put_listing(mut w: std.json.Writer, l: Listing) {
+    let r = l.row
+    w.begin_object()
+    put_int(mut w, "id", l.item.id)
+    w.key("name")
+    w.str(l.item.name)
+    put_int(mut w, "basePrice", l.item.base_price)
+    put_int(mut w, "item", l.item.id)
+    put_maybe(mut w, "bid", r.bid)
+    put_maybe(mut w, "ask", r.ask)
+    put_int(mut w, "buyQuantity", r.buy_quantity)
+    put_int(mut w, "buyValue", r.buy_value)
+    put_int(mut w, "sellQuantity", r.sell_quantity)
+    put_int(mut w, "sellValue", r.sell_value)
+    put_maybe(mut w, "lastSellAt", r.last_sell_at)
+    put_int(mut w, "volume", r.volume)
+    put_int(mut w, "gross", r.gross)
+    put_int(mut w, "tax", r.tax)
+    put_int(mut w, "trades", r.trades)
+    put_maybe(mut w, "lastPrice", r.last_price)
+    put_maybe(mut w, "lastTradeAt", r.last_trade_at)
+    put_maybe(mut w, "referencePrice", r.reference_price)
+    put_real(mut w, "vwap", r.vwap())
+    put_maybe(mut w, "change", r.change())
+    put_real(mut w, "changePercent", r.change_percent())
+    put_maybe(mut w, "marketCap", r.market_cap())
+    w.end_object()
+}
+
+priv fn history_json(id: i64, from: i64, to: i64, interval: i64, candles: [accounts.MarketCandle]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    put_int(mut w, "item", id)
+    put_int(mut w, "from", from)
+    put_int(mut w, "to", to)
+    put_int(mut w, "interval", interval)
+    w.key("history")
+    w.begin_array()
+    for c in candles {
+        w.begin_object()
+        put_int(mut w, "time", c.time)
+        put_int(mut w, "volume", c.volume)
+        put_int(mut w, "gross", c.gross)
+        put_int(mut w, "tax", c.tax)
+        put_int(mut w, "low", c.low)
+        put_int(mut w, "high", c.high)
+        put_real(mut w, "vwap", .Some(c.vwap))
+        put_int(mut w, "trades", c.trades)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    (move w).finish()
+}
+
+priv fn put_int(mut w: std.json.Writer, key: str, n: i64) {
+    w.key(key)
+    w.i64(n)
+}
+
+priv fn put_maybe(mut w: std.json.Writer, key: str, n: Option<i64>) {
+    w.key(key)
+    if n is .Some(v) { w.i64(v) } else { w.null() }
+}
+
+/// A number with a fraction only when it has one.
+priv fn put_real(mut w: std.json.Writer, key: str, n: Option<f64>) {
+    w.key(key)
+    match n {
+        .None => w.null()
+        .Some(v) => if v.trunc() == v && v.abs() < 1.0e15 { w.i64(v.to_i64()) } else { w.f64(v) }
+    }
+}
+
+priv fn whole_days(query: str) -> i64 fails { MarketRefusal } {
+    let days = whole(query, "days", 7, 1, 90)?
+    if days != 1 && days != 7 && days != 30 && days != 90 { fail MarketRefusal.BadAsk { why: "Invalid days: use 1, 7, 30 or 90." } }
+    days
+}
+
+/// A whole number from the query, between `min` and `max`.
+priv fn whole(query: str, key: str, fallback: i64, min: i64, max: i64) -> i64 fails { MarketRefusal } {
+    let .Some(raw) = query_value(query, key) else { return fallback }
+    let text = raw.trim()
+    let value = if text.is_empty() { 0.0 } else { (try std.num.parse_f64(text)).ok() ?? -1.0e300 }
+    if value.trunc() != value || value < min.to_f64() || value > max.to_f64() {
+        fail MarketRefusal.BadAsk { why: "Invalid $key: expected an integer from $min to $max." }
+    }
+    value.to_i64()
+}

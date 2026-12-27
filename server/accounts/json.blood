@@ -1,0 +1,53 @@
+/// Reading the JSON messages the servers and the game world send each other.
+namespace accounts
+
+/// The text at `key`, or "" when there is none.
+pub fn json_text(v: std.json.Value, key: str) -> str {
+    let at = v.get_view(key) ?? return ""
+    at.as_str() ?? ""
+}
+
+/// The whole number at `key`; a fraction loses its decimals.
+pub fn json_int(v: std.json.Value, key: str) -> Option<i64> {
+    let at = v.get_view(key)?
+    if at.as_i64() is .Some(n) { return .Some(n) }
+    let real = at.as_f64()?
+    if real.is_finite() && real.abs() < 9.0e18 { .Some(real.to_i64()) } else { .None }
+}
+
+/// Whether `key` holds something JavaScript counts as true.
+pub fn json_true(v: std.json.Value, key: str) -> bool {
+    let at = v.get_view(key) ?? return false
+    if at.as_bool() is .Some(b) { return b }
+    if at.as_f64() is .Some(n) { return n != 0.0 }
+    if at.as_str_view() is .Some(s) { return !s.is_empty() }
+    !at.is_null()
+}
+
+pub fn json_items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let list = v.get_view(key) ?? return out
+    if !list.is_array() { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(item) { out.push(item.to_owned()) } }
+    out
+}
+
+/// The value at `key` as a database cell. Lists and objects become JSON text.
+pub fn json_cell(v: std.json.Value, key: str) -> bsqlite.OwnedVal {
+    let at = v.get_view(key) ?? return .Null
+    if at.is_null() { return .Null }
+    if at.as_str() is .Some(s) { return sql_text(s) }
+    if at.as_bool() is .Some(b) { return .Int(if b { 1 } else { 0 }) }
+    if at.as_i64() is .Some(n) { return .Int(n) }
+    if at.as_f64() is .Some(n) { return .Real(n) }
+    sql_text(at.encode())
+}
+
+/// The date at `key`, milliseconds since 1970 or a date in text, in the stored form.
+pub fn json_date(v: std.json.Value, key: str) -> bsqlite.OwnedVal {
+    let at = parse_db_date(json_cell(v, key)) ?? return .Null
+    sql_text(db_date(at))
+}
+
+/// `s` as a JSON string, with its quotes.
+pub fn json_quote(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }

@@ -1,0 +1,245 @@
+namespace sdk
+
+/// Mines a rock until ore arrives together with Mining experience.
+///
+/// Rocks are called "Rocks copper ore" and the like, so `"copper ore"` finds one. An empty name takes any.
+pub fn Bot.mine_rock<L: LocTarget>(mut b: Bot, target: L, timeout_ms: u64 = 30_000) -> Outcome needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    b.dismiss_blocking_ui()?
+    let choice = LocTarget.choose_loc(target)
+    let anything = choice.label().is_empty()
+    let rock = b.pick_loc(if anything { .Name("rocks?") } else { choice }, "^mine$$") ?? return did_not("loc_not_found", "No mineable rock matches ${choice.label()}")
+    if b.is_full() { return did_not("inventory_full", "Inventory is full") }
+    let now = Link.now()
+    if rock.distance > 2 && now < end {
+        let walk = b.walk_to(rock.x, rock.z, 2, end - now)?
+        if !walk.success { return did_not("cant_reach", walk.message) }
+    }
+    let there = b.same_loc(rock) ?? rock.clone()
+    let mine = option_named(there.options_with_index, "mine") ?? return did_not("no_matching_option", "${there.name} has no Mine option")
+    let wanted = ore_of(rock.name)
+    let before = b.state.inventory.clone()
+    let xp = b.state.xp("Mining")
+    let mark = b.message_mark()
+    let rejects = b.reject_mark()
+    let sent = b.send_interact_loc(there.x, there.z, there.id, mine.op_index)?
+    if !sent.success { return did_not(if sent.reason == .Some("cant_reach") { "cant_reach" } else { "rejected" }, sent.message) }
+    let left = end.saturating_sub(Link.now())
+    let _ = b.wait_until(left, { s =>
+        (new_ore(s, before, wanted) is .Some { .. } && s.xp("Mining") > xp) || was_rejected(s, rejects) || server_said(s, mark, NO_MINING) is .Some { .. }
+    })?
+    let gained = b.state.xp("Mining") - xp
+    match new_ore(b.state, before, wanted) {
+        .Some(ore) => {
+            if gained > 0 {
+                let mined = count_held(b.state, ore.id) - count_id(before, ore.id)
+                return Outcome { item: .Some(ore.clone()), amount: mined, xp_gained: gained, ..did("Mined ${ore.name}") }
+            }
+        }
+        .None => (),
+    }
+    match server_said(b.state, mark, NO_MINING) { .Some(why) => return did_not("rejected", why), .None => () }
+    if was_rejected(b.state, rejects) { return did_not("rejected", "Mining operation was rejected") }
+    did_not("timeout", "No ${if wanted.is_empty() { "ore" } else { wanted }} gained from ${rock.name} within ${timeout_ms}ms")
+}
+
+priv const NO_MINING: [str; 6] = [
+    "need a mining level", "need a pickaxe", "do not have a pickaxe", "can't reach", "cannot reach", "no ore",
+]
+
+/// "copper" for "Rocks copper ore". Empty for a rock whose name doesn't say.
+priv fn ore_of(rock: str) -> str {
+    let words = rock.lower().split(" ").filter({ w => !w.is_empty() })
+    let n = words.len()
+    if n < 3 || words[n - 1] != "ore" { return "" }
+    for i in 0..n - 2 {
+        if words[i].ends_with("rock") || words[i].ends_with("rocks") { return std.text.join(words[i + 1..n - 1].to_vec(), " ") }
+    }
+    ""
+}
+
+priv fn is_ore(name: str, wanted: str) -> bool {
+    let n = name.lower()
+    if wanted == "gem" { return n.starts_with("uncut ") }
+    if !wanted.is_empty() { return n == wanted || n == "$wanted ore" }
+    n.contains("ore") || n.contains("essence") || n == "coal" || n == "clay" || n.starts_with("uncut ")
+}
+
+priv fn new_ore(s: WorldState, before: [InventoryItem], wanted: str) -> Option<InventoryItem> {
+    s.inventory.find({ i => is_ore(i.name, wanted) && count_held(s, i.id) > count_id(before, i.id) })
+}
+
+// --- Any option of any target ---
+
+/// Where the character stood when it clicked, and what the answer is judged by.
+@derive(Copy)
+priv struct Click {
+    x: i32
+    z: i32
+    floor: i32
+    mark: i64
+    rejects: i32
+    is_loc: bool
+}
+
+priv fn Bot.new_click(b: Bot, is_loc: bool) -> Click {
+    Click { x: b.x(), z: b.z(), floor: b.floor(), mark: b.message_mark(), rejects: b.reject_mark(), is_loc }
+}
+
+/// Whether a window opened, or the character does something. Stairs show in the floor alone, and a way
+/// into a dungeon only as a jump that no walk explains.
+priv fn has_answer(s: WorldState, c: Click) -> bool {
+    if s.dialog.is_open || s.interface.is_open { return true }
+    match s.player {
+        .Some(p) => p.anim_id != -1 || (c.is_loc && (p.level != c.floor || tiles_between(p.world_x, p.world_z, c.x, c.z) > 8)),
+        .None => false,
+    }
+}
+
+/// Waits for the answer to a click, until the character has stood still for two ticks.
+priv fn Bot.finish_click(mut b: Bot, name: str, c: Click) -> Outcome needs { Link } fails { Halt } {
+    let end = Link.now() + 30_000
+    let at = (b.x(), b.z())
+    let moved_at = b.state.tick
+    loop {
+        if b.cannot_reach(c.mark) { return did_not("cant_reach", "Can't reach $name") }
+        if has_answer(b.state, c) { return did("Interacted with $name") }
+        if !c.is_loc && was_rejected(b.state, c.rejects) {
+            return did_not("rejected", "Server discarded the interaction with $name - mid-action, stunned, or a modal is open")
+        }
+        if (b.x(), b.z()) != at {
+            at = (b.x(), b.z())
+            moved_at = b.state.tick
+        }
+        if b.state.tick.to_i64() - moved_at.to_i64() >= 2 { break }
+        if !b.next_state(end)? { return did_not("timeout", "Timed out interacting with $name") }
+    }
+    // The answer can come a moment after the character stopped.
+    if b.wait_until(2_000, { s => has_answer(s, c) })? { return did("Interacted with $name") }
+    did_not("timeout", "Nothing happened interacting with $name")
+}
+
+/// The number to send for the option called `option`. An empty name means the first one.
+priv fn option_number(options: [MenuOption], option: str) -> Option<i32> {
+    if option.is_empty() { .Some(1) } else { find_option(options, Pattern.new(option)).map({ move o => o.op_index }) }
+}
+
+/// Clicks an option of some scenery, walking there first, and waits until something comes of it.
+///
+/// `option` is a `Pattern`, and an empty one means the first option. Success can mean that the action
+/// has only begun: `mine_rock` and `chop_tree` wait for the product.
+pub fn Bot.interact_loc<L: LocTarget>(mut b: Bot, target: L, option: str = "") -> Outcome needs { Link } fails { Halt } {
+    let choice = LocTarget.choose_loc(target)
+    let at = b.pick_loc(choice).map({ move l => (l.x, l.z) })
+    let how = b.interact_loc_once(choice, option)?
+    for _ in 0..2 {
+        if how.reason != "cant_reach" || !b.try_another_way(at)? { return how }
+        how = b.interact_loc_once(choice, option)?
+    }
+    how
+}
+
+priv fn Bot.interact_loc_once(mut b: Bot, choice: Choice<NearbyLoc>, option: str) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let first = b.pick_loc(choice, option) ?? return did_not("loc_not_found", "Location not found: ${choice.label()}")
+    let op = option_number(first.options_with_index, option) ?? return did_not("no_matching_option", "No matching option on ${first.name}")
+    if first.distance > 2 {
+        let walk = b.walk_to(first.x, first.z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach ${first.name}: ${walk.message}") }
+    }
+    let there = match choice {
+        .Name(_) => b.pick_loc(choice, option) ?? return did_not("loc_not_found", "${first.name} no longer visible"),
+        // The state can be behind when scenery changes. Something else of that name will do only if it has the same option.
+        .This(_) => match b.same_loc(first) {
+            .Some(l) => l,
+            .None => match b.pick_loc(.Name("^${escape_pattern(first.name)}$$"), option) {
+                .Some(l) => if l.options_with_index.find({ o => o.op_index == op }) is .Some { .. } { l } else { first.clone() },
+                .None => first.clone(),
+            },
+        },
+    }
+    let click = b.new_click(true)
+    let sent = b.send_interact_loc(there.x, there.z, there.id, op)?
+    if !sent.success { return sent_outcome(sent) }
+    b.finish_click(there.name, click)?
+}
+
+/// Clicks an option of an npc, as in `b.interact_npc("fishing spot", "net")`. Like `interact_loc`.
+pub fn Bot.interact_npc<N: NpcTarget>(mut b: Bot, target: N, option: str = "") -> Outcome needs { Link } fails { Halt } {
+    let choice = NpcTarget.choose_npc(target)
+    let how = b.interact_npc_once(choice, option)?
+    for _ in 0..2 {
+        if how.reason != "cant_reach" || !b.try_another_way(.None)? { return how }
+        how = b.interact_npc_once(choice, option)?
+    }
+    how
+}
+
+priv fn Bot.interact_npc_once(mut b: Bot, choice: Choice<NearbyNpc>, option: str) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let first = b.pick_npc(choice) ?? return did_not("npc_not_found", "NPC not found: ${choice.label()}")
+    let op = option_number(first.options_with_index, option) ?? return did_not("no_matching_option", "No matching option on ${first.name}")
+    if first.distance > 2 {
+        let walk = b.walk_to(first.x, first.z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach ${first.name}: ${walk.message}") }
+    }
+    let there = b.pick_npc_again(choice) ?? return did_not("npc_not_found", "${first.name} no longer visible")
+    let click = b.new_click(false)
+    let sent = b.send_interact_npc(there.index, op)?
+    if !sent.success { return sent_outcome(sent) }
+    b.finish_click(there.name, click)?
+}
+
+// --- Thieving ---
+
+/// Picks an npc's pocket once.
+///
+/// Reasons: `stunned` when caught, `rejected` when the server threw the click away, and `not_started`
+/// when the character stood still and no attempt was reported.
+pub fn Bot.pickpocket<N: NpcTarget>(mut b: Bot, target: N) -> Outcome needs { Link } fails { Halt } {
+    let choice = NpcTarget.choose_npc(target)
+    let how = b.pickpocket_once(choice)?
+    for _ in 0..2 {
+        if (how.reason != "cant_reach" && how.reason != "timeout") || !b.try_another_way(.None)? { return how }
+        how = b.pickpocket_once(choice)?
+    }
+    how
+}
+
+priv const STUNNED: [str; 3] = ["stun", "caught", "you fail to pick"]
+priv const ATTEMPT: [str; 1] = ["you attempt to pick"]
+
+priv fn Bot.pickpocket_once(mut b: Bot, choice: Choice<NearbyNpc>) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let npc = b.pick_npc(choice) ?? return did_not("npc_not_found", "NPC not found: ${choice.label()}")
+    let name = npc.name.clone()
+    let pick = find_option(npc.options_with_index, Pattern.new("pickpocket|steal")) ?? return did_not("no_pickpocket_option", "No pickpocket/steal option on $name")
+    let xp = b.state.xp("Thieving")
+    let mark = b.message_mark()
+    let rejects = b.reject_mark()
+    let sent = b.send_interact_npc(npc.index, pick.op_index)?
+    if !sent.success { return did_not("dispatch_failed", "Pickpocket dispatch failed on $name: ${sent.message}") }
+    let end = Link.now() + 10_000
+    // The client walks to the npc before it sends the click, so the wait counts from the last step.
+    let at = (b.x(), b.z())
+    let moved_at = b.state.tick
+    let attempted = false
+    loop {
+        let gained = b.state.xp("Thieving") - xp
+        if gained > 0 { return Outcome { xp_gained: gained, ..did("Pickpocketed $name") } }
+        if b.cannot_reach(mark) { return did_not("cant_reach", "Can't reach $name") }
+        if server_said(b.state, mark, STUNNED) is .Some { .. } { return did_not("stunned", "Stunned while pickpocketing $name") }
+        if server_said(b.state, mark, ATTEMPT) is .Some { .. } { attempted = true }
+        if was_rejected(b.state, rejects) {
+            return did_not("rejected", "Server discarded the pickpocket op on $name - stunned, mid-action, or a modal is open")
+        }
+        if (b.x(), b.z()) != at {
+            at = (b.x(), b.z())
+            moved_at = b.state.tick
+        }
+        if !attempted && b.state.tick.to_i64() - moved_at.to_i64() >= 3 {
+            return did_not("not_started", "Pickpocket never started on $name (no attempt message within 3 idle ticks)")
+        }
+        if !b.next_state(end)? { return did_not("timeout", "Timed out pickpocketing $name") }
+    }
+}

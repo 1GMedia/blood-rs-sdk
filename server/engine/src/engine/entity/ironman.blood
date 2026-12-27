@@ -1,0 +1,89 @@
+/// Why a player is no Iron Man.
+namespace engine.ironman_reason
+
+pub const NONE: i32 = 0
+/// The account is older than the rules.
+pub const LEGACY: i32 = 1
+pub const TRADE: i32 = 2
+pub const GRAND_EXCHANGE: i32 = 3
+pub const DUEL_STAKE: i32 = 4
+pub const GROUND_PICKUP: i32 = 5
+pub const PVP_LOOT: i32 = 6
+pub const PARTY_ROOM: i32 = 7
+pub const SHOP_UNSTOCKED: i32 = 8
+pub const SHOP_PRICE_MANIPULATION: i32 = 9
+pub const PVP_XP: i32 = 10
+
+priv const NAMES: [str; 11] = [
+    "none", "legacy", "trade", "grand_exchange", "duel_stake", "ground_pickup", "pvp_loot", "party_room",
+    "shop_unstocked", "shop_price_manipulation", "pvp_xp",
+]
+
+pub fn name(reason: i32) -> str { if reason >= 0 && reason < 11 { NAMES[reason.to_u64()] } else { "unknown_$reason" } }
+
+namespace engine
+
+/// Whether a player gained everything on their own. New accounts did, until they do something that
+/// says otherwise. They are not told.
+@derive(Copy, Eq, Show)
+pub struct Ironman {
+    pub eligible: bool = true
+    /// One of `engine.ironman_reason`.
+    pub reason: i32 = engine.ironman_reason.NONE
+    /// Experience from fighting players, in tenths after the world's multiplier.
+    pub pvp_xp: i32 = 0
+    /// Coins saved by using shops that others had filled or emptied.
+    pub shop_advantage: i32 = 0
+}
+
+/// 10,000 experience.
+priv const PVP_XP_LIMIT: i32 = 100_000
+priv const SHOP_ADVANTAGE_LIMIT: i32 = 1000
+priv const COUNTER_MAX: i64 = 2_000_000_000
+
+/// Items that two quests make players hand to each other, as configs name them.
+priv const QUEST_ITEMS: [str; 7] = [
+    "phoenixkey2", "arravshield1", "arravshield2", "arravcertificate", "misc_key", "grip_keys", "petecandlestick",
+]
+
+/// Whether handing over an item costs nobody their standing. Its bank note may be handed over too.
+pub fn is_partner_quest_item(debugname: str) -> bool {
+    let plain = debugname.strip_prefix("cert_") ?? debugname
+    for item in QUEST_ITEMS { if item == plain { return true } }
+    false
+}
+
+pub fn Ironman.disqualify(mut i: Ironman, reason: i32) {
+    if !i.eligible || reason == engine.ironman_reason.NONE { return }
+    i.eligible = false
+    i.reason = reason
+}
+
+pub fn Ironman.add_pvp_xp(mut i: Ironman, tenths: i64) {
+    if tenths <= 0 { return }
+    i.pvp_xp = std.num.min(COUNTER_MAX, i.pvp_xp.to_i64() + tenths).to_i32()
+    if i.pvp_xp > PVP_XP_LIMIT { i.disqualify(engine.ironman_reason.PVP_XP) }
+}
+
+/// Records one item bought. `normal` is its price at the shop's usual stock, or -1 when the shop
+/// does not usually have it.
+pub fn Ironman.buy(mut i: Ironman, paid: i32, normal: i32) {
+    if normal < 0 {
+        i.disqualify(engine.ironman_reason.SHOP_UNSTOCKED)
+    } else if paid.to_f64() <= normal.to_f64() * 0.9 {
+        i.add_shop_advantage(normal.to_i64() - paid.to_i64())
+    }
+}
+
+/// Records one item sold. `normal` is what the shop pays at its usual stock.
+pub fn Ironman.sell(mut i: Ironman, received: i32, normal: i32) {
+    if normal >= 0 && received > normal && received.to_f64() >= normal.to_f64() * 1.1 {
+        i.add_shop_advantage(received.to_i64() - normal.to_i64())
+    }
+}
+
+priv fn Ironman.add_shop_advantage(mut i: Ironman, coins: i64) {
+    if coins <= 0 { return }
+    i.shop_advantage = std.num.min(COUNTER_MAX, i.shop_advantage.to_i64() + coins).to_i32()
+    if i.shop_advantage > SHOP_ADVANTAGE_LIMIT { i.disqualify(engine.ironman_reason.SHOP_PRICE_MANIPULATION) }
+}

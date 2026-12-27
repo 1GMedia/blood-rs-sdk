@@ -1,0 +1,135 @@
+namespace engine
+
+test "settings without a file are the defaults, and the file holds them all" {
+    let text = WorldConfig {}.to_json()
+    assert std.hash.crc32(std.bytes.of_str(text)) == 1202378382
+    assert WorldConfig.from_json(text)?.to_json() == text
+}
+
+test "a file's settings count when they can be read" {
+    let c = WorldConfig.from_json("{\"easyStartup\":\"true\",\"web\":{\"port\":\"81x\",\"allowedOrigin\":7},\"node\":{\"xpRate\":\" 0x10\",\"members\":\"no\"},\"db\":{\"kyselyVerbose\":true},\"build\":[]}")?
+    assert c.easy_startup && c.web.port == 81 && c.web.allowed_origin == "" && c.node.xp_rate == 16
+    assert c.node.members && c.db.verbose && c.build.src_dir == "../content"
+}
+
+test "environment variables win over the file" {
+    let c = WorldConfig.from_json("{\"node\":{\"port\":1,\"members\":false}}")?
+    let vars: Map<str, str> = Map.new()
+    let given: Vec<(str, str)> = [("NODE_PORT", "2"), ("LOGIN_SERVER", "true"), ("LOGGER_PORT", "x"), ("NODE_MAX_NPCS", "77"), ("HISCORES_HIDDEN_NAMES", " Zezima, ,BOB"), ("GE_ENABLED", "false")]
+    for (name, value) in given { vars.insert(name.clone(), value.clone()) }
+    c.apply_env(vars)
+    assert c.node.port == 2 && !c.node.members && c.login.enabled && c.logger.port == 43501
+    assert c.node.hop_time == 77
+    assert c.extra.hidden_names == ["zezima", "bob"] && !c.extra.exchange
+    vars.insert("NODE_HOP_TIME", "5")
+    c.apply_env(vars)
+    assert c.node.hop_time == 5
+}
+
+test "every setting has a variable of its own" {
+    let names = world_config_vars()
+    let seen: std.Set<str> = std.Set.new()
+    for n in names { assert seen.insert(n.clone()) }
+    assert seen.contains("FRIEND_HOST") && seen.contains("KYSELY_VERBOSE") && seen.contains("WORLD_FEED_TOKEN")
+}
+
+test "an old environment file is understood" {
+    let vars = parse_env_file("# old\nexport NODE_PORT = 5\r\nDB_PASS=\"a=b\"\nDB_USER='x'\nbroken\nWEB_PORT=\n")
+    assert vars.get_cloned("NODE_PORT") == .Some("5") && vars.get_cloned("DB_PASS") == .Some("a=b") && vars.get_cloned("DB_USER") == .Some("x")
+    assert vars.get_cloned("WEB_PORT") == .Some("") && vars.len() == 4
+}
+
+test "sines, cosines and angles are the client's" {
+    let text = std.bytes.Bytes.new()
+    for i in 0i32..16384 { text.push_str("${sin_scaled(i)} ${cos_scaled(i)}\n") }
+    assert std.hash.crc32(text.view_of()) == 6444810
+    let angles = std.bytes.Bytes.new()
+    for y in 0i32..41 { for x in 0i32..41 { angles.push_str("${angle_of(y * 3 - 60, x * 3 - 60)}\n") } }
+    assert std.hash.crc32(angles.view_of()) == 914476111
+}
+
+@overflow(wrap)
+priv fn next_seed(mut seed: u32, below: u32) -> u32 {
+    seed = seed * 1103515245 + 12345
+    (seed >> 9) % below
+}
+
+test "equal items end up in the game's order" {
+    let seed = 5u32
+    let text = std.bytes.Bytes.new()
+    for _ in 0..300 {
+        let count = 1 + next_seed(mut seed, 20)
+        let items: Vec<(u32, i32)> = [(i, next_seed(mut seed, 6).to_i32()) for i in 0..count]
+        sort_like_the_game(mut items) { a, b => b.1 - a.1 }
+        text.push_str("${std.text.join(["${i.0}" for i in items], ",")}\n")
+    }
+    assert std.hash.crc32(text.view_of()) == 1829740788
+}
+
+test "bit ranges" {
+    assert set_bit_range(0, 4, 7) == 0xf0 && clear_bit_range(-1, 0, 30) == -2147483648
+    assert set_bit_range(0, 0, 31) == -1 && set_bit_range(5, 7, 3) == 5
+}
+
+test "rolls are spread evenly" {
+    let d = Dice.new()
+    let counts: [u32; 16] = [0; 16]
+    provide { std.sys.Host } { for _ in 0..160_000 {
+        let roll = d.unit()
+        assert roll >= 0.0 && roll < 1.0
+        counts[std.f64.to_i32(roll * 16.0).to_u64()] += 1
+    } }
+    // About 97 is one standard deviation.
+    for c in counts { assert c > 9_300 && c < 10_700 }
+    provide { std.sys.Host } { assert d.below(0) == 0 && d.below(1) == 0 }
+}
+
+test "metrics read as Prometheus expects" {
+    let m = Metrics.new()
+    m.players = 3
+    for ms in [25i64, 2000, 10] { m.cycle.observe(ms) }
+    m.bytes_in = 80
+    let text = m.text()
+    assert text.len() == 5340 && std.hash.crc32(std.bytes.of_str(text)) == 3244857269
+}
+
+test "a frozen world is noticed, a ticking one is left alone" {
+    let w = Watchdog.new(123, 0, 60_000)
+    assert w.check(123, 59_999).is_none()
+    assert w.check(123, 60_000) == .Some(60_000)
+    assert w.check(124, 70_000).is_none() && w.check(0, 129_999).is_none() && w.check(0, 189_998).is_none()
+    // A clock that jumps back is no stall.
+    assert w.check(0, 5).is_none()
+}
+
+test "the watch ends after one stall" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let stalls = 0i32
+        watch_world({ => 7 }, { => false }) { stalls += 1 }
+        assert stalls == 1
+    }
+}
+
+test "memory samples are kept, and a full file is put aside" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("memory")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        std.sys.Fs.write("$dir/test.jsonl", Vec.filled(5 * 1024 * 1024, 'x'))?
+        let l = MemoryLog { role: "test", dir: dir.clone(), history: std.VecDeque.new() }
+        let context = std.json.object()
+        context.push("players", std.json.Value.from_i64(123))
+        let context = (move context).finish()
+        for _ in 0..130 { l.record(context) }
+        let first = std.sys.Fs.read_text("$dir/test.jsonl")?.split("\n")[0].clone()
+        let sample = std.json.Value.parse(first)?
+        assert sample.get("process")?.get("role")?.as_str() == .Some("test")
+        assert (sample.get("process")?.get("rss")?.as_i64() ?? 0) > 0
+        assert (sample.get("native")?.get("peak")?.as_i64() ?? 0) > 0
+        assert (sample.get("system")?.get("MemTotal")?.as_i64() ?? 0) > 0
+        assert sample.get("context")?.get("players")?.as_i64() == .Some(123)
+        assert std.sys.Fs.stat("$dir/test.jsonl.1")?.len == 5 * 1024 * 1024
+        let all = std.json.Value.parse(l.json(context, true))?
+        assert all.get("history")? is .List { items } && items.len() == 120
+    }
+}

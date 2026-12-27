@@ -1,0 +1,53 @@
+namespace accounts
+
+priv fn table_floor(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut db, "SELECT seq FROM sqlite_sequence WHERE name = ?", [sql_text(table)])?
+    cell_int(rows, 0, 0)
+}
+
+priv fn add_wealth(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db_run(mut db, "INSERT INTO session_wealth (session_uuid, timestamp, coord, event_type, account_items, account_value) VALUES ('s', '2026-10-31 23:59:00', 0, 1, '[]', 0)", [])?
+    db.last_insert_rowid()
+}
+
+test "logs: ids of a new day continue past every earlier file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let database = std.path.join(temp.path(), "db.sqlite")
+        let main = open_account_db(database)?
+        defer bsqlite.Database.close(move main)
+        db_script(mut main, "CREATE TABLE session_wealth (id INTEGER PRIMARY KEY AUTOINCREMENT, x); INSERT INTO session_wealth (id, x) VALUES (41, 0)")?
+        let dir = log_directory(database, "")
+        assert dir.ends_with("/logs")
+        assert log_directory(database, "elsewhere") == "elsewhere"
+
+        let first = open_new_day(mut main, dir, "2026-10-31")?
+        defer bsqlite.Database.close(move first)
+        let a = add_wealth(mut first)?
+        assert a == 41 + 1_000_000 + 1
+        assert table_floor(mut main, "session_wealth")? == a - 1
+
+        // No file for the first of the month: the newest earlier file counts.
+        let third = open_new_day(mut main, dir, "2026-11-02")?
+        defer bsqlite.Database.close(move third)
+        let b = add_wealth(mut third)?
+        assert b == a + 1_000_000 + 1
+        assert table_floor(mut main, "session_wealth")? == b - 1
+        assert log_days(dir) == ["2026-10-31", "2026-11-02"]
+
+        let indexes = db_query(mut third, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'player_telemetry_segment_start_time_idx'", [])?
+        assert cell_int(indexes, 0, 0) == 1
+        // Opening a day again keeps its ids.
+        let again = open_new_day(mut main, dir, "2026-11-02")?
+        defer bsqlite.Database.close(move again)
+        assert add_wealth(mut again)? == b + 1
+    }
+}
+
+test "logs: only day files count as days" {
+    assert day_of_file("logs-2026-11-15.sqlite") == .Some("2026-11-15")
+    for name in ["logs-2026-11-15.sqlite-wal", "logs-2026-1x-15.sqlite", "logs-2026111511.sqlite", "xogs-2026-11-15.sqlite", ""] {
+        assert day_of_file(name) is .None
+    }
+}

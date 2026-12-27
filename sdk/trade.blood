@@ -1,0 +1,477 @@
+namespace sdk
+
+/// An item to give or to ask for in a trade.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TradeSpec {
+    /// A name pattern.
+    pub item: str
+    /// To give, how many, or `-1` for all. To ask for, at least how many.
+    pub amount: i32 = 1
+}
+
+/// What a trade is about.
+pub struct TradePlan {
+    pub give: Vec<TradeSpec> = []
+    /// What the other side has to offer before the bot accepts. Empty means that anything will do,
+    /// even nothing.
+    pub want: Vec<TradeSpec> = []
+    /// How long both screens may take in all.
+    pub timeout_ms: u64 = 60_000
+    /// How long the other player may take to answer the request.
+    pub request_timeout_ms: u64 = 30_000
+    /// Turns the trade down if the offer isn't good enough after this long. Otherwise a player who
+    /// won't pay can hold the bot for the whole timeout.
+    pub reject_after_ms: Option<u64> = .None
+    /// Keeps asking a player who is busy, until `request_timeout_ms`.
+    pub retry_on_busy: bool = false
+}
+
+/// How a trade ended. Without `success` nothing changed hands.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TradeOutcome {
+    pub success: bool = false
+    pub message: str = ""
+    /// `player_not_found`, `no_response`, `declined`, `busy`, `offer_failed`, `want_not_met`,
+    /// `no_space`, `not_open`, `timeout` or `error`.
+    pub reason: str = ""
+    pub partner: str = ""
+    /// What left the inventory.
+    pub gave: Vec<TradeItem> = []
+    /// What arrived in it.
+    pub received: Vec<TradeItem> = []
+    /// What the other side offered but didn't arrive. It falls to the ground when the inventory is
+    /// full.
+    pub possibly_dropped: Vec<TradeItem> = []
+}
+
+// --- Sums ---
+
+/// How many offered items match.
+pub fn count_offered(offer: [TradeItem], item: str) -> i32 {
+    let pattern = Pattern.new(item)
+    let total: i32 = 0
+    for i in offer { if pattern.matches(i.name) || contains_text(i.name, item) { total = total.saturating_add(i.count) } }
+    total
+}
+
+/// The wishes that an offer doesn't meet.
+pub fn missing_from(want: Vec<TradeSpec>, offer: [TradeItem]) -> Vec<TradeSpec> {
+    want.filter({ w => count_offered(offer, w.item) < w.amount })
+}
+
+/// Sums up items by their id, so that one id appears once.
+priv fn summed(items: [TradeItem]) -> Vec<TradeItem> {
+    let sums: Vec<TradeItem> = []
+    for i in items {
+        match sums.find_index({ s => s.id == i.id }) {
+            .Some(at) => { sums[at].count = sums[at].count.saturating_add(i.count) }
+            .None => sums.push(TradeItem { slot: -1, id: i.id, name: i.name.clone(), count: i.count }),
+        }
+    }
+    sums
+}
+
+/// What `more` has beyond `less`, by id.
+pub fn surplus(more: [TradeItem], less: [TradeItem]) -> Vec<TradeItem> {
+    let held = summed(less)
+    let extra = summed(more)
+    for i in 0..extra.len() {
+        match held.find({ h => h.id == extra[i].id }) { .Some(h) => { extra[i].count = extra[i].count.saturating_sub(h.count) }, .None => () }
+    }
+    extra.retain({ x => x.count > 0 })
+    extra
+}
+
+priv fn inventory_items(s: WorldState) -> Vec<TradeItem> {
+    s.inventory.map({ i => TradeItem { slot: i.slot, id: i.id, name: i.name.clone(), count: i.count } })
+}
+
+priv fn item_list(items: Vec<TradeItem>) -> str {
+    if items.is_empty() { "nothing" } else { std.text.join(items.map({ i => "${i.name} x${i.count}" }), ", ") }
+}
+
+// --- One step at a time ---
+
+priv fn is_partner(c: Choice<NearbyPlayer>, name: str) -> bool {
+    match c {
+        .Name(text) => {
+            let pattern = Pattern.new(text)
+            matches_player_name(text, name) || pattern.matches(name) || pattern.matches(name.lower().replace(" ", "_"))
+        }
+        .This(p) => p.name.lower() == name.lower(),
+    }
+}
+
+priv fn Bot.find_partner(b: Bot, c: Choice<NearbyPlayer>) -> Option<NearbyPlayer> {
+    match c {
+        .Name(name) => b.player(name),
+        .This(p) => .Some(b.same_player(p.index) ?? p.clone()),
+    }
+}
+
+/// Opens a trade with a player, walking closer if needed. If that player asked first, this accepts.
+///
+/// A trade that opens with someone else, whose request came in between, is turned down.
+pub fn Bot.trade_with<P: PlayerTarget>(mut b: Bot, target: P, timeout_ms: u64 = 30_000, retry_on_busy: bool = false) -> Outcome
+    needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = PlayerTarget.choose_player(target)
+    let open = b.trade_state()
+    if open.is_open {
+        let with = open.partner.clone() ?? ""
+        if !with.is_empty() && is_partner(choice, with) { return did("Trade already open with $with") }
+        let _ = b.decline_trade()?
+    }
+    let player = b.find_partner(choice) ?? return did_not("player_not_found", "Player not found nearby: ${choice.label()}")
+    if player.distance > 12 {
+        let _ = b.walk_to(player.x, player.z, 8)?
+        player = b.find_partner(choice) ?? return did_not("player_not_found", "Player left before trade could start: ${choice.label()}")
+    }
+    let end = Link.now().saturating_add(timeout_ms)
+    let mark = b.message_mark()
+    while Link.now() < end {
+        player = b.find_partner(choice) ?? player
+        let _ = b.send_trade_request(player.index)?
+        let wait = std.num.min(8_000, end.saturating_sub(Link.now()))
+        // Without an answer, ask again.
+        if !b.wait_for_effect(wait, { s => is_trading(s) || server_said(s, mark, BUSY) is .Some { .. } })? { continue }
+        if !b.trade_state().is_open {
+            if !retry_on_busy || Link.now() + 3_000 >= end { return did_not("busy", "${player.name} is busy at the moment") }
+            mark = b.message_mark()
+            b.pause(3_000)?
+            continue
+        }
+        // The name can come a tick after the screen.
+        let _ = b.wait_until(2_000, { s => !is_trading(s) || partner_name(s) != "" })?
+        if !b.trade_state().is_open { continue }
+        let with = partner_name(b.state)
+        if !with.is_empty() && !is_partner(choice, with) {
+            let _ = b.decline_trade()?
+            continue
+        }
+        return did("Trade opened with ${if with.is_empty() { player.name.clone() } else { with }}")
+    }
+    did_not("no_response", "No response to trade request from ${player.name}")
+}
+
+priv const BUSY: [str; 1] = ["is busy at the moment"]
+
+priv fn is_trading(s: WorldState) -> bool { match s.trade { .Some(t) => t.is_open, .None => false } }
+priv fn partner_name(s: WorldState) -> str { match s.trade { .Some(t) => t.partner.clone() ?? "", .None => "" } }
+
+/// Puts items into the bot's side of the open trade. Any change takes back what either side accepted.
+pub fn Bot.offer_items(mut b: Bot, items: Vec<TradeSpec>, timeout_ms: u64 = 15_000) -> Outcome needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    for spec in items {
+        let trade = b.trade_state()
+        if !trade.is_open || trade.screen != .Some(.Offer) { return did_not("not_open", "Trade offer screen is not open") }
+        let held = b.item(spec.item) ?? return did_not("item_not_found", "Item not found in inventory: ${spec.item}")
+        let available = count_held(b.state, held.id)
+        let adding = if spec.amount == -1 { available } else { std.num.min(spec.amount, available) }
+        let expected = count_offer_of(b.state, held.name).saturating_add(adding)
+        let mark = b.message_mark()
+        let _ = b.send_offer(held.slot, spec.amount)?
+        let landed = b.wait_for_effect(std.num.max(1, end.saturating_sub(Link.now())), { s =>
+            server_said(s, mark, UNTRADEABLE) is .Some { .. } || count_offer_of(s, held.name) >= expected
+        })?
+        if server_said(b.state, mark, UNTRADEABLE) is .Some { .. } { return did_not("untradeable", "${held.name} is not tradeable") }
+        if !landed { return did_not("timeout", "Timeout offering ${held.name}") }
+    }
+    Outcome { amount: items.len().to_i32(), ..did("Offered ${items.len()} item type(s)") }
+}
+
+priv const UNTRADEABLE: [str; 1] = ["you can't trade this item"]
+
+/// How many items of exactly this name the bot offers.
+priv fn count_offer_of(s: WorldState, name: str) -> i32 {
+    let total: i32 = 0
+    match s.trade { .Some(t) => { for i in t.my_offer { if i.name == name { total = total.saturating_add(i.count) } } }, .None => () }
+    total
+}
+
+/// Accepts the screen that shows, and waits until something comes of it: the second screen, the end of
+/// the trade, or the wait for the other side.
+pub fn Bot.accept_trade(mut b: Bot, timeout_ms: u64 = 10_000) -> TradeOutcome needs { Link } fails { Halt } {
+    let before = b.trade_state()
+    if !before.is_open { return TradeOutcome { message: "No trade screen is open", reason: "not_open" } }
+    let session = b.trade_session()
+    let end = Link.now().saturating_add(timeout_ms)
+    let _ = b.send_accept_trade()?
+    loop {
+        let moved = b.wait_for_effect(std.num.max(1, end.saturating_sub(Link.now())), { s =>
+            match s.trade { .Some(t) => !t.is_open || t.screen != before.screen || t.my_accepted, .None => true }
+        })?
+        if !moved { return TradeOutcome { message: "No visible response to accept", reason: "timeout", partner: session.partner } }
+        let now = b.trade_state()
+        if now.is_open {
+            let message = if now.screen != before.screen { "Advanced to confirm screen" } else { "Accepted - waiting for other player" }
+            return TradeOutcome { success: true, message, partner: session.partner }
+        }
+        if b.trade_is_over()? { return b.trade_result(session)? }
+    }
+}
+
+/// Turns the open trade down and waits until its screen is gone.
+pub fn Bot.decline_trade(mut b: Bot, timeout_ms: u64 = 5_000) -> Outcome needs { Link } fails { Halt } {
+    if !b.trade_state().is_open { return did("No trade was open") }
+    let end = Link.now().saturating_add(timeout_ms)
+    // The first close can land between the two screens, where it has no effect.
+    for _ in 0..2 {
+        let _ = b.send_decline_trade()?
+        if !b.wait_for_effect(std.num.max(1, end.saturating_sub(Link.now())), { s => !is_trading(s) })? { break }
+        if b.trade_is_over()? { return did("Trade declined") }
+    }
+    did_not("timeout", "Trade screen did not close")
+}
+
+/// Whether no trade has been open for two ticks. Between its two screens a trade looks closed for a
+/// moment.
+priv fn Bot.trade_is_over(mut b: Bot) -> bool needs { Link } fails { Halt } {
+    for _ in 0..2 {
+        if b.trade_state().is_open { return false }
+        let _ = b.wait_ticks(1)?
+    }
+    !b.trade_state().is_open
+}
+
+// --- A whole trade ---
+
+/// What is needed to tell afterwards how a trade ended.
+priv struct Session {
+    mark: i64
+    partner: str
+    before: Vec<TradeItem>
+    /// The offers last seen.
+    mine: Vec<TradeItem>
+    theirs: Vec<TradeItem>
+}
+
+priv fn Bot.trade_session(b: Bot) -> Session {
+    let t = b.trade_state()
+    Session { mark: b.message_mark(), partner: t.partner.clone() ?? "", before: inventory_items(b.state), mine: t.my_offer.clone(), theirs: t.their_offer.clone() }
+}
+
+/// Trades with a player from the request to the end: puts in `plan.give`, and accepts once the offer
+/// holds `plan.want`.
+pub fn Bot.trade<P: PlayerTarget>(mut b: Bot, target: P, plan: TradePlan) -> TradeOutcome needs { Link } fails { Halt } {
+    b.trade_if(target, plan, { offer => missing_from(plan.want, offer).is_empty() })?
+}
+
+/// `trade` with a rule of its own in place of `plan.want`. `accept` sees the other side's offer
+/// whenever it changes and about every two seconds, and once more on the second screen.
+pub fn Bot.trade_if<P: PlayerTarget>(mut b: Bot, target: P, plan: TradePlan, accept: ([TradeItem]) -> bool) -> TradeOutcome
+    needs { Link } fails { Halt } {
+    let opened = b.trade_with(target, plan.request_timeout_ms, plan.retry_on_busy)?
+    if !opened.success { return TradeOutcome { message: opened.message, reason: opened.reason } }
+    let end = Link.now().saturating_add(plan.timeout_ms)
+    b.run_trade(plan, end, accept)?
+}
+
+/// Carries the open trade through.
+priv fn Bot.run_trade(mut b: Bot, plan: TradePlan, end: u64, accept: ([TradeItem]) -> bool) -> TradeOutcome
+    needs { Link } fails { Halt } {
+    let session = b.trade_session()
+    let reject_at = match plan.reject_after_ms { .Some(ms) => Link.now().saturating_add(ms), .None => end }
+    if !plan.give.is_empty() {
+        let offered = b.offer_items(plan.give, std.num.max(1, end.saturating_sub(Link.now())))?
+        b.note_offers(mut session)
+        if !offered.success {
+            if !b.trade_state().is_open { return b.trade_result(session)? }
+            return b.call_off(session, "offer_failed", offered.message)?
+        }
+    }
+    let confirming = false
+    let judged: Vec<TradeItem> = []
+    let judged_at: Option<u64> = .None
+    let good = false
+    // One click a tick at most. More would pile up, and both sides would see old screens.
+    let clicked: Option<i32> = .None
+    loop {
+        let trade = b.trade_state()
+        if !trade.is_open {
+            if b.trade_is_over()? { return b.trade_result(session)? }
+            continue
+        }
+        b.note_offers(mut session)
+        let offer = trade.their_offer.clone()
+        let on_confirm = trade.screen == .Some(.Confirm)
+        let now = Link.now()
+        if now >= end {
+            let which = if confirming { "confirm" } else { "offer" }
+            return b.call_off(session, "timeout", "Trade timed out on the $which screen")?
+        }
+        if confirming && !on_confirm {
+            return b.call_off(session, "error", "Trade returned to the offer screen unexpectedly")?
+        }
+        // On the second screen the offers are fixed, and the next click there can't be taken back. So
+        // the offer is judged once more as it arrives.
+        let arrived = on_confirm && !confirming
+        let changed = match judged_at { .Some(at) => now >= at + 2_000 || judged != offer, .None => true }
+        if arrived || (!confirming && changed) {
+            good = accept(offer)
+            judged = offer.clone()
+            judged_at = .Some(now)
+        }
+        if arrived {
+            if !good {
+                let lacking = missing_from(plan.want, offer).map({ w => if w.amount > 1 { "${w.item} x${w.amount}" } else { w.item.clone() } })
+                let detail = if lacking.is_empty() { "" } else { " (missing: ${std.text.join(lacking, ", ")})" }
+                return b.call_off(session, "want_not_met", "Partner's final offer does not satisfy requirements$detail - declined")?
+            }
+            confirming = true
+            clicked = .None
+        }
+        if !good && plan.reject_after_ms is .Some { .. } && now >= reject_at {
+            return b.call_off(session, "want_not_met", "Partner's offer still unacceptable - declined")?
+        }
+        let tick = b.state.tick
+        if good && !trade.my_accepted && clicked != .Some(tick) {
+            clicked = .Some(tick)
+            let _ = b.send_accept_trade()?
+        }
+        b.wait_past(tick, end)?
+    }
+}
+
+/// Waits for a tick after `tick`, for two seconds at most.
+///
+/// It stands alone because Blood 0.0.23 can't build a loop that both calls a closure parameter and
+/// makes a closure of its own with a captured value.
+priv fn Bot.wait_past(mut b: Bot, tick: i32, end: u64) needs { Link } fails { Halt } {
+    let _ = b.wait_until(std.num.min(2_000, end.saturating_sub(Link.now())), { s => s.tick > tick })?
+}
+
+priv fn Bot.note_offers(b: Bot, mut session: Session) {
+    let t = b.trade_state()
+    if !t.is_open { return }
+    session.mine = t.my_offer.clone()
+    session.theirs = t.their_offer.clone()
+}
+
+/// Turns the trade down. The other side may have accepted in the same moment, so this looks at how it
+/// really ended.
+priv fn Bot.call_off(mut b: Bot, session: Session, reason: str, message: str) -> TradeOutcome needs { Link } fails { Halt } {
+    let declined = b.decline_trade()?
+    let how = b.trade_result(session)?
+    if how.success {
+        how.message = "${how.message} (completed as the decline landed: $message)"
+        return how
+    }
+    let detail = if declined.success { "" } else { "; ${declined.message}" }
+    TradeOutcome { message: "$message$detail", reason: reason.clone(), partner: session.partner.clone() }
+}
+
+/// Finds out whether a trade that is closed now went through, and what changed hands.
+priv fn Bot.trade_result(mut b: Bot, session: Session) -> TradeOutcome needs { Link } fails { Halt } {
+    let _ = b.wait_ticks(1)?
+    let declined = server_said(b.state, session.mark, ["declined trade"])
+    let no_space = server_said(b.state, session.mark, ["enough inventory space"])
+    let accepted = server_said(b.state, session.mark, ["accepted trade"]) is .Some { .. }
+    let note = ""
+    if !accepted && declined is .None && no_space is .None && b.offer_is_gone(session) {
+        // The message can be missed. Then items that stay away show that the trade went through.
+        let _ = b.wait_ticks(1)?
+        if b.offer_is_gone(session) {
+            accepted = true
+            note = " (inferred from inventory: \"Accepted trade.\" message not seen)"
+        }
+    }
+    if !accepted {
+        if no_space is .Some(why) { return TradeOutcome { message: why, reason: "no_space", partner: session.partner.clone() } }
+        return TradeOutcome {
+            message: declined ?? "Trade screen closed before completion", reason: "declined", partner: session.partner.clone(),
+        }
+    }
+    // What was received can show a tick or two later.
+    let received = surplus(inventory_items(b.state), session.before)
+    for _ in 0..2 {
+        if surplus(session.theirs, received).is_empty() { break }
+        let _ = b.wait_ticks(1)?
+        received = surplus(inventory_items(b.state), session.before)
+    }
+    let gave = surplus(session.before, inventory_items(b.state))
+    let dropped = surplus(session.theirs, received)
+    let with = if session.partner.is_empty() { "partner" } else { session.partner.clone() }
+    let warning = if dropped.is_empty() { "" } else {
+        "; ${item_list(dropped)} shown in their final offer did not reach your inventory - check the ground under you (inventory full?)"
+    }
+    TradeOutcome {
+        success: true, message: "Trade completed with $with: gave ${item_list(gave)}, received ${item_list(received)}$note$warning",
+        partner: session.partner.clone(), gave, received, possibly_dropped: dropped,
+    }
+}
+
+priv fn Bot.offer_is_gone(b: Bot, session: Session) -> bool {
+    !session.mine.is_empty() && surplus(session.mine, surplus(session.before, inventory_items(b.state))).is_empty()
+}
+
+// --- Trading with whoever comes ---
+
+/// How `serve_trades` treats the players who ask.
+pub struct ServePlan {
+    /// A name pattern for the players it trades with. Empty means everyone.
+    pub from: str = ""
+    /// The trade with each. `plan.timeout_ms` counts from when its screen opens.
+    pub plan: TradePlan = TradePlan {}
+    /// Stops after this many trades that went through.
+    pub max_trades: Option<u64> = .None
+    pub timeout_ms: u64 = 600_000
+}
+
+/// What `serve_trades` did.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Served {
+    /// Every trade in order, also those that didn't go through.
+    pub trades: Vec<TradeOutcome> = []
+    /// Why it stopped: `until`, `max_trades` or `timeout`.
+    pub reason: str = ""
+    pub message: str = ""
+}
+
+/// Accepts the requests of other players and trades with each, until the time is up. A collector of
+/// what several bots gather uses this.
+pub fn Bot.serve_trades(mut b: Bot, serve: ServePlan) -> Served needs { Link } fails { Halt } {
+    b.serve_trades_until(serve, { _ => false }, { offer => missing_from(serve.plan.want, offer).is_empty() })?
+}
+
+/// `serve_trades` that also stops once `done` holds between two trades, and that decides by `accept`
+/// in place of `plan.want`.
+pub fn Bot.serve_trades_until(mut b: Bot, serve: ServePlan, done: (WorldState) -> bool, accept: ([TradeItem]) -> bool) -> Served
+    needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(serve.timeout_ms)
+    let served = Served {}
+    let from = Choice<NearbyPlayer>.Name(serve.from.clone())
+    loop {
+        let completed = served.trades.filter({ t => t.success }).len()
+        let sessions = "$completed completed trade(s) (${served.trades.len()} session(s))"
+        if done(b.state) { return Served { reason: "until", message: "Stop condition met after $sessions", ..served } }
+        match serve.max_trades {
+            .Some(most) if completed >= most => return Served { reason: "max_trades", message: "Completed $sessions", ..served },
+            _ => (),
+        }
+        let now = Link.now()
+        if now >= end { return Served { reason: "timeout", message: "Serving window ended after $sessions", ..served } }
+        if !b.trade_state().is_open {
+            // Players who ask while a window is open are told that the bot is busy.
+            b.dismiss_blocking_ui()?
+            let asker = b.wait_for_trade_request("", std.num.min(end - now, 15_000))? ?? continue
+            if !serve.from.is_empty() && !is_partner(from, asker) { continue }
+            let player = b.state.nearby_players.find({ p => p.name.lower() == asker.lower() }) ?? continue
+            let _ = b.send_trade_request(player.index)?
+            if !b.wait_for_effect(10_000, { s => is_trading(s) })? { continue }
+        }
+        // The name can come a tick after the screen. Without one it could be anybody.
+        let _ = b.wait_until(2_000, { s => !is_trading(s) || partner_name(s) != "" })?
+        if !b.trade_state().is_open { continue }
+        if !serve.from.is_empty() && !is_partner(from, partner_name(b.state)) {
+            let _ = b.decline_trade()?
+            continue
+        }
+        let trade_end = std.num.min(end, Link.now().saturating_add(serve.plan.timeout_ms))
+        let how = b.run_trade(serve.plan, trade_end, accept)?
+        served.trades.push(how)
+    }
+}

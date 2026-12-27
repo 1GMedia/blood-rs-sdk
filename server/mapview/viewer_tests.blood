@@ -1,0 +1,122 @@
+namespace mapview
+
+/// A model file: a grey square 40 wide and 40 tall, standing on the ground and seen from both sides.
+fn square_model() -> Vec<u8> {
+    let p = rsio.Packet.new()
+    for flags in [1i32, 1, 2, 1] { p.p1(flags) }
+    for _ in 0..4 { p.p1(1) }
+    // Corners 0 1 2, 0 2 3, 0 2 1 and 0 3 2, each as a step from the one before.
+    for step in [0i32, 1, 1, -2, 2, 1, -3, 2, -1, -1, 3, -1] { p.p1(64 + step) }
+    for _ in 0..4 { p.p2(64) }
+    for step in [-20i32, 40, -40] { p.p1(64 + step) }
+    p.p1(64 - 40)
+    p.p2(4)
+    p.p2(4)
+    for part in [0i32, 0, 0, 0, 0, 0] { p.p1(part) }
+    for size in [3i32, 1, 0, 12] { p.p2(size) }
+    p.written().to_vec()
+}
+
+fn models() -> Vec<u8> fails { zip.Error } {
+    let file = rsio.gzip(square_model())
+    file.push(0)
+    file.push(1)
+    let z = zip.Archive.new()
+    z.put("1.0", file, .Stored)?
+    z.put("1.2", [1, 2, 3], .Stored)?
+    z.put("1.99", file, .Stored)?
+    z.put("2.0", [9], .Stored)?
+    z.put("3.x", file, .Stored)?
+    z.to_bytes()
+}
+
+/// Writes `name`.dat and its index, one entry for each of `rows`.
+fn write_table(mut jag: rsio.Jagfile, name: str, rows: [Vec<u8>]) {
+    let dat = rsio.Packet.new()
+    let idx = rsio.Packet.new()
+    dat.p2(rows.len().to_i32())
+    idx.p2(rows.len().to_i32())
+    for row in rows {
+        idx.p2(row.len().to_i32())
+        for b in row { dat.p1(b.to_i32()) }
+    }
+    jag.write("$name.dat", dat.written())
+    jag.write("$name.idx", idx.written())
+}
+
+fn config() -> Vec<u8> {
+    let jag = rsio.Jagfile.new(true)
+    // Objects with model 0, 1 (not in the archive) and 2 (damaged).
+    write_table(mut jag, "obj", [[1, 0, 0, 4, 0, 200, 0], [1, 0, 1, 0], [1, 0, 2, 0]])
+    write_table(mut jag, "loc", [[1, 1, 0, 0, 10, 0], [0]])
+    jag.write("idk.dat", [0, 1, 2, 1, 0, 0, 0])
+    // An animation of two frames that never arrived, and one without frames, which stands still.
+    jag.write("seq.dat", [0, 2, 1, 2, 0, 5, 0, 0, 0, 1, 0, 6, 0, 0, 0, 1, 0, 0])
+    jag.encode()
+}
+
+fn versions() -> Vec<u8> {
+    let jag = rsio.Jagfile.new(true)
+    jag.write("model_version", [0, 1, 0, 1, 0, 1])
+    jag.encode()
+}
+
+fn viewer() -> Viewer fails { BadCache, zip.Error } { Viewer.new(config(), rsio.Jagfile.new(true).encode(), versions(), models()?)? }
+
+fn painted(p: Option<client.Pix32>) -> i32 {
+    let .Some(q) = p else { return -1 }
+    let n = 0i32
+    for rgb in q.px { if rgb != 0 { n += 1 } }
+    n
+}
+
+test "objects, people and scenery fill their pictures" {
+    let v = viewer()?
+    let look = Look { slots: [256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    assert painted(v.icon(0)) > 200
+    // 92% of 100 pixels tall, and as wide as it is tall.
+    let n = painted(v.person(look, 100, 100, 0))
+    assert n > 88 * 88 && n < 95 * 95
+    let from_side = painted(v.person(look, 100, 100, 512))
+    assert from_side < 300
+    let scene = painted(v.scenery(0, 100, 100, 0, 0))
+    assert scene > 76 * 76 && scene < 83 * 83
+    assert painted(v.pose(-1, 0, look)) > 10000
+    assert painted(v.pose(0, 7, look)) == painted(v.pose(0, -1, look))
+    let c = v.grid([0, 0, 0], 2, 32, 64, 64)
+    assert c.px[16 * 64 + 16] == c.px[48 * 64 + 16]
+    assert c.px[48 * 64 + 48] == 0
+}
+
+test "what the archives lack is blank or missing" {
+    let v = viewer()?
+    assert painted(v.icon(1)) == 0
+    assert painted(v.icon(2)) == 0
+    assert v.icon(3).is_none()
+    assert v.icon(-1).is_none()
+    assert v.scenery(1).is_none()
+    assert v.scenery(2).is_none()
+    assert v.pose(1, 0).is_some()
+    assert v.pose(2, 0).is_none()
+    assert v.person(NEWCOMER, 0, 130).is_none()
+    assert v.person(NEWCOMER, 78, 1 << 30).is_none()
+    assert v.person(Look { gender: 9, colours: [99, -1, 5, 5, 5], slots: [-5, 70000, 511, 512, 0, 0, 0, 0, 0, 0, 0, 0] }).is_some()
+}
+
+test "damaged archives make no viewer" {
+    let none = rsio.Jagfile.new(true).encode()
+    assert (try Viewer.new([], none, versions(), models()?)) is .Err(_)
+    assert (try Viewer.new(config(), [1, 2], versions(), models()?)) is .Err(_)
+    assert (try Viewer.new(config(), none, none, models()?)) is .Err(_)
+    assert (try Viewer.new(config(), none, versions(), [80, 75, 3, 4])) is .Err(_)
+}
+
+test "a second picture on white keeps black parts from looking empty" {
+    let black = client.Pix32.new(3, 1)
+    black.px[0] = 0x102030
+    let white = client.Pix32.new(3, 1)
+    white.px[0] = 0x102030
+    white.px[1] = client.WHITE
+    assert see_through(black) == [0xff302010, 0, 0]
+    assert see_through(black, .Some(move white)) == [0xff302010, 0, 0xff000000]
+}

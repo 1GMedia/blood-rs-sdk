@@ -1,0 +1,225 @@
+namespace sdk
+
+/// What a high-level action did.
+///
+/// Such an action returns when its effect shows in the game, not when the click was sent. It never
+/// fails because the game refused something: then `success` is false, and `reason` and `message`
+/// say why.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Outcome {
+    pub success: bool = false
+    /// One sentence for a person or a log.
+    pub message: str = ""
+    /// One word to test for, such as `cant_reach`, `timeout`, `item_not_found` or `inventory_full`.
+    /// Empty if there is nothing to add.
+    pub reason: str = ""
+    /// The item that was made, taken, bought or taken off.
+    pub item: Option<InventoryItem> = .None
+    /// The scenery it was about, after the action.
+    pub loc: Option<NearbyLoc> = .None
+    /// How many items or attempts were asked for.
+    pub requested: i32 = 0
+    /// How many of them happened.
+    pub amount: i32 = 0
+    pub xp_gained: i32 = 0
+    /// Hitpoints regained.
+    pub hp_gained: i32 = 0
+    /// Whether a spell hit. `.None` for everything else, and while it isn't known.
+    pub hit: Option<bool> = .None
+}
+
+/// Whether some of what was asked for happened, but not all of it.
+pub fn Outcome.is_partial(o: Outcome) -> bool { o.amount > 0 && o.amount < o.requested }
+
+pub fn did(message: str) -> Outcome { Outcome { success: true, message: message.clone() } }
+
+pub fn did_not(reason: str, message: str) -> Outcome { Outcome { message: message.clone(), reason: reason.clone() } }
+
+/// The outcome of sending one action, without waiting for its effect.
+pub fn sent_outcome(r: ActionResult) -> Outcome {
+    Outcome { success: r.success, message: r.message.clone(), reason: r.reason.clone() ?? "" }
+}
+
+// --- What an action is about ---
+
+/// A name to look for, or one thing that was found before.
+///
+/// So `bot.attack("cow")` takes the best match, and `bot.attack(npc)` that very npc.
+pub enum Choice<T> {
+    Name(str)
+    This(T)
+}
+
+pub trait LocTarget { fn choose_loc(t: Self) -> Choice<NearbyLoc> from {}; }
+impl LocTarget for str { fn choose_loc(t: Self) -> Choice<NearbyLoc> { .Name(t.clone()) } }
+impl LocTarget for NearbyLoc { fn choose_loc(t: Self) -> Choice<NearbyLoc> { .This(t.clone()) } }
+
+pub trait NpcTarget { fn choose_npc(t: Self) -> Choice<NearbyNpc> from {}; }
+impl NpcTarget for str { fn choose_npc(t: Self) -> Choice<NearbyNpc> { .Name(t.clone()) } }
+impl NpcTarget for NearbyNpc { fn choose_npc(t: Self) -> Choice<NearbyNpc> { .This(t.clone()) } }
+
+pub trait PlayerTarget { fn choose_player(t: Self) -> Choice<NearbyPlayer> from {}; }
+impl PlayerTarget for str { fn choose_player(t: Self) -> Choice<NearbyPlayer> { .Name(t.clone()) } }
+impl PlayerTarget for NearbyPlayer { fn choose_player(t: Self) -> Choice<NearbyPlayer> { .This(t.clone()) } }
+
+pub trait ItemTarget { fn choose_item(t: Self) -> Choice<InventoryItem> from {}; }
+impl ItemTarget for str { fn choose_item(t: Self) -> Choice<InventoryItem> { .Name(t.clone()) } }
+impl ItemTarget for InventoryItem { fn choose_item(t: Self) -> Choice<InventoryItem> { .This(t.clone()) } }
+
+pub trait GroundTarget { fn choose_ground(t: Self) -> Choice<GroundItem> from {}; }
+impl GroundTarget for str { fn choose_ground(t: Self) -> Choice<GroundItem> { .Name(t.clone()) } }
+impl GroundTarget for GroundItem { fn choose_ground(t: Self) -> Choice<GroundItem> { .This(t.clone()) } }
+
+/// How a message names the target.
+pub fn Choice.label<T: Named>(c: Choice<T>) -> str {
+    match c { .Name(name) => name.clone(), .This(x) => Named.name_of(x) }
+}
+
+/// The scenery meant. One that was found on another floor is looked up again, because a click on it
+/// would land on whatever is at that place on this floor.
+pub fn Bot.pick_loc(b: Bot, c: Choice<NearbyLoc>, option: str = "") -> Option<NearbyLoc> {
+    match c {
+        .Name(name) => {
+            if !option.is_empty() {
+                // Scenery can hide a twin without options in front of it.
+                match b.loc(name, option) { .Some(l) => return .Some(l), .None => () }
+            }
+            b.loc(name)
+        }
+        .This(l) => if l.level == b.floor() { .Some(l.clone()) } else { b.same_loc(l) },
+    }
+}
+
+/// The same scenery in the newest state, by its id and place.
+pub fn Bot.same_loc(b: Bot, l: NearbyLoc) -> Option<NearbyLoc> {
+    b.state.nearby_locs.find({ x => x.id == l.id && x.x == l.x && x.z == l.z })
+}
+
+/// The target after some walking: by name the best match now, or else the scenery that was chosen, or
+/// what took its place under the same name.
+pub fn Bot.pick_loc_again(b: Bot, c: Choice<NearbyLoc>, first: NearbyLoc, option: str = "") -> Option<NearbyLoc> {
+    match c {
+        .Name(_) => b.pick_loc(c, option),
+        .This(_) => match b.same_loc(first) {
+            .Some(l) => .Some(l),
+            .None => best_match(b.state.nearby_locs, Pattern.exactly(first.name)),
+        },
+    }
+}
+
+pub fn Bot.pick_npc(b: Bot, c: Choice<NearbyNpc>) -> Option<NearbyNpc> {
+    match c { .Name(name) => b.npc(name), .This(n) => .Some(n.clone()) }
+}
+
+/// The same npc in the newest state. Its index stays the same while it walks about.
+pub fn Bot.same_npc(b: Bot, index: i32) -> Option<NearbyNpc> {
+    b.state.nearby_npcs.find({ x => x.index == index })
+}
+
+/// The target after some walking: by name the best match now, or else the npc that was chosen.
+pub fn Bot.pick_npc_again(b: Bot, c: Choice<NearbyNpc>) -> Option<NearbyNpc> {
+    match c { .Name(name) => b.npc(name), .This(n) => b.same_npc(n.index) }
+}
+
+pub fn Bot.same_player(b: Bot, index: i32) -> Option<NearbyPlayer> {
+    b.state.nearby_players.find({ x => x.index == index })
+}
+
+pub fn Bot.pick_player(b: Bot, c: Choice<NearbyPlayer>) -> Option<NearbyPlayer> {
+    match c { .Name(name) => b.player(name), .This(p) => .Some(p.clone()) }
+}
+
+pub fn Bot.pick_item(b: Bot, c: Choice<InventoryItem>) -> Option<InventoryItem> {
+    match c { .Name(name) => b.item(name), .This(i) => .Some(i.clone()) }
+}
+
+pub fn Bot.pick_ground(b: Bot, c: Choice<GroundItem>) -> Option<GroundItem> {
+    match c { .Name(name) => b.ground_item(name), .This(g) => .Some(g.clone()) }
+}
+
+// --- The character ---
+
+pub fn Bot.x(b: Bot) -> i32 { match b.state.player { .Some(p) => p.world_x, .None => 0 } }
+pub fn Bot.z(b: Bot) -> i32 { match b.state.player { .Some(p) => p.world_z, .None => 0 } }
+/// The floor the character is on, 0 to 3.
+pub fn Bot.floor(b: Bot) -> i32 { match b.state.player { .Some(p) => p.level, .None => 0 } }
+
+/// Tiles between two places as the game counts them: a diagonal step is one.
+pub fn tiles_between(x1: i32, z1: i32, x2: i32, z2: i32) -> i32 {
+    let dx = x1.to_i64() - x2.to_i64()
+    let dz = z1.to_i64() - z2.to_i64()
+    std.num.min(std.num.max(std.num.max(dx, -dx), std.num.max(dz, -dz)), 2_147_483_647).to_i32()
+}
+
+pub fn Bot.distance_to(b: Bot, x: i32, z: i32) -> i32 { tiles_between(b.x(), b.z(), x, z) }
+
+// --- What the server said ---
+
+/// Marks the newest message, for `server_said`. Take it just before an action.
+pub fn Bot.message_mark(b: Bot) -> i64 {
+    let newest: i64 = 0
+    for m in b.state.game_messages { newest = std.num.max(newest, message_order(m)) }
+    newest
+}
+
+priv fn message_order(m: GameMessage) -> i64 { m.observation_id ?? m.tick.to_i64() }
+
+/// Whether the server itself wrote the message after `mark`. What players say never counts, or
+/// anyone nearby could say "Accepted trade." and be believed.
+pub fn is_server_message_after(m: GameMessage, mark: i64) -> bool { m.kind == 0 && message_order(m) > mark }
+
+/// The first server message since `mark` that contains one of `phrases`, in lower case.
+pub fn server_said(s: WorldState, mark: i64, phrases: [str]) -> Option<str> {
+    for m in s.game_messages {
+        if !is_server_message_after(m, mark) { continue }
+        let text = m.text.lower()
+        for p in phrases { if text.contains(p) { return .Some(m.text.clone()) } }
+    }
+    .None
+}
+
+pub const CANNOT_REACH: [str; 2] = ["can't reach", "cannot reach"]
+
+pub fn Bot.cannot_reach(b: Bot, mark: i64) -> bool { server_said(b.state, mark, CANNOT_REACH) is .Some { .. } }
+
+/// Why the server stops an attack or spell on a player before it starts.
+pub const PVP_REFUSALS: [str; 5] = [
+    "you can't attack players who aren't in the wilderness", "your level difference is too great",
+    "i'm already under attack", "someone else is already fighting your opponent", "kolodion allows only magical combat",
+]
+
+/// The refusals that pass by themselves, since a fight belongs to its two sides for 8 ticks after the
+/// last hit. The first two are about npcs.
+pub const ALREADY_FIGHTING: [str; 3] = [
+    "already under attack", "someone else is fighting", "someone else is already fighting your opponent",
+]
+
+pub const NO_RUNES: [str; 2] = ["do not have enough", "don't have enough"]
+
+/// Counts the clicks that the server threw away, for `was_rejected`. `-1` if the client doesn't
+/// report them.
+pub fn Bot.reject_mark(b: Bot) -> i32 { match b.state.op_feedback { .Some(f) => f.op_rejected_count, .None => -1 } }
+
+/// Whether the server has probably thrown a click away since `mark`. Nothing tells why: a window in
+/// the way, a stun, or a target that left are all possible, so just try again.
+pub fn was_rejected(s: WorldState, mark: i32) -> bool {
+    match s.op_feedback { .Some(f) => mark >= 0 && f.op_rejected_count > mark, .None => false }
+}
+
+/// The inventory as text, to notice any change. Milking a cow shows in no other way.
+pub fn inventory_print(s: WorldState) -> str {
+    std.text.join(s.inventory.map({ i => "${i.slot}:${i.id}:${i.count}" }), ",")
+}
+
+/// The option whose whole text is `text`, ignoring case.
+pub fn option_named(options: [MenuOption], text: str) -> Option<MenuOption> {
+    for o in options { if o.text.lower() == text { return .Some(o.clone()) } }
+    .None
+}
+
+/// The first option that contains `text`, in lower case.
+pub fn option_with(options: [MenuOption], text: str) -> Option<MenuOption> {
+    for o in options { if o.text.lower().contains(text) { return .Some(o.clone()) } }
+    .None
+}

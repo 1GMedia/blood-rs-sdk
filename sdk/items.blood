@@ -1,0 +1,278 @@
+namespace sdk
+
+/// How many items of `id` a state's inventory holds.
+pub fn count_held(s: WorldState, id: i32) -> i32 { count_id(s.inventory, id) }
+
+/// Whether something visible came of a click: a window, a movement of the character or a change of the
+/// inventory since `before`.
+priv fn took_effect(s: WorldState, before: str) -> bool {
+    let moves = match s.player { .Some(p) => p.anim_id != -1, .None => false }
+    s.dialog.is_open || s.interface.is_open || moves || inventory_changed(s, before)
+}
+
+priv fn inventory_changed(s: WorldState, before: str) -> bool { !before.is_empty() && inventory_print(s) != before }
+
+/// Waits for the effect of using `item` on `target`, both names.
+priv fn Bot.finish_use(mut b: Bot, item: str, target: str, mark: i64, before: str, timeout_ms: u64) -> Outcome
+    needs { Link } fails { Halt } {
+    let _ = b.wait_until(timeout_ms, { s => server_said(s, mark, CANNOT_REACH) is .Some { .. } || took_effect(s, before) })?
+    if b.cannot_reach(mark) { return did_not("cant_reach", "Cannot reach $target") }
+    if took_effect(b.state, before) { return did("Used $item on $target") }
+    did_not("timeout", "Timeout using $item on $target")
+}
+
+/// Uses an item on scenery, such as fish on a range. Walks there first.
+pub fn Bot.use_item_on_loc<I: ItemTarget, L: LocTarget>(mut b: Bot, item: I, target: L, timeout_ms: u64 = 10_000) -> Outcome
+    needs { Link } fails { Halt } {
+    let held = ItemTarget.choose_item(item)
+    let loc = LocTarget.choose_loc(target)
+    let at = b.pick_loc(loc).map({ move l => (l.x, l.z) })
+    let how = b.use_on_loc_once(held, loc, timeout_ms)?
+    for _ in 0..2 {
+        if how.reason != "cant_reach" || !b.try_another_way(at)? { return how }
+        how = b.use_on_loc_once(held, loc, timeout_ms)?
+    }
+    how
+}
+
+priv fn Bot.use_on_loc_once(mut b: Bot, item: Choice<InventoryItem>, loc: Choice<NearbyLoc>, timeout_ms: u64) -> Outcome
+    needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let held = b.pick_item(item) ?? return did_not("item_not_found", "Item not found in inventory: ${item.label()}")
+    let first = b.pick_loc(loc) ?? return did_not("loc_not_found", "Location not found nearby: ${loc.label()}")
+    if first.distance > 2 {
+        let walk = b.walk_to(first.x, first.z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach ${first.name}: ${walk.message}") }
+    }
+    let there = b.pick_loc_again(loc, first) ?? return did_not("loc_not_found", "${first.name} no longer visible")
+    let mark = b.message_mark()
+    let before = inventory_print(b.state)
+    let sent = b.send_use_item_on_loc(held.slot, there.x, there.z, there.id)?
+    if !sent.success { return sent_outcome(sent) }
+    b.finish_use(held.name, there.name, mark, before, timeout_ms)?
+}
+
+/// Uses an item on an npc, such as a bucket on a cow. Walks there first.
+pub fn Bot.use_item_on_npc<I: ItemTarget, N: NpcTarget>(mut b: Bot, item: I, target: N, timeout_ms: u64 = 10_000) -> Outcome
+    needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let wanted = ItemTarget.choose_item(item)
+    let npc = NpcTarget.choose_npc(target)
+    let held = b.pick_item(wanted) ?? return did_not("item_not_found", "Item not found in inventory: ${wanted.label()}")
+    let first = b.pick_npc(npc) ?? return did_not("npc_not_found", "NPC not found nearby: ${npc.label()}")
+    if first.distance > 2 {
+        let walk = b.walk_to(first.x, first.z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach ${first.name}: ${walk.message}") }
+    }
+    let there = b.pick_npc_again(npc) ?? return did_not("npc_not_found", "${first.name} no longer visible")
+    let mark = b.message_mark()
+    let before = inventory_print(b.state)
+    let sent = b.send_use_item_on_npc(held.slot, there.index)?
+    if !sent.success { return sent_outcome(sent) }
+    b.finish_use(held.name, there.name, mark, before, timeout_ms)?
+}
+
+/// Chops a tree and waits for the logs.
+pub fn Bot.chop_tree<L: LocTarget>(mut b: Bot, target: L) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let tree = b.pick_loc(LocTarget.choose_loc(target)) ?? return did_not("loc_not_found", "No tree found")
+    let logs = Pattern.new("logs")
+    let before = count_matching(b.state.inventory, logs)
+    let sent = b.send_interact_loc(tree.x, tree.z, tree.id)?
+    if !sent.success { return sent_outcome(sent) }
+    // The tree also goes away when someone else fells it. Only more logs are a success.
+    let over = b.wait_until(30_000, { s =>
+        count_matching(s.inventory, logs) > before || s.nearby_locs.find({ l => l.x == tree.x && l.z == tree.z && l.id == tree.id }) is .None
+    })?
+    let gained = count_matching(b.state.inventory, logs) - before
+    if gained > 0 { return Outcome { item: b.item("logs"), amount: gained, ..did("Chopped ${tree.name}") } }
+    if over { return did_not("taken_by_other", "${tree.name} was felled by someone else") }
+    did_not("timeout", "Timed out waiting for logs from tree chop")
+}
+
+/// Lights logs from the inventory and waits for the experience.
+pub fn Bot.burn_logs<I: ItemTarget>(mut b: Bot, target: I) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let tinderbox = b.item("tinderbox") ?? return did_not("item_not_found", "No tinderbox in inventory")
+    let held = b.pick_item(ItemTarget.choose_item(target)) ?? return did_not("item_not_found", "No logs in inventory")
+    let before = b.state.xp("Firemaking")
+    let mark = b.message_mark()
+    let sent = b.send_use_item_on_item(tinderbox.slot, held.slot)?
+    if !sent.success { return sent_outcome(sent) }
+    let end = Link.now() + 30_000
+    let clicked_at: i32 = 0
+    loop {
+        let gained = b.state.xp("Firemaking") - before
+        if gained > 0 { return Outcome { xp_gained: gained, ..did("Burned logs") } }
+        if server_said(b.state, mark, ["can't light a fire", "you need to move", "can't do that here"]) is .Some { .. } {
+            return did_not("rejected", "Failed to light fire (possibly bad location)")
+        }
+        if b.state.dialog.is_open && b.state.tick.to_i64() - clicked_at.to_i64() >= 3 {
+            clicked_at = b.state.tick
+            let _ = b.send_click_dialog(0)?
+        }
+        if !b.next_state(end)? { return did_not("timeout", "Timed out waiting for fire") }
+    }
+}
+
+/// Drops items one slot at a time, and waits until each is gone. `slots` counts slots, so a stack is
+/// one. With `-1` it drops all of them.
+pub fn Bot.drop_item<I: ItemTarget>(mut b: Bot, target: I, slots: i32 = -1) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = ItemTarget.choose_item(target)
+    if slots != -1 && (slots <= 0 || slots > 28) { return did_not("invalid_amount", "Amount must be from 1 to 28, got $slots") }
+    // Only the id counts from here on, so that a name can't drift to something else it matches.
+    let kind = b.pick_item(choice) ?? return did_not("item_not_found", "Item not found in inventory: ${choice.label()}")
+    let dropped: i32 = 0
+    while slots == -1 || dropped < slots {
+        let next = b.state.inventory.find({ i => i.id == kind.id }) ?? break
+        let left = slots_with(b.state, kind.id)
+        let sent = b.send_drop(next.slot)?
+        if !sent.success { return Outcome { requested: slots, amount: dropped, ..did_not("timeout", sent.message) } }
+        if !b.wait_until(5_000, { s => slots_with(s, kind.id) < left })? {
+            return Outcome { requested: slots, amount: dropped, ..did_not("timeout", "Drop of ${kind.name} (slot ${next.slot}) was not observed") }
+        }
+        dropped += 1
+    }
+    let all = if slots == -1 { dropped > 0 } else { dropped == slots }
+    let plural = if dropped == 1 { "" } else { "s" }
+    Outcome {
+        success: all, message: "Dropped ${kind.name} x$dropped slot$plural", reason: if all { "" } else { "timeout" },
+        requested: if slots == -1 { dropped } else { slots }, amount: dropped,
+    }
+}
+
+priv fn slots_with(s: WorldState, id: i32) -> u64 { s.inventory.filter({ i => i.id == id }).len() }
+
+/// Picks something up from the ground.
+pub fn Bot.pickup_item<G: GroundTarget>(mut b: Bot, target: G) -> Outcome needs { Link } fails { Halt } {
+    let choice = GroundTarget.choose_ground(target)
+    let at = b.pick_ground(choice).map({ move g => (g.x, g.z) })
+    let how = b.pickup_once(choice)?
+    for _ in 0..2 {
+        if how.reason != "cant_reach" || !b.try_another_way(at)? { return how }
+        how = b.pickup_once(choice)?
+    }
+    how
+}
+
+priv fn Bot.pickup_once(mut b: Bot, choice: Choice<GroundItem>) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let g = b.pick_ground(choice) ?? return did_not("item_not_found", "Item not found on ground")
+    if g.distance > 2 {
+        let walk = b.walk_to(g.x, g.z, 2)?
+        if !walk.success { return did_not("cant_reach", walk.message) }
+    }
+    let _ = b.wait_ticks(1)?
+    let mark = b.message_mark()
+    // Counted before the click, whose answer may take longer than the item does.
+    let before = count_held(b.state, g.id)
+    let sent = b.send_pickup(g.x, g.z, g.id)?
+    if !sent.success { return sent_outcome(sent) }
+    let over = b.wait_until(10_000, { s =>
+        server_said(s, mark, CANNOT_REACH) is .Some { .. } || said_full(s, mark) || count_held(s, g.id) > before
+            || s.ground_items.find({ o => o.x == g.x && o.z == g.z && o.id == g.id }) is .None
+    })?
+    if b.cannot_reach(mark) { return did_not("cant_reach", "Cannot reach ${g.name} - path blocked") }
+    if said_full(b.state, mark) { return did_not("inventory_full", "Inventory is full") }
+    if !over { return did_not("timeout", "Timed out waiting for pickup") }
+    // The item can leave the ground a tick before it shows in the inventory.
+    if !b.wait_until(1_500, { s => count_held(s, g.id) > before })? {
+        return did_not("taken_by_other", "${g.name} was taken by someone else")
+    }
+    let gained = count_held(b.state, g.id) - before
+    let _ = b.wait_ticks(1)?
+    Outcome { item: b.state.inventory.find({ i => i.id == g.id }), amount: gained, ..did("Picked up ${g.name}") }
+}
+
+/// Whether the server said since `mark` that the inventory is full.
+pub fn said_full(s: WorldState, mark: i64) -> bool {
+    for m in s.game_messages {
+        let text = m.text.lower()
+        if is_server_message_after(m, mark) && text.contains("inventory") && text.contains("full") { return true }
+    }
+    false
+}
+
+/// Talks to an npc and waits until it answers. Then `state.dialog` holds what it says.
+pub fn Bot.talk_to<N: NpcTarget>(mut b: Bot, target: N) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let choice = NpcTarget.choose_npc(target)
+    let first = b.pick_npc(choice) ?? return did_not("npc_not_found", "NPC not found")
+    if first.distance > 2 {
+        let walk = b.walk_to(first.x, first.z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach ${first.name}: ${walk.message}") }
+    }
+    let npc = b.pick_npc_again(choice) ?? return did_not("npc_not_found", "${first.name} no longer visible")
+    // The server would keep trying to get to an npc behind a wall, and every later action would wait.
+    if npc.reachable == .Some(false) {
+        return did_not("cant_reach", "${npc.name} is not reachable from here (wall or closed door in the way) - walk closer or open the door first")
+    }
+    let mark = b.message_mark()
+    let moved_at = b.state.tick
+    let at = (b.x(), b.z())
+    let sent = b.send_talk(npc.index)?
+    if !sent.success { return sent_outcome(sent) }
+    let end = Link.now() + 30_000
+    loop {
+        if b.cannot_reach(mark) { return did_not("cant_reach", "Cannot reach ${npc.name}") }
+        if b.state.dialog.is_open { return did("Talking to ${npc.name}") }
+        if (b.x(), b.z()) != at {
+            at = (b.x(), b.z())
+            moved_at = b.state.tick
+        }
+        if b.state.tick.to_i64() - moved_at.to_i64() >= 2 { break }
+        if !b.next_state(end)? { return did_not("timeout", "Timed out waiting for dialog") }
+    }
+    // The answer can come a moment after the character stopped.
+    if b.wait_until(2_000, { s => s.dialog.is_open })? { did("Talking to ${npc.name}") } else { did_not("timeout", "Dialog did not open") }
+}
+
+/// Opens a door or gate, walking to it if needed. `"door|gate"` takes the nearest one by name.
+pub fn Bot.open_door<L: LocTarget>(mut b: Bot, target: L) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    let first = b.pick_loc(LocTarget.choose_loc(target)) ?? return did_not("door_not_found", "No door found nearby")
+    match cannot_open(first) { .Some(o) => return o, .None => () }
+    let door = first.clone()
+    if first.distance > 2 {
+        let walk = b.walk_to(first.x, first.z)?
+        if !walk.success { return Outcome { loc: .Some(first.clone()), ..did_not("walk_failed", "Could not walk to ${first.name}: ${walk.message}") } }
+        // The walk may have opened it.
+        door = door_at_place(b.state, first) ?? return Outcome { loc: .Some(first.clone()), ..did("${first.name} is no longer visible (may have been opened)") }
+        match cannot_open(door) { .Some(o) => return o, .None => () }
+    }
+    let open = option_named(door.options_with_index, "open") ?? return did_not("no_open_option", "${door.name} has no Open option")
+    let mark = b.message_mark()
+    let _ = b.send_interact_loc(door.x, door.z, door.id, open.op_index)?
+    let over = b.wait_until(5_000, { s => server_said(s, mark, CANNOT_REACH) is .Some { .. } || stands_open(door_at_place(s, first)) })?
+    let now = door_at_place(b.state, first)
+    let shown = now.clone() ?? door.clone()
+    if b.cannot_reach(mark) { return Outcome { loc: .Some(shown), ..did_not("open_failed", "Cannot reach ${door.name} - still blocked") } }
+    if over { return Outcome { loc: .Some(shown), ..did("Opened ${door.name}") } }
+    Outcome { loc: .Some(shown), ..did_not("timeout", "Timeout waiting for ${door.name} to open") }
+}
+
+priv fn door_at_place(s: WorldState, door: NearbyLoc) -> Option<NearbyLoc> {
+    s.nearby_locs.find({ l => l.x == door.x && l.z == door.z && (contains_text(l.name, "door") || contains_text(l.name, "gate")) })
+}
+
+priv fn stands_open(door: Option<NearbyLoc>) -> bool {
+    match door {
+        .Some(l) => option_named(l.options_with_index, "close") is .Some { .. } && option_named(l.options_with_index, "open") is .None,
+        .None => true,
+    }
+}
+
+/// The outcome for a door that has no "Open" option.
+priv fn cannot_open(door: NearbyLoc) -> Option<Outcome> {
+    if option_named(door.options_with_index, "open") is .Some { .. } { return .None }
+    let how = if option_named(door.options_with_index, "close") is .Some { .. } {
+        Outcome { reason: "already_open", ..did("${door.name} is already open") }
+    } else {
+        did_not("no_open_option", "${door.name} has no Open option (options: ${option_texts(door.options_with_index)})")
+    }
+    .Some(Outcome { loc: .Some(door.clone()), ..how })
+}
+
+/// The options' texts for a message.
+pub fn option_texts(options: Vec<MenuOption>) -> str { std.text.join(options.map({ o => o.text.clone() }), ", ") }

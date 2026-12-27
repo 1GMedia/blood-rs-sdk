@@ -1,0 +1,134 @@
+namespace mapview
+
+/// The page of every object in the game: a grid of pictures, with the name of the one under the
+/// pointer. Notes are left out, because they all look alike.
+///
+/// The page holds a canvas and the elements `status` and `tooltip`.
+pub struct ItemPage {
+    /// The request for the checksums that the archives' addresses end with.
+    crc_id: i32 = 0
+    /// The requests for config, textures, versionlist and ondemand.zip, and their answers.
+    ids: [i32; 4] = [0; 4]
+    files: Vec<Option<Vec<u8>>> = []
+    viewer: Option<Viewer> = .None
+    items: Vec<i32> = []
+    next: u64 = 0
+    drawn: u64 = 0
+}
+
+priv const ACROSS: i32 = 32
+priv const CELL: i32 = 32
+/// Pictures drawn in one turn, so that the page stays responsive.
+priv const BATCH: u64 = 64
+
+pub fn ItemPage.new() -> ItemPage needs { webhost.Browser } {
+    let p = ItemPage {}
+    for _ in 0..4 { p.files.push(.None) }
+    say("Loading game data (config, textures, models)...")
+    p.crc_id = webhost.Browser.fetch("/crc", "")
+    p
+}
+
+priv fn say(text: str) needs { webhost.Browser } { webhost.Browser.dom_text("status", text) }
+
+priv fn ItemPage.give_up(mut p: ItemPage, why: str) needs { webhost.Browser } {
+    say("Error: $why")
+    webhost.Browser.dom_style("status", "border-color", "#a00")
+    p.crc_id = 0
+    p.ids = [0; 4]
+}
+
+/// Runs one turn and returns how many milliseconds to wait.
+pub fn ItemPage.tick(mut p: ItemPage) -> f64 needs { webhost.Browser } {
+    if p.viewer.is_some() { return p.draw_some() }
+    if p.ids == [0; 4] { return 50.0 }
+    for f in p.files { if f.is_none() { return 50.0 } }
+    p.ids = [0; 4]
+    p.open()
+    0.0
+}
+
+priv fn ItemPage.open(mut p: ItemPage) needs { webhost.Browser } {
+    let got: Vec<Vec<u8>> = []
+    for f in mut p.files { got.push(std.mem.replace(mut f, .None) ?? []) }
+    let made: Option<Viewer> = (try Viewer.new(got[0], got[1], got[2], got[3])).ok()
+    if made is .Some(v) {
+        for o in v.lib.kinds.objs.rows { if o.certtemplate == -1 { p.items.push(o.id) } }
+        let rows = (p.items.len().to_i32() + ACROSS - 1) / ACROSS
+        webhost.Browser.canvas_resize(ACROSS * CELL, rows * CELL)
+        webhost.Browser.canvas_fill("black", 0.0, 0.0, (ACROSS * CELL).to_f64(), (rows * CELL).to_f64())
+        webhost.Browser.dom_style("status", "border-color", "#0a0")
+    } else {
+        p.give_up("the game data is damaged")
+    }
+    p.viewer = move made
+}
+
+priv fn ItemPage.draw_some(mut p: ItemPage) -> f64 needs { webhost.Browser } {
+    let total = p.items.len()
+    if p.next >= total { return 1000.0 }
+    let end = std.num.min(p.next + BATCH, total)
+    let .Some(taken) = std.mem.replace(mut p.viewer, .None) else { return 0.0 }
+    let v = move taken
+    for i in p.next..end {
+        let .Some(icon) = v.icon(p.items[i]) else { continue }
+        let at = i.to_i32()
+        webhost.Browser.canvas_put(see_through(icon), icon.w, icon.h, at % ACROSS * CELL, at / ACROSS * CELL)
+        p.drawn += 1
+    }
+    let notes = v.lib.kinds.objs.rows.len() - total
+    say(if end < total { "Rendering... $end / $total (skipped $notes noted)" } else { "Done! Rendered ${p.drawn} items ($notes noted skipped)." })
+    p.viewer = .Some(move v)
+    p.next = end
+    0.0
+}
+
+/// Handles an event. Returns 1 to cancel what the browser would do with it.
+pub fn ItemPage.on(mut p: ItemPage, kind: webhost.EventKind, id: i32, a: f64, b: f64, data: [u8]) -> i32 needs { webhost.Browser } {
+    match kind {
+        .Fetched => p.fetched(id, a, data)
+        .PointerMove => p.point(a, b, webhost.Bounds.of(data))
+        .PointerLeave => webhost.Browser.dom_style("tooltip", "display", "none")
+        _ => {}
+    }
+    0
+}
+
+priv fn ItemPage.fetched(mut p: ItemPage, id: i32, status: f64, body: [u8]) needs { webhost.Browser } {
+    let good = status >= 200.0 && status < 300.0
+    if id == p.crc_id {
+        if !good || body.len() < 36 { return p.give_up("the server sent no checksums") }
+        p.crc_id = 0
+        let crcs = rsio.Packet.of(body)
+        let sums: [i32; 9] = [0; 9]
+        for i in 0..9 { sums[i] = crcs.g4s() }
+        p.ids = [
+            webhost.Browser.fetch("/config${sums[2]}", "")
+            webhost.Browser.fetch("/textures${sums[6]}", "")
+            webhost.Browser.fetch("/versionlist${sums[5]}", "")
+            webhost.Browser.fetch("/ondemand.zip", "")
+        ]
+        return
+    }
+    for i in 0..4 {
+        if p.ids[i] != id { continue }
+        if !good { return p.give_up("the server did not send all of the game data") }
+        p.files[i] = .Some(body.to_vec())
+    }
+}
+
+/// Names the object under the pointer.
+priv fn ItemPage.point(p: ItemPage, x: f64, y: f64, at: webhost.Bounds) needs { webhost.Browser } {
+    let rows = (p.items.len().to_i32() + ACROSS - 1) / ACROSS
+    let (px, py) = at.to_canvas(x, y, ACROSS * CELL, rows * CELL)
+    let i = (py / CELL * ACROSS + px / CELL).to_u64()
+    if p.viewer is .Some(v) && px < ACROSS * CELL && i < p.items.len() {
+        let o: view client.ObjType = v.lib.kinds.objs.at(p.items[i])
+        webhost.Browser.dom_text("tooltip", "#${o.id} ${if o.name == "" { "(unnamed)" } else { o.name.clone() }}")
+        webhost.Browser.dom_style("tooltip", "left", "${x + 12.0}px")
+        webhost.Browser.dom_style("tooltip", "top", "${y + 12.0}px")
+        webhost.Browser.dom_style("tooltip", "display", "block")
+    } else {
+        webhost.Browser.dom_style("tooltip", "display", "none")
+    }
+}

@@ -1,0 +1,354 @@
+namespace engine
+
+/// A value handed to a script.
+@derive(Eq, Show)
+pub enum ScriptArg {
+    Int(i32)
+    Text(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Execution {
+    Running
+    Finished
+    Aborted
+    /// Waits for its player's delay to end, for a click on "continue", or for a number.
+    Suspended
+    PauseButton
+    CountDialog
+    /// Waits for its npc's delay to end.
+    NpcSuspended
+    /// Waits in the world's queue.
+    WorldSuspended
+}
+
+/// The entities a script holds and may use. Bits of `ScriptState.pointers`; the second of a kind is
+/// the bit after the first.
+namespace engine.pointer
+
+pub const PLAYER: u32 = 1
+pub const PLAYER2: u32 = 1 << 1
+/// The player, with the right to change what it does.
+pub const PROTECTED_PLAYER: u32 = 1 << 2
+pub const PROTECTED_PLAYER2: u32 = 1 << 3
+pub const NPC: u32 = 1 << 4
+pub const NPC2: u32 = 1 << 5
+pub const LOC: u32 = 1 << 6
+pub const LOC2: u32 = 1 << 7
+pub const OBJ: u32 = 1 << 8
+pub const OBJ2: u32 = 1 << 9
+
+namespace engine
+
+/// A loc or item a script holds, and how it last was. A script may ask about one that is gone.
+pub struct HeldLoc {
+    pub key: LocKey
+    pub last: Loc
+}
+
+pub struct HeldObj {
+    pub key: ObjKey
+    pub last: Obj
+}
+
+/// Where a script goes on after a call.
+@derive(Copy)
+pub struct ScriptFrame {
+    pub script: ScriptRef
+    pub pc: i32
+    /// Where its local variables start.
+    pub int_base: u64
+    pub text_base: u64
+}
+
+/// The rows a script found, and how far it went through them.
+pub struct RowSearch {
+    /// Whether anything has been looked for yet.
+    pub started: bool = false
+    /// The place of the row given last, or -1.
+    pub at: i64 = -1
+    pub rows: Vec<i32> = []
+}
+
+/// A script that runs or waits.
+pub struct ScriptState {
+    /// Unlike that of any other in the world.
+    pub id: u64
+    pub script: ScriptRef
+    /// The trigger that started it.
+    pub trigger: i32
+    pub execution: Execution = .Running
+    /// The states it went on from.
+    pub history: Vec<Execution> = []
+    /// The instruction it is at. -1 before the first.
+    pub pc: i32 = -1
+    /// The operand of that instruction.
+    pub operand: i32 = 0
+    pub op_count: i32 = 0
+    pub ints: Vec<i32> = []
+    pub texts: Vec<str> = []
+    /// The local variables of the script and, before them, of those that called it.
+    pub int_locals: Vec<i32> = []
+    pub text_locals: Vec<str> = []
+    pub int_base: u64 = 0
+    pub text_base: u64 = 0
+    pub frames: Vec<ScriptFrame> = []
+    /// The scripts and instructions that led here, for error messages.
+    pub trail: Vec<(ScriptRef, i32)> = []
+    /// Of `engine.pointer`.
+    pub pointers: u32 = 0
+    /// Whom it runs for, and the first and second active entity of each kind.
+    pub on: Target = .None
+    pub players: [Option<PlayerRef>; 2] = [.None; 2]
+    pub npcs: [Option<NpcRef>; 2] = [.None; 2]
+    pub locs: [Option<HeldLoc>; 2] = [.None, .None]
+    pub objs: [Option<HeldObj>; 2] = [.None, .None]
+    pub last_int: i32 = 0
+
+    /// The pages `split_init` made, and the animation that goes with them or -1.
+    pub pages: Vec<Vec<str>> = []
+    pub page_anim: i32 = -1
+    pub search: RowSearch = RowSearch {}
+    /// When `timespent` ran.
+    pub stopwatch: u64 = 0
+}
+
+/// Why a script had to stop.
+@derive(Eq, Show)
+pub struct ScriptFault { pub why: str }
+
+/// A script about to start, for `on`. `target` is what that acts on.
+pub fn World.new_script(mut w: World, d: GameData, script: ScriptRef, on: Target, target: Target, move args: Vec<ScriptArg>) -> ScriptState {
+    let code = d.scripts.get(script)
+    let s = ScriptState { id: w.new_serial(), script, trigger: code.key & 0xff, on }
+    for a in move args {
+        match move a {
+            .Int(n) => s.int_locals.push(n)
+            .Text(t) => s.text_locals.push(move t)
+        }
+    }
+    let ints = code.int_locals
+    let texts = code.text_locals
+    s.int_locals.reserve(ints)
+    while s.int_locals.len() < ints { s.int_locals.push(0) }
+    s.text_locals.reserve(texts)
+    while s.text_locals.len() < texts { s.text_locals.push("") }
+    w.involve(mut s, on)
+    w.involve(mut s, target)
+    s
+}
+
+/// Makes `x` active: as the second of its kind when the script already has one.
+priv fn World.involve(w: World, mut s: ScriptState, x: Target) {
+    match x {
+        .None => ()
+        .Player(r) => {
+            let side: u64 = if s.players[0].is_none() { 0 } else { 1 }
+            s.players[side] = .Some(r)
+            s.pointers |= engine.pointer.PLAYER << side.to_u32()
+        }
+        .Npc(r) => {
+            let side: u64 = if s.npcs[0].is_none() { 0 } else { 1 }
+            s.npcs[side] = .Some(r)
+            s.pointers |= engine.pointer.NPC << side.to_u32()
+        }
+        .Loc(key) => if w.ground.loc(key) is .Some(last) {
+            let side: u64 = if s.locs[0].is_none() { 0 } else { 1 }
+            s.locs[side] = .Some(HeldLoc { key, last })
+            s.pointers |= engine.pointer.LOC << side.to_u32()
+        }
+        .Obj(key) => if w.ground.obj(key) is .Some(last) {
+            let side: u64 = if s.objs[0].is_none() { 0 } else { 1 }
+            s.objs[side] = .Some(HeldObj { key, last })
+            s.pointers |= engine.pointer.OBJ << side.to_u32()
+        }
+    }
+}
+
+/// Which of a pair the command that runs is about: 0, or 1 for one with a dot.
+pub fn ScriptState.side(s: ScriptState) -> u64 { if s.operand == 0 { 0 } else { 1 } }
+
+/// The top of the stack. An empty stack gives any number of zeros.
+pub fn ScriptState.pop_int(mut s: ScriptState) -> i32 { (try s.ints.pop()).ok() ?? 0 }
+
+pub fn ScriptState.push_int(mut s: ScriptState, n: i32) { s.ints.push(n) }
+
+pub fn ScriptState.push_bool(mut s: ScriptState, b: bool) { s.ints.push(if b { 1 } else { 0 }) }
+
+/// As `pop_int`, with empty text.
+pub fn ScriptState.pop_text(mut s: ScriptState) -> str { (try s.texts.pop()).ok() ?? "" }
+
+pub fn ScriptState.push_text(mut s: ScriptState, move text: str) { s.texts.push(move text) }
+
+/// The top two numbers in the order they were pushed, and so on.
+pub fn ScriptState.pop2(mut s: ScriptState) -> (i32, i32) {
+    let b = s.pop_int()
+    (s.pop_int(), b)
+}
+
+pub fn ScriptState.pop3(mut s: ScriptState) -> (i32, i32, i32) {
+    let c = s.pop_int()
+    let b = s.pop_int()
+    (s.pop_int(), b, c)
+}
+
+pub fn ScriptState.pop4(mut s: ScriptState) -> (i32, i32, i32, i32) {
+    let d = s.pop_int()
+    let c = s.pop_int()
+    let b = s.pop_int()
+    (s.pop_int(), b, c, d)
+}
+
+pub fn ScriptState.pop_ints(mut s: ScriptState, count: u64) -> Vec<i32> {
+    let out: Vec<i32> = [s.pop_int() for _ in 0..count]
+    out.reverse()
+    out
+}
+
+pub fn ScriptState.pop_text2(mut s: ScriptState) -> (str, str) {
+    let b = s.pop_text()
+    (s.pop_text(), b)
+}
+
+/// Makes the top `count` texts one, in the order they were pushed.
+pub fn ScriptState.join_texts(mut s: ScriptState, count: i32) {
+    if count <= 0 {
+        s.texts.push("")
+        return
+    }
+    let from = s.texts.len() - std.num.min(count.to_u64(), s.texts.len())
+    let out = std.bytes.Bytes.new()
+    for i in from..s.texts.len() { out.push_str(s.texts[i]) }
+    s.texts.truncate(from)
+    s.texts.push(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// The local variable `i`. One the script does not have is 0, and cannot be set.
+pub fn ScriptState.int_local(s: ScriptState, i: i32) -> i32 {
+    if i < 0 { return 0 }
+    s.int_locals.get_cloned(s.int_base + i.to_u64()) ?? 0
+}
+
+pub fn ScriptState.set_int_local(mut s: ScriptState, i: i32, n: i32) {
+    let at = s.int_base + std.num.max(i, 0).to_u64()
+    if i >= 0 && at < s.int_locals.len() { s.int_locals[at] = n }
+}
+
+pub fn ScriptState.text_local(s: ScriptState, i: i32) -> str {
+    if i < 0 { return "" }
+    s.text_locals.get_cloned(s.text_base + i.to_u64()) ?? ""
+}
+
+pub fn ScriptState.set_text_local(mut s: ScriptState, i: i32, move text: str) {
+    let at = s.text_base + std.num.max(i, 0).to_u64()
+    if i >= 0 && at < s.text_locals.len() { s.text_locals[at] = move text }
+}
+
+/// Calls `callee`, to go on here when it returns.
+pub fn ScriptState.gosub(mut s: ScriptState, scripts: Scripts, callee: ScriptRef) {
+    s.trail.push((s.script, s.pc))
+    s.frames.push(ScriptFrame { script: s.script, pc: s.pc, int_base: s.int_base, text_base: s.text_base })
+    s.int_base = s.int_locals.len()
+    s.text_base = s.text_locals.len()
+    s.enter(scripts.get(callee), callee)
+}
+
+/// Goes on with `label` and forgets every caller.
+pub fn ScriptState.jump(mut s: ScriptState, scripts: Scripts, label: ScriptRef) {
+    s.trail.push((s.script, s.pc))
+    s.frames.clear()
+    s.int_locals.clear()
+    s.text_locals.clear()
+    s.int_base = 0
+    s.text_base = 0
+    s.enter(scripts.get(label), label)
+}
+
+/// Starts `code` with its arguments from the stack.
+priv fn ScriptState.enter(mut s: ScriptState, code: Script, script: ScriptRef) {
+    s.int_locals.reserve(code.int_locals)
+    for _ in 0..code.int_locals { s.int_locals.push(0) }
+    s.text_locals.reserve(code.text_locals)
+    for _ in 0..code.text_locals { s.text_locals.push("") }
+    for i in 0..code.int_args { s.int_locals[s.int_base + code.int_args - 1 - i] = s.pop_int() }
+    for i in 0..code.text_args { s.text_locals[s.text_base + code.text_args - 1 - i] = s.pop_text() }
+    s.pc = -1
+    s.script = script
+}
+
+/// Goes back to the caller, or finishes when there is none.
+pub fn ScriptState.leave(mut s: ScriptState) {
+    let .Some(f) = (try s.frames.pop()).ok() else {
+        s.execution = .Finished
+        return
+    }
+    // Every frame has its place in the trail, and every jump has one more.
+    s.trail.truncate(s.trail.len() - 1)
+    s.int_locals.truncate(s.int_base)
+    s.text_locals.truncate(s.text_base)
+    s.int_base = f.int_base
+    s.text_base = f.text_base
+    s.pc = f.pc
+    s.script = f.script
+}
+
+/// What scripts need of the machine they run on.
+pub bundle ScriptServices = { ExchangeLedger, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+
+/// The player at one side of a script. The second player of a command is that of `1 - s.side()`.
+pub fn World.held_player(w: World, s: ScriptState, side: u64) -> Option<u64> { w.player(s.players[side]?) }
+
+pub fn World.held_npc(w: World, s: ScriptState, side: u64) -> Option<u64> { w.npc(s.npcs[side]?) }
+
+/// The active player of the command that runs, and so on.
+pub fn World.active_player(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    if w.held_player(s, s.side()) is .Some(p) { return p }
+    fail ScriptFault { why: "Attempt to access null active_player" }
+}
+
+pub fn World.active_player2(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    if w.held_player(s, 1 - s.side()) is .Some(p) { return p }
+    fail ScriptFault { why: "Attempt to access null active_player" }
+}
+
+pub fn World.active_npc(w: World, s: ScriptState) -> u64 fails { ScriptFault } {
+    if w.held_npc(s, s.side()) is .Some(n) { return n }
+    fail ScriptFault { why: "Attempt to access null active_npc" }
+}
+
+/// The active loc as it is, or as it last was if it is gone.
+pub fn World.active_loc(w: World, s: ScriptState) -> HeldLoc fails { ScriptFault } {
+    let .Some(held) = s.locs[s.side()] else { fail ScriptFault { why: "Attempt to access null active_loc" } }
+    HeldLoc { key: held.key, last: w.ground.loc(held.key) ?? held.last }
+}
+
+pub fn World.active_obj(w: World, s: ScriptState) -> HeldObj fails { ScriptFault } {
+    let .Some(held) = s.objs[s.side()] else { fail ScriptFault { why: "Attempt to access null active_obj" } }
+    HeldObj { key: held.key, last: w.ground.obj(held.key) ?? held.last }
+}
+
+/// Makes a player active for the commands on the side of the one that runs, and so on.
+pub fn ScriptState.hold_player(mut s: ScriptState, r: PlayerRef) {
+    s.players[s.side()] = .Some(r)
+    s.pointers |= engine.pointer.PLAYER << s.side().to_u32()
+}
+
+pub fn ScriptState.hold_npc(mut s: ScriptState, r: NpcRef) {
+    s.npcs[s.side()] = .Some(r)
+    s.pointers |= engine.pointer.NPC << s.side().to_u32()
+}
+
+pub fn World.hold_loc(w: World, mut s: ScriptState, key: LocKey) {
+    let .Some(last) = w.ground.loc(key) else { return }
+    s.locs[s.side()] = .Some(HeldLoc { key, last })
+    s.pointers |= engine.pointer.LOC << s.side().to_u32()
+}
+
+pub fn World.hold_obj(w: World, mut s: ScriptState, key: ObjKey) {
+    let .Some(last) = w.ground.obj(key) else { return }
+    s.objs[s.side()] = .Some(HeldObj { key, last })
+    s.pointers |= engine.pointer.OBJ << s.side().to_u32()
+}
+
+/// Whether the script may change what the player on this side does.
+pub fn ScriptState.is_protected(s: ScriptState, side: u64) -> bool { s.pointers & (engine.pointer.PROTECTED_PLAYER << side.to_u32()) != 0 }

@@ -4,8 +4,9 @@ namespace runescript
 @derive(Copy)
 priv struct Unparsable {}
 
-/// Deeper nesting than this is refused, so that hostile input cannot exhaust the stack.
-const MAX_NESTING: u64 = 400
+/// Deeper nesting than this is refused, so that hostile input cannot exhaust the stack. Each operator
+/// counts until its statement ends, because `a + b + c` nests as well.
+const MAX_NESTING: u64 = 1000
 
 /// A recursive-descent parser for well-formed source. It accepts exactly what the grammar accepts
 /// and stops at the first mismatch.
@@ -17,6 +18,8 @@ priv struct Parser {
     line_offset: i32 = 0
     col_offset: i32 = 0
     nesting: u64 = 0
+    /// It stopped because of the nesting, not because of the grammar.
+    too_deep: bool = false
 }
 
 priv fn bits(kinds: [u8]) -> u64 {
@@ -74,7 +77,10 @@ priv fn text_node(p: Parser, mut t: Tree, mut names: Names, at: u64, kind: Kind)
 }
 
 priv fn enter(mut p: Parser) fails { Unparsable } {
-    if p.nesting >= MAX_NESTING { fail Unparsable {} }
+    if p.nesting >= MAX_NESTING {
+        p.too_deep = true
+        fail Unparsable {}
+    }
     p.nesting += 1
 }
 
@@ -205,6 +211,7 @@ priv fn parse_statements(mut p: Parser, mut t: Tree, mut names: Names) -> Span f
 }
 
 priv fn parse_statement(mut p: Parser, mut t: Tree, mut names: Names) -> u32 fails { Unparsable } {
+    let outer = p.nesting
     enter(mut p)?
     let start = p.at
     let n = match peek(p) {
@@ -246,7 +253,7 @@ priv fn parse_statement(mut p: Parser, mut t: Tree, mut names: Names) -> u32 fai
             Node { a, ..node_at(p, start, .Expression) }
         }
     }
-    p.nesting -= 1
+    p.nesting = outer
     add_node(mut t, n)
 }
 
@@ -587,6 +594,7 @@ priv fn parse_condition(mut p: Parser, mut t: Tree, mut names: Names, min: u64) 
     loop {
         let rank = condition_rank(peek(p))
         if rank == 0 || rank < min { break }
+        enter(mut p)?
         let op = text_node(p, mut t, mut names, p.at, .Token)
         p.at += 1
         let right = parse_condition(mut p, mut t, mut names, rank + 1)?
@@ -610,6 +618,7 @@ priv fn parse_arithmetic(mut p: Parser, mut t: Tree, mut names: Names, min: u64)
     loop {
         let rank = arithmetic_rank(peek(p))
         if rank == 0 || rank < min { break }
+        enter(mut p)?
         let op = text_node(p, mut t, mut names, p.at, .Token)
         p.at += 1
         let right = parse_arithmetic(mut p, mut t, mut names, rank + 1)?

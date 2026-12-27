@@ -53,6 +53,8 @@ pub struct Server {
     conns: Vec<Conn> = []
     /// No client is accepted until then.
     paused_until: u64 = 0
+    /// The log says that clients can't be accepted.
+    starved: bool = false
     login: Login
     lookups: Vec<Lookup> = []
     engine: Option<http.Url>
@@ -166,18 +168,21 @@ pub fn Server.accept(mut s: Server, public: bool) needs { std.sys.Net, std.sys.P
         let address = ""
         try {
             let fd = std.sys.Net.accept_nonblocking(l)?
-            address = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd) ?? 0).text()
+            let bits = std.os.peer_addr(fd) ?? 0
+            if bits != 0 { address = std.sys.Ipv4Addr.from_bits(bits).text() }
             got = .Some(std.os.into_raw(move fd))
         } catch { e => { code = http.errno_of(e) } }
         let _ = std.os.into_raw(move l)
         let .Some(fd) = got else {
             // A client that gave up while it waited says nothing about the next one.
             if code == std.os.ECONNABORTED || code == std.os.EINTR { continue }
-            if code != std.os.EAGAIN {
-                s.g.say_error("Can't accept clients (error $code), waiting")
-                s.watch_listeners(false)
+            if code == std.os.EAGAIN {
+                s.starved = false
+                return
             }
-            return
+            if !s.starved { s.g.say_error("Can't accept clients (error $code), waiting") }
+            s.starved = true
+            return s.watch_listeners(false)
         }
         let id = s.g.connected(address, public)
         let slot = id & SLOT_MASK

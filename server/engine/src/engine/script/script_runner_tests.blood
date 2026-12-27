@@ -1,0 +1,103 @@
+namespace engine
+
+// The language, number, text, config and database commands were compared with the original by running
+// each of the game's 12,781 scripts and 7,472 made-up ones with the same variables and dice.
+
+/// What scripts run with, script 0 being `ops[0]` and so on. Each has two locals of either kind, and
+/// two number arguments.
+priv fn data_with(ops: Vec<Vec<ScriptOp>>, texts: [str]) -> GameData {
+    let scripts = Scripts.new()
+    let jumps: Map<i32, i32> = Map.new()
+    let _ = jumps.insert(5, 2)
+    for i in 0..ops.len() {
+        scripts.all.push(Script {
+            id: i.to_i32(), name: "[proc,s$i]", path: "scripts/s$i.rs2", key: engine.trigger.PROC
+            lines: [(0, 1), (2, 2)], int_locals: 2, text_locals: 2, int_args: 2, ops: ops[i].clone(), texts: texts.to_vec()
+            switches: [jumps.clone()]
+        })
+        let _ = scripts.ids.insert(i.to_i32(), i)
+    }
+    GameData { cache: small_cache(), scripts, config: WorldConfig {} }
+}
+
+priv fn op(code: i32, operand: i32) -> ScriptOp { ScriptOp { code, operand } }
+
+priv fn int(n: i32) -> ScriptOp { op(engine.op.PUSH_CONSTANT_INT, n) }
+
+priv const RETURN: ScriptOp = ScriptOp { code: 21, operand: 0 }
+
+/// Runs a script with nothing outside the world.
+priv fn World.run_alone(mut w: World, d: GameData, mut s: ScriptState) {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed } { w.execute(d, mut s) }
+}
+
+/// What `ops` leaves on the stack of numbers.
+priv fn run(move ops: Vec<ScriptOp>) -> Vec<i32> {
+    let d = data_with([ops], [])
+    let w = World.new(d)
+    let s = w.new_script(d, ScriptRef { index: 0 }, .None, .None, [])
+    w.run_alone(d, mut s)
+    if s.execution != .Finished { return [-99] }
+    s.ints
+}
+
+test "numbers" {
+    assert run([int(7), int(-2), op(engine.op.DIVIDE, 0), int(2147483647), int(2147483647), op(engine.op.MULTIPLY, 0), RETURN]) == [-3, 0]
+    assert run([int(2147483647), int(1), op(engine.op.ADD, 0), int(5), int(0), op(engine.op.MODULO, 0), RETURN]) == [-2147483648, 0]
+    assert run([int(200), int(-10), op(engine.op.ADDPERCENT, 0), int(2), int(40), op(engine.op.POW, 0), int(27), int(3), op(engine.op.INVPOW, 0), RETURN]) == [180, 0, 3]
+    // An empty stack is full of zeros.
+    assert run([op(engine.op.ADD, 0), RETURN]) == [0]
+    let rolls = run([int(6), op(engine.op.RANDOM, 0), int(6), op(engine.op.RANDOMINC, 0), int(0), op(engine.op.RANDOM, 0), RETURN])
+    assert rolls[0] >= 0 && rolls[0] < 6 && rolls[1] >= 0 && rolls[1] <= 6 && rolls[2] == 0
+}
+
+test "branches, switches and calls" {
+    let first: Vec<ScriptOp> = [int(1), int(2), op(engine.op.BRANCH_LESS_THAN, 1), int(100), int(5), op(engine.op.SWITCH, 0), int(101), RETURN, int(3), int(4), op(engine.op.GOSUB_WITH_PARAMS, 1), op(engine.op.PUSH_INT_LOCAL, 0), RETURN]
+    let second: Vec<ScriptOp> = [op(engine.op.PUSH_INT_LOCAL, 1), op(engine.op.PUSH_INT_LOCAL, 0), int(77), op(engine.op.POP_INT_LOCAL, 0), RETURN]
+    let d = data_with([first, second], [])
+    let w = World.new(d)
+    let s = w.new_script(d, ScriptRef { index: 0 }, .None, .None, [.Int(9)])
+    w.run_alone(d, mut s)
+    assert s.execution == .Finished
+    assert s.ints == [4, 3, 9]
+    assert s.op_count == 15
+}
+
+test "a script that fails says why and where" {
+    let forever: Vec<ScriptOp> = [op(engine.op.GOSUB_WITH_PARAMS, 0), RETURN]
+    let d = data_with([forever, [op(engine.op.BRANCH, -1)], [op(engine.op.BRANCH, -9)], [op(engine.op.GOSUB_WITH_PARAMS, 77)]], [])
+    let w = World.new(d)
+    let said: Vec<Vec<str>> = []
+    for i in 0..4u64 {
+        let s = w.new_script(d, ScriptRef { index: i }, .None, .None, [])
+        provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed } {
+            w.execute(d, mut s)
+            said.push([line.clone() for line in std.text.split(std.sys.Stdio.Capture.stderr_text()?, "\n")])
+        }
+        assert s.execution == .Aborted
+    }
+    assert said[1] == ["script error: Too many instructions", "file: s1.rs2", "", "stack backtrace:", "    1: [proc,s1] - s1.rs2:0", ""]
+    assert said[0][0] == "script error: gosub_with_params stack overflow"
+    // The script, its fifty callers and the last line's end.
+    assert said[0].len() == 4 + 51 + 1
+    assert said[0][5] == "    2: [proc,s0] - s0.rs2:1"
+    assert said[2][0] == "script error: Invalid program counter: -9, max expected: 1"
+    assert said[2][4] == "    1: [proc,s2] - s2.rs2:0"
+    assert said[3][0] == "script error: gosub_with_params unable to find proc undefined"
+}
+
+test "a script runs for whom it is started" {
+    let d = data_with([[RETURN]], [])
+    let w = World.new(d)
+    for p in 1..3u64 { w.players[p].serial = w.new_serial() }
+    w.npcs[4].serial = w.new_serial()
+    let (one, two, npc) = (w.player_ref(1), w.player_ref(2), w.npc_ref(4))
+    let script = ScriptRef { index: 0 }
+    let s = w.new_script(d, script, .Player(one), .Player(two), [])
+    assert s.players == [.Some(one), .Some(two)]
+    assert s.pointers == engine.pointer.PLAYER | engine.pointer.PLAYER2
+    let s = w.new_script(d, script, .Npc(npc), .Player(two), [])
+    assert s.players == [.Some(two), .None]
+    assert s.npcs == [.Some(npc), .None]
+    assert s.pointers == engine.pointer.PLAYER | engine.pointer.NPC
+}

@@ -1,0 +1,96 @@
+namespace engine
+
+/// Cuts the bytes of one connection into packets, as they arrive.
+pub struct PacketReader {
+    /// The packet being read: its opcode, and its size when that is known.
+    priv opcode: Option<u8> = .None
+    priv size: Option<PacketSize> = .None
+    priv cipher: Option<rsio.Isaac> = .None
+}
+
+pub enum Incoming {
+    /// The rest of a packet is still to come.
+    Waiting
+    Packet { opcode: u8, body: Vec<u8> }
+    /// What came is no packet, so nothing after it can be read either.
+    Broken
+}
+
+/// The largest packet of a client that is in the game.
+priv const MAX_PACKET: u64 = 1600
+
+pub fn PacketReader.new() -> PacketReader { PacketReader {} }
+
+/// Reads opcodes with `cipher` from here on, as after a login.
+pub fn PacketReader.set_cipher(mut r: PacketReader, move cipher: rsio.Isaac) { r.cipher = .Some(cipher) }
+
+/// The next packet of a client that is in the game. `take` gives exactly as many bytes as it is
+/// asked for, or none while there are fewer.
+pub fn PacketReader.next(mut r: PacketReader, take: u64 -> Option<Vec<u8>>) -> Incoming { r.read(client_packet_size, take) }
+
+/// The next message of a client that is logging in or asks for files.
+pub fn PacketReader.next_login(mut r: PacketReader, take: u64 -> Option<Vec<u8>>) -> Incoming { r.read(login_packet_size, take) }
+
+/// What a client says before it is in the game: 14 and 16 or 18 log in, 15 asks for files.
+priv fn login_packet_size(opcode: u8) -> Option<PacketSize> {
+    match opcode {
+        14 => .Some(.Fixed(1))
+        16 | 18 => .Some(.Byte)
+        _ => .Some(.Fixed(0))
+    }
+}
+
+@overflow(wrap)
+priv fn PacketReader.read(mut r: PacketReader, size_of: u8 -> Option<PacketSize>, take: u64 -> Option<Vec<u8>>) -> Incoming {
+    if r.opcode.is_none() {
+        let .Some(first) = take(1) else { return .Waiting }
+        let opcode = first[0]
+        if std.mem.take(mut r.cipher) is .Some(cipher) {
+            opcode = (opcode.to_i32() - cipher.next()).to_u8()
+            r.cipher = .Some(cipher)
+        }
+        r.size = size_of(opcode)
+        if r.size.is_none() { return .Broken }
+        r.opcode = .Some(opcode)
+    }
+    let .Some(size) = r.size else { return .Broken }
+    let count = match size {
+        .Fixed(n) => n
+        .Byte => {
+            let .Some(n) = take(1) else { return .Waiting }
+            n[0].to_u64()
+        }
+        .Short => {
+            let .Some(n) = take(2) else { return .Waiting }
+            (n[0].to_u64() << 8) | n[1].to_u64()
+        }
+    }
+    if count > MAX_PACKET { return .Broken }
+    r.size = .Some(.Fixed(count))
+    let body: Vec<u8> = []
+    if count > 0 {
+        let .Some(bytes) = take(count) else { return .Waiting }
+        body = bytes
+    }
+    let opcode = r.opcode ?? 0
+    r.opcode = .None
+    r.size = .None
+    .Packet { opcode, body }
+}
+
+/// Makes the packets for one client.
+pub struct PacketWriter {
+    priv cipher: rsio.Isaac
+    /// The length of the last packet. The info packets count it towards their limit.
+    pub last: u64 = 0
+}
+
+pub fn PacketWriter.new(move cipher: rsio.Isaac) -> PacketWriter { PacketWriter { cipher } }
+
+/// The bytes to send for a message.
+pub fn PacketWriter.write(mut w: PacketWriter, message: ServerMessage) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    message.write(mut p, mut w.cipher)
+    w.last = p.pos
+    p.written().to_vec()
+}

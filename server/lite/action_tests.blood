@@ -1,0 +1,247 @@
+namespace lite
+
+priv const BANK_SIDE: i32 = 2006
+
+test "using one item on another names the target first" {
+    let game = test_game()
+    let c = test_client(game)
+    c.give(game, BACKPACK, [(0, 946), (3, 1511)])
+    assert c.use_item_on_item(0, 3)
+    assert c.out.take() == wire(lite.client_prot.OPHELDU, [1511, 3, BACKPACK, 946, 0, BACKPACK])
+    assert !c.use_item_on_item(0, 5)
+    assert c.out.take().is_empty()
+}
+
+test "a spell on an item names the item, then the spell" {
+    let game = test_game()
+    let c = test_client(game)
+    c.give(game, BACKPACK, [(2, 1511)])
+    assert c.cast_on_item(2, 1162)
+    assert c.out.take() == wire(lite.client_prot.OPHELDT, [1511, 2, BACKPACK, 1162])
+}
+
+test "bank amounts pick the bank's own menu options" {
+    let game = test_game()
+    game.define(inventory(BANK_SIDE, 4, 7))
+    let c = test_client(game)
+    c.give(game, BANK_SIDE, [(4, 995)])
+    let cases = [
+        (1i32, lite.client_prot.INV_BUTTON1)
+        (5, lite.client_prot.INV_BUTTON2)
+        (10, lite.client_prot.INV_BUTTON3)
+        (7, lite.client_prot.INV_BUTTON5)
+        (-1, lite.client_prot.INV_BUTTON4)
+        (2_147_483_647, lite.client_prot.INV_BUTTON4)
+    ]
+    for (amount, opcode) in cases {
+        assert c.deposit(4, amount)
+        assert c.out.take() == wire(opcode, [995, 4, BANK_SIDE])
+        assert needs_count(amount) == (amount == 7)
+    }
+}
+
+test "public chat carries its colour, its effect and the packed text" {
+    let game = test_game()
+    let c = test_client(game)
+    let packed = rsio.Packet.new()
+    rscache.pack_words(mut packed, "hello world", MAX_CHAT_CHARS)
+    let size = packed.written().len()
+    assert c.say(game, "hello world").ok
+    let sent = c.out.take()
+    assert sent[0..4].to_vec() == [lite.client_prot.MESSAGE_PUBLIC.to_u8(), (2 + size).to_u8(), 0, 0]
+    assert sent[4..].to_vec() == packed.written().to_vec()
+    // The server does not repeat it, so the client does.
+    assert c.chat.len() == 1
+    assert c.chat[0].kind == 2
+    assert c.chat[0].text == "Hello world"
+}
+
+test "private chat carries the name's hash" {
+    let game = test_game()
+    let c = test_client(game)
+    let packed = rsio.Packet.new()
+    rscache.pack_words(mut packed, "hello world", MAX_CHAT_CHARS)
+    assert c.tell(game, "botb", "hello world").ok
+    let sent = rsio.Packet.from_vec(c.out.take())
+    assert sent.g1() == lite.client_prot.MESSAGE_PRIVATE
+    assert sent.g1().to_u64() == 8 + packed.written().len()
+    assert sent.g8() == rsio.to_base37("botb")
+    assert sent.gdata(sent.available()) == packed.written().to_vec()
+    assert c.chat[0].kind == 6
+    assert c.chat[0].sender == "Botb"
+    assert c.chat[0].text == "Hello world"
+    assert !c.tell(game, "", "hi").ok
+    assert c.out.take().is_empty()
+}
+
+test "the longest chat still fits its frame" {
+    let game = test_game()
+    let c = test_client(game)
+    let said = c.say(game, "9".repeat(1000))
+    assert said.ok && said.truncated
+    let sent = c.out.take()
+    assert sent.len() <= 256
+    assert sent[1].to_u64() == sent.len() - 2
+    assert !c.say(game, "::${"x".repeat(300)}").ok
+    assert c.out.take().is_empty()
+}
+
+test "a slot's button names the item in it, or 0 for none" {
+    let game = test_game()
+    let c = test_client(game)
+    c.give(game, BACKPACK, [(1, 1511)])
+    assert c.press_slot(BACKPACK, 2, 1)
+    assert c.out.take() == wire(lite.client_prot.INV_BUTTON2, [1511, 1, BACKPACK])
+    assert c.press_slot(BACKPACK, 1, 9)
+    assert c.out.take() == wire(lite.client_prot.INV_BUTTON1, [0, 9, BACKPACK])
+    assert !c.press_slot(BACKPACK, 6, 1)
+}
+
+test "only the backpack's items have options of their own" {
+    let game = test_game()
+    game.define(inventory(BANK_SIDE, 4, 7))
+    let c = test_client(game)
+    c.give(game, BACKPACK, [(2, 385)])
+    c.give(game, BANK_SIDE, [(1, 385)])
+    assert c.use_item(2, 4)
+    assert c.out.take() == wire(lite.client_prot.OPHELD4, [385, 2, BACKPACK])
+    assert c.use_item(1, 4, BANK_SIDE)
+    assert c.out.take() == wire(lite.client_prot.INV_BUTTON4, [385, 1, BANK_SIDE])
+}
+
+test "a long walk goes to the edge of the build area" {
+    let game = test_game()
+    let c = test_client(game)
+    let walk = c.walk_to(game, 4000, 3250, true)
+    assert walk.moved && walk.out_of_range
+    assert c.out.take() == [lite.client_prot.MOVE_GAMECLICK.to_u8(), 5, 1, 12, 230, 12, 178]
+    let near = c.walk_to(game, 3251, 3251, true)
+    assert near.moved && !near.out_of_range
+    let far = c.walk_to(game, -2_147_483_648, 2_147_483_647, false)
+    assert far.moved && far.out_of_range
+}
+
+test "a player already beside an npc does not walk" {
+    let game = test_game()
+    game.define_npc(rscache.NpcType { id: 1, size: 5 })
+    let c = test_client(game)
+    c.npcs.insert(9, Npc { kind: 1, body: Entity { tile_x: 48, tile_z: 48, size: 5 } })
+    assert c.use_npc(game, 9, 1) == .Sent
+    assert c.out.take() == wire(lite.client_prot.OPNPC1, [9])
+}
+
+/// A client with an npc and a player that no route leads to.
+priv fn walled_off(mut game: Game) -> Client {
+    game.world = ringed(60, 60, 2)
+    game.define_npc(rscache.NpcType { id: 1 })
+    let c = test_client(game)
+    c.npcs.insert(42, Npc { kind: 1, body: Entity { tile_x: 60, tile_z: 60 } })
+    c.players.insert(5, Player { name: "Other", body: Entity { tile_x: 60, tile_z: 60 } })
+    c
+}
+
+test "the server decides about targets without a route" {
+    let game = test_game()
+    let c = walled_off(mut game)
+    assert c.use_npc(game, 42, 1) == .Unrouted
+    assert c.out.take() == wire(lite.client_prot.OPNPC1, [42])
+    assert c.use_player(game, 5, 5) == .Unrouted
+    assert c.out.take() == wire(lite.client_prot.OPPLAYER5, [5])
+    assert c.cast_on_npc(game, 42, 1152) == .Sent
+    assert c.out.take() == wire(lite.client_prot.OPNPCT, [42, 1152])
+    assert c.cast_on_player(game, 5, 1152) == .Sent
+    assert c.out.take() == wire(lite.client_prot.OPPLAYERT, [5, 1152])
+    assert c.cast_on_ground_item(3260, 3260, 995, 1151) == .Sent
+    assert c.out.take() == wire(lite.client_prot.OPOBJT, [3260, 3260, 995, 1151])
+    assert c.cast_on_player(game, 9, 1152) == .Refused { reason: "target_not_found" }
+    assert c.use_npc(game, 42, 6) == .Refused { reason: "invalid_option" }
+    assert c.out.take().is_empty()
+}
+
+test "a target with a route gets the steps first" {
+    let game = test_game()
+    game.define_npc(rscache.NpcType { id: 1 })
+    let c = test_client(game)
+    c.npcs.insert(42, Npc { kind: 1, body: Entity { tile_x: 54, tile_z: 50 } })
+    assert c.use_npc(game, 42, 2) == .Sent
+    let sent = c.out.take()
+    assert sent[0] == lite.client_prot.MOVE_OPCLICK.to_u8()
+    assert sent[2 + sent[1].to_u64()..].to_vec() == wire(lite.client_prot.OPNPC2, [42])
+}
+
+test "an attack from where the player stands sends no steps" {
+    let game = test_game()
+    let c = test_client(game)
+    c.players.insert(5, Player { name: "Other", body: Entity { tile_x: 57, tile_z: 50 } })
+    assert c.use_player(game, 5, 2, false) == .Unrouted
+    assert c.out.take() == wire(lite.client_prot.OPPLAYER2, [5])
+    let action: sdk.Action = .InteractPlayer { player_index: 5, option_index: 2, approach: .Some(false), reason: "ranged" }
+    let .Done { result } = c.execute(game, action) else { fail std.NotFound {} }
+    assert result.success && result.phase == .Some(.Dispatch)
+    assert std.json.encode(result).contains("\"data\":{\"routed\":false}")
+    assert c.out.take() == wire(lite.client_prot.OPPLAYER2, [5])
+}
+
+test "locs are used even without a route, but not when unknown or out of the area" {
+    let game = test_game()
+    game.world = ringed(60, 60, 2)
+    game.define_loc(1996)
+    let c = test_client(game)
+    c.give(game, BACKPACK, [(0, 954)])
+    assert c.use_loc(game, 3260, 3260, 1996, 1) == .Unrouted
+    assert c.out.take() == wire(lite.client_prot.OPLOC1, [3260, 3260, 1996])
+    assert c.use_item_on_loc(game, 0, 3260, 3260, 1996) == .Unrouted
+    assert c.out.take() == wire(lite.client_prot.OPLOCU, [3260, 3260, 1996, 954, 0, BACKPACK])
+    assert c.cast_on_loc(game, 3260, 3260, 1996, 1179) == .Unrouted
+    assert c.out.take() == wire(lite.client_prot.OPLOCT, [3260, 3260, 1996, 1179])
+    assert c.cast_on_loc(game, 3260, 3260, 5000, 1179) == .Refused { reason: "invalid_target" }
+    assert c.cast_on_loc(game, 3260, 3260, -1, 1179) == .Refused { reason: "invalid_target" }
+    assert c.cast_on_loc(game, 3000, 3000, 1996, 1179) == .Refused { reason: "out_of_scene" }
+    assert c.use_loc(game, 3000, 3000, 1996, 1) == .Refused { reason: "out_of_scene" }
+    assert c.out.take().is_empty()
+}
+
+test "a loc's shape decides where to stand to use it" {
+    let game = test_game()
+    game.define_loc(1553)
+    game.define_loc(4321, 3, 1, 1)
+    game.define_loc(999, 2, 2)
+    // A gate: a wall can only be used from its own side.
+    assert loc_goal(game, 20, 30, LocPlace { id: 1553, shape: 0, angle: 2 }) == Goal { x: 20, z: 30, wall: 1, angle: 2 }
+    assert loc_goal(game, 20, 30, LocPlace { id: 1553, shape: 6, angle: 3 }) == Goal { x: 20, z: 30, wall: 7, angle: 3 }
+    // A turned loc has its sides swapped.
+    assert loc_goal(game, 20, 30, LocPlace { id: 4321, shape: 10, angle: 1 }) == Goal { x: 20, z: 30, width: 1, length: 3, blocked_sides: 2 }
+    let c = test_client(game)
+    assert c.scene.loc_goal(game, 0, 5, 6, 999) == Goal { x: 5, z: 6, width: 2, length: 2 }
+}
+
+test "answers tell a sent packet from a finished deed" {
+    let game = test_game()
+    let c = walled_off(mut game)
+    let .Done { result: sent } = c.execute(game, .InteractNpc { npc_index: 42, option_index: 1, reason: "test" }) else { fail std.NotFound {} }
+    assert sent.success && sent.phase == .Some(.Dispatch)
+    assert sent.message == "Interacting with NPC #42 (unrouted - ap-range attempt)"
+    assert c.notes.len() == 1
+    // The same target is not warned about again so soon.
+    let _ = c.execute(game, .InteractNpc { npc_index: 42, option_index: 1, reason: "test" })
+    assert c.notes.len() == 1
+    let .Done { result: refused } = c.execute(game, .InteractNpc { npc_index: 7, option_index: 1, reason: "test" }) else { fail std.NotFound {} }
+    assert !refused.success && refused.phase == .Some(.Validation)
+    assert refused.message == "Failed to interact with NPC: target_not_found"
+    assert refused.reason == .Some("target_not_found")
+}
+
+test "a number is only given once the server asks for it" {
+    let game = test_game()
+    let c = test_client(game)
+    let .NeedsCount { value, message } = c.execute(game, .SubmitCountDialog { value: 300, reason: "test" }) else { fail std.NotFound {} }
+    assert value == 300
+    assert c.answer_count(value, message, 0) is .None
+    assert c.get_packet(game, lite.server_prot.P_COUNTDIALOG, { mut _ => () })
+    let .Some(done) = c.answer_count(value, message, 20) else { fail std.NotFound {} }
+    assert done.success
+    assert c.out.take() == [lite.client_prot.RESUME_P_COUNTDIALOG.to_u8(), 0, 0, 1, 44]
+    let .Some(late) = c.answer_count(value, message, COUNT_WAIT_MS) else { fail std.NotFound {} }
+    assert !late.success
+    assert late.message == "Timeout waiting for count dialog"
+}

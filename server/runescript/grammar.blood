@@ -1,0 +1,370 @@
+namespace runescript
+
+/// How error messages show each token type, from type 1 on. The grammar below uses the same words.
+const TOKEN_NAMES: [str; 58] = [
+    "'('", "')'", "':'", "';'", "','", "'['", "']'", "'{'", "'}'", "'+'", "'-'", "'*'", "'/'", "'.%'", "'%'", "'&'", "'|'", "'='",
+    "'!'", "'$$'", "'^'", "'~'", "'@'", "GT", "'>='", "LT", "'<='", "'if'", "'else'", "'while'", "'case'", "'default'", "'return'",
+    "'calc'", "TYPE_ARRAY", "DEF_TYPE", "SWITCH_TYPE", "INTEGER_LITERAL", "HEX_LITERAL", "BIN_LITERAL", "COORD_LITERAL",
+    "MAPZONE_LITERAL", "BOOLEAN_LITERAL", "CHAR_LITERAL", "'null'", "LINE_COMMENT", "BLOCK_COMMENT", "QUOTE_OPEN", "IDENTIFIER",
+    "WHITESPACE", "QUOTE_CLOSE", "STRING_TEXT", "STRING_TAG", "STRING_CLOSE_TAG", "STRING_PARTIAL_TAG", "STRING_P_TAG",
+    "STRING_EXPR_START", "STRING_EXPR_END",
+]
+
+/// The grammar, with one rule on each line. `{ }` holds token types that fit one place. In a rule
+/// with binary operators, `<n>` admits an alternative when the operator binds at least as tightly as
+/// the number the rule was entered with, which `rule[n]` sets.
+///
+/// `single` and `hook` start other kinds of source. They matter here because what may follow a rule
+/// anywhere decides how far the parser looks ahead.
+const GRAMMAR: str = r#"file: ( script )* EOF
+script: '[' identifier ',' name ( '*' )? ']' ( '(' ( parameters )? ')' ( '(' ( types )? ')' )? )? ( statement )*
+name: identifier ( identifier )*
+parameters: parameter ( ',' parameter )*
+parameter: { TYPE_ARRAY IDENTIFIER } '$' word
+types: IDENTIFIER ( ',' IDENTIFIER )*
+statement: ( block | return | if | while | switch | declaration | array | assignment | discard | empty )
+block: '{' ( statement )* '}'
+return: 'return' ( '(' ( list )? ')' )? ';'
+if: 'if' '(' condition ')' statement ( 'else' statement )?
+while: 'while' '(' condition ')' statement
+switch: SWITCH_TYPE parens '{' ( case )* '}'
+case: 'case' ( 'default' | list ) ':' ( statement )*
+declaration: DEF_TYPE '$' word ( '=' expression )? ';'
+array: DEF_TYPE '$' word parens ';'
+assignment: targets '=' list ';'
+discard: expression ';'
+empty: ';'
+list: expression ( ',' expression )*
+parens: '(' expression ')'
+single: expression EOF
+expression: ( parens | calc | call | local | element | game | constant | literal | joined | identifier )
+condition: ( '(' condition ')' | expression ) ( <5> { GT '>=' LT '<=' } condition[6] | <4> { '=' '!' } condition[5] | <3> '&' condition[4] | <2> '|' condition[3] )*
+calc: 'calc' '(' arithmetic ')'
+arithmetic: ( '(' arithmetic ')' | expression ) ( <5> { '*' '/' '%' } arithmetic[6] | <4> { '+' '-' } arithmetic[5] | <3> '&' arithmetic[4] | <2> '|' arithmetic[3] )*
+call: ( identifier '*' '(' ( list )? ')' '(' ( list )? ')' | identifier '(' ( list )? ')' | '~' identifier ( '(' ( list )? ')' )? | '@' identifier ( '(' ( list )? ')' )? )
+hook: identifier ( '(' ( list )? ')' )? ( '{' ( list )? '}' )? EOF
+targets: target ( ',' target )*
+target: ( local | element | game )
+local: '$' word
+element: '$' word parens
+game: ( '%' word | '.%' word )
+constant: '^' word
+literal: ( INTEGER_LITERAL | HEX_LITERAL | BIN_LITERAL | COORD_LITERAL | BOOLEAN_LITERAL | CHAR_LITERAL | 'null' | string )
+string: QUOTE_OPEN ( text )* QUOTE_CLOSE
+text: STRING_TEXT
+joined: QUOTE_OPEN ( text | tag | placeholder | embedded )* QUOTE_CLOSE
+tag: { STRING_TAG STRING_CLOSE_TAG STRING_PARTIAL_TAG }
+placeholder: STRING_P_TAG
+embedded: STRING_EXPR_START expression STRING_EXPR_END
+identifier: { 'default' TYPE_ARRAY DEF_TYPE SWITCH_TYPE HEX_LITERAL COORD_LITERAL MAPZONE_LITERAL BOOLEAN_LITERAL 'null' IDENTIFIER }
+word: ( identifier | INTEGER_LITERAL | 'if' | 'else' | 'while' | 'return' | 'calc' )"#
+
+// A set of token types is a mask with a bit for each type, and these for what is not a type.
+const EOF_BIT: u64 = 1u64 << 63
+/// The rule can end here.
+const RULE_END: u64 = 1u64 << 62
+/// It depends on how tightly an operator binds.
+const DEPENDS: u64 = 1u64 << 61
+
+const NONE: u32 = 0xFFFF_FFFF
+
+/// A way from one state of the grammar to another.
+@derive(Copy)
+priv enum Edge {
+    /// Without reading anything.
+    Skip { to: u32 }
+    /// By reading a token of these types.
+    Read { set: u64, to: u32 }
+    /// By a whole rule, going on at `follow`.
+    Enter { rule: u32, binding: u32, follow: u32 }
+    /// If operators that bind this tightly are admitted.
+    Admit { binding: u32, to: u32 }
+    /// From the end of a rule to where one of its uses goes on. `outer` is the rule itself if that
+    /// use admits all of its operators, else `NONE`.
+    Leave { to: u32, outer: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum StateKind {
+    Plain
+    /// The start of a group, with an edge for each alternative.
+    Fork
+    /// The start of a group that may be left out.
+    Option
+    /// Where a repetition starts another round or stops.
+    Loop
+    /// Between two rounds of a repetition.
+    Again
+    /// The end of a rule.
+    End
+}
+
+priv struct State {
+    kind: StateKind
+    rule: u32
+    edges: Vec<Edge> = []
+    /// For the loop over a rule's binary operators, where each round ends, else `NONE`.
+    round_end: u32 = NONE
+}
+
+/// The grammar as a network of states. A state from which parsers have to choose is a decision.
+priv struct Grammar {
+    states: Vec<State> = []
+    starts: Vec<u32> = []
+    ends: Vec<u32> = []
+    /// The rules with binary operators, as a mask.
+    climbing: u64 = 0
+    /// What can come next within the rule, by state, or 0 if not known yet.
+    nexts: Vec<u64> = []
+    /// For decisions that the next token settles, the token types of each alternative.
+    settled: Vec<Vec<u64>> = []
+}
+
+priv fn token_bit(kind: u8) -> u64 { if kind == EOF { EOF_BIT } else { 1u64 << (kind.to_u64() & 63) } }
+
+priv fn add_state(mut g: Grammar, kind: StateKind, rule: u32) -> u32 {
+    g.states.push(State { kind, rule })
+    (g.states.len() - 1).to_u32()
+}
+
+priv fn add_edge(mut g: Grammar, from: u32, edge: Edge) { g.states[from.to_u64()].edges.push(edge) }
+
+priv fn grammar_new() -> Grammar {
+    let g = Grammar {}
+    let names: Vec<str> = []
+    let bodies: Vec<str> = []
+    for line in GRAMMAR.split("\n") {
+        let split = line.find(":") ?? 0
+        if line.contains("<5>") { g.climbing |= 1u64 << names.len() }
+        names.push(line[0..split].clone())
+        bodies.push(line[std.num.min(split + 2, line.len())..].clone())
+    }
+    for rule in 0..names.len() {
+        let start = add_state(mut g, .Plain, rule.to_u32())
+        g.starts.push(start)
+        let end = add_state(mut g, .End, rule.to_u32())
+        g.ends.push(end)
+    }
+    for rule in 0..names.len() {
+        let b = Build { words: words_of(bodies[rule]), rule: rule.to_u32() }
+        let last = add_sequence(mut g, mut b, names, g.starts[rule])
+        add_edge(mut g, last, .Skip { to: g.ends[rule] })
+    }
+    for s in 0..g.states.len() {
+        if g.states[s].edges.len() == 1 && g.states[s].edges[0] is .Enter { rule, binding, follow } {
+            let outer = if binding == 0 && (g.climbing >> rule.to_u64()) & 1 != 0 { rule } else { NONE }
+            add_edge(mut g, g.ends[rule.to_u64()], .Leave { to: follow, outer })
+        }
+    }
+    g.nexts = Vec.filled(g.states.len(), 0)
+    for s in 0..g.states.len() {
+        let sets = settle(g, s.to_u32())
+        g.settled.push(sets)
+    }
+    g
+}
+
+priv struct Build {
+    words: Vec<str>
+    at: u64 = 0
+    rule: u32
+}
+
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { out.push(w.clone()) }
+    out
+}
+
+/// Adds states for the words up to the end of an alternative, starting at `from`. Returns the last.
+priv fn add_sequence(mut g: Grammar, mut b: Build, names: Vec<str>, from: u32) -> u32 {
+    let at = from
+    while b.at < b.words.len() {
+        let word = b.words[b.at].clone()
+        if word == "|" || word.starts_with(")") { break }
+        b.at += 1
+        if word == "(" {
+            at = add_group(mut g, mut b, names, at)
+            continue
+        }
+        let next = add_state(mut g, .Plain, b.rule)
+        if word == "{" {
+            let set: u64 = 0
+            while b.words[b.at] != "}" {
+                set |= named_token(b.words[b.at])
+                b.at += 1
+            }
+            b.at += 1
+            add_edge(mut g, at, .Read { set, to: next })
+        } else if word.starts_with("<") {
+            add_edge(mut g, at, .Admit { binding: digit_in(word), to: next })
+        } else if named_token(word) != 0 {
+            add_edge(mut g, at, .Read { set: named_token(word), to: next })
+        } else {
+            let name = word[0..word.find("[") ?? word.len()]
+            let rule = names.index_of(name) ?? 0
+            add_edge(mut g, at, .Enter { rule: rule.to_u32(), binding: digit_in(word), follow: next })
+        }
+        at = next
+    }
+    at
+}
+
+/// Adds the group whose parenthesis was just read. Returns the state after it.
+priv fn add_group(mut g: Grammar, mut b: Build, names: Vec<str>, from: u32) -> u32 {
+    let fork = add_state(mut g, .Fork, b.rule)
+    let end = add_state(mut g, .Plain, b.rule)
+    let operators = b.words[b.at].starts_with("<")
+    loop {
+        let first = add_state(mut g, .Plain, b.rule)
+        add_edge(mut g, fork, .Skip { to: first })
+        let last = add_sequence(mut g, mut b, names, first)
+        add_edge(mut g, last, .Skip { to: end })
+        b.at += 1
+        if b.words[b.at - 1] != "|" { break }
+    }
+    if b.words[b.at - 1] == ")*" {
+        let entry = add_state(mut g, .Loop, b.rule)
+        let again = add_state(mut g, .Again, b.rule)
+        let after = add_state(mut g, .Plain, b.rule)
+        if operators { g.states[entry.to_u64()].round_end = end }
+        add_edge(mut g, from, .Skip { to: entry })
+        add_edge(mut g, entry, .Skip { to: fork })
+        add_edge(mut g, entry, .Skip { to: after })
+        add_edge(mut g, end, .Skip { to: again })
+        add_edge(mut g, again, .Skip { to: entry })
+        return after
+    }
+    add_edge(mut g, from, .Skip { to: fork })
+    if b.words[b.at - 1] == ")?" {
+        g.states[fork.to_u64()].kind = .Option
+        add_edge(mut g, fork, .Skip { to: end })
+    }
+    end
+}
+
+priv fn named_token(word: str) -> u64 {
+    if word == "EOF" { return EOF_BIT }
+    for i in 0..TOKEN_NAMES.len() {
+        if TOKEN_NAMES[i] == word { return 1u64 << (i + 1) }
+    }
+    0
+}
+
+priv fn digit_in(word: str) -> u32 {
+    let b: [u8] = word
+    for c in b {
+        if is_digit(c) { return (c - '0').to_u32() }
+    }
+    0
+}
+
+/// Whether a state can only be left by reading a token, or not at all.
+priv fn is_resting(s: State) -> bool { s.edges.len() == 0 || s.edges[0] is .Read { .. } }
+
+/// The token types of each alternative of a decision, if no type is in two of them.
+priv fn settle(g: Grammar, state: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if g.states[state.to_u64()].kind is .End || g.states[state.to_u64()].edges.len() < 2 { return out }
+    let all: u64 = 0
+    for edge in g.states[state.to_u64()].edges {
+        let .Skip { to } = edge else { continue }
+        let l = Look { stacks: stacks_new() }
+        look_ahead(g, mut l, to, BOTTOM)
+        if l.found & (all | DEPENDS) != 0 { return [] }
+        all |= l.found
+        out.push(l.found)
+    }
+    out
+}
+
+/// What can come next within the rule of `state`, with `RULE_END` if that is nothing.
+priv fn next_tokens(mut g: Grammar, state: u32) -> u64 {
+    let known = g.nexts[state.to_u64()]
+    if known != 0 { return known }
+    let l = Look { stacks: stacks_new() }
+    look_ahead(g, mut l, state, NONE)
+    let found = l.found & ~DEPENDS
+    g.nexts[state.to_u64()] = found
+    found
+}
+
+/// What can come next when the rules in `stack` go on afterwards.
+priv fn next_tokens_in(g: Grammar, move stacks: Stacks, state: u32, stack: u32) -> u64 {
+    let l = Look { stacks, at_end: EOF_BIT }
+    look_ahead(g, mut l, state, stack)
+    l.found & ~DEPENDS
+}
+
+priv struct Look {
+    stacks: Stacks
+    found: u64 = 0
+    /// What the end of the outermost rule adds. If 0, all uses of the rule are followed.
+    at_end: u64 = 0
+    seen: Set<(u32, u32)> = Set.new()
+    /// The rules being looked into, as a mask.
+    inside: u64 = 0
+}
+
+priv fn look_ahead(g: Grammar, mut l: Look, state: u32, stack: u32) {
+    if !l.seen.insert((state, stack)) { return }
+    let s = g.states[state.to_u64()]
+    if s.kind is .End {
+        if stack == NONE {
+            l.found |= RULE_END
+            return
+        }
+        if stack == BOTTOM && l.at_end != 0 {
+            l.found |= l.at_end
+            return
+        }
+        if stack != BOTTOM {
+            let bit = 1u64 << s.rule.to_u64()
+            let was = l.inside & bit
+            l.inside &= ~bit
+            let at = stack
+            while at != NONE {
+                let n = l.stacks.nodes[at.to_u64()]
+                at = n.rest
+                look_ahead(g, mut l, n.back, n.below)
+            }
+            l.inside |= was
+            return
+        }
+    }
+    for edge in s.edges {
+        match edge {
+            .Skip { to } | .Leave { to, .. } => look_ahead(g, mut l, to, stack)
+            .Read { set, .. } => { l.found |= set }
+            .Admit { to, .. } => {
+                l.found |= DEPENDS
+                look_ahead(g, mut l, to, stack)
+            }
+            .Enter { rule, follow, .. } => {
+                let bit = 1u64 << rule.to_u64()
+                if l.inside & bit != 0 { continue }
+                l.inside |= bit
+                let inner = push_stack(mut l.stacks, stack, follow)
+                look_ahead(g, mut l, g.starts[rule.to_u64()], inner)
+                l.inside &= ~bit
+            }
+        }
+    }
+}
+
+/// Lists token types as error messages do.
+priv fn show_tokens(set: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    if set & EOF_BIT != 0 {
+        out.push("<EOF>")
+        count += 1
+    }
+    for i in 0..TOKEN_NAMES.len() {
+        if set & (1u64 << (i + 1)) == 0 { continue }
+        if count > 0 { out.push(", ") }
+        out.push(TOKEN_NAMES[i])
+        count += 1
+    }
+    if count == 1 { out } else { "{$out}" }
+}

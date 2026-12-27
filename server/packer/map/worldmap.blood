@@ -280,23 +280,15 @@ priv struct Ground {
 priv fn read_land(bytes: Vec<u8>) -> Ground {
     let g = Ground { overlay: Vec.filled(SQUARE_TILES, -1i32), underlay: Vec.filled(SQUARE_TILES, -1i32), shape: Vec.filled(SQUARE_TILES, 0i32), flags: Vec.filled(SQUARE_TILES, 0i32) }
     let dat = rsio.Packet.of(bytes)
+    let tiles = read_tiles(mut dat)
     for i in 0..SQUARE_TILES {
-        while true {
-            let code = dat.g1()
-            if code == 0 { break }
-            if code == 1 {
-                dat.skip(1)
-                break
-            }
-            if code <= 49 {
-                g.overlay[i] = dat.g1()
-                g.shape[i] = code - 2
-            } else if code <= 81 {
-                g.flags[i] = code - 49
-            } else {
-                g.underlay[i] = code - 81
-            }
+        let t = tiles[i]
+        if t.shape != -1 {
+            g.overlay[i] = t.overlay & 255
+            g.shape[i] = t.shape << 2 | t.rotation
         }
+        if t.flags != -1 { g.flags[i] = t.flags }
+        g.underlay[i] = t.underlay
     }
     g
 }

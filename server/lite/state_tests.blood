@@ -1,0 +1,449 @@
+namespace lite
+
+priv const NEVER: i32 = -1000
+
+/// Tester, in view of a rat they face and have just been hit by.
+priv fn fighter(game: Game) -> Client {
+    let c = Client.new("tester", 1)
+    c.scene.base_x = TEST_BASE
+    c.scene.base_z = TEST_BASE
+    c.cycle = 100
+    c.watch.skip_reach = true
+    for i in 0..SKILL_COUNT {
+        c.levels[i] = 1
+        c.base_levels[i] = 1
+    }
+    c.levels[3] = 10
+    c.base_levels[3] = 10
+    c.me = Player { name: "Tester", combat_level: 3, body: Entity { x: 128, z: 128, facing: 7, combat_until: 120, hit_damage: [2, 0, 0, 0], hit_until: [110, 0, 0, 0] } }
+    c.npcs.insert(7, Npc { kind: 1, body: Entity { x: 256, z: 128, tile_x: 2, tile_z: 1, combat_until: 0 } })
+    c.npc_ids = [7]
+    c
+}
+
+priv fn rats() -> Game {
+    let game = test_game()
+    game.define_npc(rscache.NpcType { id: 1, name: .Some("Rat"), vislevel: 1, op: [.Some("Attack")] })
+    game.define_npc(rscache.NpcType { id: 2, name: .Some("Shop keeper"), vislevel: 0, op: [.Some("Talk-to"), .Some("Trade")] })
+    game
+}
+
+priv fn Client.rat(mut c: Client, change: |mut Npc| -> ()) { let _ = c.npcs.modify(7, change) }
+
+priv fn player_at(mut c: Client, game: Game, tick: i32) -> sdk.PlayerState { c.collect(game, tick).player ?? sdk.PlayerState {} }
+
+test "damage is dated in ticks, and the target is what the player faces" {
+    let game = rats()
+    let c = fighter(game)
+    let state = c.collect(game, 12)
+    let .Some(me) = state.player else { fail std.NotFound {} }
+    assert me.combat.target_index == 7
+    assert me.combat.target_type == .Npc
+    assert me.combat.last_damage_tick == 12
+    assert state.combat_events.len() == 1
+    assert state.combat_events[0].tick == 12
+    assert state.combat_events[0].damage == 2
+    // The same hit is not reported as a new one.
+    assert c.collect(game, 13).combat_events.len() == 1
+}
+
+test "looking at a state does not publish what is in it" {
+    let game = rats()
+    let c = fighter(game)
+    c.add_chat(0, "Hello", "Guide")
+    let looked = c.collect(game, 5, false)
+    assert looked.revision == .Some(0)
+    assert looked.game_messages[0].observation_id is .None
+    assert looked.combat_events[0].observation_id is .None
+    let sent = c.collect(game, 6)
+    assert sent.revision == .Some(1)
+    assert sent.game_messages[0].tick == 5
+    assert sent.game_messages[0].observation_id == .Some(1)
+    assert sent.combat_events[0].tick == 5
+    assert sent.combat_events[0].observation_id == .Some(1)
+    let again = c.collect(game, 6)
+    assert again.revision == .Some(2)
+    assert again.game_messages[0].observation_id == .Some(1)
+    // The same line said twice in one tick is two lines.
+    c.add_chat(0, "Hello", "Guide")
+    let twice = c.collect(game, 6)
+    assert twice.revision == .Some(3)
+    assert [m.observation_id ?? 0 for m in twice.game_messages] == [1, 3]
+}
+
+test "health is unknown until a hit shows it, and again once that is old" {
+    let game = rats()
+    let c = fighter(game)
+    let unseen = c.collect(game, 1).nearby_npcs[0].clone()
+    assert unseen.hp is .None && unseen.max_hp is .None && unseen.health_percent is .None
+    c.rat({ mut n =>
+        n.body.max_health = 22
+        n.body.combat_until = 150
+    })
+    let fighting = c.collect(game, 2).nearby_npcs[0].clone()
+    assert fighting.hp == .Some(0) && fighting.max_hp == .Some(22) && fighting.health_percent == .Some(0) && fighting.in_combat
+    // It keeps the dead value while it respawns.
+    c.rat({ mut n => n.body.combat_until = 90 })
+    let back = c.collect(game, 3).nearby_npcs[0].clone()
+    assert back.hp is .None && back.max_hp is .None && !back.in_combat
+}
+
+test "a target faced for long without a hit is no fight" {
+    let game = rats()
+    let c = fighter(game)
+    c.me.body.combat_until = 90
+    let walking = player_at(mut c, game, 1)
+    assert walking.combat.in_combat && walking.combat.target_index == 7
+    c.cycle = 700
+    let stale = player_at(mut c, game, 2)
+    assert !stale.combat.in_combat && stale.combat.target_index == -1 && stale.combat.target_type == .None
+    c.rat({ mut n => n.body.combat_until = 800 })
+    let hitting = player_at(mut c, game, 3)
+    assert hitting.combat.in_combat && hitting.combat.target_index == 7
+}
+
+test "a shopkeeper is no opponent" {
+    let game = rats()
+    let c = fighter(game)
+    c.rat({ mut n => n.kind = 2 })
+    c.me.body.combat_until = 90
+    let trading = player_at(mut c, game, 1)
+    assert !trading.combat.in_combat && trading.combat.target_type == .None
+    // Someone else hit the player meanwhile.
+    c.me.body.combat_until = 120
+    let hit = player_at(mut c, game, 2)
+    assert hit.combat.in_combat && hit.combat.target_index == -1 && hit.combat.target_type == .None
+}
+
+test "players are faced under numbers of their own" {
+    let game = rats()
+    let c = fighter(game)
+    c.me.body.facing = 32_768 + 3
+    let me = player_at(mut c, game, 1)
+    assert me.combat.in_combat && me.combat.target_type == .Player && me.combat.target_index == 3
+}
+
+test "each death ends a life" {
+    let game = rats()
+    let c = fighter(game)
+    let alive = player_at(mut c, game, 1)
+    c.levels[3] = 0
+    let dead = player_at(mut c, game, 2)
+    c.levels[3] = 10
+    let back = player_at(mut c, game, 3)
+    assert !alive.is_dead && alive.life_id == 1 && alive.respawn_count == 0
+    assert dead.is_dead && dead.life_id == 1 && dead.last_death_tick == .Some(2)
+    assert !back.is_dead && back.life_id == 2 && back.respawn_count == 1
+}
+
+test "other players show their weapon, their spell and whom they fight" {
+    let game = rats()
+    game.define_item(861, Item { name: .Some("Magic shortbow") })
+    let c = fighter(game)
+    let other = Player { name: "BowBinder", combat_level: 126, headicons: 16, body: Entity { x: 384, z: 128, facing: 32_775, combat_until: 120, anim: Anim { id: 710 }, spotanim: Anim { id: 177 } } }
+    other.appearance[3] = 512 + 861
+    c.players.insert(13, move other)
+    c.player_ids = [13]
+    let p = c.collect(game, 1).nearby_players[0].clone()
+    assert p.name == "BowBinder"
+    assert p.weapon_id == .Some(861) && p.weapon_name == .Some("Magic shortbow")
+    assert p.anim_id == .Some(710) && p.spotanim_id == .Some(177) && p.headicons == .Some(16)
+    assert p.hp is .None
+    assert p.combat_target_type == .Some(.Player) && p.combat_target_index == .Some(7)
+}
+
+test "a cleared map flag is a refusal only if the player stood still" {
+    let game = rats()
+    let c = fighter(game)
+    let first = c.collect(game, 1).op_feedback ?? sdk.OpFeedbackState {}
+    assert first.op_rejected_count == 0 && first.last_op_rejected_tick == -1
+    assert c.get_packet(game, lite.server_prot.UNSET_MAP_FLAG, { mut _ => () })
+    // A look between two ticks must not use the change up.
+    let looked = c.collect(game, 2, false).op_feedback ?? sdk.OpFeedbackState {}
+    assert looked.op_rejected_count == 1
+    let refused = c.collect(game, 2).op_feedback ?? sdk.OpFeedbackState {}
+    assert refused.map_flag_unset_count == 1 && refused.op_rejected_count == 1 && refused.last_op_rejected_tick == 2
+    c.me.body.x = 256
+    c.map_flags_cleared = 2
+    let walked = c.collect(game, 3).op_feedback ?? sdk.OpFeedbackState {}
+    assert walked.map_flag_unset_count == 2 && walked.op_rejected_count == 1 && walked.last_op_rejected_tick == 2
+    c.map_flags_cleared = 3
+    let third = c.collect(game, 4).op_feedback ?? sdk.OpFeedbackState {}
+    assert third.op_rejected_count == 2
+}
+
+/// The attack styles of a combat tab with this many buttons, as `name/type/skills/damage`.
+priv fn styles(tab: i32, count: i32, mode: i32) -> (sdk.CombatStyleState, Vec<str>) {
+    let game = test_game()
+    game.define(layer_of_buttons(tab, [tab + 100]))
+    let buttons = [tab + 200 + i for i in 0i32..count]
+    game.define(layer_of_buttons(tab + 100, buttons))
+    for i in 0i32..count { game.define(rscache.Component { id: buttons[i.to_u64()], button_type: rscache.com_button.SELECT, script_operand: [i] }) }
+    let c = test_client(game)
+    c.side_tabs[0] = tab
+    c.vars[43] = mode
+    let style = c.collect(game, 1).combat_style ?? sdk.CombatStyleState {}
+    let shown = ["${s.name}/${s.kind}/${std.text.join(s.trains_skills, "+")}/${s.damage_type}" for s in style.styles]
+    (style, shown)
+}
+
+test "attack styles come from the combat tab" {
+    let (sword, shown) = styles(2276, 4, 0)
+    assert sword.known && sword.tab_interface_id == 2276
+    assert shown == ["Stab/Accurate/Attack/Stab", "Lunge/Aggressive/Strength/Stab", "Slash/Aggressive/Strength/Slash", "Block/Defensive/Defence/Stab"]
+    let (scimitar, slashes) = styles(2423, 4, 2)
+    assert scimitar.current_style == 2
+    assert slashes[2] == "Lunge/Controlled/Attack+Strength+Defence/Stab"
+    let (_, bow) = styles(1764, 3, 2)
+    assert bow[2] == "Longrange/Longrange/Ranged+Defence/Ranged"
+    // The server also stops at the last style the weapon has.
+    let (mace, _) = styles(425, 3, 3)
+    assert mace.current_style == 2
+    let (unknown, guesses) = styles(6666, 2, 0)
+    assert !unknown.known
+    assert guesses == ["Style 0/Unknown//Unknown", "Style 1/Unknown//Unknown"]
+}
+
+test "clients keep their inventories apart" {
+    let game = test_game()
+    let a = test_client(game)
+    let b = test_client(game)
+    a.give(game, BACKPACK, [(0, 1350), (1, 1510)])
+    b.give(game, BACKPACK, [(0, 994)])
+    assert a.ui.slots(BACKPACK).len() == 28
+    assert a.ui.slot(BACKPACK, 0) == Slot { item: 1351, count: 1 }
+    assert a.ui.slot(BACKPACK, 1) == Slot { item: 1511, count: 1 }
+    assert b.ui.slot(BACKPACK, 0) == Slot { item: 995, count: 1 }
+    assert b.ui.slot(BACKPACK, 1) == Slot {}
+    // An inventory the server never sent stays empty, and one it lacks is ignored.
+    assert b.ui.slots(EQUIPMENT).is_empty()
+    b.give(game, 77, [(0, 1)])
+    assert b.ui.slots(77).is_empty()
+}
+
+test "clients count their own cycles" {
+    let game = test_game()
+    let a = test_client(game)
+    let b = test_client(game)
+    for _ in 0..5 { a.next_cycle(game) }
+    b.next_cycle(game)
+    assert a.cycle == 5 && b.cycle == 1
+}
+
+test "dialogs are remembered once, with the tick they were first seen" {
+    let game = test_game()
+    game.define(layer_of_buttons(210, [211, 212]))
+    game.define(text_line(211, "a line of dialog"))
+    game.define(text_line(212, "Click here to continue"))
+    let c = test_client(game)
+    c.chat_modal = 210
+    assert c.collect(game, 1).recent_dialogs.is_empty()
+    let later = c.collect(game, 2).recent_dialogs[0].clone()
+    assert later.text == ["a line of dialog"] && later.interface_id == 210 && later.tick == 2
+    assert c.collect(game, 3).recent_dialogs.len() == 1
+}
+
+// Packets.
+
+priv fn Inbox.message(mut b: Inbox, text: str) {
+    let p = rsio.Packet.new()
+    p.p1(lite.server_prot.MESSAGE_GAME)
+    p.p1(text.len().to_i32() + 1)
+    p.pjstr(text)
+    b.push(p.written())
+}
+
+/// A list of players that ends before it starts.
+priv fn Inbox.damaged(mut b: Inbox) { b.push([lite.server_prot.PLAYER_INFO.to_u8(), 0, 0]) }
+
+test "one damaged packet is dropped and the next is read" {
+    let game = test_game()
+    let c = test_client(game)
+    let inbox = Inbox.new()
+    inbox.damaged()
+    inbox.message("hello")
+    assert !c.receive(game, mut inbox, 0)
+    assert c.bad_packets == 1
+    assert c.broken is .None
+    assert c.chat.len() == 1 && c.chat[0].text == "hello"
+}
+
+test "many damaged packets at once end the session" {
+    let game = test_game()
+    let c = test_client(game)
+    let inbox = Inbox.new()
+    for _ in 0..25 { inbox.damaged() }
+    assert !c.receive(game, mut inbox, 0)
+    assert c.bad_packets == 20
+    assert (c.broken ?? "").contains("unreliable")
+    // Spread out, as many do no harm.
+    let slow = test_client(game)
+    for _ in 0..40 {
+        slow.cycle += 501
+        let one = Inbox.new()
+        one.damaged()
+        let _ = slow.receive(game, mut one, 0)
+    }
+    assert slow.bad_packets == 40 && slow.broken is .None
+}
+
+test "a packet may arrive in pieces" {
+    let game = test_game()
+    let c = test_client(game)
+    let whole = Inbox.new()
+    whole.message("hello there")
+    let .Some(bytes) = whole.take(whole.available()) else { fail std.NotFound {} }
+    let inbox = Inbox.new()
+    for b in bytes.gdata(bytes.available()) {
+        assert c.chat.is_empty()
+        inbox.push([b])
+        let _ = c.receive(game, mut inbox, 0)
+    }
+    assert c.chat.len() == 1 && c.chat[0].text == "hello there"
+}
+
+test "a tick reports the player where the server put them" {
+    let game = test_game()
+    let c = test_client(game)
+    // Level 1, tile (55, 56), a hit of 7, and nobody else in view.
+    let p = rsio.Packet.new()
+    p.p1(lite.server_prot.PLAYER_INFO)
+    p.p2(10)
+    p.pdata([0xeb, 0x77, 0x18, 0x7, 0xff, 0x10, 7, 1, 23, 30])
+    let inbox = Inbox.new()
+    inbox.push(p.written())
+    assert c.receive(game, mut inbox, 0)
+    assert c.ticks == 1 && c.level == 1
+    assert c.me.body.tile_x == 55 && c.me.body.tile_z == 56
+    assert c.me.body.health == 23 && c.me.body.max_health == 30
+    assert !c.receive(game, mut inbox, 0)
+}
+
+test "no bytes from a server can stop the client" {
+    let game = rats()
+    let c = test_client(game)
+    let random = std.rand.seeded(7)
+    for opcode in 0i32..256 {
+        for size in 0u64..40 {
+            let bytes = [random.below(256).to_u8() for _ in 0..size]
+            let body = rsio.Packet.of(bytes)
+            let _ = c.handle(game, opcode, mut body)
+        }
+    }
+    assert c.collect(game, 1).tick == 1
+}
+
+// Zones.
+
+priv const ZONE: i32 = 48
+
+priv fn Client.reset_test_zone(mut c: Client, game: Game) {
+    assert c.get_packet(game, lite.server_prot.UPDATE_ZONE_FULL_FOLLOWS, { mut p =>
+        p.p1(ZONE)
+        p.p1(ZONE)
+    })
+}
+
+test "resetting a zone puts its own locs back and no others" {
+    let game = test_game()
+    let c = test_client(game)
+    let at = TEST_BASE + ZONE
+    c.scene.remove_loc(0, at + 2, at + 2, 0)
+    c.scene.add_loc(0, at + 3, at + 1, LocPlace { id: 1234, shape: 10, angle: 0 })
+    c.scene.add_loc(0, TEST_BASE + 80, TEST_BASE + 80, LocPlace { id: 500, shape: 10, angle: 0 })
+    c.scene.add_loc(1, at + 3, at + 1, LocPlace { id: 77, shape: 10, angle: 0 })
+    assert c.scene.loc_at(game, LAYER_GROUND, 0, ZONE + 3, ZONE + 1) is .Some(_)
+    c.scene.refresh(game)
+    assert !c.scene.stale
+    c.reset_test_zone(game)
+    assert c.scene.loc_at(game, LAYER_GROUND, 0, ZONE + 3, ZONE + 1) is .None
+    assert c.scene.loc_at(game, LAYER_GROUND, 0, 80, 80) is .Some(_)
+    assert c.scene.loc_at(game, LAYER_GROUND, 1, ZONE + 3, ZONE + 1) is .Some(_)
+    assert c.scene.stale
+    // Nothing is left to remove, so routes stay as they are.
+    c.scene.refresh(game)
+    c.reset_test_zone(game)
+    assert !c.scene.stale
+}
+
+test "resetting a zone clears its floor" {
+    let game = test_game()
+    let c = test_client(game)
+    let inside = pack_coord(0, TEST_BASE + ZONE + 1, TEST_BASE + ZONE + 1)
+    let outside = pack_coord(0, TEST_BASE + ZONE + 9, TEST_BASE + ZONE + 1)
+    c.ground.insert(inside, [GroundObj { id: 1, count: 1 }])
+    c.ground.insert(outside, [GroundObj { id: 1, count: 1 }])
+    c.reset_test_zone(game)
+    assert !c.ground.contains(inside)
+    assert c.ground.contains(outside)
+}
+
+// Animations.
+
+priv const ONCE: i32 = 1
+priv const AGAIN: i32 = 2
+priv const LOOPS: i32 = 3
+
+priv fn moving_game() -> Game {
+    let game = test_game()
+    game.define_seq(rscache.SeqType { id: ONCE, frames: [0, 0], delay: [3, 3] })
+    game.define_seq(rscache.SeqType { id: AGAIN, frames: [0, 0], delay: [3, 3], duplicatebehaviour: 1 })
+    game.define_seq(rscache.SeqType { id: LOOPS, frames: [0, 0], delay: [2, 2], loops: 1 })
+    game.spotanims.all.push(rscache.SpotanimType { id: 0, anim: ONCE })
+    game
+}
+
+/// How many cycles the player's animation lasts, up to 1000.
+priv fn Client.lasts(mut c: Client, game: Game) -> i32 {
+    let n: i32 = 0
+    while c.me.body.anim.id != -1 && n < 1000 {
+        c.next_cycle(game)
+        n += 1
+    }
+    n
+}
+
+test "an animation ends by itself" {
+    let game = moving_game()
+    let c = test_client(game)
+    c.me.body.play(game, ONCE, 0)
+    assert c.lasts(game) == 7
+    c.me.body.play(game, ONCE, 2)
+    assert c.lasts(game) == 9
+    // One that loops goes on for its 99 turns.
+    c.me.body.play(game, LOOPS, 0)
+    let long = c.lasts(game)
+    assert long > 50 && long <= 450
+    // An animation the game does not have can't play.
+    c.me.body.play(game, 999, 0)
+    assert c.lasts(game) == 1
+}
+
+test "sending an animation again starts it over" {
+    let game = moving_game()
+    let c = test_client(game)
+    c.me.body.play(game, AGAIN, 0)
+    for _ in 0..4 { c.next_cycle(game) }
+    c.me.body.play(game, AGAIN, 0)
+    assert c.me.body.anim.frame == 0
+    assert c.lasts(game) == 7
+    c.me.body.play(game, AGAIN, 0)
+    assert c.me.body.anim.id == AGAIN
+}
+
+test "spot animations end too, and a reset stops everyone" {
+    let game = moving_game()
+    let c = test_client(game)
+    let npc = Npc { body: Entity { spotanim: Anim { id: 0 } } }
+    npc.body.play(game, LOOPS, 0)
+    c.npcs.insert(7, move npc)
+    c.me.body.play(game, LOOPS, 0)
+    for _ in 0..6 { c.next_cycle(game) }
+    assert (c.npcs.get_view(7) ?? fail std.NotFound {}).body.spotanim.id == 0
+    c.next_cycle(game)
+    assert (c.npcs.get_view(7) ?? fail std.NotFound {}).body.spotanim.id == -1
+    assert (c.npcs.get_view(7) ?? fail std.NotFound {}).body.anim.id == LOOPS
+    assert c.get_packet(game, lite.server_prot.RESET_ANIMS, { mut _ => () })
+    assert (c.npcs.get_view(7) ?? fail std.NotFound {}).body.anim.id == -1
+    assert c.me.body.anim.id == -1
+}

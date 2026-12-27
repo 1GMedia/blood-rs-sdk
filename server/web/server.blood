@@ -1,0 +1,163 @@
+namespace web
+
+/// Serves the site on `config.port`, its live connections and the management port, until
+/// `Sockets.stop`. The game world runs beside this and reaches its connections through [[Sockets]].
+pub fn serve(config: Config)
+    needs { Sockets, Site, World, Market, Mounts, http.Client, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let workers = std.num.min(WORKERS, http.WorkerPool.max_workers())
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: MAX_CONNECTIONS }, max_response_bytes: MAX_RESPONSE })?
+    defer pool.release()
+    // A channel is how a server gets onto the thread that runs it.
+    let hand: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1)
+    defer hand.close_drain { move unused => unused.close() }
+    // Both ports are taken before anything starts, so that one in use is an error at once.
+    let (management, back_door) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: config.management_port })?
+    defer back_door.release()
+    match hand.send(move management) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close()
+    }
+    let (site, door) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port: config.port, config: SITE_LIMITS, max_conns: MAX_CONNECTIONS })?
+    defer door.release()
+    std.sys.Stdio.eprintln("[web] listening on ${site.port()}, management on ${back_door.port()}")
+    scope {
+        let hub = fork {
+            if (try run_hub(config)) is .Err(e) { std.sys.Stdio.eprintln("[web] connections failed: $e") }
+            door.shutdown()
+            back_door.shutdown()
+        }
+        let work = fork { provide { Pages(config), http.SseHub.None } { pool.run() } }
+        let back = fork { run_management(config, hand) }
+        provide { PublicSite(config), http.WorkerLane.FromPool(pool), http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+            try { site.run()? } catch {
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("[web] the public port failed: $kind")
+                _ => std.sys.Stdio.eprintln("[web] the public port failed: its routes conflict")
+            }
+        }
+        Sockets.stop()
+        pool.close()
+        std.tasks.Task.join_ok(move work)
+        std.tasks.Task.join_ok(move back)
+        std.tasks.Task.join_ok(move hub)
+    }
+}
+
+priv fn run_management(config: Config, hand: std.sync.Channel<http.BoundServer>)
+    needs { Site, World, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Ok(server) = (try hand.recv()) else { return }
+    provide { ManagementSite(config), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        try { server.run()? } catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("[web] the management port failed: $kind")
+            _ => std.sys.Stdio.eprintln("[web] the management port failed: its routes conflict")
+        }
+    }
+}
+
+priv const WORKERS: u64 = 16
+priv const MAX_CONNECTIONS: u64 = 16384
+/// Large enough for the movement traces.
+priv const MAX_RESPONSE: u64 = 300 * 1024 * 1024
+priv const SITE_LIMITS: http.Config = http.Config { max_body: 128 * 1024 * 1024 }
+
+priv const EVERY_METHOD: [http.Method; 7] = [.Get, .Head, .Post, .Put, .Delete, .Options, .Patch]
+/// The paths whose connections can become WebSockets. They are answered on the listening thread;
+/// every other page is made by a worker.
+priv const LIVE_PATHS: [str; 7] = ["/", "/bot", "/bot/", "/gateway", "/gateway/", "/worldfeed", "/worldfeed/"]
+
+/// Every route needs a number of its own, though nothing here looks at it.
+priv fn next_id(b: http.RouterBuilder) -> u32 { b.len().to_u32() + 1 }
+
+priv layer PublicSite(config: Config): http.Exchange
+    needs { Sockets, Site, World, Market, Mounts, http.Client, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for m in EVERY_METHOD {
+            for path in LIVE_PATHS { b.add_with_plan(m, path, next_id(b), .Buffer {})? }
+            b.add_with_plan(m, "/*rest", next_id(b), .Worker {})?
+        }
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if is_upgrade(req) { return upgrade(config, req) }
+        .Reply(respond(config, ask_of(req)))
+    }
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (fd, early) = detached.into_fd()
+        let raw = std.os.into_raw(move fd)
+        if !Sockets.join(flight.raw(), raw, peer_of(raw), early.view_of()) { close_fd(raw) }
+        .None
+    }
+}
+
+priv layer Pages(config: Config): http.WorkerHandler
+    needs { Site, World, Market, Mounts, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if is_upgrade(req) { return .Reply(http.Response.empty(404)) }
+        .Reply(respond(config, ask_of(req)))
+    }
+}
+
+priv layer ManagementSite(config: Config): http.Exchange needs { Site, World, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for m in EVERY_METHOD {
+            b.add(m, "/", next_id(b))?
+            b.add(m, "/*rest", next_id(b))?
+        }
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(respond_management(config, ask_of(req)))
+    }
+}
+
+priv fn peer_of(raw: i32) -> str needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    peer_ip(fd)
+}
+
+/// The request in the form the pages take it.
+priv fn ask_of(req: http.Request) -> Ask {
+    Ask {
+        method: req.method()
+        path: clean_path(std.text.from_utf8_lossy(req.path()))
+        query: std.text.from_utf8_lossy(req.query())
+        real_ip: req.header("x-real-ip")
+        content_type: req.header("content-type") ?? ""
+        body: req.body_bytes().to_vec()
+    }
+}
+
+priv fn is_upgrade(req: http.Request) -> bool { (req.header("upgrade") ?? "").lower() == "websocket" }
+
+priv fn upgrade(config: Config, req: http.Request) -> http.Outcome needs { Sockets } {
+    let ask = ask_of(req)
+    let kind: SocketKind = if ask.is_at("/gateway") { .Gateway } else if ask.is_at("/worldfeed") { .Feed } else { .Game }
+    if kind == .Feed && refuse_viewer(config.feed, ask) is .Some(refusal) { return .Reply(refusal) }
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    if accept.is_empty() { return .Reply(plain_reply(400, "WebSocket upgrade failed")) }
+    let head = http.ResponseHead.new(101)
+    let deflate = offers_deflate(req.header("sec-websocket-extensions") ?? "")
+    let _ = (try head.headers.set("Connection", "Upgrade"))
+    let _ = (try head.headers.set("Upgrade", "websocket"))
+    let _ = (try head.headers.set("Sec-WebSocket-Accept", accept))
+    if deflate { let _ = (try head.headers.set("Sec-WebSocket-Extensions", DEFLATE_TERMS)) }
+    if req.header("sec-websocket-protocol") is .Some(offered) {
+        let _ = (try head.headers.set("Sec-WebSocket-Protocol", offered.split(",")[0].trim()))
+    }
+    let ip = trusted_ip(ask.real_ip, config.trust_proxy) ?? ""
+    let flight = Sockets.expect(Terms {
+        kind
+        address: ip.clone()
+        deflate
+        label: if ip.is_empty() { "" } else { "?ip=${encode_component(ip)}" }
+        max_viewers: config.feed.max_clients
+    })
+    .Upgrade { head, flight: http.FlightId.new(flight) }
+}
+
+/// Why a viewer may not have the world feed.
+priv fn refuse_viewer(feed: FeedConfig, ask: Ask) -> Option<http.Response> needs { Sockets } {
+    if !feed.enabled { return .Some(plain_reply(404, "World feed disabled")) }
+    if !feed.token.is_empty() && query_value(ask.query, "token") != .Some(feed.token.clone()) { return .Some(plain_reply(403, "Forbidden")) }
+    if Sockets.viewers() >= feed.max_clients { return .Some(plain_reply(503, "Too many world feed clients")) }
+    .None
+}

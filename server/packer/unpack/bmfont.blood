@@ -1,0 +1,155 @@
+namespace packer
+
+/// The characters of the client's fonts, in the order of their glyphs.
+priv const CHARSET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!\"£$$%^&*()-_=+[{]};:'@#~,<.>/?\\| "
+
+priv const FONT_COLUMNS: u64 = 12
+
+/// Sizes of the sans serif font that `unpack_fonts` converts.
+priv const FONT_SIZES: [str; 8] = ["11", "12", "14", "17", "19", "22", "26", "30"]
+
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub code: u32
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    /// How far below the top of its cell it starts.
+    pub drop: i64
+}
+
+/// The parts of an AngelCode BMFont text file that a font sheet needs.
+pub struct BmFont {
+    pub line_height: u64 = 0
+    /// The image that holds the glyphs.
+    pub page: str = ""
+    pub glyphs: Vec<Glyph> = []
+}
+
+/// Splits `key=value key="quoted value"` after the first word.
+priv fn bmfont_values(line: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let at: u64 = 0
+    while at < line.len() {
+        while at < line.len() && line.byte(at) == ' ' { at += 1 }
+        let from = at
+        while at < line.len() && line.byte(at) != ' ' && line.byte(at) != '=' { at += 1 }
+        if at >= line.len() || line.byte(at) != '=' { continue }
+        let key = line[from..at].clone()
+        at += 1
+        let quote = at < line.len() && line.byte(at) == '"'
+        if quote { at += 1 }
+        let start = at
+        let end: u8 = if quote { '"' } else { ' ' }
+        while at < line.len() && line.byte(at) != end { at += 1 }
+        out.insert(key, line[start..at].clone())
+        if quote && at < line.len() { at += 1 }
+    }
+    out
+}
+
+pub fn BmFont.parse(path: str, text: str) -> BmFont fails { PackError } {
+    let font = BmFont {}
+    let number: u64 = 0
+    let has_common = false
+    let has_info = false
+    for line in text.lines() {
+        number += 1
+        let values = bmfont_values(line)
+        if line.starts_with("info ") { has_info = true }
+        if line.starts_with("common ") {
+            has_common = true
+            font.line_height = bmfont_number(values, "lineHeight", path, number)?
+        } else if line.starts_with("page ") {
+            if font.page.is_empty() { font.page = values.get_cloned_str("file") ?? "" }
+        } else if line.starts_with("char ") {
+            font.glyphs.push(Glyph {
+                code: bmfont_number(values, "id", path, number)?.to_u32()
+                x: bmfont_number(values, "x", path, number)?
+                y: bmfont_number(values, "y", path, number)?
+                w: bmfont_number(values, "width", path, number)?
+                h: bmfont_number(values, "height", path, number)?
+                drop: bmfont_drop(values, path, number)?
+            })
+        }
+    }
+    if !has_common || !has_info { fail PackError { message: "$path: Invalid BMFont file: missing info or common section" } }
+    font
+}
+
+priv fn bmfont_number(values: Map<str, str>, key: str, path: str, line: u64) -> u64 fails { PackError } {
+    let n = std.num.parse_u64(values.get_cloned_str(key) ?? "") ?? 1_000_000
+    if n >= 1_000_000 { fail PackError.at_line(path, line, "Bad $key") }
+    n
+}
+
+/// A glyph's `yoffset`, which can be negative.
+priv fn bmfont_drop(values: Map<str, str>, path: str, line: u64) -> i64 fails { PackError } {
+    let text = values.get_cloned_str("yoffset") ?? ""
+    let n = std.num.parse_i64(text) ?? 1_000_000
+    if n <= -1_000_000 || n >= 1_000_000 { fail PackError.at_line(path, line, "Bad yoffset") }
+    n
+}
+
+/// Lays the glyphs out in square cells, 12 to a row, with black turned into the transparent colour.
+pub fn BmFont.sheet(f: BmFont, page: image.Image) -> image.Image {
+    let cell = f.cell()
+    let chars = [c for c in CHARSET.chars()]
+    let rows = (chars.len() + FONT_COLUMNS - 1) / FONT_COLUMNS + 2
+    let sheet = rscache.blank_sheet(FONT_COLUMNS * cell, rows * cell)
+    for g in f.glyphs {
+        let .Some(i) = chars.find_index({ c => c == g.code }) else { continue }
+        if g.w == 0 || g.h == 0 || g.x + g.w > page.w.to_u64() || g.y + g.h > page.h.to_u64() { continue }
+        let glyph = image.Image { w: g.w.to_u32(), h: g.h.to_u32(), pixels: [] }
+        for y in g.y..g.y + g.h {
+            let from = (y * page.w.to_u64() + g.x) * 4
+            glyph.pixels.push_bytes(page.pixels.view_of()[from..from + g.w * 4])
+        }
+        blend(mut sheet, glyph, i % FONT_COLUMNS * cell, (i / FONT_COLUMNS * cell).to_i64() + g.drop)
+    }
+    for i in 0..sheet.pixels.len() / 4 {
+        if sheet.pixels[i * 4] == 0 && sheet.pixels[i * 4 + 1] == 0 && sheet.pixels[i * 4 + 2] == 0 {
+            sheet.pixels[i * 4] = 255
+            sheet.pixels[i * 4 + 2] = 255
+        }
+        sheet.pixels[i * 4 + 3] = 255
+    }
+    sheet
+}
+
+/// The side of a glyph's cell.
+pub fn BmFont.cell(f: BmFont) -> u64 { f.line_height + 7 }
+
+/// Draws `src` over the opaque `dst` with its corner at `x`, `y`.
+priv fn blend(mut dst: image.Image, src: image.Image, x: u64, y: i64) {
+    let (w, h) = (dst.w.to_u64(), dst.h.to_i64())
+    for row in 0..src.h.to_u64() {
+        let at = y + row.to_i64()
+        if at < 0 || at >= h { continue }
+        for column in 0..src.w.to_u64() {
+            if x + column >= w { continue }
+            let from = (row * src.w.to_u64() + column) * 4
+            let to = (at.to_u64() * w + x + column) * 4
+            let alpha = src.pixels[from + 3].to_i32()
+            for c in 0..3 {
+                let was = dst.pixels[to + c].to_i32()
+                dst.pixels[to + c] = (((alpha * (src.pixels[from + c].to_i32() - was) - was + 255) >> 8) + was).to_u8()
+            }
+        }
+    }
+}
+
+/// Converts the BMFont files in `data/unpack/font` to the content's fonts `f11` to `f30`.
+pub fn unpack_fonts() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let src = Settings.load()?.src
+    for size in FONT_SIZES {
+        let path = "$UNPACK_DIR/font/sansserif$size.fnt"
+        let font = BmFont.parse(path, read_text(path)?)?
+        let page_path = "$UNPACK_DIR/font/${font.page}"
+        let bytes = read_bytes(page_path)?
+        let page = image.decode(bytes, image.Caps.default()) catch { e => fail PackError { message: "$page_path cannot be read as an image" } }
+        write_picture("$src/fonts/f$size.png", font.sheet(page))?
+        write_bytes("$src/fonts/meta/f$size.opt", "${font.cell()}x${font.cell()}\n")?
+    }
+}

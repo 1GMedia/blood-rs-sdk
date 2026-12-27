@@ -1,0 +1,266 @@
+/// The exchange's item search: exact names first, then phrases, then words that nearly match, with
+/// the nicknames players use.
+namespace accounts
+
+@derive(Copy, Eq, Show)
+pub enum MarketSort { Relevance, Name, NameDesc }
+
+pub fn MarketSort.parse(text: str) -> Option<MarketSort> {
+    match text {
+        "relevance" => .Some(.Relevance),
+        "name" => .Some(.Name),
+        "name-desc" => .Some(.NameDesc),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct MarketItem {
+    pub id: i64,
+    pub name: str,
+    pub base_price: i64,
+}
+
+priv struct SearchRecord {
+    priv item: MarketItem,
+    priv name: str,
+    priv compact: str,
+    priv words: Vec<str>,
+}
+
+/// The searchable items, prepared once.
+pub struct ItemSearch {
+    priv records: Vec<SearchRecord>,
+}
+
+/// Whole phrases and what they stand for, applied in this order.
+priv const PHRASES: [(str, str); 12] = [
+    ("rscim", "rune scimitar"),
+    ("dscim", "dragon scimitar"),
+    ("dlong", "dragon longsword"),
+    ("r2h", "rune 2h sword"),
+    ("dds", "dragon dagger poison"),
+    ("ddp", "dragon dagger poison"),
+    ("dhide", "dragonhide"),
+    ("d hide", "dragonhide"),
+    ("dragon hide", "dragonhide"),
+    ("two handed", "2h"),
+    ("two hand", "2h"),
+    ("full helmet", "full helm"),
+]
+
+/// Words that may match in place of one the player typed.
+priv fn synonyms(term: str) -> Vec<str> {
+    match term {
+        "addy" => ["adamant"],
+        "adamantite" => ["adamant"],
+        "mith" => ["mithril"],
+        "scim" => ["scimitar"],
+        "pick" => ["pickaxe"],
+        "picks" => ["pickaxe"],
+        "hatchet" => ["axe"],
+        "hatchets" => ["axe"],
+        "axes" => ["axe"],
+        "helm" => ["helmet"],
+        "helmet" => ["helm"],
+        "helms" => ["helm"],
+        "pl8" => ["platebody"],
+        "body" => ["platebody", "chainbody"],
+        "legs" => ["platelegs"],
+        "armor" => ["armour", "platebody", "chainbody", "platelegs", "plateskirt"],
+        "armour" => ["armor", "platebody", "chainbody", "platelegs", "plateskirt"],
+        "dhide" => ["dragonhide"],
+        "pot" => ["potion"],
+        "pots" => ["potion"],
+        "arrows" => ["arrow"],
+        "runes" => ["rune"],
+        "logs" => ["log"],
+        "log" => ["logs"],
+        "lobs" => ["lobster"],
+        "lobbies" => ["lobster"],
+        "poison" => ["p", "poisoned"],
+        _ => [],
+    }
+}
+
+/// The letters U+00C0 to U+017F without their accents; a space where there is no plain letter.
+priv const UNACCENTED: str = "aaaaaa ceeeeiiii nooooo  uuuuy  aaaaaa ceeeeiiii nooooo  uuuuy yaaaaaaccccccccdd  eeeeeeeeeegggggggghh  iiiiiiiii   jjkk llllll    nnnnnn   oooooo  rrrrrrsssssssstttt  uuuuuuuuuuuuwwyyyzzzzzzs"
+
+/// Lowercase letters and digits only, words apart by one space.
+pub fn normalize_search(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        let cp: u32 = c
+        let plain: u8 = if cp < 128 {
+            cp.to_u8()
+        } else if cp >= 0xc0 && cp < 0x180 {
+            UNACCENTED.byte((cp - 0xc0).to_u64())
+        } else if cp >= 0xff01 && cp <= 0xff5e {
+            (cp - 0xfee0).to_u8()
+        } else if cp >= 0x300 && cp <= 0x36f {
+            continue
+        } else {
+            ' '
+        }
+        let lower = if plain >= 'A' && plain <= 'Z' { plain + 32 } else { plain }
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') {
+            if gap && !out.is_empty() { out.push_byte(' ') }
+            gap = false
+            out.push_byte(lower)
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+/// `text` with `alias` replaced by `expansion` wherever it stands as whole words.
+priv fn expand_phrase(text: str, alias: str, expansion: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + alias.len()
+        let starts = at == 0 || text.byte(at - 1) == ' '
+        if starts && end <= text.len() && text[at..end] == alias && (end == text.len() || text.byte(end) == ' ') {
+            out.push(expansion)
+            at = end
+        } else {
+            out.push_byte(text.byte(at))
+            at += 1
+        }
+    }
+    out
+}
+
+/// Edits between two ASCII words, counting a swap of neighbours as one. Stops at `limit + 1`.
+priv fn edit_distance(a: str, b: str, limit: u64) -> u64 {
+    let shorter = std.num.min(a.len(), b.len())
+    if std.num.max(a.len(), b.len()) - shorter > limit { return limit + 1 }
+    let prior: Vec<u64> = [j for j in 0..b.len() + 1]
+    let before: Vec<u64> = prior.clone()
+    for i in 1..a.len() + 1 {
+        let row: Vec<u64> = [i]
+        let least = i
+        for j in 1..b.len() + 1 {
+            let changed: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let best = std.num.min(std.num.min(row[j - 1] + 1, prior[j] + 1), prior[j - 1] + changed)
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) {
+                best = std.num.min(best, before[j - 2] + 1)
+            }
+            row.push(best)
+            least = std.num.min(least, best)
+        }
+        if least > limit { return limit + 1 }
+        before = std.mem.replace(mut prior, move row)
+    }
+    prior[b.len()]
+}
+
+/// How far `word` is from what was typed; 0 is the same word.
+priv fn word_score(term: str, word: str) -> Option<u64> {
+    if term == word { return .Some(0) }
+    if word.starts_with(term) { return .Some(2) }
+    if term.len() >= 3 && word.contains(term) { return .Some(5) }
+    if term.len() < 4 { return .None }
+    let limit: u64 = if term.len() >= 7 { 2 } else { 1 }
+    let edits = edit_distance(term, word, limit)
+    if edits <= limit { .Some(10 + edits * 4) } else { .None }
+}
+
+pub fn ItemSearch.new(items: [MarketItem]) -> ItemSearch {
+    let records: Vec<SearchRecord> = Vec.with_capacity(items.len())
+    for item in items {
+        let name = normalize_search(item.name)
+        records.push(SearchRecord { item: item.clone(), compact: name.replace(" ", ""), words: name.split(" "), name })
+    }
+    ItemSearch { records }
+}
+
+@derive(Copy)
+priv struct Ranked {
+    priv at: u64,
+    priv score: u64,
+}
+
+priv fn record_score(r: SearchRecord, original: str, query: str, terms: Vec<Vec<str>>) -> Option<u64> {
+    if query.is_empty() || r.name == original { return .Some(0) }
+    if r.name == query || r.compact == original.replace(" ", "") { return .Some(1) }
+    let score: u64 = 20
+    for alternatives in terms {
+        let best: Option<u64> = .None
+        for i in 0..alternatives.len() {
+            for word in r.words {
+                let .Some(near) = word_score(alternatives[i], word) else { continue }
+                let cost = near + (if i == 0 { 0u64 } else { 1u64 })
+                if best is .Some(b) && b <= cost { continue }
+                best = .Some(cost)
+            }
+        }
+        score += best?
+    }
+    if r.name.starts_with(query) { return .Some(4) }
+    if r.name.contains(query) { return .Some(8) }
+    .Some(score)
+}
+
+/// The items that match `text`, or all of them when it holds nothing to search for.
+pub fn ItemSearch.find(s: ItemSearch, text: str, sort: MarketSort) -> Vec<MarketItem> {
+    let typed = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == 80 { break }
+        typed.push_char(c)
+        n += 1
+    }
+    let original = normalize_search(typed)
+    let query = original.clone()
+    for (alias, expansion) in PHRASES { query = expand_phrase(query, alias, expansion) }
+    let terms: Vec<Vec<str>> = []
+    for term in query.split(" ") {
+        if term.is_empty() { continue }
+        let alternatives: Vec<str> = [term.clone()]
+        alternatives.append_move(synonyms(term))
+        terms.push(alternatives)
+    }
+    let ranked: Vec<Ranked> = []
+    for at in 0..s.records.len() {
+        if record_score(s.records[at], original, query, terms) is .Some(score) { ranked.push(Ranked { at, score }) }
+    }
+    ranked.sort_by { a, b =>
+        let by_score = if sort is .Relevance { a.score.cmp(b.score) } else { Ordering.Equal }
+        if !(by_score is .Equal) { return by_score }
+        let x = s.records[a.at].item
+        let y = s.records[b.at].item
+        let by_name = if sort is .NameDesc { compare_names(y.name, x.name) } else { compare_names(x.name, y.name) }
+        if by_name is .Equal { x.id.cmp(y.id) } else { by_name }
+    }
+    [s.records[r.at].item.clone() for r in ranked]
+}
+
+/// The order the web and in-game lists sort names in: punctuation, then digits, then letters
+/// whatever their case, with lowercase first between names that differ in nothing else.
+priv const NAME_ORDER: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789"
+
+priv fn name_weight(c: u8) -> u32 {
+    if c >= 'a' && c <= 'z' { return 100 + (c - 'a').to_u32() }
+    if c >= 'A' && c <= 'Z' { return 100 + (c - 'A').to_u32() }
+    if c >= 128 { return 200 + c.to_u32() }
+    for i in 0..NAME_ORDER.len() {
+        if NAME_ORDER.byte(i) == c { return i.to_u32() + 1 }
+    }
+    0
+}
+
+pub fn compare_names(a: str, b: str) -> Ordering {
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let by = name_weight(a.byte(i)).cmp(name_weight(b.byte(i)))
+        if !(by is .Equal) { return by }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    for i in 0..shared {
+        if a.byte(i) != b.byte(i) { return b.byte(i).cmp(a.byte(i)) }
+    }
+    .Equal
+}

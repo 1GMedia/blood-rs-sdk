@@ -1,0 +1,220 @@
+namespace engine
+
+/// A compiled script among [[Scripts]]. It stays good when they are read again.
+@derive(Copy, Eq, Show)
+pub struct ScriptRef { pub index: u64 }
+
+@derive(Copy, Show)
+pub struct ScriptOp {
+    pub code: i32
+    /// For a text constant, its place in `texts`.
+    pub operand: i32
+}
+
+/// The code of a script.
+@derive(Show)
+pub struct Script {
+    pub id: i32
+    /// With its trigger, such as `[proc,name]`.
+    pub name: str
+    /// The file it was compiled from.
+    pub path: str
+    /// What it is found by: its trigger, with a type or category in the high bits. -1 when only its
+    /// name does.
+    pub key: i32
+    /// The types of the arguments when it is called from chat.
+    pub params: Vec<i32> = []
+    /// The instructions where a new line of source starts, and which.
+    pub lines: Vec<(i32, i32)> = []
+    pub int_locals: u64 = 0
+    pub text_locals: u64 = 0
+    pub int_args: u64 = 0
+    pub text_args: u64 = 0
+    pub ops: Vec<ScriptOp> = []
+    pub texts: Vec<str> = []
+    /// For each switch, the jumps by value.
+    pub switches: Vec<Map<i32, i32>> = []
+}
+
+/// Every script the server knows.
+pub struct Scripts {
+    /// Those of earlier reads stay, since players may still wait in them.
+    pub all: Vec<Script> = []
+    priv ids: Map<i32, u64> = Map.new()
+    priv names: Map<str, u64> = Map.new()
+    priv keys: Map<i32, u64> = Map.new()
+}
+
+@derive(Copy, Show)
+pub enum ScriptFileError {
+    /// The scripts were not compiled yet.
+    Missing
+    /// They were compiled for another version of the server.
+    WrongVersion(i32)
+    Damaged { id: i32 }
+}
+
+priv const COMPILER_VERSION: i32 = 27
+/// A script with more local variables than this is damaged.
+priv const MOST_LOCALS: u64 = 65535
+
+pub fn Scripts.new() -> Scripts { Scripts {} }
+
+/// Reads the scripts packed in `dir` (normally `data/pack`), and returns how many there are.
+pub fn Scripts.load(mut s: Scripts, dir: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoError, ScriptFileError } {
+    s.read(rsio.Packet.load("$dir/server/script.dat")?, rsio.Packet.load("$dir/server/script.idx")?)?
+}
+
+/// Replaces the scripts by those in a pack. On failure the old ones stay.
+pub fn Scripts.read(mut s: Scripts, move dat: rsio.Packet, move idx: rsio.Packet) -> i32 fails { ScriptFileError } {
+    if dat.data.is_empty() || idx.data.is_empty() { fail ScriptFileError.Missing }
+    let count = dat.g4s()
+    let _ = idx.g4s()
+    let version = dat.g4s()
+    if version != COMPILER_VERSION { fail ScriptFileError.WrongVersion(version) }
+    let fresh: Vec<Script> = []
+    for id in 0..count {
+        let size = idx.g4s()
+        if idx.overrun { fail ScriptFileError.Damaged { id } }
+        if size == 0 { continue }
+        if size < 0 || size.to_u64() > dat.data.len() - dat.pos { fail ScriptFileError.Damaged { id } }
+        let code = rsio.Packet.of(dat.data.view_range(dat.pos, dat.pos + size.to_u64()))
+        dat.pos += size.to_u64()
+        let .Some(script) = move read_script(id, move code) else { fail ScriptFileError.Damaged { id } }
+        fresh.push(move script)
+    }
+    s.ids = Map.new()
+    s.names = Map.new()
+    s.keys = Map.new()
+    let read = fresh.len()
+    for script in move fresh {
+        let i = s.all.len()
+        let _ = s.ids.insert(script.id, i)
+        let _ = s.names.insert(script.name.clone(), i)
+        if script.key != -1 { let _ = s.keys.insert(script.key, i) }
+        s.all.push(move script)
+    }
+    read.to_i32()
+}
+
+/// Reads one script, or none when it is damaged.
+priv fn read_script(id: i32, move p: rsio.Packet) -> Option<Script> {
+    let length = p.data.len()
+    if length < 16 { return .None }
+    p.pos = length - 2
+    let trailer = p.g2().to_u64() + 14
+    if trailer > length { return .None }
+    let code_end = length - trailer
+    p.pos = code_end
+    // The number of instructions, which the code itself tells.
+    let _ = p.g4s()
+    let int_locals = p.g2().to_u64()
+    let text_locals = p.g2().to_u64()
+    let int_args = p.g2().to_u64()
+    let text_args = p.g2().to_u64()
+    let switches: Vec<Map<i32, i32>> = []
+    for _ in 0..p.g1() {
+        let table: Map<i32, i32> = Map.new()
+        for _ in 0..p.g2() {
+            let value = p.g4s()
+            let _ = table.insert(value, p.g4s())
+        }
+        switches.push(move table)
+    }
+    if p.overrun { return .None }
+
+    p.pos = 0
+    let name = p.gstr_to(0)
+    let path = p.gstr_to(0)
+    let key = p.g4s()
+    let params: Vec<i32> = []
+    for _ in 0..p.g1() { params.push(p.g1()) }
+    let lines: Vec<(i32, i32)> = []
+    for _ in 0..p.g2() {
+        let at = p.g4s()
+        lines.push((at, p.g4s()))
+    }
+    let ops: Vec<ScriptOp> = []
+    let texts: Vec<str> = []
+    while p.pos < code_end && !p.overrun {
+        let code = p.g2()
+        let operand = if code == engine.op.PUSH_CONSTANT_STRING {
+            texts.push(p.gstr_to(0))
+            (texts.len() - 1).to_i32()
+        } else if has_wide_operand(code) {
+            p.g4s()
+        } else {
+            p.g1()
+        }
+        ops.push(ScriptOp { code, operand })
+    }
+    if p.overrun { return .None }
+    int_locals = std.num.max(std.num.max(int_locals, int_args), locals_named(ops, engine.op.PUSH_INT_LOCAL, engine.op.POP_INT_LOCAL))
+    text_locals = std.num.max(std.num.max(text_locals, text_args), locals_named(ops, engine.op.PUSH_STRING_LOCAL, engine.op.POP_STRING_LOCAL))
+    if int_locals > MOST_LOCALS || text_locals > MOST_LOCALS { return .None }
+    .Some(Script { id, name, path, key, params, lines, int_locals, text_locals, int_args, text_args, ops, texts, switches })
+}
+
+/// One more than the highest local that `push` and `pop` instructions name, declared or not.
+priv fn locals_named(ops: [ScriptOp], push: i32, pop: i32) -> u64 {
+    let most: i32 = -1
+    for o in ops { if o.code == push || o.code == pop { most = std.num.max(most, o.operand) } }
+    (most.to_i64() + 1).to_u64()
+}
+
+/// Whether an instruction's operand takes four bytes rather than one. Commands take one, as do
+/// return, the discards, and gosub and jump without arguments.
+priv fn has_wide_operand(code: i32) -> bool {
+    match code {
+        engine.op.RETURN | engine.op.GOSUB | engine.op.JUMP | engine.op.POP_INT_DISCARD | engine.op.POP_STRING_DISCARD => false
+        _ => code <= 100
+    }
+}
+
+pub fn Scripts.get(s: Scripts, r: ScriptRef) -> view Script { s.all[r.index] }
+
+/// The current script with an id.
+pub fn Scripts.by_id(s: Scripts, id: i32) -> Option<ScriptRef> { .Some(ScriptRef { index: s.ids.get_cloned(id)? }) }
+
+/// The script with a full name, such as `[proc,name]`.
+pub fn Scripts.by_name(s: Scripts, name: str) -> Option<ScriptRef> { .Some(ScriptRef { index: s.names.get_cloned(name)? }) }
+
+/// The script of a trigger for a type, or else for its category, or else for everything.
+pub fn Scripts.by_trigger(s: Scripts, trigger: i32, kind: i32, category: i32) -> Option<ScriptRef> {
+    for key in [trigger | 0x200 | (kind << 10), trigger | 0x100 | (category << 10), trigger] {
+        if s.keys.get_cloned(key) is .Some(index) { return .Some(ScriptRef { index }) }
+    }
+    .None
+}
+
+/// The script of a trigger for this type, or when that is -1 this category, or when both are for
+/// everything.
+pub fn Scripts.by_trigger_only(s: Scripts, trigger: i32, kind: i32, category: i32) -> Option<ScriptRef> {
+    let key = if kind != -1 {
+        trigger | 0x200 | (kind << 10)
+    } else if category != -1 {
+        trigger | 0x100 | (category << 10)
+    } else {
+        trigger
+    }
+    .Some(ScriptRef { index: s.keys.get_cloned(key)? })
+}
+
+/// The name of the file a script comes from, without its folder.
+pub fn Script.file_name(s: Script) -> str {
+    match try std.text.rsplit_once(s.path, "/") {
+        .Ok(parts) => parts.after
+        .Err(_) => s.path.clone()
+    }
+}
+
+/// The source line of an instruction, or 0 when the script has none.
+pub fn Script.line_of(s: Script, pc: i32) -> i32 {
+    let line = 0i32
+    for i in 0..s.lines.len() {
+        let (at, n) = s.lines[i]
+        if at > pc { break }
+        line = n
+    }
+    line
+}

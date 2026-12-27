@@ -1,0 +1,108 @@
+namespace engine
+
+/// Bytes that have arrived so far.
+priv struct Pipe { data: Vec<u8>, at: u64 = 0, arrived: u64 = 0 }
+
+priv fn Pipe.take(mut p: Pipe, count: u64) -> Option<Vec<u8>> {
+    if p.arrived - p.at < count { return .None }
+    p.at += count
+    .Some(p.data[p.at - count..p.at].to_vec())
+}
+
+priv fn read_all(mut r: PacketReader, move data: Vec<u8>, piece: u64) -> (Vec<(u8, Vec<u8>)>, bool) {
+    let got: Vec<(u8, Vec<u8>)> = []
+    let pipe = Pipe { data }
+    loop {
+        match r.next({ n => pipe.take(n) }) {
+            .Packet { opcode, body } => got.push((opcode, body))
+            .Broken => return (got, true)
+            .Waiting => {
+                if pipe.arrived == pipe.data.len() { return (got, false) }
+                pipe.arrived = std.num.min(pipe.data.len(), pipe.arrived + piece)
+            }
+        }
+    }
+}
+
+test "packets come out whole however their bytes arrive" {
+    let sent: Vec<(u8, Vec<u8>)> = []
+    let plain: Vec<u8> = []
+    let cipher = rsio.Isaac.new([1, 2, 3, 4])
+    for op in 0u8..=255 {
+        let .Some(size) = client_packet_size(op) else { continue }
+        let count = match size { .Fixed(n) => n, .Byte => op.to_u64(), .Short => 300 + op.to_u64() }
+        let body: Vec<u8> = [((i + op.to_u64()) & 255).to_u8() for i in 0..count]
+        plain.push(std.i32.wrapping_add(op.to_i32(), cipher.next()).to_u8())
+        if size == .Byte { plain.push(count.to_u8()) }
+        if size == .Short {
+            plain.push((count >> 8).to_u8())
+            plain.push((count & 255).to_u8())
+        }
+        for b in body { plain.push(b) }
+        sent.push((op, body))
+    }
+    for piece in [1u64, 2, 3, 7, 100, 100_000] {
+        let r = PacketReader.new()
+        r.set_cipher(rsio.Isaac.new([1, 2, 3, 4]))
+        assert read_all(mut r, plain.clone(), piece) == (sent.clone(), false)
+    }
+}
+
+test "an unknown opcode or an oversized packet ends the connection" {
+    let unknown = 0u8
+    for op in 0u8..=255 { if client_packet_size(op).is_none() { unknown = op } }
+    let r = PacketReader.new()
+    assert read_all(mut r, [unknown, 1, 2], 3) == ([], true)
+    for op in 0u8..=255 {
+        if client_packet_size(op) != .Some(.Short) { continue }
+        let r = PacketReader.new()
+        assert read_all(mut r, [op, 6, 65], 1) == ([], true)
+        let r = PacketReader.new()
+        assert read_all(mut r, [op, 6, 64], 1) == ([], false)
+    }
+}
+
+test "a login block waits for its size and its bytes" {
+    let r = PacketReader.new()
+    let pipe = Pipe { data: [14, 9, 16, 3, 7, 8, 9, 15] }
+    let got: Vec<(u8, Vec<u8>)> = []
+    for _ in 0..30 {
+        match r.next_login({ n => pipe.take(n) }) {
+            .Packet { opcode, body } => got.push((opcode, body))
+            .Waiting => pipe.arrived = std.num.min(8, pipe.arrived + 1)
+            .Broken => assert false
+        }
+    }
+    assert got == [(14, [9]), (16, [7, 8, 9]), (15, [])]
+}
+
+test "a writer hides opcodes and remembers the last length" {
+    let w = PacketWriter.new(rsio.Isaac.new([9, 8, 7, 6]))
+    let key = rsio.Isaac.new([9, 8, 7, 6])
+    let message: ServerMessage = .MessageGame { text: "hi" }
+    let bytes = w.write(message)
+    let (opcode, _) = message.packet()
+    assert bytes == [std.i32.wrapping_add(opcode, key.next()).to_u8(), 3, 'h', 'i', 10]
+    assert w.last == 5
+}
+
+test "the game port hands out connections" {
+    provide { std.sys.Host } {
+        let port = GamePort.open(0)?
+        let number = (try port.number()).ok() ?? 0
+        let local = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), number)
+        let client = -1i32
+        match move (try std.sys.Net.connect(local, .None)) {
+            .Ok(fd) => client = std.os.into_raw(move fd)
+            .Err(_) => {}
+        }
+        let taken: std.sync.Atomic<i32> = std.sync.Atomic.new(0)
+        // Without a client there is nothing to wait for.
+        port.serve({ => client < 0 || taken.load(.SeqCst) > 0 }) { raw =>
+            let _ = taken.fetch_add(1, .SeqCst)
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+        }?
+        if client >= 0 { std.sys.Net.close_quiet(std.os.from_raw(client)) }
+        assert taken.load(.SeqCst) == 1
+    }
+}
