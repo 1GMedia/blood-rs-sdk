@@ -1,0 +1,128 @@
+namespace web
+
+priv const NOW: i64 = 1_767_225_600_000
+
+/// The same five items and trades that the ledger's own tests use.
+priv layer FakeMarket: Market {
+    fn catalog(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem> {
+        let all: [(i64, str, i64); 5] = [(453, "Coal", 45), (314, "Feather", 2), (440, "Iron ore", 17), (1511, "Logs", 4), (1521, "Oak logs", 20)]
+        let out: Vec<accounts.MarketItem> = []
+        for (id, name, price) in all {
+            if query.is_empty() || name.lower().contains(query) { out.push(accounts.MarketItem { id, name: name.clone(), base_price: price }) }
+        }
+        if sort is .NameDesc { out.reverse() }
+        out
+    }
+    fn item(id: i64) -> Option<accounts.MarketItem> { if id == 453 { .Some(accounts.MarketItem { id, name: "Coal", base_price: 45 }) } else { .None } }
+    fn overview(_since: i64, now: i64) -> Option<Vec<MarketRow>> {
+        .Some([
+            MarketRow { item: 1511, bid: .Some(70), ask: .Some(1000), buy_quantity: 10, buy_value: 700, sell_quantity: 6, sell_value: 6600, last_sell_at: .Some(now - 2000), volume: 1, gross: 120, trades: 1, last_price: .Some(120), last_trade_at: .Some(now - 3000), reference_price: .Some(100) },
+            MarketRow { item: 440, bid: .Some(5), buy_quantity: 20, buy_value: 100, volume: 50, gross: 7500, trades: 1, last_price: .Some(150), last_trade_at: .Some(now - 1000), reference_price: .Some(200) },
+            MarketRow { item: 453, ask: .Some(500), sell_quantity: 3, sell_value: 1500, last_sell_at: .Some(now), volume: 2, gross: 900, trades: 1, last_price: .Some(450), last_trade_at: .Some(now - 2000), reference_price: .Some(300) },
+            MarketRow { item: 314, bid: .Some(100), ask: .Some(200), buy_quantity: 50, buy_value: 5000, sell_quantity: 3, sell_value: 600, last_sell_at: .Some(now - 1000) },
+        ])
+    }
+    fn quote(id: i64, _since: i64) -> Option<MarketRow> { .Some(MarketRow { item: id }) }
+    fn history(_id: i64, _from: i64, to: i64, _interval: i64) -> Option<Vec<accounts.MarketCandle>> {
+        .Some([accounts.MarketCandle { time: to - 2 * DAY_MS, volume: 1, gross: 300, tax: 0, low: 300, high: 300, vwap: 300.0, trades: 1 }, accounts.MarketCandle { time: to - DAY_MS, volume: 2, gross: 901, tax: 0, low: 450, high: 451, vwap: 450.5, trades: 1 }])
+    }
+}
+
+priv fn market_get(query: str, path: str = "/api/market/items") -> http.Response needs { Site, Market, std.sys.Clock, std.sys.Stdio } {
+    market_reply(Config {}, Ask { path: path.clone(), query: query.clone() }) ?? http.Response.empty(0)
+}
+
+priv fn body_of(r: http.Response) -> str {
+    match r.body {
+        .Text(text) => text.clone()
+        .Bytes(bytes) => std.text.from_utf8_lossy(bytes)
+        _ => ""
+    }
+}
+
+/// The item ids of a list.
+priv fn ids(query: str) -> Vec<i64> needs { Site, Market, std.sys.Clock, std.sys.Stdio } {
+    let out: Vec<i64> = []
+    let .Ok(v) = (try std.json.Value.parse(body_of(market_get(query)))) else { return out }
+    if v.get_view("items") is .Some(items) {
+        for i in 0..items.len() { if items.at_view(i) is .Some(item) && item.get_view("id") is .Some(id) { out.push(id.as_i64() ?? 0) } }
+    }
+    out
+}
+
+test "market lists rank, filter, search and page by the same figures" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, FakeMarket, Site.Live(Config {}) } {
+        assert ids("sort=recent") == [440, 453, 1511]
+        assert ids("sort=buyValue") == [314, 1511, 440]
+        assert ids("sort=buyValue&limit=1&offset=1") == [1511]
+        assert ids("sort=buyValue&q=iron") == [440]
+        assert ids("sort=sellRecent") == [453, 314, 1511]
+        assert ids("sort=rises") == [453, 1511]
+        assert ids("sort=falls") == [440]
+        assert ids("sort=volume") == [440, 453, 1511]
+        assert ids("sort=price&limit=1&offset=1") == [440]
+        assert ids("sort=marketCap") == [453, 1511]
+        assert ids("q=logs") == [1511, 1521]
+        assert ids("sort=price&q=nonexistent").is_empty()
+        assert ids("") == [453, 314, 440, 1511, 1521]
+        assert ids("sort=name-desc") == [1521, 1511, 440, 314, 453]
+
+        let v = std.json.Value.parse(body_of(market_get("sort=falls")))?
+        assert v.get("items")?.at(0)?.get("changePercent")?.encode() == "-25"
+        assert v.get("summary")?.encode() == "{\"totalItems\":5,\"volume\":53,\"gross\":8520,\"activeItems\":3}"
+        assert v.get("featured")?.get("id")?.as_i64() == .Some(440)
+        let caps = std.json.Value.parse(body_of(market_get("sort=marketCap")))?
+        assert caps.get("items")?.at(0)?.get("marketCap")?.as_i64() == .Some(1350)
+    }
+}
+
+test "market requests that make no sense are refused" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, FakeMarket, Site.Live(Config {}) } {
+        for q in ["sort=invalid", "days=2", "limit=101", "limit=1.5", "offset=-1", "limit=x", "q=${"a".repeat(81)}"] { assert market_get(q).status == 400 }
+        assert body_of(market_get("days=2")) == "{\"error\":\"Invalid days: use 1, 7, 30 or 90.\"}"
+        assert body_of(market_get("limit=101")) == "{\"error\":\"Invalid limit: expected an integer from 1 to 100.\"}"
+        assert market_get("", "/api/market/items/999999").status == 404
+        assert market_get("", "/api/market/items/0").status == 400
+        assert market_get("", "/api/market/items/453x").status == 404
+        assert market_get("", "/api/market/items/453").status == 200
+        assert market_get("interval=5000000", "/api/market/items/453/history").status == 400
+        assert market_get("from=5&to=4", "/api/market/items/453/history").status == 400
+        assert market_get("", "/api/market/items/453/history").status == 200
+        assert (market_reply(Config {}, Ask { method: .Post, path: "/api/market/items" }) ?? http.Response.empty(0)).status == 405
+        let closed = Config { ge_enabled: false }
+        assert (market_reply(closed, Ask { path: "/market" }) ?? http.Response.empty(0)).status == 503
+        assert body_of(market_reply(closed, Ask { path: "/api/market/status" }) ?? http.Response.empty(0)) == "{\"enabled\":false,\"message\":\"Grand Exchange is not available on this server.\"}"
+    }
+}
+
+test "a ledger that cannot be read is a temporary failure" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, Market.None, Site.Live(Config {}) } {
+        assert market_get("").status == 503
+        assert body_of(market_get("", "/market")).contains("Market temporarily unavailable")
+    }
+}
+
+test "the market page needs no script and escapes what people type" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, FakeMarket, Site.Live(Config {}) } {
+        let list = body_of(market_get("sort=rises&q=%22%3E%3Cscript%3E", "/market"))
+        assert !list.contains("<script")
+        assert list.contains("value=\"&quot;&gt;&lt;script&gt;\"")
+        assert list.contains("<h2>Buy orders</h2>")
+        assert body_of(market_get("sort=price", "/market")).contains("1–3 of 3 items")
+        let item = body_of(market_get("item=453&range=30", "/market"))
+        assert item.contains("<h2>Coal</h2>")
+        assert item.contains("↗ +50%")
+        assert item.contains("<polyline")
+        assert body_of(market_get("item=9", "/market")).contains("Tradeable item not found")
+    }
+}
+
+test "figures are shortened and grouped" {
+    assert short(.Some(999.0)) == "999"
+    assert short(.Some(1234.0)) == "1.2K"
+    assert short(.Some(999_950.0)) == "1M"
+    assert short(.Some(45_000_000.0)) == "45M"
+    assert short(.None) == "—"
+    assert grouped(.Some(1_234_567.25)) == "1,234,567.3"
+    assert grouped(.Some(-1234.0)) == "-1,234"
+}

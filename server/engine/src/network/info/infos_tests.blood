@@ -1,0 +1,156 @@
+namespace engine
+
+/// The scenario's random numbers.
+@derive(Copy)
+priv struct TestDice { seed: u32 }
+
+@overflow(wrap)
+priv fn TestDice.roll(mut d: TestDice, n: i32) -> i32 {
+    d.seed = d.seed * 1103515245 + 12345
+    (d.seed >> 9).to_i32() % n
+}
+
+@derive(Copy)
+priv struct Mover {
+    x: i32
+    z: i32
+    tele: bool = true
+    walk: i32 = -1
+    run: i32 = -1
+    face: i32 = -1
+}
+
+priv fn mover(mut d: TestDice) -> Mover {
+    let x = 3200 + d.roll(20)
+    Mover { x, z: 3200 + d.roll(20) }
+}
+
+priv fn step(mut e: Mover, mut d: TestDice) {
+    e.tele = false
+    e.walk = -1
+    e.run = -1
+    let k = d.roll(12)
+    if k == 0 {
+        e.x = 3200 + d.roll(40)
+        e.z = 3200 + d.roll(20)
+        e.tele = true
+    } else if k < 5 {
+        e.walk = d.roll(8)
+        e.x += d.roll(3) - 1
+        if k < 3 {
+            e.run = d.roll(8)
+            e.z += d.roll(3) - 1
+        }
+    }
+    if d.roll(9) == 0 { e.face = d.roll(5000) - 1 }
+}
+
+priv fn body(e: Mover, masks: u32, faces: bool, v: i32, n: i32) -> Appearance {
+    Appearance {
+        at: Coord { level: 0, x: e.x, z: e.z }
+        tele: e.tele
+        jump: e.tele
+        walk_dir: e.walk
+        run_dir: e.run
+        masks
+        face_entity: e.face
+        face_x: if faces { 6400 + v } else { -1 }
+        face_z: if faces { 6410 } else { -1 }
+        hit: Hit { damage: v, kind: 1 }
+        hit2: Hit { damage: n, kind: 2 }
+        hitpoints: n
+        base_hitpoints: 10
+        anim: v
+        anim_delay: 3
+        say: .Some("abcdefghij"[..n.to_u64()].clone())
+        spotanim: v
+        spotanim_height: 90
+        spotanim_delay: 5
+    }
+}
+
+priv fn news(mut d: TestDice, bits: [u32], sides: i32) -> u32 {
+    let masks = 0u32
+    for b in bits { if d.roll(sides) == 0 { masks |= b } }
+    masks
+}
+
+// The TypeScript encoder ran the same scenario; these are the running checksums of its packets
+// after each tick, for 40 clients in a crowd that is too large to show whole.
+test "a crowd's info packets, tick by tick" {
+    let expected: [u32; 12] = [2596101769, 2112698766, 3243107657, 2222441504, 2007897974, 2376940039, 2130609819, 2243237139, 2261247723, 2549052185, 906139130, 1443217036]
+    let d = TestDice { seed: 77 }
+    let f = Infos.new()
+    let players: Vec<Mover> = []
+    let npcs: Vec<Mover> = []
+    for i in 0i32..260 {
+        players.push(mover(mut d))
+        f.add_player(i + 1)
+    }
+    for i in 0i32..40 {
+        npcs.push(mover(mut d))
+        f.add_npc(i, 100 + i)
+    }
+    let crc = 0u32
+    for t in 0i32..12 {
+        for i in 0..players.len() {
+            if t > 0 { step(mut players[i], mut d) }
+            let dressed = t == 0 || d.roll(20) == 0
+            let masks = news(mut d, [2, 4, 8, 16, 32, 64, 256, 512, 1024], 12) | (if dressed { 1 } else { 0 })
+            let v = d.roll(200)
+            let n = 1 + d.roll(9)
+            let e = players[i]
+            f.update_player(i.to_i32() + 1, PlayerState {
+                body: body(e, masks, masks & player_mask.FACE_COORD != 0, v, n)
+                origin_x: 3210
+                origin_z: 3210
+                visibility: if i == 7 { .Hard } else { .Default }
+                look: Vec.filled((20 + n).to_u64(), v.to_u8())
+                look_tick: if dressed { t } else { 0 }
+                chat: .Some(ChatLine { text: Vec.filled(n.to_u64(), v.to_u8()), colour: 1, effect: 2, staff_level: 0 })
+                exact_move: .Some(ExactMove { start_x: e.x, start_z: e.z, end_x: e.x + 1, end_z: e.z, begin: 10, finish: 40, dir: 3 })
+            })
+        }
+        for i in 0..npcs.len() {
+            if t > 0 { step(mut npcs[i], mut d) }
+            let masks = news(mut d, [1, 2, 4, 8, 16, 32, 64, 128], 9)
+            let v = d.roll(200)
+            let n = 1 + d.roll(9)
+            let state = body(npcs[i], masks, masks & npc_mask.FACE_COORD != 0, v, n)
+            state.orientation_x = 6405
+            state.orientation_z = 6407
+            f.update_npc(i.to_i32(), 100 + i.to_i32(), state)
+        }
+        for i in 0i32..40 {
+            crc = std.hash.crc32_from(crc, f.player_info(i.to_u64(), 1 + i * 6, 0, 0, i == t))
+            crc = std.hash.crc32_from(crc, f.npc_info(i.to_u64() * 100, 1 + i * 6, 0, 0, i == t))
+        }
+        f.end_tick()
+        assert crc == expected[t.to_u64()]
+        if t == 5 {
+            f.remove_player(3)
+            f.add_player(3)
+            f.remove_npc(4)
+        }
+    }
+    let seen = 0u64
+    let observers = 0i32
+    for i in 1i32..261 { if f.sees_player(1, i) { seen += 1 } }
+    for i in 0i32..40 { observers += f.npc_observers(i) }
+    assert seen == 217
+    assert observers == 1244
+}
+
+test "slots that are out of range or empty are ignored" {
+    let f = Infos.new()
+    for slot in [-1i32, 5, 2048, 16384] {
+        if slot != 5 { f.add_player(slot) }
+        f.remove_player(slot)
+        f.remove_npc(slot)
+        f.clear_seen(slot)
+        assert f.player_info(0, slot, 0, 0, false).is_empty()
+        assert f.npc_info(0, slot, 0, 0, false).is_empty()
+        assert !f.sees_player(slot, 1) && !f.sees_npc(slot, 1)
+        assert f.npc_observers(slot) == 0
+    }
+}

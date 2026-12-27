@@ -1,0 +1,208 @@
+namespace lite
+
+/// Handles one packet. False when it was damaged, which leaves whatever it changed so far. Packets
+/// that only matter for drawing and sound are ignored.
+pub fn Client.handle(mut c: Client, game: Game, opcode: i32, mut buf: rsio.Packet) -> bool {
+    match opcode {
+        lite.server_prot.IF_OPENCHAT => {
+            c.open(-1, buf.g2(), -1)
+            c.new_page()
+        }
+        lite.server_prot.IF_OPENMAIN_SIDE => {
+            let main = buf.g2()
+            c.open(main, -1, buf.g2())
+            c.count_open = false
+        }
+        lite.server_prot.IF_OPENMAIN => {
+            c.open(buf.g2(), -1, -1)
+            c.count_open = false
+        }
+        lite.server_prot.IF_OPENSIDE => {
+            c.open(-1, -1, buf.g2())
+            c.count_open = false
+        }
+        lite.server_prot.IF_CLOSE => {
+            c.open(-1, -1, -1)
+            c.count_open = false
+        }
+        lite.server_prot.IF_SETICON => {
+            let com = read_opt(mut buf)
+            let tab = buf.g1().to_u64()
+            if tab < c.side_tabs.len() { c.side_tabs[tab] = com }
+        }
+        lite.server_prot.IF_SHOWICON => c.active_tab = buf.g1()
+        lite.server_prot.IF_SETHIDE => {
+            let com = buf.g2()
+            c.ui.set_hidden(game, com, buf.g1() == 1)
+            // Giving the page its id now makes a page that changes and changes back a new one.
+            let _ = c.page_id(game)
+        }
+        lite.server_prot.IF_SETTEXT => {
+            let com = buf.g2()
+            c.ui.set_text(game, com, buf.gjstr())
+            let _ = c.page_id(game)
+        }
+        lite.server_prot.UPDATE_INV_STOP_TRANSMIT => c.ui.set_slots(game, buf.g2(), [])
+        lite.server_prot.UPDATE_INV_FULL => {
+            let com = buf.g2()
+            let slots: Vec<Slot> = []
+            for _ in 0..buf.g2() {
+                if buf.overrun { break }
+                slots.push(read_slot(mut buf))
+            }
+            c.ui.set_slots(game, com, slots)
+        }
+        lite.server_prot.UPDATE_INV_PARTIAL => {
+            let com = buf.g2()
+            while buf.available() > 0 {
+                let slot = buf.gsmart_unsigned()
+                c.ui.set_slot(game, com, slot, read_slot(mut buf))
+            }
+        }
+        lite.server_prot.NPC_INFO => return c.read_npcs(game, mut buf)
+        lite.server_prot.PLAYER_INFO => {
+            if !c.read_players(game, mut buf) { return false }
+            c.ticks += 1
+        }
+        lite.server_prot.MESSAGE_GAME => {
+            let text = buf.gjstr()
+            let who = text.split(":")[0].clone()
+            if text.ends_with(":tradereq:") {
+                c.add_chat(CHAT_TRADE_REQUEST, "wishes to trade with you.", move who)
+            } else if text.ends_with(":duelreq:") {
+                c.add_chat(CHAT_DUEL_REQUEST, "wishes to duel with you.", move who)
+            } else {
+                c.add_chat(CHAT_GAME, move text, "")
+            }
+        }
+        lite.server_prot.MESSAGE_PUBLIC => {
+            let from = buf.g8()
+            c.add_chat(CHAT_PUBLIC, read_chat(mut buf, buf.available(), game), screen_name(from))
+        }
+        lite.server_prot.MESSAGE_PRIVATE => {
+            let from = screen_name(buf.g8())
+            // A message number.
+            let _ = buf.g4()
+            let rank = buf.g1()
+            let text = read_chat(mut buf, buf.available(), game)
+            match rank {
+                2 | 3 => c.add_chat(CHAT_PRIVATE_STAFF, move text, "@cr2@$from")
+                1 => c.add_chat(CHAT_PRIVATE_STAFF, move text, "@cr1@$from")
+                _ => c.add_chat(CHAT_PRIVATE_IN, move text, move from)
+            }
+        }
+        lite.server_prot.UPDATE_STAT => {
+            let stat = buf.g1().to_u64()
+            let xp = buf.g4s()
+            let level = buf.g1()
+            if stat < SKILL_COUNT {
+                c.xp[stat] = xp
+                c.levels[stat] = level
+                c.base_levels[stat] = level_at(xp)
+            }
+        }
+        lite.server_prot.UPDATE_RUNENERGY => c.run_energy = buf.g1()
+        lite.server_prot.UPDATE_RUNWEIGHT => c.run_weight = buf.g2s()
+        lite.server_prot.UPDATE_PID => c.self_slot = buf.g2()
+        lite.server_prot.P_COUNTDIALOG => c.count_open = true
+        lite.server_prot.UNSET_MAP_FLAG => c.map_flags_cleared += 1
+        lite.server_prot.RESET_ANIMS => {
+            c.me.body.anim.id = -1
+            c.players.for_each_mut({ _, p => p.body.anim.id = -1 })
+            c.npcs.for_each_mut({ _, n => n.body.anim.id = -1 })
+        }
+        lite.server_prot.LOGOUT => {
+            c.logged_out = true
+            c.in_game = false
+        }
+        lite.server_prot.VARP_SMALL => {
+            let id = buf.g2()
+            c.set_var(id, buf.g1b())
+        }
+        lite.server_prot.VARP_LARGE => {
+            let id = buf.g2()
+            c.set_var(id, buf.g4s())
+        }
+        lite.server_prot.VARP_SYNC => c.vars = c.server_vars.clone()
+        lite.server_prot.REBUILD_NORMAL => {
+            let zone_x = buf.g2()
+            c.rebuild(game, zone_x, buf.g2())
+        }
+        lite.server_prot.UPDATE_ZONE_PARTIAL_FOLLOWS => c.read_zone(mut buf)
+        lite.server_prot.UPDATE_ZONE_FULL_FOLLOWS => {
+            c.read_zone(mut buf)
+            c.reset_zone()
+        }
+        lite.server_prot.UPDATE_ZONE_PARTIAL_ENCLOSED => {
+            c.read_zone(mut buf)
+            while buf.available() > 0 {
+                let inner = buf.g1()
+                if !c.handle_zone(inner, mut buf) { return false }
+            }
+        }
+        _ => {
+            // Anything else in a zone also has no meaning for a client without a picture.
+            let _ = c.handle_zone(opcode, mut buf)
+        }
+    }
+    !buf.overrun
+}
+
+priv fn Client.open(mut c: Client, main: i32, chat: i32, side: i32) {
+    c.main_modal = main
+    c.chat_modal = chat
+    c.side_modal = side
+    c.dialog_waiting = false
+}
+
+priv fn read_slot(mut buf: rsio.Packet) -> Slot {
+    let item = buf.g2()
+    let count = buf.g1()
+    Slot { item, count: if count == 255 { buf.g4s() } else { count } }
+}
+
+priv fn Client.set_var(mut c: Client, id: i32, value: i32) {
+    if id.to_u64() >= c.vars.len() { return }
+    c.server_vars[id.to_u64()] = value
+    c.vars[id.to_u64()] = value
+}
+
+/// The experience at which level `level + 1` begins. The server uses the same curve.
+pub fn xp_for(level: i32) -> i32 {
+    let total: i32 = 0
+    for l in 1i32..level + 1 { total += (l.to_f64() + (2.0f64).pow(l.to_f64() / 10.0) * 300.0).to_i32() }
+    total / 4
+}
+
+priv const MAX_LEVEL: i32 = 99
+
+pub fn level_at(xp: i32) -> i32 {
+    let total: i32 = 0
+    for l in 1i32..MAX_LEVEL {
+        total += (l.to_f64() + (2.0f64).pow(l.to_f64() / 10.0) * 300.0).to_i32()
+        if xp < total / 4 { return l }
+    }
+    MAX_LEVEL
+}
+
+/// Moves the build area. Everything held in its coordinates shifts with it.
+priv fn Client.rebuild(mut c: Client, game: Game, zone_x: i32, zone_z: i32) {
+    if c.centre is .Some((x, z)) { if x == zone_x && z == zone_z { return } }
+    c.centre = .Some((zone_x, zone_z))
+    let dx = (zone_x - 6) * 8 - c.scene.base_x
+    let dz = (zone_z - 6) * 8 - c.scene.base_z
+    c.scene.set_base(game, c.scene.base_x + dx, c.scene.base_z + dz)
+    c.me.body.shift(dx, dz)
+    c.players.for_each_mut({ _, p => p.body.shift(dx, dz) })
+    c.npcs.for_each_mut({ _, n => n.body.shift(dx, dz) })
+    let (base_x, base_z) = (c.scene.base_x, c.scene.base_z)
+    c.ground.retain({ at, _ => in_scene(((at >> 14) & 0x3fff) - base_x, (at & 0x3fff) - base_z) })
+    c.cycle += 1
+}
+
+priv fn Entity.shift(mut e: Entity, dx: i32, dz: i32) {
+    e.tile_x -= dx
+    e.tile_z -= dz
+    e.x -= dx * 128
+    e.z -= dz * 128
+}

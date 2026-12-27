@@ -1,0 +1,92 @@
+namespace web
+
+priv fn fetch(path: str) -> Ask {
+    let parts = path.split("?")
+    Ask { path: parts[0].clone(), query: if parts.len() > 1 { parts[1].clone() } else { "" } }
+}
+
+priv fn has_header(r: http.Response, name: str, value: str) -> bool { r.headers.lower().contains("${name.lower()}: ${value.lower()}") }
+
+/// The gateway and the logger, as far as these tests ask them.
+priv fn servers() -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [
+            http.StubRoute.text(.Get, .Url { url: "http://gw:1/status" }, 500, "{\"bots\":1}")
+            http.StubRoute.text(.Get, .Url { url: "http://gw:1/status/bob" }, 404, "{\"error\":\"no\"}")
+            http.StubRoute.text(.Get, .Url { url: "http://gw:1/status/eve" }, 200, "<html>")
+            http.StubRoute.text(.Get, .Url { url: "http://gw:1/state/bob?full=1" }, 202, "state")
+            http.StubRoute.text(.Post, .Url { url: "http://gw:1/say/bob" }, 200, "said")
+            http.StubRoute.ok(.Get, .Url { url: "http://log:501/traces?hours=a%26b" }, 200, http.ClientHeaders.new(), [31, 139, 8])
+        ]
+    }
+}
+
+test "the site answers for itself and passes the rest to the gateway and the logger" {
+    let c = Config { gateway_url: "http://gw:1", logger_host: "log", logger_port: 500, revision: 289, slow_ms: 1000 }
+    provide {
+        std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture
+        FakeWorld, Market.None, Mounts.None, SpritePainter.None, http.Client.Stub(servers()), Site.Live(c)
+    } {
+        assert body_of(respond(c, fetch("/playercount/"))) == "{\"count\":7}"
+        assert has_header(respond(c, fetch("/playercount")), "Access-Control-Allow-Origin", "*")
+        assert body_of(respond(c, fetch("/playerpositions"))) == "[{\"name\":\"zezima\"}]"
+        assert body_of(respond(c, fetch("/api/version"))) == "{\"revision\":289}"
+        // Nine checksums and a check on them, here of a cache with nothing in it.
+        assert respond(c, fetch("/crc99")).body is .Bytes(crcs) && crcs.len() == 40
+        assert respond(c, fetch("/title")).status == 500
+        assert respond(c, fetch("/build")).status == 500
+        assert respond(c, fetch("/nothing")).status == 404
+
+        // The state of the gateway itself is news even when it is bad; that of a bot keeps its status.
+        let gateway = respond(c, fetch("/status"))
+        assert gateway.status == 200 && body_of(gateway) == "{\n  \"bots\": 1\n}"
+        assert respond(c, fetch("/status/bob")).status == 404
+        assert respond(c, fetch("/status/eve")).status == 503
+        assert body_of(respond(c, fetch("/status/ann"))).contains("Failed to fetch bot status from gateway")
+
+        let state = respond(c, fetch("/state/bob?full=1"))
+        assert state.status == 202 && body_of(state) == "state"
+        assert body_of(respond(c, post("/say/bob", "hi"))) == "said"
+        assert respond(c, fetch("/say/bob")).status == 405
+        assert respond(c, post("/state/bob", "")).status == 405
+        assert respond(c, fetch("/chat/bob")).status == 503
+        assert respond(c, fetch("/state/bob/more")).status == 404
+
+        let traces = respond(c, fetch("/playertraces?hours=a%26b"))
+        assert traces.status == 200 && has_header(traces, "Content-Encoding", "gzip")
+        let missing = respond(c, fetch("/playertraces"))
+        assert missing.status == 503 && body_of(missing) == "{\"error\":\"traces unavailable\"}"
+
+        let stats = body_of(respond_management(c, fetch("/tickstats")))
+        assert stats.starts_with("{\"tick\":5,\"web\":{\"current\":")
+        assert stats.contains("\"/status/:bot\":{\"count\":3,")
+    }
+}
+
+test "the management port knows its own pages only" {
+    let c = Config { revision: 289 }
+    provide {
+        std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture
+        FakeWorld, Market.None, SpritePainter.None, Site.Live(c)
+    } {
+        let metrics = respond_management(c, fetch("/prometheus"))
+        assert metrics.content_type == "text/plain; version=0.0.4; charset=utf-8"
+        assert body_of(metrics) == "lostcity_active_players 7\n"
+        assert body_of(respond_management(c, fetch("/outdated-client?username=Old%20Bot"))) == "{\"serverRevision\":289,\"outdated\":{\"revision\":254,\"at\":9}}"
+        assert body_of(respond_management(c, fetch("/outdated-client"))) == "{\"serverRevision\":289,\"outdated\":null}"
+        for path in ["/", "/playercount", "/tickstats/", "/memory/heap"] { assert respond_management(c, fetch(path)).status == 404 }
+    }
+}
+
+priv layer OneMount: Mounts { fn respond(ask: Ask) -> Option<http.Response> { if ask.is_at("/hiscores") { .Some(plain_reply(200, "mounted")) } else { .None } } }
+
+test "a mounted page answers after our own" {
+    let c = Config {}
+    provide {
+        std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture
+        FakeWorld, Market.None, OneMount, SpritePainter.None, http.Client.Stub(http.ClientStubConfig.empty()), Site.Live(c)
+    } {
+        assert body_of(respond(c, fetch("/hiscores"))) == "mounted"
+        assert respond(c, fetch("/hiscoresx")).status == 404
+    }
+}

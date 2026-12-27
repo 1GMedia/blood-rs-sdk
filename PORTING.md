@@ -68,8 +68,56 @@ reference output. Print reference values from the original code and put them in 
   engine's own copy had dropped them, and the SDK always passed false. The bots' long search
   matches the WASM build, and everything else matches the engine's copy.
 - `routefinder` takes the random direction of a naive path as a number, so the caller owns the dice.
+- `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
+  the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
+- The engine's sound render tool used an older synthesiser that cannot read the current effects. The
+  `rsaudio` program uses the client's, so its WAV files hold what players hear.
+- Music plays two seconds ahead of the clock. The original rendered a whole song within seconds and kept
+  it. The samples are the same, apart from how much of a song's last notes ring into the next one.
+- The synthesiser stops at 512 notes sounding at once. The original grew without limit.
+- MIDI tracks merge in time order. The original could lose a track whose first message came late; no
+  shipped song depends on that.
 - `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
   `prisma/multiworld` files have no replacement.
 - `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
   are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
   one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
+- `wiki` sorts names like `localeCompare` for ASCII only, which covers every name in the game. The
+  programs run from the repository's root and take an optional output directory.
+- `gateway` counts traffic in UTF-8 bytes. The original counted UTF-16 units.
+- `gateway` refuses more: unmasked WebSocket frames, text that isn't UTF-8, fields of the wrong type,
+  a first message above 1 MiB and request bodies above 1 MiB. It answers a badly encoded path with 400
+  instead of 500, and removes control characters from its log lines.
+- `gateway` keeps no compression window between messages on the public port, so an idle connection costs
+  no memory. Messages compress a little less.
+- `gateway` records the address of IPv4 clients only.
+- `gateway` memory samples have no JavaScript heap, thread or worker fields.
+- `gateway` needs an `http://` address in `ENGINE_MANAGEMENT_URL`. It waits for the name server when it
+  looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
+- `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always
+  has `fromSelf`.
+- `runescript` (replaces the npm package `@lostcityrs/runescript` 0.9.7):
+  - Sources are read in the order of their paths. The original takes the order of the file system,
+    which decides the order of its messages when several files have errors.
+  - Hostile sources are refused with an error where the original runs out of stack, memory or time:
+    nesting deeper than 1000 levels, where each operator in a chain and each `else if` counts; macros
+    that use each other more than 200 deep or expand to more than 16 MB in all; constants that refer to
+    each other more than 400 deep; calls between scripts nested more than 2000 deep in the pointer
+    check; and syntax errors that need too many steps to analyse.
+  - Where the original stops with a JavaScript exception, the compiler reports an error with a place
+    in the source if there is one: an unknown `switch_` type, a jump inside a constant, a character
+    outside the basic plane, string keys in a `switch`, a missing type code or opcode, and a script
+    that is too large for the format.
+  - Code for client scripts, such as hooks, is left out. The original's server compiler never
+    reaches it.
+  - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
+- `engine` waits when a packet's size bytes have not arrived. The original read whatever its buffer held
+  from before, and lost its place in the stream.
+- `engine` cuts a message that is too long for its one-byte size. The original sent a wrong size,
+  which broke everything after it.
+- `engine` frees a loc or item that a script added once it is gone. Its key then finds nothing, so a
+  script that still needs its type keeps a copy.
+- `engine` reports map files that name an unknown item. The original stopped with an error.
+- `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
+  threads are not listed as workers.
+- `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.

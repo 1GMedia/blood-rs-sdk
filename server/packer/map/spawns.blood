@@ -1,0 +1,97 @@
+namespace packer
+
+/// A row of a spawn table: `x,z,level,id` and, for objs, `quantity`.
+pub struct SpawnRow {
+    pub square: (i64, i64)
+    pub level: i64
+    pub x: i64
+    pub z: i64
+    pub id: i64
+    pub quantity: i64 = 0
+    /// The row itself and its place in the table.
+    pub source: str
+}
+
+/// Whether a spawn table has npcs or objs.
+@derive(Copy, Eq, Show)
+pub enum SpawnKind {
+    Npc
+    Obj
+}
+
+pub fn SpawnKind.header(k: SpawnKind) -> str { if k is .Npc { "==== NPC ====" } else { "==== OBJ ====" } }
+
+/// Reads a spawn table, whose first line names its columns. Empty lines, comments and rows with
+/// fewer columns are skipped.
+pub fn parse_spawns(path: str, text: str, kind: SpawnKind) -> Vec<SpawnRow> fails { PackError } {
+    let columns: u64 = if kind is .Npc { 4 } else { 5 }
+    let out: Vec<SpawnRow> = []
+    let number: u64 = 0
+    let row: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if number == 1 || line.is_empty() { continue }
+        row += 1
+        let cells = line.split(",")
+        if line.starts_with("//") || cells.len() < 4 { continue }
+        let values: Vec<i64> = []
+        for i in 0..columns {
+            let .Some(value) = leading_number(cells.get_cloned(i) ?? "") else { fail PackError.at_line(path, number, "Expected ${if kind is .Npc { "x,z,level,id" } else { "x,z,level,id,quantity" }}") }
+            values.push(value)
+        }
+        let (x, z) = (values[0], values[1])
+        if x < 0 || z < 0 { fail PackError.at_line(path, number, "$x,$z is outside the world") }
+        out.push(SpawnRow {
+            square: (x >> 6, z >> 6)
+            level: values[2]
+            x: x & 63
+            z: z & 63
+            id: values[3]
+            quantity: values.get_cloned(4) ?? 0
+            source: "$line|${row - 1}"
+        })
+    }
+    out
+}
+
+/// The lines of a `.jm2` file with its npcs or objs replaced by `rows`.
+pub fn replace_spawns(lines: Vec<str>, kind: SpawnKind, rows: Vec<SpawnRow>) -> Vec<str> {
+    let objs = lines.find_index({ line => line == "==== OBJ ====" }) ?? lines.len()
+    let start = lines.find_index({ line => line == kind.header() }) ?? objs
+    let out = [lines[i].clone() for i in 0..std.num.min(start, objs)]
+    if !rows.is_empty() {
+        out.push(kind.header())
+        for r in rows {
+            let quantity = if kind is .Obj { " ${r.quantity}" } else { "" }
+            out.push("${r.level} ${r.x} ${r.z}: ${r.id}$quantity")
+        }
+        out.push("")
+    }
+    if kind is .Npc { for i in objs..lines.len() { out.push(lines[i].clone()) } }
+    out
+}
+
+/// Puts the spawns of the table at `path` into the maps, in place of every spawn of that kind.
+pub fn import_spawns(path: str, kind: SpawnKind) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { PackError } {
+    let settings = Settings.load()?
+    let left = parse_spawns(path, read_text(path)?, kind)?
+    left.sort_by_key({ r => (r.level, r.x, r.z) })
+    for file in Files.scan("${settings.src}/maps", "")?.with_ext("${settings.src}/maps", ".jm2") {
+        let square = map_square_of(file)?
+        let rows = [r.clone() for r in left if r.square == square]
+        left.retain({ r => r.square != square })
+        let lines = [line.strip_suffix("\r") ?? line.clone() for line in read_text(file)?.split("\n")]
+        write_bytes(file, std.text.join(replace_spawns(lines, kind, rows), "\n"))?
+    }
+    if left.is_empty() { return }
+    log(.Info, "${left.len()} leftover ${if kind is .Npc { "NPCs" } else { "objs" }}:")
+    for r in left { say(r.source) }
+}
+
+/// The square that a file such as `m50_50.jm2` holds.
+priv fn map_square_of(path: str) -> (i64, i64) fails { PackError } {
+    let name = stem(path, ".jm2")
+    let parts = name.split("_")
+    if parts.len() == 2 && leading_number(parts[0].strip_prefix("m") ?? "") is .Some(x) && leading_number(parts[1]) is .Some(z) { return (x, z) }
+    fail PackError { message: "$path is not named after a map square" }
+}

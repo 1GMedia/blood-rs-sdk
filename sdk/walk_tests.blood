@@ -1,0 +1,72 @@
+namespace sdk
+
+priv fn walker(state: str) -> Vec<Rule> { [Rule { on: "sdk_connect", say: [r#"{"type":"sdk_connected","success":true}"#, says_state(state)] }] }
+
+priv const TREE: str = r#","nearbyLocs":[{"id":1,"name":"Tree","x":3190,"z":3190,"distance":11}]"#
+
+/// A door next to the character with one option.
+priv fn door_that(option: str) -> str {
+    ",\"nearbyLocs\":[{\"id\":7,\"name\":\"Door\",\"x\":3201,\"z\":3201,\"distance\":1,\"optionsWithIndex\":[{\"text\":\"$option\",\"opIndex\":1}]}]"
+}
+
+test "a walk ends at the place, or right away if the character is there" {
+    provide { Link.Fake(walker(standing_at(3200, 3201, 5, TREE)), "") } {
+        let b = connect(test_config())?
+        assert b.walk_to(3201, 3201)? == did("Already at destination")
+        assert b.walk_to(3210, 3205, 0)? == did("Arrived")
+        assert (b.x(), b.z()) == (3210, 3205)
+    }
+}
+
+test "a walk to a place underground fails and says so" {
+    provide { Link.Fake(walker(standing_at(3200, 3201, 5, TREE)), "") } {
+        let b = connect(test_config())?
+        let how = b.walk_to(3200, 9601)?
+        assert !how.success && how.message.contains("may be underground")
+        assert FakeCtl.sent().filter({ m => m.contains("walkTo") }).is_empty()
+    }
+}
+
+test "a walk stops when the character dies" {
+    let dead = r#","player":{"worldX":3200,"worldZ":3201,"isDead":true}"#
+    let rules = walker(standing_at(3200, 3201, 5, TREE))
+    rules.push(Rule { on: "walkTo", say: [says_ok(), says_state("{\"tick\":6,\"inGame\":true$dead}"), says_state("{\"tick\":9,\"inGame\":true$dead}")] })
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.walk_to(3210, 3205)?.message == "Walk aborted: player died en route to (3210, 3205)"
+    }
+}
+
+test "a walk that takes too long ends without ending the script" {
+    let rules = walker(standing_at(3200, 3201, 5, TREE))
+    rules.push(Rule { on: "walkTo", say: [says_ok()], times: 100 })
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.walk_to(3210, 3205, 3, 5_000)?.reason == "timeout"
+        // The time limit of the script itself does end it.
+        let _ = b.limit_time(3_000)
+        assert try { let _ = b.walk_to(3210, 3205, 3, 20_000)?; false } catch { Halt.OutOfTime => true, _ => false }
+    }
+}
+
+test "a door opens, says that it is locked, or was open already" {
+    let shut = standing_at(3200, 3201, 5, door_that("Open"))
+    let rules = walker(shut)
+    rules.push(Rule { on: "interactLoc", say: [says_ok(), says_state(standing_at(3200, 3201, 6, "${door_that("Open")},\"gameMessages\":[{\"type\":0,\"text\":\"The door is locked.\",\"tick\":6}]"))] })
+    rules.push(Rule { on: "interactLoc", say: [says_ok(), says_state(standing_at(3200, 3201, 7, door_that("Close")))] })
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.open_door_at(3201, 3201)? is .Locked
+        assert b.open_door_at(3201, 3201)? is .Opened
+        assert b.open_door_at(3201, 3201)? is .AlreadyOpen
+        assert b.open_door_at(3209, 3201)? is .NotFound
+    }
+}
+
+test "messages from players don't count as the server's" {
+    let s = WorldState { game_messages: [
+        GameMessage { kind: 2, text: "I can't reach that!", tick: 9 }, GameMessage { kind: 0, text: "I can't reach that!", tick: 3 },
+    ] }
+    assert server_said(s, 0, CANNOT_REACH) == .Some("I can't reach that!")
+    assert server_said(s, 3, CANNOT_REACH) is .None
+}

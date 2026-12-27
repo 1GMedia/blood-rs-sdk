@@ -1,0 +1,40 @@
+namespace packer
+
+@derive(Copy)
+pub enum Level { Debug, Info, Warn, Error }
+
+/// Prints one dated line. Errors go to stderr, the rest to stdout.
+pub fn log(level: Level, message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let fd = if level is .Error { 2 } else { 1 }
+    let (colour, name): (u8, str) = match level {
+        .Debug => (36, "DEBUG")
+        .Info => (32, "INFO")
+        .Warn => (33, "WARN")
+        .Error => (31, "ERROR")
+    }
+    let when = "${log_time()}\t"
+    let label = "$name\t"
+    let line = if std.sys.Stdio.is_tty(fd) {
+        "\x1b[35m$when\x1b[39m \x1b[${colour}m$label\x1b[39m $message"
+    } else {
+        "$when $label $message"
+    }
+    if fd == 2 { std.sys.Stdio.eprintln(line) } else { say(line) }
+}
+
+/// Prints a line. A build goes on without its output, which only stderr is told of.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch { e => std.sys.Stdio.eprintln("Cannot write to stdout: $e") }
+}
+
+/// The local time as `12/27/2026 9:05:07 AM`.
+priv fn log_time() -> str needs { std.sys.Clock } {
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let t = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
+    let hour: u8 = t.time.hour
+    let half = if hour < 12 { "AM" } else { "PM" }
+    let month: u8 = t.date.month
+    let day: u8 = t.date.day
+    let date = "${month}/${day}/${t.date.year}"
+    "$date ${(hour + 11) % 12 + 1}${std.time.format_civil(t, ":%M:%S")} $half"
+}

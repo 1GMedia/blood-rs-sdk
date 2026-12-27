@@ -1,0 +1,96 @@
+namespace rsaudio
+
+// Single-precision 2^x, e^x and x^y that round exactly as the C library behind the reference
+// synthesiser does (Arm's optimized-routines, also in musl and glibc). The versions in `std` are as
+// accurate but round some results the other way, and envelopes multiply such differences up.
+
+/// Bits of 2^(i/32), less `i << 47`.
+priv const EXP2_BITS: [u64; 32] = [
+    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
+    0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
+    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
+    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
+    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13,
+    0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
+    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
+    0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
+]
+
+/// 1/c and log2(c), as bits, for 16 points c between 0.7 and 1.4.
+priv const LOG2_BITS: [u64; 32] = [
+    0x3ff661ec79f8f3be, 0xbfdefec65b963019, 0x3ff571ed4aaf883d, 0xbfdb0b6832d4fca4,
+    0x3ff49539f0f010b0, 0xbfd7418b0a1fb77b, 0x3ff3c995b0b80385, 0xbfd39de91a6dcf7b,
+    0x3ff30d190c8864a5, 0xbfd01d9bf3f2b631, 0x3ff25e227b0b8ea0, 0xbfc97c1d1b3b7af0,
+    0x3ff1bb4a4a1a343f, 0xbfc2f9e393af3c9f, 0x3ff12358f08ae5ba, 0xbfb960cbbf788d5c,
+    0x3ff0953f419900a7, 0xbfaa6f9db6475fce, 0x3ff0000000000000, 0x0000000000000000,
+    0x3fee608cfd9a47ac, 0x3fb338ca9f24f53d, 0x3feca4b31f026aa0, 0x3fc476a9543891ba,
+    0x3feb2036576afce6, 0x3fce840b4ac4e4d2, 0x3fe9c2d163a1aa2d, 0x3fd40645f0c6651c,
+    0x3fe886e6037841ed, 0x3fd88e9c2c1b9ff8, 0x3fe767dcf5534862, 0x3fdce0a44eb17bcc,
+]
+
+/// 2^x for x = `k`/32 + `r`, where `k` counts in two's complement and `c` holds the fitted
+/// polynomial for `r`.
+@overflow(wrap)
+priv fn scale_exp2(k: u64, r: f64, c: [f64; 3]) -> f32 {
+    let scale = std.f64.from_bits(EXP2_BITS[k & 31] + (k << 47))
+    let r2 = r * r
+    (((c[0] * r + c[1]) * r2 + (c[2] * r + 1.0)) * scale).to_f32()
+}
+
+/// Adding this rounds a number to a multiple of 1/32 and leaves the multiple in its low bits.
+priv const ROUND_32ND: f64 = 211106232532992.0
+
+/// The same, rounding to a whole number.
+priv const ROUND_WHOLE: f64 = 6755399441055744.0
+
+priv const EXP2_POLY: [f64; 3] = [0.05550361559341535, 0.2402284522445722, 0.6931471806916203]
+
+/// `EXP2_POLY` for a remainder counted in 32nds.
+priv const EXP2_POLY_32ND: [f64; 3] = [
+    0.05550361559341535 / 32768.0, 0.2402284522445722 / 1024.0, 0.6931471806916203 / 32.0
+]
+
+priv fn exp2_wide(x: f64) -> f32 {
+    let z = x + ROUND_32ND
+    scale_exp2(z.to_bits(), x - (z - ROUND_32ND), EXP2_POLY)
+}
+
+/// 2^x.
+priv fn exp2_f32(x: f32) -> f32 {
+    if x >= 128.0 { return std.f32.INFINITY }
+    if x <= -150.0 { return 0.0 }
+    if x.is_nan() { return x }
+    exp2_wide(x.to_f64())
+}
+
+/// e^x.
+priv fn exp_f32(x: f32) -> f32 {
+    if x > 88.72283 { return std.f32.INFINITY }
+    if x < -103.972076 { return 0.0 }
+    if x.is_nan() { return x }
+    let y = x.to_f64() * 46.16624130844683
+    let z = y + ROUND_WHOLE
+    scale_exp2(z.to_bits(), y - (z - ROUND_WHOLE), EXP2_POLY_32ND)
+}
+
+/// x^y for x from 0 up.
+@overflow(wrap)
+priv fn pow_f32(x: f32, y: f32) -> f32 {
+    let bits = x.to_bits()
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if bits == 0 || bits >= 0x7f80_0000 || !y.is_finite() { return std.f64.pow(x.to_f64(), y.to_f64()).to_f32() }
+    if bits < 0x0080_0000 { bits = (x * 8388608.0).to_bits() - 0x0b80_0000 }
+    let offset = bits - 0x3f33_0000
+    let i = (offset >> 19 & 15).to_u64() * 2
+    let m = std.f32.from_bits(bits - (offset & 0xff80_0000)).to_f64()
+    let r = m * std.f64.from_bits(LOG2_BITS[i]) - 1.0
+    let whole = std.f64.from_bits(LOG2_BITS[i + 1]) + (offset.to_i32() >> 23).to_f64()
+    let r2 = r * r
+    let high = 0.288457581109214 * r + -0.36092606229713164
+    let mid = 0.480898481472577 * r + -0.7213474675006291
+    let low = mid * r2 + (1.4426950408774342 * r + whole)
+    let z = (high * (r2 * r2) + low) * y.to_f64()
+    if z > 127.99999995700433 { return std.f32.INFINITY }
+    if z <= -150.0 { return 0.0 }
+    exp2_wide(z)
+}

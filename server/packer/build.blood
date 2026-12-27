@@ -1,0 +1,55 @@
+namespace packer
+
+/// One build: its input, and what the packers learn as they run.
+pub struct Build {
+    pub settings: Settings
+    pub files: Files
+    pub ids: AllIds
+    /// The client's cache, held in memory until the end.
+    pub cache: rsio.FileStream
+    pub params: rscache.Configs<rscache.ParamType> = rscache.Configs.new()
+    pub tables: rscache.Configs<rscache.DbTableType> = rscache.Configs.new()
+    /// What `^name` stands for in configs.
+    pub constants: Map<str, str> = Map.new()
+    /// What each model is used for, by model id, as far as the packer now running knows.
+    priv model_flags: Vec<u8> = []
+}
+
+pub fn Build.scripts(b: Build) -> str { "${b.settings.src}/scripts" }
+
+/// A file in the output directory.
+pub fn Build.out(b: Build, name: str) -> str { "${b.settings.out}/$name" }
+
+/// What uses models, each with a file of its own that says for what.
+pub const FLAG_GROUPS: [str; 7] = ["idk", "loc", "npc", "obj", "spotanim", "interface", "map"]
+
+pub fn Build.flags_path(b: Build, group: str) -> str { b.out(".cache/model_flags/$group.bin") }
+
+/// Forgets the flags of the packer before.
+pub fn Build.begin_flags(mut b: Build) { b.model_flags = Vec.filled(b.ids.model.max.to_u64(), 0u8) }
+
+/// Marks model `id` as used for `flag`. An id without a model is ignored.
+pub fn Build.flag_model(mut b: Build, id: i32, flag: i32) {
+    if id >= 0 && id.to_u64() < b.model_flags.len() { b.model_flags[id.to_u64()] |= flag.to_u8() }
+}
+
+/// Keeps the flags since [[packer.Build.begin_flags]], for the version list of this build and later ones.
+pub fn Build.save_flags(b: Build, group: str) needs { std.sys.Fs } fails { PackError } {
+    write_if_changed(b.flags_path(group), b.model_flags)?
+}
+
+/// Whether the flags of `group` are there for the models as they are now.
+pub fn Build.has_flags(b: Build, group: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    let path = b.flags_path(group)
+    exists(path)? && read_bytes(path)?.len() == b.ids.model.max.to_u64()
+}
+
+/// What each model is used for, all groups together.
+pub fn Build.all_flags(b: Build) -> Vec<u8> needs { std.sys.Fs } fails { PackError } {
+    let out = Vec.filled(b.ids.model.max.to_u64(), 0u8)
+    for group in FLAG_GROUPS {
+        let flags = read_bytes(b.flags_path(group))?
+        for i in 0..std.num.min(flags.len(), out.len()) { out[i] |= flags[i] }
+    }
+    out
+}

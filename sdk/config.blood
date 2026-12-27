@@ -1,0 +1,122 @@
+namespace sdk
+
+/// When `Bot.connect` opens the game in the person's web browser.
+@derive(std.Eq, std.Show, Copy)
+pub enum LaunchBrowser {
+    /// If no game client is connected, or the one that is has stopped sending states.
+    Auto
+    /// If no game client is connected.
+    IfMissing
+    Never
+}
+
+/// How to reach a bot. Times are in milliseconds.
+pub struct Config {
+    pub username: str
+    pub password: str = ""
+    /// The gateway's `ws://` or `wss://` address. If empty, `host` and `port` make one.
+    pub gateway_url: str = ""
+    pub host: str = "localhost"
+    pub port: u16 = 7780
+    /// `.Control` takes the bot over from whatever controls it now. `.Observe` can only watch and chat.
+    pub mode: ConnectionMode = .Control
+    pub launch_browser: LaunchBrowser = .Auto
+    /// The game page to open. If empty, it follows from the gateway's address.
+    pub launch_url: str = ""
+    pub launch_timeout: u64 = 30_000
+    /// How long `connect` waits for the game itself once the gateway accepted the login. With 0 it
+    /// doesn't wait.
+    pub ready_timeout: u64 = 15_000
+    /// The limit for reaching the gateway and getting its answer. The gateway itself may take 15
+    /// seconds to check a password.
+    pub connect_timeout: u64 = 30_000
+    pub action_timeout: u64 = 60_000
+    pub auto_reconnect: bool = true
+    /// `.None` never gives up.
+    pub reconnect_retries: Option<u32> = .None
+    pub reconnect_base_delay: u64 = 1_000
+    pub reconnect_max_delay: u64 = 30_000
+    /// Whether states show what other players say. Off, it hides private messages too.
+    pub show_chat: bool = true
+}
+
+/// The gateway address for the `SERVER` of a `bot.env`. `override_url` is `GATEWAY_URL`, for a server
+/// whose gateway is somewhere else than its game page.
+pub fn derive_gateway_url(server: str, override_url: str = "") -> str {
+    if !override_url.is_empty() { return override_url.clone() }
+    if server.is_empty() { return "ws://localhost:7780" }
+    if server.starts_with("ws://") || server.starts_with("wss://") { return server.clone() }
+    if server == "localhost" { return "ws://localhost:7780" }
+    if server.starts_with("localhost:") { return "ws://$server" }
+    "wss://$server/gateway"
+}
+
+/// Hides passwords and keys in addresses.
+pub fn redact_credentials(text: str) -> str {
+    let options = regex.CompileOptions { budget: .Runtime }
+    let in_query = try { regex.Matcher.compile(r#"(?i)[?&](?:password|token|secret|api[_-]?key)=([^&#\s"'\\]*)"#, options)? } catch {
+        regex.Refused { .. } => return "[REDACTED]",
+    }
+    let in_host = try { regex.Matcher.compile(r#"(?i)\b(?:wss?|https?)://([^\s/@]+:[^\s/@]+)@"#, options)? } catch {
+        regex.Refused { .. } => return "[REDACTED]",
+    }
+    redact_group(redact_group(text, in_query), in_host)
+}
+
+/// Replaces what the pattern's first group matched.
+priv fn redact_group(text: str, m: regex.Matcher) -> str {
+    let out = ""
+    let at: u64 = 0
+    for hit in m.captures_all(text) {
+        match hit.group(1) {
+            .Some((start, end)) => {
+                out.push(text[at..start])
+                out.push("[REDACTED]")
+                at = end
+            }
+            .None => (),
+        }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+pub fn Config.gateway(c: Config) -> str {
+    if c.gateway_url.is_empty() { "ws://${c.host}:${c.port}" } else { c.gateway_url.clone() }
+}
+
+/// The gateway's address for web requests.
+priv fn Config.gateway_origin(c: Config) -> str {
+    let url = c.gateway()
+    let web = if url.starts_with("ws:") { "http:${url[3..url.len()]}" }
+        else if url.starts_with("wss:") { "https:${url[4..url.len()]}" }
+        else { url }
+    if web.ends_with("/gateway") { web[0..web.len() - 8].clone() } else { web }
+}
+
+/// Where the gateway reports whether the bot is online.
+pub fn Config.status_url(c: Config) -> str {
+    let url = "${c.gateway_origin()}/status/"
+    std.url.encode_component(mut url, c.username)
+    url
+}
+
+/// The game page that logs this bot in. It holds the password, so pass it through
+/// `redact_credentials` before showing it.
+pub fn Config.client_url(c: Config) -> str {
+    let gateway = c.gateway()
+    let url = if !c.launch_url.is_empty() { c.launch_url.clone() }
+        else if gateway.contains("localhost") || gateway.contains("127.0.0.1") { "http://localhost:8888/bot" }
+        else { "${c.gateway_origin()}/bot" }
+    url.push(if url.contains("?") { "&bot=" } else { "?bot=" })
+    std.url.encode_component(mut url, c.username)
+    url.push("&password=")
+    std.url.encode_component(mut url, c.password)
+    url
+}
+
+/// The public server also takes gateway connections on their own port. That avoids the detour
+/// through the game server.
+pub fn direct_gateway(url: str) -> Option<str> {
+    if url == "wss://rs-sdk.maxbittker.com/gateway" { .Some("wss://rs-sdk.maxbittker.com:7443") } else { .None }
+}

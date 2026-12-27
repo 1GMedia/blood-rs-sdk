@@ -1,0 +1,396 @@
+namespace engine
+
+/// The settings of a world: `data/config/world.json`, with environment variables over it.
+pub struct WorldConfig {
+    pub easy_startup: bool = false
+    pub website: WebsiteConfig = WebsiteConfig {}
+    pub web: WebPorts = WebPorts {}
+    pub engine: EngineConfig = EngineConfig {}
+    pub node: NodeConfig = NodeConfig {}
+    pub login: ServiceConfig = ServiceConfig { port: 43500 }
+    pub friend: ServiceConfig = ServiceConfig { port: 45099 }
+    pub logger: ServiceConfig = ServiceConfig { port: 43501 }
+    pub db: DbConfig = DbConfig {}
+    pub build: BuildConfig = BuildConfig {}
+    pub extra: ExtraConfig = ExtraConfig {}
+}
+
+@derive(Copy)
+pub struct WebsiteConfig { pub registration: bool = true }
+
+pub struct WebPorts {
+    pub port: i32 = 8888
+    pub allowed_origin: str = ""
+    pub management_port: i32 = 8898
+}
+
+@derive(Copy)
+pub struct EngineConfig { pub revision: i32 = 289 }
+
+pub struct NodeConfig {
+    pub id: i32 = 10
+    pub port: i32 = 43594
+    pub members: bool = true
+    pub auto_subscribe_members: bool = true
+    pub xp_rate: i32 = 25
+    pub slayer_xp_rate: i32 = 10
+    pub production: bool = false
+    pub minimum_wealth_value_event: i32 = 10
+    pub debug: bool = true
+    pub debug_profile: bool = false
+    pub client_routefinder: bool = true
+    pub profile: str = "main"
+    pub max_connected: i32 = 1000
+    pub debug_proc_char: str = "~"
+    pub hop_time: i32 = 45000
+    pub rate_limit_address_login: i32 = 30
+    pub rate_limit_device_login: i32 = 5
+    /// The longest chat message, which clients and the SDK are told. Above about 509 characters a
+    /// packed message no longer fits its one-byte size.
+    pub max_message_length: i32 = 400
+    /// Ticks until everyone sees what a player dropped.
+    pub obj_reveal_ticks: i32 = 100
+    /// How long dropped items stay, in percent.
+    pub obj_despawn_scale: i32 = 100
+}
+
+/// Where one of the side servers is, and whether to use it rather than do its work here.
+pub struct ServiceConfig {
+    pub enabled: bool = false
+    pub host: str = "localhost"
+    pub port: i32
+}
+
+pub struct DbConfig {
+    pub backend: str = "sqlite"
+    pub host: str = "localhost"
+    pub port: i32 = 3306
+    pub user: str = "root"
+    pub pass: str = "password"
+    pub name: str = "lostcity"
+    pub verbose: bool = false
+}
+
+pub struct BuildConfig {
+    pub verbose: bool = false
+    pub startup: bool = false
+    pub verify: bool = true
+    pub verify_folder: bool = true
+    pub verify_pack: bool = true
+    pub live_reload: bool = true
+    pub src_dir: str = "../content"
+}
+
+/// Settings that only environment variables hold.
+pub struct ExtraConfig {
+    pub exchange: bool = true
+    pub websocket_token_protection: bool = false
+    pub debug_socket: bool = false
+    /// Serve on-demand files over the game's WebSocket, which the browser client needs to start.
+    pub ws_ondemand: bool = true
+    pub infinite_run: bool = true
+    /// Censor chat. Off, messages still get their casing tidied.
+    pub profanity_filter: bool = true
+    pub random_events: bool = false
+    pub tick_ms: i32 = 400
+    pub hiscores_web_port: i32 = 8889
+    pub world_feed: bool = false
+    pub world_feed_token: str = ""
+    pub world_feed_max_clients: i32 = 128
+    pub world_feed_idle_timeout_ms: i32 = 120_000
+    /// Lower case.
+    pub hidden_names: Vec<str> = []
+    pub banned_words: Vec<str> = []
+}
+
+pub const WORLD_CONFIG_PATH: str = "data/config/world.json"
+
+/// What one pass over the settings does with each.
+@derive(Copy, Eq)
+priv enum PassKind { ReadJson, ReadVars, WriteJson, ListVars }
+
+priv struct Pass {
+    kind: PassKind
+    json: std.json.Value = .Null
+    vars: Map<str, str> = Map.new()
+    names: Vec<str> = []
+    /// The JSON written so far, and the section being filled.
+    root: std.json.ObjectBuilder = std.json.object()
+    section: str = ""
+    open: std.json.ObjectBuilder = std.json.object()
+}
+
+/// A setting as a file or variable has it: none when it is not there.
+priv enum Raw { None, Text(str), Bool(bool), Number(f64) }
+
+priv fn Pass.read(p: Pass, section: str, key: str, name: str) -> Raw {
+    if p.kind == .ReadVars { return if p.vars.get_cloned(name) is .Some(text) { .Text(text) } else { .None } }
+    if p.kind != .ReadJson { return .None }
+    let v: Option<view std.json.Value> = if section.is_empty() { p.json.get_view(key) } else if p.json.get_view(section) is .Some(s) { s.get_view(key) } else { .None }
+    let .Some(found) = v else { return .None }
+    if found.as_bool() is .Some(b) { return .Bool(b) }
+    if found.as_str() is .Some(text) { return .Text(text) }
+    if found.as_f64() is .Some(n) { return .Number(n) }
+    .None
+}
+
+/// Notes the variable's name, or writes the value, in the passes that do so.
+priv fn Pass.put(mut p: Pass, section: str, key: str, name: str, value: std.json.Value) {
+    if p.kind == .ListVars { p.names.push(name.clone()) }
+    if p.kind != .WriteJson { return }
+    if section != p.section {
+        p.close_section()
+        p.section = section.clone()
+    }
+    if section.is_empty() { p.root.push(key, value) } else { p.open.push(key, value) }
+}
+
+priv fn Pass.close_section(mut p: Pass) {
+    let done = std.mem.replace(mut p.open, std.json.object())
+    if !p.section.is_empty() { p.root.push(p.section, (move done).finish()) }
+}
+
+priv fn Pass.flag(mut p: Pass, section: str, key: str, name: str, mut value: bool) {
+    p.put(section, key, name, .Bool { value })
+    match p.read(section, key, name) {
+        .Bool(b) => value = b
+        .Text("true") => value = true
+        .Text("false") => value = false
+        _ => {}
+    }
+}
+
+priv fn Pass.number(mut p: Pass, section: str, key: str, name: str, mut value: i32) {
+    p.put(section, key, name, std.json.Value.from_i64(value.to_i64()))
+    match p.read(section, key, name) {
+        .Number(n) => value = std.f64.to_i32_sat(n)
+        .Text(text) => if leading_int(text) is .Some(n) { value = n }
+        _ => {}
+    }
+}
+
+priv fn Pass.text(mut p: Pass, section: str, key: str, name: str, mut value: str) {
+    p.put(section, key, name, .Str { value: value.clone() })
+    if p.read(section, key, name) is .Text(text) { value = text }
+}
+
+/// The number a text starts with, decimal or `0x` hexadecimal, after any spaces.
+pub fn leading_int(text: str) -> Option<i32> {
+    let rest = text.trim().clone()
+    let negative = rest.starts_with("-")
+    if negative || rest.starts_with("+") { rest = rest[1..].clone() }
+    let hex = rest.starts_with("0x") || rest.starts_with("0X")
+    if hex { rest = rest[2..].clone() }
+    let total = 0i64
+    let digits = 0u64
+    for c in std.bytes.of_str(rest) {
+        let d: i64 = match std.enc.hex_nibble(c) { .Some(d) => d.to_i64(), .None => break }
+        if d > 9 && !hex { break }
+        total = std.num.min(total * (if hex { 16 } else { 10 }) + d, 0x7fff_ffff)
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    .Some((if negative { -total } else { total }).to_i32())
+}
+
+/// Goes over every setting of the file in its order, with the variable that overrides it.
+priv fn WorldConfig.walk(mut c: WorldConfig, mut p: Pass) {
+    p.flag("", "easyStartup", "EASY_STARTUP", mut c.easy_startup)
+    p.flag("website", "registration", "WEBSITE_REGISTRATION", mut c.website.registration)
+    p.number("web", "port", "WEB_PORT", mut c.web.port)
+    p.text("web", "allowedOrigin", "WEB_ALLOWED_ORIGIN", mut c.web.allowed_origin)
+    p.number("web", "managementPort", "WEB_MANAGEMENT_PORT", mut c.web.management_port)
+    p.number("engine", "revision", "ENGINE_REVISION", mut c.engine.revision)
+    p.number("node", "id", "NODE_ID", mut c.node.id)
+    p.number("node", "port", "NODE_PORT", mut c.node.port)
+    p.flag("node", "members", "NODE_MEMBERS", mut c.node.members)
+    p.flag("node", "autoSubscribeMembers", "NODE_AUTO_SUBSCRIBE_MEMBERS", mut c.node.auto_subscribe_members)
+    p.number("node", "xpRate", "NODE_XPRATE", mut c.node.xp_rate)
+    p.number("node", "slayerXpRate", "NODE_SLAYER_XPRATE", mut c.node.slayer_xp_rate)
+    p.flag("node", "production", "NODE_PRODUCTION", mut c.node.production)
+    p.number("node", "minimumWealthValueEvent", "NODE_MINIMUM_WEALTH_VALUE_EVENT", mut c.node.minimum_wealth_value_event)
+    p.flag("node", "debug", "NODE_DEBUG", mut c.node.debug)
+    p.flag("node", "debugProfile", "NODE_DEBUG_PROFILE", mut c.node.debug_profile)
+    p.flag("node", "clientRoutefinder", "NODE_CLIENT_ROUTEFINDER", mut c.node.client_routefinder)
+    p.text("node", "profile", "NODE_PROFILE", mut c.node.profile)
+    p.number("node", "maxConnected", "NODE_MAX_CONNECTED", mut c.node.max_connected)
+    p.text("node", "debugProcChar", "NODE_DEBUGPROC_CHAR", mut c.node.debug_proc_char)
+    p.number("node", "hopTime", "NODE_HOP_TIME", mut c.node.hop_time)
+    p.number("node", "rateLimitAddressLogin", "NODE_RATELIMIT_ADDRESS_LOGIN", mut c.node.rate_limit_address_login)
+    p.number("node", "rateLimitDeviceLogin", "NODE_RATELIMIT_DEVICE_LOGIN", mut c.node.rate_limit_device_login)
+    p.number("node", "maxMessageLength", "NODE_MAX_MESSAGE_LENGTH", mut c.node.max_message_length)
+    p.number("node", "objRevealTicks", "NODE_OBJ_REVEAL_TICKS", mut c.node.obj_reveal_ticks)
+    p.number("node", "objDespawnScale", "NODE_OBJ_DESPAWN_SCALE", mut c.node.obj_despawn_scale)
+    p.service("login", "LOGIN", mut c.login)
+    p.service("friend", "FRIEND", mut c.friend)
+    p.service("logger", "LOGGER", mut c.logger)
+    p.text("db", "backend", "DB_BACKEND", mut c.db.backend)
+    p.text("db", "host", "DB_HOST", mut c.db.host)
+    p.number("db", "port", "DB_PORT", mut c.db.port)
+    p.text("db", "user", "DB_USER", mut c.db.user)
+    p.text("db", "pass", "DB_PASS", mut c.db.pass)
+    p.text("db", "name", "DB_NAME", mut c.db.name)
+    p.flag("db", "verbose", "KYSELY_VERBOSE", mut c.db.verbose)
+    p.flag("build", "verbose", "BUILD_VERBOSE", mut c.build.verbose)
+    p.flag("build", "startup", "BUILD_STARTUP", mut c.build.startup)
+    p.flag("build", "verify", "BUILD_VERIFY", mut c.build.verify)
+    p.flag("build", "verifyFolder", "BUILD_VERIFY_FOLDER", mut c.build.verify_folder)
+    p.flag("build", "verifyPack", "BUILD_VERIFY_PACK", mut c.build.verify_pack)
+    p.flag("build", "liveReload", "BUILD_LIVE_RELOAD", mut c.build.live_reload)
+    p.text("build", "srcDir", "BUILD_SRC_DIR", mut c.build.src_dir)
+}
+
+priv fn Pass.service(mut p: Pass, section: str, name: str, mut s: ServiceConfig) {
+    p.flag(section, "enabled", "${name}_SERVER", mut s.enabled)
+    p.text(section, "host", "${name}_HOST", mut s.host)
+    p.number(section, "port", "${name}_PORT", mut s.port)
+}
+
+/// The settings that are not in the file.
+priv fn ExtraConfig.walk(mut c: ExtraConfig, mut p: Pass) {
+    p.flag("", "", "GE_ENABLED", mut c.exchange)
+    p.flag("", "", "WEB_SOCKET_TOKEN_PROTECTION", mut c.websocket_token_protection)
+    p.flag("", "", "NODE_DEBUG_SOCKET", mut c.debug_socket)
+    p.flag("", "", "NODE_WS_ONDEMAND", mut c.ws_ondemand)
+    p.flag("", "", "NODE_INFINITE_RUN", mut c.infinite_run)
+    p.flag("", "", "NODE_PROFANITY_FILTER", mut c.profanity_filter)
+    p.flag("", "", "NODE_RANDOM_EVENTS", mut c.random_events)
+    p.number("", "", "NODE_TICKRATE", mut c.tick_ms)
+    p.number("", "", "HISCORES_WEB_PORT", mut c.hiscores_web_port)
+    p.flag("", "", "WORLD_FEED", mut c.world_feed)
+    p.text("", "", "WORLD_FEED_TOKEN", mut c.world_feed_token)
+    p.number("", "", "WORLD_FEED_MAX_CLIENTS", mut c.world_feed_max_clients)
+    p.number("", "", "WORLD_FEED_IDLE_TIMEOUT_MS", mut c.world_feed_idle_timeout_ms)
+    p.words("HISCORES_HIDDEN_NAMES", mut c.hidden_names)
+    p.words("BANNED_USERNAME_WORDS", mut c.banned_words)
+}
+
+priv fn Pass.words(mut p: Pass, name: str, mut value: Vec<str>) {
+    let text = ""
+    p.text("", "", name, mut text)
+    if !text.is_empty() { value = [w.trim().lower() for w in text.split(",") if !w.trim().is_empty()] }
+}
+
+/// Overrides settings with environment variables.
+pub fn WorldConfig.apply_env(mut c: WorldConfig, vars: Map<str, str>) {
+    // The old name of the hop time counts when the new one is missing.
+    let p = Pass { kind: .ReadVars, vars: vars.clone() }
+    let has_hop_time = vars.get_view("NODE_HOP_TIME") is .Some(t) && leading_int(t).is_some()
+    if !has_hop_time && vars.get_view("NODE_MAX_NPCS") is .Some(old) { p.vars.insert("NODE_HOP_TIME", old.to_owned()) }
+    c.walk(mut p)
+    c.extra.walk(mut p)
+}
+
+/// Every environment variable that is a setting.
+pub fn world_config_vars() -> Vec<str> {
+    let p = Pass { kind: .ListVars, names: ["NODE_MAX_NPCS"] }
+    let c = WorldConfig {}
+    c.walk(mut p)
+    c.extra.walk(mut p)
+    p.names
+}
+
+/// Settings from the text of `world.json`. What it leaves out or gets wrong keeps its default.
+pub fn WorldConfig.from_json(text: str) -> WorldConfig fails { std.json.Bad } {
+    let c = WorldConfig {}
+    let root = std.json.Value.parse(text)?
+    if root.get_view("db") is .Some(db) && db.get_view("verbose").is_none() && db.get_view("kyselyVerbose") is .Some(old) {
+        match old {
+            .Bool { value } => c.db.verbose = value
+            .Str { value } => if value == "true" { c.db.verbose = true }
+            _ => {}
+        }
+    }
+    let p = Pass { kind: .ReadJson, json: root }
+    c.walk(mut p)
+    c
+}
+
+/// The text of `world.json`.
+pub fn WorldConfig.to_json(c: WorldConfig) -> str {
+    let p = Pass { kind: .WriteJson }
+    let copy = c.clone()
+    copy.walk(mut p)
+    p.close_section()
+    "${std.json.encode_pretty_with((move p.root).finish(), std.json.PrettyOptions { indent: 4 })}\n"
+}
+
+/// The variables of a `.env` file.
+pub fn parse_env_file(text: str) -> Map<str, str> {
+    let vars: Map<str, str> = Map.new()
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some(pair) = (try line.split_once("=")).ok() else { continue }
+        let key = pair.before.trim().clone()
+        if key.starts_with("export ") || key.starts_with("export\t") { key = key[7..].trim().clone() }
+        let value = pair.after.trim().clone()
+        for quote in ["\"", "'"] {
+            if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+                value = value[1..value.len() - 1].clone()
+                break
+            }
+        }
+        vars.insert(key, value)
+    }
+    vars
+}
+
+/// The file's settings with this process's environment over them. Without the file, an old `.env`
+/// file is turned into it. A file that cannot be used is reported and the defaults stand.
+pub fn WorldConfig.load() -> WorldConfig needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let c = WorldConfig.load_file()
+    let vars: Map<str, str> = Map.new()
+    for name in world_config_vars() { if std.sys.Env.var(name) is .Some(value) { vars.insert(name.clone(), value) } }
+    c.apply_env(vars)
+    c
+}
+
+priv fn WorldConfig.load_file() -> WorldConfig needs { std.sys.Fs, std.sys.Stdio } {
+    let there = std.sys.Fs.exists(WORLD_CONFIG_PATH) catch { std.sys.IoError { .. } => false }
+    if there {
+        return read_config(WORLD_CONFIG_PATH) catch {
+            e => {
+                std.sys.Stdio.eprintln("[Config] Failed to parse $WORLD_CONFIG_PATH: ${e.reason}. Using defaults.")
+                WorldConfig {}
+            }
+        }
+    }
+    let old = std.sys.Fs.exists(".env") catch { std.sys.IoError { .. } => false }
+    if !old { return WorldConfig {} }
+    move_env_file() catch {
+        e => {
+            std.sys.Stdio.eprintln("[Config] Failed to migrate .env: ${e.reason}. Using defaults.")
+            WorldConfig {}
+        }
+    }
+}
+
+/// Why a settings file could not be used.
+priv struct ConfigFault { reason: str }
+
+priv fn read_settings(path: str) -> str needs { std.sys.Fs } fails { ConfigFault } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail ConfigFault { reason: "$kind" }
+        std.Malformed { .. } => fail ConfigFault { reason: "it is not UTF-8 text" }
+    }
+}
+
+priv fn read_config(path: str) -> WorldConfig needs { std.sys.Fs } fails { ConfigFault } {
+    let text = read_settings(path)?
+    WorldConfig.from_json(text) catch { e => fail ConfigFault { reason: e.format() } }
+}
+
+priv fn move_env_file() -> WorldConfig needs { std.sys.Fs } fails { ConfigFault } {
+    let c = WorldConfig {}
+    c.apply_env(parse_env_file(read_settings(".env")?))
+    // What the file has no place for counts only as a real environment variable.
+    c.extra = ExtraConfig {}
+    c.save() catch { e => fail ConfigFault { reason: "${e.kind}" } }
+    c
+}
+
+pub fn WorldConfig.save(c: WorldConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("data/config")?
+    std.sys.Fs.write(WORLD_CONFIG_PATH, std.bytes.of_str(c.to_json()))?
+}

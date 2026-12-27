@@ -1,0 +1,166 @@
+namespace packer
+
+/// The model file name ending of each loc shape, by the shape's number. They are the map editor's keys.
+priv const SHAPE_ENDINGS: [str; 23] = [
+    "_1", "_2", "_3", "_4", "_q", "_w", "_r", "_e", "_t", "_5", "_8", "_9", "_a", "_s", "_d", "_f",
+    "_g", "_h", "_z", "_x", "_c", "_v", "_0",
+]
+
+/// The shape of ordinary scenery.
+priv const CENTREPIECE: i32 = 10
+
+priv fn parse_loc_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "name" | "desc" | "op1" | "op2" | "op3" | "op4" | "op5" => parse_text(value)
+        "model" | "model2" | "model3" | "model4" | "model5" | "multivar" | "multiloc" => parse_text(value)
+        "width" | "length" | "wallwidth" | "ambient" | "contrast" | "mapfunction" | "mapscene" => parse_number(value)
+        "resizex" | "resizey" | "resizez" | "offsetx" | "offsety" | "offsetz" => parse_number(value)
+        "blockwalk" | "blockrange" | "active" | "hillskew" | "sharelight" | "occlude" | "mirror" => parse_flag(value)
+        "shadow" | "forcedecor" | "breakroutefinding" | "raiseobject" => parse_flag(value)
+        "category" => parse_id(b.ids.category, value)
+        "anim" => parse_id(b.ids.seq, value)
+        "param" => parse_param(b, value)
+        "forceapproach" => .Value(.Number(match value {
+            "north" => 0b1110
+            "east" => 0b1101
+            "south" => 0b1011
+            "west" => 0b0111
+            _ => 0b1111
+        }))
+        _ if key.starts_with("recol") => parse_rgb15(value)
+        _ if key.starts_with("retex") => parse_id(b.ids.texture, value)
+        _ => .BadKey
+    }
+}
+
+/// The variable that picks which of several locs or npcs a record shows.
+pub struct Multi {
+    varbit: i32 = -1
+    varp: i32 = -1
+    picks: Numbered = Numbered {}
+}
+
+pub fn Multi.add_var(mut m: Multi, b: Build, name: str, text: str) fails { PackError } {
+    m.varbit = b.ids.varbit.id_of(text)
+    if m.varbit == -1 { m.varp = b.ids.varp.id_of(text) }
+    if !m.is_set() { fail PackError.in_record(name, "Unknown multivar: $text") }
+}
+
+/// Adds a `value,name` line.
+pub fn Multi.add_pick(mut m: Multi, ids: Ids, name: str, text: str) fails { PackError } {
+    let parts = text.split(",")
+    let pick = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let .Some(id) = ids.find(pick) else { fail PackError.in_record(name, "Unknown multi${ids.kind}: $pick") }
+    let .Some(value) = leading_number(parts[0]) else { fail PackError.in_record(name, "Bad multi${ids.kind} value: ${parts[0]}") }
+    m.picks.set_at(name, value, id)?
+}
+
+pub fn Multi.is_set(m: Multi) -> bool { m.varbit != -1 || m.varp != -1 }
+
+pub fn Multi.pack(m: Multi, mut out: Records, code: i32) {
+    if !m.is_set() { return }
+    out.op2(code, m.varbit)
+    out.dat.p2(m.varp)
+    out.dat.p1(m.picks.len().to_i32() - 1)
+    for i in 0..m.picks.len() { out.dat.p2(m.picks.at(i, -1)) }
+}
+
+@derive(Copy)
+priv struct ShapeModel {
+    model: i32
+    shape: i32
+}
+
+/// Every model file whose name is one of `names` plus a shape's ending. A name on its own is a centrepiece.
+priv fn shape_models(mut b: Build, names: Vec<str>) -> Vec<ShapeModel> {
+    let out: Vec<ShapeModel> = []
+    for name in names {
+        if b.ids.model.find(name) is .Some(model) { out.push(ShapeModel { model, shape: CENTREPIECE }) }
+        for i in 0..SHAPE_ENDINGS.len() {
+            let shape = i.to_i32()
+            if shape == CENTREPIECE { continue }
+            if b.ids.model.find("$name${SHAPE_ENDINGS[i]}") is .Some(model) { out.push(ShapeModel { model, shape }) }
+        }
+    }
+    for m in out { b.flag_model(m.model, packer.model_use.LOC) }
+    // Centrepieces come first in the original data. The sort keeps models of one shape in order.
+    out.sort_by { x, y => shape_rank(x.shape).cmp(shape_rank(y.shape)) }
+    out
+}
+
+priv fn shape_rank(shape: i32) -> i32 { if shape == CENTREPIECE { -1 } else { shape } }
+
+priv fn pack_loc(mut b: Build, mut out: Halves, name: str, props: [Property]) fails { PackError } {
+    let recolour = Recolour {}
+    let model_names: Vec<str> = []
+    let title: Option<str> = .None
+    let desc: Option<str> = .None
+    let active: Option<bool> = .None
+    let multi = Multi {}
+    for p in props {
+        match p.key {
+            "name" => title = .Some(p.text())
+            "desc" => desc = .Some(p.text())
+            "param" => ()
+            "width" => out.client.op1(14, p.number())
+            "length" => out.client.op1(15, p.number())
+            "blockwalk" => out.client.op(17, p.is(false))
+            "blockrange" => out.client.op(18, p.is(false))
+            "active" => {
+                out.client.op1(19, p.number())
+                active = .Some(p.is(true))
+            }
+            "hillskew" => out.client.op(21, p.is(true))
+            "sharelight" => out.client.op(22, p.is(true))
+            "occlude" => out.client.op(23, p.is(true))
+            "anim" => out.client.op2(24, p.number())
+            "wallwidth" => out.client.op1(28, p.number())
+            "ambient" => out.client.op1(29, p.number())
+            "contrast" => out.client.op1(39, p.number())
+            "op1" => out.client.op_str(30, p.text())
+            "op2" => out.client.op_str(31, p.text())
+            "op3" => out.client.op_str(32, p.text())
+            "op4" => out.client.op_str(33, p.text())
+            "op5" => out.client.op_str(34, p.text())
+            "mapfunction" => out.client.op2(60, p.number())
+            "category" => out.server.op2(61, p.number())
+            "mirror" => out.client.op(62, p.is(true))
+            "shadow" => out.client.op(64, p.is(false))
+            "resizex" => out.client.op2(65, p.number())
+            "resizey" => out.client.op2(66, p.number())
+            "resizez" => out.client.op2(67, p.number())
+            "mapscene" => out.client.op2(68, p.number())
+            "forceapproach" => out.client.op1(69, p.number())
+            "offsetx" => out.client.op2(70, p.number())
+            "offsety" => out.client.op2(71, p.number())
+            "offsetz" => out.client.op2(72, p.number())
+            "forcedecor" => out.client.op(73, p.is(true))
+            "breakroutefinding" => out.client.op(74, p.is(true))
+            "raiseobject" => out.client.op1(75, p.number())
+            "multivar" => multi.add_var(b, name, p.text())?
+            "multiloc" => multi.add_pick(b.ids.loc, name, p.text())?
+            _ if p.key.starts_with("model") => model_names.push(p.text())
+            _ => recolour.add(name, p)?
+        }
+    }
+    recolour.pack(mut out.client, false)
+
+    let models = shape_models(mut b, model_names)
+    if !model_names.is_empty() && models.is_empty() { fail PackError.in_record(name, "Failed to find suitable loc models") }
+    let centrepieces = [m.shape for m in models if m.shape == CENTREPIECE].len()
+    if !models.is_empty() {
+        let plain = centrepieces == models.len()
+        out.client.op1(if plain { 5 } else { 1 }, models.len().to_i32())
+        for m in models {
+            out.client.dat.p2(m.model)
+            if !plain { out.client.dat.p1(m.shape) }
+        }
+    }
+
+    // Something the player can use needs a name to show.
+    if title.is_none() && !multi.is_set() && (active ?? centrepieces > 0) { title = .Some(name.clone()) }
+    if title is .Some(text) { out.client.op_str(2, text) }
+    if desc is .Some(text) { out.client.op_str(3, text) }
+    multi.pack(mut out.client, 77)
+    out.server.params(props)
+}

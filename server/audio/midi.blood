@@ -1,0 +1,214 @@
+namespace rsaudio
+
+@derive(Copy, Eq, Show)
+pub enum MidiKind {
+    NoteOff
+    NoteOn
+    Control
+    Program
+    PitchBend
+    /// Anything that makes no sound but may still keep a song going, like its end marker.
+    Other
+}
+
+/// One message of a song. `a` and `b` are its data bytes; a pitch bend has its 14-bit value in `a`.
+@derive(Copy, Eq, Show)
+pub struct MidiEvent {
+    pub ms: u32
+    pub kind: MidiKind
+    pub channel: u64 = 0
+    pub a: i32 = 0
+    pub b: i32 = 0
+}
+
+/// A MIDI file's messages in playing order.
+pub struct Song {
+    pub events: Vec<MidiEvent> = []
+}
+
+/// A message as it stands in its track, in ticks from the start.
+@derive(Copy)
+priv struct TrackEvent {
+    tick: u64
+    order: u64
+    event: MidiEvent
+    /// Microseconds per beat from here on.
+    tempo: Option<u32> = .None
+}
+
+priv struct TrackReader {
+    data: std.bytes.Bytes
+    pos: u64
+    end: u64
+    status: i32 = 0
+}
+
+priv fn TrackReader.byte(mut r: TrackReader) -> Option<i32> {
+    if r.pos >= r.end { return .None }
+    r.pos += 1
+    .Some(r.data.byte(r.pos - 1).to_i32())
+}
+
+/// A number of up to four 7-bit groups.
+priv fn TrackReader.length(mut r: TrackReader) -> Option<u64> {
+    let out: u64 = 0
+    for _ in 0..4 {
+        let .Some(b) = r.byte() else { return .None }
+        if b < 128 { return .Some(out | b.to_u64()) }
+        out = (out | (b & 127).to_u64()) << 7
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum Read {
+    /// Nothing more to read in this track.
+    End
+    /// `delta` ticks pass and nothing happens.
+    Skip { delta: u64 }
+    Message { delta: u64, event: MidiEvent, tempo: Option<u32>, last: bool }
+}
+
+/// Delays of at least this many ticks are taken for damage and dropped.
+priv const MAX_DELAY: u64 = 1 << 20
+
+priv fn TrackReader.next(mut r: TrackReader) -> Read {
+    let delta = r.length() ?? 0
+    if delta >= MAX_DELAY { delta = 0 }
+    let .Some(status) = r.byte() else { return .End }
+    if status < 128 {
+        if r.status < 128 { return .End }
+        r.pos -= 1
+        status = r.status
+    } else {
+        r.status = status
+    }
+    if status == 0xf0 || status == 0xf7 {
+        let .Some(size) = r.length() else {
+            // The reference steps back one byte here and reads on.
+            r.pos -= 1
+            return .Skip(delta)
+        }
+        if size > r.end - r.pos { return .End }
+        r.pos += size
+        return .Skip(delta)
+    }
+    if status == 0xff { return r.meta(delta) }
+    r.message(delta, status)
+}
+
+priv fn TrackReader.meta(mut r: TrackReader, delta: u64) -> Read {
+    let .Some(kind) = r.byte() else { return .End }
+    let size = r.length()
+    let at = r.pos
+    if size is .Some(n) {
+        if n > r.end - r.pos { return .End }
+        r.pos += n
+    }
+    let event = MidiEvent { ms: 0, kind: .Other }
+    match kind {
+        0x2f => {
+            if size != .Some(0) || delta == 0 { return .End }
+            .Message { delta, event, tempo: .None, last: true }
+        }
+        0x51 => {
+            if size != .Some(3) { return .End }
+            .Message { delta, event, tempo: .Some(std.bytes.load_u24_be(r.data, at)), last: false }
+        }
+        _ => .Skip(delta)
+    }
+}
+
+priv fn TrackReader.message(mut r: TrackReader, delta: u64, status: i32) -> Read {
+    let .Some(first) = r.byte() else { return .End }
+    let event = MidiEvent { ms: 0, kind: .Other, channel: (status & 15).to_u64(), a: first & 127 }
+    let group = status & 0xf0
+    if group == 0xf0 { return .Skip(delta) }
+    if group == 0xc0 { event.kind = .Program }
+    if group != 0xc0 && group != 0xd0 {
+        let .Some(second) = r.byte() else { return .End }
+        event.b = second & 127
+        match group {
+            0x80 => { event.kind = .NoteOff }
+            0x90 => { event.kind = .NoteOn }
+            0xb0 => { event.kind = .Control }
+            0xe0 => {
+                event.kind = .PitchBend
+                event.a = event.b << 7 | event.a
+            }
+            _ => {}
+        }
+    }
+    .Message { delta, event, tempo: .None, last: false }
+}
+
+/// Reads a MIDI file, or a RIFF wrapper around one. A damaged track is kept up to the damage. What is
+/// not a MIDI file at all, or is timed in frames, gives an empty song.
+pub fn Song.parse(bytes: [u8]) -> Song {
+    let from: u64 = if bytes.starts_with(b"RIFF") { 20 } else { 0 }
+    let p = rsio.Packet.of(bytes)
+    p.skip(from)
+    if p.g4() != 0x4d546864 { return Song {} }
+    p.skip(3)
+    let header = p.g1()
+    let format = p.g2() & 0xff
+    let tracks = p.g2()
+    let division = p.g2()
+    if p.overrun || header != 6 || format > 2 || division >= 0x8000 { return Song {} }
+    let found: Vec<TrackEvent> = []
+    let status: i32 = 0
+    for _ in 0..tracks {
+        if p.g4() != 0x4d54726b { break }
+        let size = p.g4s()
+        if p.overrun || size < 0 || size.to_u64() > p.available() { break }
+        let end = size.to_u64()
+        let r = TrackReader { data: std.bytes.Bytes.from_vec(p.gdata(end)), pos: 0, end, status }
+        read_track(mut r, mut found)
+        status = r.status
+    }
+    Song { events: schedule(move found, division) }
+}
+
+priv fn read_track(mut r: TrackReader, mut found: Vec<TrackEvent>) {
+    let tick: u64 = 0
+    while r.pos < r.end {
+        match r.next() {
+            .End => return
+            .Skip(delta) => { tick += delta }
+            .Message { delta, event, tempo, last } => {
+                tick += delta
+                found.push(TrackEvent { tick, order: found.len(), event, tempo })
+                if last { return }
+            }
+        }
+    }
+}
+
+/// Puts the tracks' messages in one order and turns ticks into milliseconds. A tempo change counts
+/// from the next tick that has a message.
+priv fn schedule(move found: Vec<TrackEvent>, division: i32) -> Vec<MidiEvent> {
+    found.sort_by { a, b =>
+        let by_tick = a.tick.cmp(b.tick)
+        if by_tick == .Equal { a.order.cmp(b.order) } else { by_tick }
+    }
+    let beat = division.to_f64() * 1000.0
+    let ms_per_tick = 500000.0 / beat
+    let base_tick: u64 = 0
+    let base_ms: i32 = 0
+    let tick: u64 = 0
+    let ms: i32 = 0
+    let out = Vec.with_capacity<MidiEvent>(found.len())
+    for e in found {
+        if e.tick != tick {
+            tick = e.tick
+            ms = base_ms.wrapping_add(((tick - base_tick).to_f64() * ms_per_tick).to_i32())
+        }
+        if e.tempo is .Some(tempo) {
+            ms_per_tick = tempo.to_f64() / beat
+            base_ms = ms
+            base_tick = tick
+        }
+        out.push(MidiEvent { ms: ms.to_u32(), ..e.event })
+    }
+    out
+}

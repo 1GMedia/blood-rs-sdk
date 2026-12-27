@@ -1,0 +1,70 @@
+namespace web
+
+/// The exchange's ledger and item list, opened for the market pages. It has a connection of its own,
+/// so that a page never makes the game wait. Provide `Market.Ledger` on it, and release it at the end.
+pub struct LedgerReader { priv inner: std.sync.Shared<LedgerState> }
+
+priv struct LedgerState {
+    store: std.sync.Mutex<accounts.MarketStore>
+    search: accounts.ItemSearch
+    items: std.Map<i64, accounts.MarketItem>
+}
+
+/// Opens the ledger at `path`. `items` are the items the exchange trades.
+pub fn LedgerReader.open(path: str, items: [accounts.MarketItem]) -> LedgerReader
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let known: std.Map<i64, accounts.MarketItem> = std.Map.new()
+    for item in items { known.insert(item.id, item.clone()) }
+    let store = accounts.MarketStore.open(path)?
+    LedgerReader { inner: std.sync.Shared.new(LedgerState { store: std.sync.Mutex.new(move store), search: accounts.ItemSearch.new(items), items: known }) }
+}
+
+pub fn LedgerReader.release(move r: LedgerReader) needs { std.sys.Fs } {
+    let LedgerReader { inner } = move r
+    inner.release_with { move state =>
+        let LedgerState { store, .. } = move state
+        accounts.MarketStore.close(std.sync.Mutex.into_inner(move store))
+    }
+}
+
+pub layer Market.Ledger(r: LedgerReader): Market needs { std.sys.Fs, std.sys.Clock } {
+    fn catalog(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem> { r.inner.with { s => s.search.find(query, sort) } }
+    fn item(id: i64) -> Option<accounts.MarketItem> { r.inner.with { s => s.items.lookup(id) } }
+    fn overview(since: i64, now: i64) -> Option<Vec<MarketRow>> {
+        r.inner.with { s => std.sync.Mutex.with(s.store) { mut store =>
+            let .Ok(rows) = (try store.overview(since, now)) else { return .None }
+            .Some([market_row(o.quote, o.reference_price) for o in rows])
+        } }
+    }
+    fn quote(id: i64, since: i64) -> Option<MarketRow> {
+        r.inner.with { s => std.sync.Mutex.with(s.store) { mut store =>
+            let .Ok(q) = (try store.quote(id, since)) else { return .None }
+            .Some(market_row(q, .None))
+        } }
+    }
+    fn history(id: i64, from: i64, to: i64, interval: i64) -> Option<Vec<accounts.MarketCandle>> {
+        r.inner.with { s => std.sync.Mutex.with(s.store) { mut store =>
+            let .Ok(steps) = (try store.history(id, from, to, interval)) else { return .None }
+            .Some(steps)
+        } }
+    }
+}
+
+priv fn market_row(q: accounts.MarketQuote, reference_price: Option<i64>) -> MarketRow {
+    MarketRow {
+        item: q.item, bid: q.bid, ask: q.ask,
+        buy_quantity: q.buy_quantity, buy_value: q.buy_value, sell_quantity: q.sell_quantity, sell_value: q.sell_value,
+        last_sell_at: q.last_sell_at, volume: q.volume, gross: q.gross, tax: q.tax, trades: q.trades,
+        last_price: q.last_price, last_trade_at: q.last_trade_at, reference_price,
+    }
+}
+
+/// The items the exchange trades: everything players may trade, except notes and money itself.
+pub fn exchange_items(objs: rscache.Configs<rscache.ObjType>) -> Vec<accounts.MarketItem> {
+    let out: Vec<accounts.MarketItem> = []
+    for o in objs.all {
+        if !o.tradeable || o.dummyitem != 0 || o.certtemplate != -1 || o.debugname == "coins" { continue }
+        if o.name is .Some(name) && !name.is_empty() { out.push(accounts.MarketItem { id: o.id.to_i64(), name: name.clone(), base_price: o.cost.to_i64() }) }
+    }
+    out
+}

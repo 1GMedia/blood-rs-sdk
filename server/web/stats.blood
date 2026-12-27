@@ -1,0 +1,83 @@
+namespace web
+
+/// How often each route was asked for in this minute and the one before it, and how long it took.
+pub struct RouteStats {
+    priv window: StatWindow
+    priv last: Option<StatWindow>
+}
+
+priv struct StatWindow {
+    start: i64
+    end: i64 = 0
+    routes: std.Map<str, RouteStat> = std.Map.new()
+}
+
+@derive(Copy)
+priv struct RouteStat {
+    count: u64 = 0
+    total_ms: u64 = 0
+    max_ms: u64 = 0
+}
+
+priv const STAT_WINDOW_MS: i64 = 60_000
+/// Paths come from clients, so past this many different ones in a window the rest share a line.
+priv const MAX_STAT_ROUTES: u64 = 2000
+
+pub fn RouteStats.new(now: i64) -> RouteStats { RouteStats { window: StatWindow { start: now }, last: .None } }
+
+pub fn RouteStats.record(mut s: RouteStats, key: str, ms: u64, now: i64) {
+    if now - s.window.start >= STAT_WINDOW_MS {
+        s.last = .Some(StatWindow { start: s.window.start, end: now, routes: s.window.routes.clone() })
+        s.window = StatWindow { start: now }
+    }
+    let name = if s.window.routes.len() < MAX_STAT_ROUTES || s.window.routes.contains(key) { key.clone() } else { "(other)" }
+    let stat = s.window.routes.lookup(name) ?? RouteStat {}
+    stat.count += 1
+    stat.total_ms += ms
+    stat.max_ms = std.num.max(stat.max_ms, ms)
+    s.window.routes.insert(name, stat)
+}
+
+pub fn RouteStats.json(s: RouteStats, now: i64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("current", window_json(s.window, now))
+    o.push("last", if s.last is .Some(w) { window_json(w, w.end) } else { .Null })
+    (move o).finish()
+}
+
+priv fn window_json(w: StatWindow, end: i64) -> std.json.Value {
+    let routes = std.json.object()
+    w.routes.for_each { key, stat =>
+        let one = std.json.object()
+        one.push("count", std.json.Value.from_u64(stat.count))
+        one.push("totalMs", std.json.Value.from_u64(stat.total_ms))
+        one.push("maxMs", std.json.Value.from_u64(stat.max_ms))
+        routes.push(key, (move one).finish())
+    }
+    let o = std.json.object()
+    o.push("start", std.json.Value.from_i64(w.start))
+    o.push("end", std.json.Value.from_i64(end))
+    o.push("routes", (move routes).finish())
+    (move o).finish()
+}
+
+/// The line a request counts under: the first two parts of its path, with bot names left out, and
+/// the names of its first three query parameters.
+pub fn route_key(path: str, query: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") { if !part.is_empty() { parts.push(part.clone()) } }
+    let key = ""
+    for i in 0..std.num.min(parts.len(), 2) {
+        key.push("/")
+        key.push(if i == 1 && parts[0] == "status" { ":bot" } else { parts[i] })
+    }
+    if parts.is_empty() { key = "/" }
+    if parts.len() > 2 { key.push("/*") }
+    let names = query_names(query)
+    if !names.is_empty() {
+        names.truncate(3)
+        names.sort()
+        key.push("?${std.text.join(names, "&")}")
+    }
+    key
+}

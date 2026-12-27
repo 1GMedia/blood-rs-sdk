@@ -1,0 +1,134 @@
+namespace packer
+
+/// The files of the cache's first archive, by id.
+priv const ARCHIVE_NAMES: [str; 9] = ["", "title", "config", "interface", "media", "versionlist", "textures", "wordenc", "sounds"]
+
+/// How many ids a line of a comparison names.
+priv const MAX_LISTED: u64 = 40
+priv const MAX_LISTED_CONFIGS: u64 = 80
+
+/// The bytes of `e`, which are compressed on their own unless the archive is whole.
+priv fn entry_bytes(jag: rsio.Jagfile, i: u64, what: str) -> Vec<u8> fails { PackError } {
+    let dat = jag.at(i) catch {
+        NotFound => return []
+        e => fail PackError { message: "$what cannot be unpacked: $e" }
+    }
+    dat.data.view_of().to_vec()
+}
+
+priv fn entry_name(e: rsio.JagEntry) -> str {
+    if !e.name.is_empty() { return e.name.clone() }
+    let name = rsio.known_name(e.hash)
+    if name.is_empty() { "${e.hash}" } else { name }
+}
+
+/// Prints the checksums of the cache's archives and of the files in them, which it writes to
+/// `data/unpack/<archive>`.
+pub fn print_checksums() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let cache = open_client_cache(UNPACK_DIR)?
+    for id in [1u64, 2, 3, 4, 7, 8] {
+        let archive = if id == 8 { "synth" } else { ARCHIVE_NAMES[id].clone() }
+        let .Some(bytes) = cache.read(0, id) else { fail PackError { message: "The cache has no archive 0.$id" } }
+        say("$archive ${crc_of(bytes)}")
+        let jag = read_cache_jag(cache, id)?
+        for i in 0..jag.entries.len() {
+            let name = entry_name(jag.entries[i])
+            let file = entry_bytes(jag, i, "$archive $name")?
+            say("$archive $name ${crc_of(file)}")
+            write_bytes("$UNPACK_DIR/$archive/$name", file)?
+        }
+    }
+}
+
+/// The checksum as the game's own tools print it, with a sign.
+priv fn crc_of(bytes: [u8]) -> i32 { std.hash.crc32(bytes).to_i32() }
+
+/// Prints which files differ inside the archives of two caches.
+pub fn diff_archives(old_dir: str, new_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let old_cache = open_client_cache(old_dir)?
+    let new_cache = open_client_cache(new_dir)?
+    for id in 1..ARCHIVE_NAMES.len() {
+        let old = read_cache_jag(old_cache, id)?
+        let new = read_cache_jag(new_cache, id)?
+        let out: Vec<str> = []
+        for i in 0..old.entries.len() {
+            let name = entry_name(old.entries[i])
+            let .Some(k) = new.entries.find_index({ e => e.hash == old.entries[i].hash }) else {
+                out.push("-$name")
+                continue
+            }
+            let was = entry_bytes(old, i, name)?
+            let is = entry_bytes(new, k, name)?
+            if was != is { out.push("~$name(${was.len()}->${is.len()})") }
+        }
+        for i in 0..new.entries.len() {
+            if old.entries.any({ e => e.hash == new.entries[i].hash }) { continue }
+            let name = entry_name(new.entries[i])
+            out.push("+$name(${entry_bytes(new, i, name)?.len()})")
+        }
+        say("${ARCHIVE_NAMES[id]} ${if out.is_empty() { "same" } else { std.text.join(out, " ") }}")
+    }
+}
+
+priv fn list_ids(ids: Vec<u64>, limit: u64) -> str {
+    std.text.join(["${ids[i]}" for i in 0..std.num.min(ids.len(), limit)], ",")
+}
+
+/// Prints which configs, models, animations, songs, maps and archives differ between two caches.
+pub fn diff_caches(old_dir: str, new_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let old_cache = open_client_cache(old_dir)?
+    let new_cache = open_client_cache(new_dir)?
+    let old_configs = read_cache_jag(old_cache, 2)?
+    let new_configs = read_cache_jag(new_cache, 2)?
+    for kind in ["npc", "obj", "loc", "seq", "spotanim", "idk", "flo", "varp", "varbit"] {
+        let old = PackedConfigs.read(old_configs, kind)?
+        let new = PackedConfigs.read(new_configs, kind)?
+        let both = std.num.min(old.places.len(), new.places.len())
+        let changed = [i for i in 0..both if old.record(i) != new.record(i)]
+        say("$kind: ${old.places.len()} -> ${new.places.len()}, changed ${changed.len()}: ${list_ids(changed, MAX_LISTED_CONFIGS)}")
+    }
+    for (archive, name) in [(1u64, "model"), (2, "anim"), (3, "midi"), (4, "map")] {
+        let (old_count, new_count) = (old_cache.count(archive), new_cache.count(archive))
+        let added: u64 = 0
+        let changed: Vec<u64> = []
+        let missing: Vec<u64> = []
+        for i in 0..std.num.max(old_count, new_count) {
+            let .Some(is) = new_cache.read_unpacked(archive, i) else {
+                missing.push(i)
+                continue
+            }
+            let .Some(was) = old_cache.read_unpacked(archive, i) else {
+                added += 1
+                continue
+            }
+            if was != is { changed.push(i) }
+        }
+        say("$name: $old_count -> $new_count, added $added, changed ${changed.len()} [${list_ids(changed, MAX_LISTED)}], missing in new ${missing.len()} [${list_ids(missing, MAX_LISTED)}]")
+    }
+    for id in 1..ARCHIVE_NAMES.len() {
+        let old = old_cache.read(0, id) ?? []
+        let new = new_cache.read(0, id) ?? []
+        say("archive 0.$id: ${old.len()} -> ${new.len()} ${if !old.is_empty() && old == new { "same" } else { "DIFF" }}")
+    }
+}
+
+/// Compares the records of one config type in `data/unpack` with the packed build's.
+pub fn compare_configs(kind: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let original = PackedConfigs.read(read_cache_jag(open_client_cache(UNPACK_DIR)?, 2)?, kind)?
+    let built = PackedConfigs.read(read_jag("${Settings.load()?.out}/client/config")?, kind)?
+    log(.Info, kind)
+    if original.dat.data.view_of() == built.dat.data.view_of() {
+        log(.Info, "exact match")
+        return
+    }
+    if original.places.len() != built.places.len() { log(.Warn, "different config sizes, ${original.places.len()} != ${built.places.len()}") }
+    for i in 0..original.places.len() {
+        if i >= built.places.len() {
+            log(.Warn, "$i: does not exist")
+        } else if original.places[i].1 != built.places[i].1 {
+            log(.Warn, "$i: length does not match, ${original.places[i].1} != ${built.places[i].1}")
+        } else if original.record(i) != built.record(i) {
+            log(.Warn, "$i: crc does not match")
+        }
+    }
+}

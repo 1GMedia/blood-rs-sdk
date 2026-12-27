@@ -1,0 +1,81 @@
+namespace engine
+
+/// Eight by eight tiles of one level, and what is on them.
+pub struct Zone {
+    pub level: i32
+    /// In zones, not tiles.
+    pub x: i32
+    pub z: i32
+    /// The slots of the players and npcs here, in the order they came.
+    pub players: Vec<i32> = []
+    pub npcs: Vec<i32> = []
+    /// The newest last. Those of the map stay listed while they are not in the world.
+    pub locs: Vec<LocKey> = []
+    pub objs: Vec<ObjKey> = []
+    /// What happened here this tick.
+    pub events: Vec<ZoneEvent> = []
+    /// The events everyone gets, as one message body.
+    priv shared: Vec<u8> = []
+    priv tracked: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocKey { pub key: std.SlotMap.Key<Loc> }
+
+@derive(Copy, Eq, Show)
+pub struct ObjKey { pub key: std.SlotMap.Key<Obj> }
+
+@derive(Copy, Eq, Show)
+pub enum Scenery {
+    None
+    Loc(LocKey)
+    Obj(ObjKey)
+}
+
+@derive(Eq, Show)
+pub struct ZoneEvent {
+    /// What it happened to.
+    pub to: Scenery = .None
+    /// Whether everyone near gets it. Otherwise it is for `receiver`, or for each by itself.
+    pub shared: bool = true
+    pub receiver: i64 = NOBODY
+    pub message: ZoneMessage
+}
+
+/// The number of the zone that holds a tile.
+pub fn zone_index(at: Coord) -> i32 { zone_key(at) }
+
+/// The south-west tile of a zone.
+pub fn zone_corner(index: i32) -> Coord { Coord { level: index >> 22, x: (index & 0x7ff) << 3, z: ((index >> 11) & 0x7ff) << 3 } }
+
+pub fn Zone.new(index: i32) -> Zone {
+    let corner = zone_corner(index)
+    Zone { level: corner.level, x: corner.x >> 3, z: corner.z >> 3 }
+}
+
+/// Everyone's events, each after its opcode. Made once a tick, when nothing more will happen.
+pub fn Zone.compute_shared(mut z: Zone) {
+    let p = rsio.Packet.new()
+    for e in z.events {
+        if !e.shared { continue }
+        p.p1(e.message.opcode())
+        e.message.encode(mut p)
+    }
+    z.shared = taken(move p)
+}
+
+/// Whether this tick's events tell the player called `name` about an item anyway.
+pub fn Zone.is_news(z: Zone, obj: ObjKey, name: i64) -> bool {
+    for e in z.events {
+        if e.to != .Obj(obj) { continue }
+        match e.message {
+            .ObjDel { .. } => return true
+            .ObjAdd { .. } => if e.receiver == NOBODY || e.receiver == name { return true }
+            .ObjReveal { .. } => if e.receiver != name { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn Zone.reference(z: Zone, origin_x: i32, origin_z: i32) -> ZoneRef { ZoneRef { zone_x: z.x, zone_z: z.z, origin_x, origin_z } }

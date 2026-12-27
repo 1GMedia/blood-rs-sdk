@@ -1,0 +1,119 @@
+namespace lite
+
+/// One slot of an inventory on screen.
+@derive(Copy, Eq, Show, Default)
+pub struct Slot {
+    /// One more than the item's id, or 0 when the slot is empty.
+    pub item: i32 = 0
+    pub count: i32 = 0
+}
+
+/// How far down a client looks for components inside components.
+pub const MAX_DEPTH: i32 = 12
+
+/// The most slots an inventory can have, since packets number them with two bytes.
+priv const MAX_SLOTS: i32 = 65536
+
+/// What the server has changed about one component.
+priv struct Changed {
+    text: Option<str> = .None
+    hide: Option<bool> = .None
+    slots: Vec<Slot> = []
+}
+
+/// The interface as one client sees it: the shared components, and what the server changed since.
+/// Changes that only affect drawing are not kept.
+pub struct Ui {
+    priv changed: Map<i32, Changed> = Map.new()
+}
+
+pub fn Ui.text(ui: Ui, game: Game, id: i32) -> str {
+    if ui.changed.get_view(id) is .Some(c) && c.text is .Some(text) { return text.clone() }
+    if game.components.get(id) is .Some(com) { com.text.clone() } else { "" }
+}
+
+pub fn Ui.hidden(ui: Ui, game: Game, id: i32) -> bool {
+    if ui.changed.get_view(id) is .Some(c) && c.hide is .Some(hide) { return hide }
+    game.components.get(id) is .Some(com) && com.hide
+}
+
+/// How many slots a component has: none unless it is an inventory.
+pub fn slot_count(game: Game, id: i32) -> u64 {
+    let .Some(com) = game.components.get(id) else { return 0 }
+    if com.com_type != rscache.com_type.INVENTORY && com.com_type != rscache.com_type.INVENTORY_TEXT { return 0 }
+    std.num.min(com.width * com.height, MAX_SLOTS).to_u64()
+}
+
+/// The contents of an inventory. Empty when it is not one, or when the server never sent it.
+pub fn Ui.slots(ui: Ui, id: i32) -> Vec<Slot> {
+    if ui.changed.get_view(id) is .Some(c) { c.slots.clone() } else { [] }
+}
+
+pub fn Ui.slot(ui: Ui, id: i32, slot: i32) -> Slot {
+    if slot >= 0 && ui.changed.get_view(id) is .Some(c) && slot.to_u64() < c.slots.len() { return c.slots[slot.to_u64()] }
+    Slot {}
+}
+
+priv fn Ui.change(mut ui: Ui, id: i32, f: |mut Changed|) {
+    if !ui.changed.contains(id) { let _ = ui.changed.insert(id, Changed {}) }
+    let _ = ui.changed.modify(id, f)
+}
+
+pub fn Ui.set_text(mut ui: Ui, game: Game, id: i32, text: str) {
+    if game.components.get(id) is .None { return }
+    ui.change(id, { mut c => c.text = .Some(text.clone()) })
+}
+
+pub fn Ui.set_hidden(mut ui: Ui, game: Game, id: i32, hide: bool) {
+    if game.components.get(id) is .None { return }
+    ui.change(id, { mut c => c.hide = .Some(hide) })
+}
+
+/// Fills an inventory from its first slot and empties the rest.
+pub fn Ui.set_slots(mut ui: Ui, game: Game, id: i32, slots: [Slot]) {
+    let size = slot_count(game, id)
+    if size == 0 { return }
+    let all = [if i < slots.len() { slots[i] } else { Slot {} } for i in 0..size]
+    ui.change(id, { mut c => c.slots = all.clone() })
+}
+
+/// Changes one slot. One the inventory does not have is ignored.
+pub fn Ui.set_slot(mut ui: Ui, game: Game, id: i32, slot: i32, value: Slot) {
+    let size = slot_count(game, id)
+    if slot < 0 || slot.to_u64() >= size { return }
+    ui.change(id, { mut c =>
+        if c.slots.is_empty() { c.slots = Vec.filled(size, Slot {}) }
+        c.slots[slot.to_u64()] = value
+    })
+}
+
+/// The label of a component's button, which the record may leave to its type.
+pub fn button_text(com: rscache.Component) -> str {
+    if !com.option.is_empty() { return com.option.clone() }
+    match com.button_type {
+        rscache.com_button.NORMAL => "Ok"
+        rscache.com_button.TOGGLE | rscache.com_button.SELECT => "Select"
+        rscache.com_button.PAUSE => "Continue"
+        _ => ""
+    }
+}
+
+/// Calls `f` for a component and everything inside it, parents first, with how deep each one is.
+/// It goes no deeper than `max_depth` or `MAX_DEPTH`, so components that contain each other end.
+/// `f` returns false to skip what is inside.
+pub fn walk(game: Game, id: i32, max_depth: i32, f: |view rscache.Component, i32| -> bool) {
+    let left: Vec<(i32, i32)> = [(id, 0)]
+    let steps: i32 = 0
+    while left.try_pop() is .Some((at, depth)) {
+        steps += 1
+        if steps > MAX_STEPS { return }
+        let .Some(com) = game.components.get(at) else { continue }
+        if !f(com, depth) || depth >= max_depth { continue }
+        for i in 0..com.children.len() {
+            left.push((com.children[com.children.len() - 1 - i].id, depth + 1))
+        }
+    }
+}
+
+/// Damaged data can nest components in each other many times over. No real interface comes near this.
+priv const MAX_STEPS: i32 = 100_000
