@@ -1,0 +1,298 @@
+namespace runescript
+
+/// A config or script the sources can refer to.
+pub struct ConfigSymbol {
+    pub id: i32
+    pub name: str
+    /// What a variable, param or column holds: type names separated by commas.
+    pub vartype: str = ""
+    /// A variable that may only be written with protected access.
+    pub protect: bool = false
+}
+
+/// A command of the server. The pointer lists name pointers separated by commas; those ending in 2
+/// are for the `.name` form of the command.
+pub struct CommandSymbol {
+    pub id: i32
+    pub name: str
+    pub require: str = ""
+    pub require2: str = ""
+    pub set: str = ""
+    pub set2: str = ""
+    pub corrupt: str = ""
+    pub corrupt2: str = ""
+    /// The command returns whether it did set its pointers.
+    pub conditional: bool = false
+}
+
+pub struct ConstantSymbol {
+    pub name: str
+    pub value: str
+}
+
+/// Everything the sources can refer to that they do not define.
+pub struct Symbols {
+    pub commands: Vec<CommandSymbol> = []
+    pub constants: Vec<ConstantSymbol> = []
+    /// The id of every script, under its full name such as `[proc,name]`.
+    pub scripts: Vec<ConfigSymbol> = []
+    /// The other symbols by kind: `npc`, `obj`, `loc`, `component`, `varp`, `param` and so on.
+    /// Kinds that scripts cannot refer to are ignored.
+    pub configs: Map<str, Vec<ConfigSymbol>> = Map.new()
+}
+
+/// Where the compiled scripts go.
+pub enum Output {
+    /// `script.dat` and `script.idx` in a folder.
+    Jag { dir: str }
+    /// One archive.
+    Js5 { path: str }
+}
+
+pub struct Options {
+    pub source_paths: Vec<str> = ["../content/scripts"]
+    /// Folders and files that are compiled but left out of the output.
+    pub exclude_paths: Vec<str> = []
+    /// Without this check nothing is written.
+    pub check_pointers: bool = true
+    pub features: Features = Features {}
+    pub output: Output = .Jag { dir: "./data/pack/server" }
+}
+
+/// A source file. Files whose name ends in `.rs2` hold scripts and those in `.macro` hold macros.
+pub struct Source {
+    pub path: str
+    pub text: str
+}
+
+/// A compiled script in the form the server runs.
+pub struct Script {
+    pub id: i32
+    pub bytes: Vec<u8>
+}
+
+pub struct Compiled {
+    /// In the order of their ids.
+    pub scripts: Vec<Script>
+    /// The warnings, as text to print.
+    pub log: str
+}
+
+/// The sources or symbols are wrong. `log` says where and why, as text to print.
+pub struct CompileError {
+    pub log: str
+}
+
+/// The tables of config symbols in the order they are searched, each with the type of its symbols
+/// or how that type is made from a symbol's `vartype`.
+@derive(Copy)
+priv enum Holds {
+    Type { ty: u32 }
+    Wrapped { kind: TypeKind }
+}
+
+const CONFIG_TABLES: [(str, Holds); 33] = [
+    ("loc", .Type { ty: LOC }), ("npc", .Type { ty: NPC }), ("obj", .Type { ty: NAMEDOBJ }),
+    ("component", .Type { ty: COMPONENT }), ("interface", .Type { ty: INTERFACE }),
+    ("overlayinterface", .Type { ty: OVERLAYINTERFACE }), ("fontmetrics", .Type { ty: FONTMETRICS }),
+    ("category", .Type { ty: CATEGORY }), ("hunt", .Type { ty: HUNT }), ("inv", .Type { ty: INV }), ("idk", .Type { ty: IDKIT }),
+    ("mesanim", .Type { ty: MESANIM }), ("param", .Wrapped { kind: .Param }), ("seq", .Type { ty: SEQ }),
+    ("spotanim", .Type { ty: SPOTANIM }), ("varp", .Wrapped { kind: .Varp }), ("varn", .Wrapped { kind: .Varn }),
+    ("vars", .Wrapped { kind: .Vars }), ("stat", .Type { ty: STAT }), ("locshape", .Type { ty: LOCSHAPE }),
+    ("movespeed", .Type { ty: MOVESPEED }), ("npc_mode", .Type { ty: NPC_MODE }), ("npc_stat", .Type { ty: NPC_STAT }),
+    ("model", .Type { ty: MODEL }), ("synth", .Type { ty: SYNTH }), ("midi", .Type { ty: MIDI }), ("jingle", .Type { ty: JINGLE }),
+    ("varbit", .Wrapped { kind: .Varbit }), ("enum", .Type { ty: ENUM }), ("struct", .Type { ty: STRUCT }),
+    ("dbcolumn", .Wrapped { kind: .Column }), ("dbrow", .Type { ty: DBROW }), ("dbtable", .Type { ty: DBTABLE }),
+]
+
+/// Compiles sources that are already in memory. The first files win when two define one script.
+pub fn compile_sources(move sources: Vec<Source>, symbols: Symbols, options: Options) -> Compiled fails { CompileError } {
+    let c = compiler_new(options.features)
+    run(mut c, move sources, symbols, options) catch {
+        Stop { message } => fail CompileError { log: "$message\n" }
+        _ => ?
+    }
+}
+
+priv fn run(mut c: Compiler, move sources: Vec<Source>, symbols: Symbols, options: Options) -> Compiled fails { Stop, CompileError } {
+    load_symbols(mut c, symbols, options.check_pointers)?
+    c.files = sources
+    let log: str = ""
+    let parsed: Vec<Span> = []
+    c.expansions = Vec.filled(c.files.len(), [])
+    for i in 0..c.files.len() {
+        c.file = i.to_u32()
+        if options.features.macros && c.files[i].path.ends_with(".macro") { read_macros(mut c) }
+    }
+    for i in 0..c.files.len() {
+        c.file = i.to_u32()
+        parsed.push(if c.files[i].path.ends_with(".rs2") { parse_source(mut c, options.features.macros) } else { Span {} })
+    }
+    finish_phase(mut c, mut log)?
+
+    for i in 0..parsed.len() {
+        c.file = i.to_u32()
+        declare_file(mut c, parsed[i])
+    }
+    add_secondary_commands(mut c)
+    for i in 0..parsed.len() {
+        c.file = i.to_u32()
+        check_file(mut c, parsed[i])
+    }
+    finish_phase(mut c, mut log)?
+
+    for i in 0..parsed.len() {
+        c.file = i.to_u32()
+        generate_file(mut c, parsed[i])
+    }
+    finish_phase(mut c, mut log)?
+
+    if c.effects.len() == 1 { return Compiled { scripts: [], log } }
+    check_pointers(mut c)?
+    finish_phase(mut c, mut log)?
+
+    let by_id: Vec<(i32, u64)> = []
+    for s in 0..c.scripts.len() {
+        if !is_excluded(c.files[c.scripts[s].file.to_u64()].path, options.exclude_paths) {
+            by_id.push((symbol(c, c.scripts[s].symbol).id, s))
+        }
+    }
+    by_id.sort_by { a, b => a.0.cmp(b.0) }
+    let scripts: Vec<Script> = []
+    for (id, s) in by_id {
+        let bytes = assemble(mut c, s)
+        // Of scripts with one id, such as those without any, the last one stays.
+        if scripts.len() > 0 && scripts[scripts.len() - 1].id == id { scripts.truncate(scripts.len() - 1) }
+        scripts.push(Script { id, bytes })
+    }
+    finish_phase(mut c, mut log)?
+    Compiled { scripts, log }
+}
+
+priv fn is_excluded(path: str, excluded: Vec<str>) -> bool {
+    for e in excluded {
+        if path == e || (path.starts_with(e) && path[e.len()..].starts_with("/")) { return true }
+    }
+    false
+}
+
+/// Parses the current file.
+priv fn parse_source(mut c: Compiler, with_macros: bool) -> Span {
+    let src = if with_macros { expand_macros(mut c) } else { c.files[c.file.to_u64()].text.clone() }
+    if c.expansion_failed { return Span {} }
+    let lexed = lex(src)
+    let errors = lexed.errors
+    let p = Parser { src, tokens: lexed.tokens }
+    let scripts = parse_file(mut p, mut c.tree, mut c.names) catch { Unparsable {} => {
+        c.tree.open.clear()
+        let t = p.tokens[p.at]
+        if !p.too_deep {
+            let found = syntax_errors(move p.src, Lexed { tokens: p.tokens, errors }, c.file)
+            if found.len() > 0 {
+                c.log.append_move(move found)
+                return Span {}
+            }
+        }
+        let text = if p.too_deep { "nested too deeply []" } else { "unexpected token []" }
+        c.log.push(Diagnostic { severity: .Syntax, file: c.file, line: t.line, col: t.col + 1, text })
+        return Span {}
+    } }
+    for e in errors { c.log.push(unread_text(p.src, e, c.file)) }
+    scripts
+}
+
+/// Moves what a phase reported to `log`, and stops if there are errors among it.
+priv fn finish_phase(mut c: Compiler, mut log: str) fails { CompileError } {
+    let failed = has_errors(c)
+    print_diagnostics(c, mut log)
+    c.log.clear()
+    if failed { fail CompileError { log: log.clone() } }
+}
+
+priv fn load_symbols(mut c: Compiler, symbols: Symbols, with_pointers: bool) fails { Stop } {
+    for x in symbols.commands {
+        let name = intern(mut c.names, x.name)
+        if !c.command_ids.contains(name) { c.command_ids.insert(name, x.id) }
+        if !with_pointers || (x.require.len() == 0 && x.set.len() == 0 && x.corrupt.len() == 0) { continue }
+        let first = Effects {
+            required: parse_pointers(x.require)?
+            sets: parse_pointers(x.set)?
+            corrupts: parse_pointers(x.corrupt)?
+            conditional: x.conditional
+        }
+        let second = Effects {
+            required: parse_pointers(x.require2)?
+            sets: parse_pointers(x.set2)?
+            corrupts: parse_pointers(x.corrupt2)?
+            conditional: x.conditional
+        }
+        add_effects(mut c, name, first)
+        if second.required != 0 || second.sets != 0 || second.corrupts != 0 {
+            let dotted = intern(mut c.names, ".${x.name}")
+            add_effects(mut c, dotted, second)
+        }
+    }
+    for x in symbols.scripts {
+        let name = intern(mut c.names, x.name)
+        if !c.script_ids.contains(name) { c.script_ids.insert(name, x.id) }
+    }
+    for x in symbols.constants { add_constant(mut c, x.name, x.value)? }
+    let f = c.features
+    for (table, holds) in CONFIG_TABLES {
+        let .Some(list) = symbols.configs.get_view_str(table) else { continue }
+        if (table == "enum" && !f.enums) || (table == "struct" && !f.structs) { continue }
+        if table.starts_with("db") && !f.dbtables { continue }
+        for i in 0..list.len() {
+            let x = list[i]
+            let ty = match holds {
+                .Type { ty } => ty
+                .Wrapped { kind } => {
+                    let inner = parse_types(mut c, x.vartype)?
+                    wrapped(mut c.types, mut c.names, kind, inner)
+                }
+            }
+            add_config(mut c, ty, x.name, x.id, x.protect)?
+            if table == "overlayinterface" { c.overlays.insert(fold_text(x.name)) }
+        }
+    }
+}
+
+priv fn add_effects(mut c: Compiler, command: u32, e: Effects) {
+    c.effects_of.insert(command, c.effects.len().to_u32())
+    c.effects.push(e)
+}
+
+priv fn parse_pointers(list: str) -> u32 fails { Stop } {
+    let set: u32 = 0
+    if list.len() == 0 || list == "none" { return set }
+    for name in list.split(",") {
+        let bit = pointer_named(name)
+        if bit == 0 { fail Stop { message: "Invalid pointer name: $name." } }
+        set |= bit
+    }
+    set
+}
+
+priv fn parse_types(mut c: Compiler, list: str) -> u32 fails { Stop } {
+    if list.len() == 0 { return UNIT }
+    let parts: Vec<u32> = []
+    for name in list.split(",") {
+        let ty = find_type(c.types, intern(mut c.names, name))
+        if ty == NO_TYPE { fail Stop { message: "Unable to find type: '$name'." } }
+        parts.push(ty)
+    }
+    tuple_of(mut c.types, mut c.names, parts)
+}
+
+/// Declares the `.name` form of every command that has pointers of its own for it.
+priv fn add_secondary_commands(mut c: Compiler) {
+    let names = c.effects_of.keys()
+    for name in names {
+        let text = text_of(c, name)
+        if !text.starts_with(".") || text.len() == 1 { continue }
+        let base = find_script(c, COMMAND, intern(mut c.names, text[1..]))
+        if base == 0 { continue }
+        let s = symbol(c, base)
+        let _ = declare_script(mut c, COMMAND, name, s.params, s.returns)
+    }
+}

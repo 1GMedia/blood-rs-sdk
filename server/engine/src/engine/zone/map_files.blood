@@ -1,0 +1,239 @@
+namespace engine
+
+/// An npc of the map.
+@derive(Copy, Eq, Show)
+pub struct NpcSpawn {
+    pub at: Coord
+    pub kind: i32
+}
+
+/// What the floor of a tile says about it.
+priv const BLOCKED: u8 = 1
+priv const BRIDGE: u8 = 2
+priv const ROOFED: u8 = 4
+
+priv const SIDE: i32 = 64
+priv const LEVELS: i32 = 4
+
+/// The four packed files of one map square. A missing one is empty.
+pub struct MapSquare {
+    /// In map squares.
+    pub x: i32
+    pub z: i32
+    pub land: Vec<u8>
+    pub locs: Vec<u8> = []
+    pub npcs: Vec<u8> = []
+    pub objs: Vec<u8> = []
+}
+
+/// A failure to read a map archive.
+@derive(Show)
+pub struct BadMap { pub reason: str }
+
+/// Reads the packed maps of `pack_dir`, from its archive or else from its directory of files.
+pub fn read_maps(pack_dir: str) -> Vec<MapSquare> needs { std.sys.Fs } fails { std.sys.IoError, BadMap } {
+    let path = "$pack_dir/.cache/maps-server.zip"
+    if !std.sys.Fs.exists(path)? { return read_map_dir("$pack_dir/server/maps")? }
+    let limits = zip.Options { max_entries: 1 << 20, max_archive_bytes: 1 << 32, max_entry_bytes: 1 << 32, max_inflated_bytes: 1 << 32 }
+    let bytes = std.sys.Fs.read(path)?
+    let archive = zip.Archive.from_bytes_with(bytes, limits) catch { e => fail BadMap { reason: "$path: $e" } }
+    let out: Vec<MapSquare> = []
+    for entry in archive.entries() {
+        let .Some((x, z)) = square_of(entry.path) else { continue }
+        let name = "${x}_$z"
+        let square = MapSquare { x, z, land: [] }
+        for kind in ["m", "l", "n", "o"] {
+            if archive.find("$kind$name").is_none() { continue }
+            let data = archive.bytes("$kind$name", limits) catch { e => fail BadMap { reason: "$path: $kind$name: $e" } }
+            square.set_file(kind, data)
+        }
+        out.push(square)
+    }
+    out
+}
+
+priv fn read_map_dir(dir: str) -> Vec<MapSquare> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(dir)?]
+    names.sort()
+    let out: Vec<MapSquare> = []
+    for n in names {
+        let .Some((x, z)) = square_of(n) else { continue }
+        let square = MapSquare { x, z, land: [] }
+        for kind in ["m", "l", "n", "o"] {
+            let path = "$dir/$kind${x}_$z"
+            if std.sys.Fs.exists(path)? { square.set_file(kind, std.sys.Fs.read(path)?) }
+        }
+        out.push(square)
+    }
+    out
+}
+
+pub fn MapSquare.set_file(mut m: MapSquare, kind: str, move data: Vec<u8>) {
+    match kind {
+        "m" => m.land = data
+        "l" => m.locs = data
+        "n" => m.npcs = data
+        _ => m.objs = data
+    }
+}
+
+/// The square of a land file's name, like `m50_50`.
+priv fn square_of(name: str) -> Option<(i32, i32)> {
+    let parts = name.split("_")
+    if parts.len() != 2 || !parts[0].starts_with("m") { return .None }
+    let x = number_in(parts[0][1..])?
+    let z = number_in(parts[1])?
+    if x < 0 || x > 255 || z < 0 || z > 255 { return .None }
+    .Some((x.to_i32(), z.to_i32()))
+}
+
+priv fn number_in(text: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(text)
+    n
+}
+
+/// Zones listed one to a line as `level_squarex_squarez_x_z`, with `//` comments. Also returns the
+/// lines that name no zone.
+pub fn parse_zone_list(text: str) -> (std.Set<i32>, Vec<str>) {
+    let zones: std.Set<i32> = std.Set.new()
+    let bad: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        let n: Vec<i32> = []
+        for part in line.split("_") { if number_in(part) is .Some(v) && v >= 0 && v < 256 { n.push(v.to_i32()) } }
+        if n.len() != 5 || n[3] % 8 != 0 || n[4] % 8 != 0 { bad.push(line.clone()) }
+        if n.len() == 5 { let _ = zones.insert(zone_index(Coord { level: n[0], x: (n[1] << 6) + n[3], z: (n[2] << 6) + n[4] })) }
+    }
+    (zones, bad)
+}
+
+pub fn Ground.is_multiway(g: Ground, at: Coord) -> bool { g.multiway.contains(zone_index(at)) }
+
+pub fn Ground.is_free(g: Ground, x: i32, z: i32) -> bool { g.free.contains(zone_index(Coord { level: 0, x, z })) }
+
+/// Whether a free world has the tile's floor and locs: its own zones and one tile around them.
+priv fn Ground.has_floor(g: Ground, x: i32, z: i32) -> bool {
+    g.rules.members || g.is_free(x, z) || g.is_free(x + 1, z) || g.is_free(x - 1, z) || g.is_free(x, z + 1) || g.is_free(x, z - 1)
+}
+
+priv fn tile_of(packed: i32) -> Coord { Coord { level: (packed >> 12) & 3, x: (packed >> 6) & 63, z: packed & 63 } }
+
+priv fn tile_number(t: Coord) -> u64 { ((t.level << 12) | (t.x << 6) | t.z).to_u64() }
+
+/// Puts a map square's floor, locs and items in the world. Returns the npcs to add, and what the
+/// files name that does not exist.
+pub fn Ground.load_square(mut g: Ground, cache: rscache.Cache, m: MapSquare) -> (Vec<NpcSpawn>, Vec<str>) {
+    let base = Coord { level: 0, x: m.x << 6, z: m.z << 6 }
+    let faults: Vec<str> = []
+    let npcs: Vec<NpcSpawn> = []
+    let teller = if g.rules.exchange { -1 } else { cache.npcs.id_of("grand_exchange_teller") }
+
+    let p = rsio.Packet.of(m.npcs)
+    while p.available() > 0 {
+        let tile = tile_of(p.g2())
+        let at = Coord { level: tile.level, x: base.x + tile.x, z: base.z + tile.z }
+        for _ in 0..p.g1() {
+            let id = p.g2()
+            if (!g.rules.members && !g.is_free(at.x, at.z)) || id == teller { continue }
+            let .Some(kind) = cache.npcs.get(id) else {
+                faults.push("Invalid npc type $id in map m${m.x}_${m.z}.jm2")
+                continue
+            }
+            if kind.members && !g.rules.members { continue }
+            npcs.push(NpcSpawn { at, kind: id })
+        }
+    }
+
+    let p = rsio.Packet.of(m.objs)
+    while p.available() > 0 {
+        let tile = tile_of(p.g2())
+        let at = Coord { level: tile.level, x: base.x + tile.x, z: base.z + tile.z }
+        for _ in 0..p.g1() {
+            let id = p.g2()
+            let count = p.g1()
+            if !g.rules.members && !g.is_free(at.x, at.z) { continue }
+            let .Some(kind) = cache.objs.get(id) else {
+                faults.push("Invalid obj type $id in map m${m.x}_${m.z}.jm2")
+                continue
+            }
+            if kind.members && !g.rules.members { continue }
+            let _ = g.place_obj(Obj.new(at, .Respawn, id, count))
+        }
+    }
+
+    let floor = read_floor(m.land)
+    g.load_floor(floor, base)
+    g.load_locs(cache, floor, m, mut faults)
+    (npcs, faults)
+}
+
+priv fn read_floor(land: [u8]) -> Vec<u8> {
+    let flags: Vec<u8> = Vec.filled((LEVELS * SIDE * SIDE).to_u64(), 0)
+    let p = rsio.Packet.of(land)
+    for i in 0..flags.len() {
+        loop {
+            let code = p.g1()
+            if code == 0 { break }
+            if code == 1 {
+                p.skip(1)
+                break
+            }
+            if code <= 49 { p.skip(1) } else if code <= 81 { flags[i] = (code - 49).to_u8() }
+        }
+    }
+    flags
+}
+
+/// The level whose walkers a tile concerns: one lower under a bridge, so -1 for none.
+priv fn walked_level(floor: [u8], tile: Coord) -> i32 {
+    let above = floor[tile_number(Coord { level: 1, ..tile })]
+    if above & BRIDGE != 0 { tile.level - 1 } else { tile.level }
+}
+
+priv fn Ground.load_floor(mut g: Ground, floor: [u8], base: Coord) {
+    for i in 0..floor.len() {
+        let tile = tile_of(i.to_i32())
+        let x = base.x + tile.x
+        let z = base.z + tile.z
+        if !g.has_floor(x, z) { continue }
+        // Every zone has one of these tiles.
+        if tile.x % 7 == 0 && tile.z % 7 == 0 { g.collision.allocate(x, z, tile.level) }
+        if floor[i] & ROOFED != 0 { g.collision.change(x, z, tile.level, routefinder.flag.ROOF, .Add) }
+        if floor[i] & BLOCKED == 0 { continue }
+        let level = walked_level(floor, tile)
+        if level >= 0 { g.collision.change(x, z, level, routefinder.flag.FLOOR, .Add) }
+    }
+}
+
+@overflow(wrap)
+priv fn Ground.load_locs(mut g: Ground, cache: rscache.Cache, floor: [u8], m: MapSquare, mut faults: Vec<str>) {
+    let p = rsio.Packet.of(m.locs)
+    let booth = if g.rules.exchange { -1 } else { cache.locs.id_of("grand_exchange_booth") }
+    let id = -1i32
+    loop {
+        let step = p.gsmart_unsigned()
+        if step == 0 { break }
+        id += step
+        let packed = 0i32
+        loop {
+            let next = p.gsmart_unsigned()
+            if next == 0 { break }
+            packed += next - 1
+            let info = p.g1()
+            let tile = tile_of(packed)
+            let at = Coord { level: walked_level(floor, tile), x: (m.x << 6) + tile.x, z: (m.z << 6) + tile.z }
+            if at.level < 0 || !g.has_floor(at.x, at.z) { continue }
+            let .Some(kind) = cache.locs.get(id) else {
+                faults.push("Invalid loc type $id in map m${m.x}_${m.z}.jm2")
+                continue
+            }
+            let look = LocLook.new(id, info >> 2, info & 3)
+            if kind.blockwalk { g.block_loc(kind, look, at, .Add) }
+            if kind.active == 0 && id != booth { continue }
+            let key = g.place_loc(Loc.new(at, kind.width, kind.length, .Respawn, id, look.shape, look.angle))
+            // As something changed, so that clients hear of it: they have the booth on their map.
+            if id == booth { g.redefine_loc(key, cache.locs.id_of("banktable")) }
+        }
+    }
+}

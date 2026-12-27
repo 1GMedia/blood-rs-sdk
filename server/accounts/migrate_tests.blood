@@ -1,0 +1,113 @@
+namespace accounts
+
+test "migration texts are the ones existing databases recorded" {
+    // From a database Prisma migrated.
+    let recorded: Vec<(str, str)> = [
+        ("20251229170623_clean", "4498e8532627e9b922a4698296495733343385d5a349a7f6435138075eb8b34f"),
+        ("20260208000000_hiscore_playtime_and_outfit", "c3c5874356c9a7c1f79c682b5e3381cacd5f23bfbb099942c18ec334ec820908"),
+        ("20260228000000_hiscore_bank", "2e9a87787c00476f3b78c0920fb8738d7c90415a559301bb13378d7e602a4ee1"),
+        ("20260721000000_player_telemetry", "09d93f97cd03a790e0dd3ee10ab911c42c858522a00f23bb0a5444d3976b7eb2"),
+        ("20260721120000_telemetry_segments", "ef30f1bc51e8015e02b6d8f088c086c45c60171505b047dc1f5efbdbad0ca5b7"),
+        ("20260802000000_koth_capture", "837a11d8b58659768556815ed65903d962ab27e9b951173a0d08f1b2f9a85838"),
+        ("20260926000000_runite_mine", "c6913c682996c5b56ae93bc3ec8ed4ee99de76246dbeb814123b59c793855efa"),
+        ("20260926010000_hiscore_outfit_appearance", "6e166ee4fc3d1d2cbde861b19b201e371143a27ba1273b54411fb1397f79890e"),
+        ("20261011000000_hiscore_rank_indexes", "b44d74a295b0fdda362cfdffb6eb97ecce1e4944a37177d57284919dd2e18ef2"),
+        ("20261022000000_hiscore_playtime_ms", "b7f62dd1868106db8dd755da9178c73e7697813d1b3a77c6ac1e6486c5e60e30"),
+        ("20261022010000_hiscore_normalized_rank", "ebc14c3bc32dbdff07d194c3bbd11ebd1b5ff6ad011cd99d8d6cbbc8eb60cba7"),
+        ("20261215000000_account_ironman", "57508e41594eff69c13ce5e68ce3c2b3880cac651fdeb9037844a517396886fc"),
+        ("20261216000000_hiscore_relogs", "d0e067f7b0908ec0297adeed92655f0e89e83e01469b3939ffdd5fe305ec3200"),
+        ("20261216010000_account_relogs", "381dc4944e39412167bbd131aea9d4b71fa4b1f4a41e4d127aa12005e015c20d"),
+    ]
+    let ours = migrations()
+    assert ours.len() == recorded.len()
+    for i in 0..ours.len() {
+        assert ours[i].name == recorded[i].0
+        assert sha256_hex(ours[i].sql) == recorded[i].1
+    }
+}
+
+test "migrations build the schema once and record themselves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("migrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "db.sqlite")
+        let started: Vec<str> = []
+        {
+            let db = open_db(path, 100)?
+            defer bsqlite.Database.close(move db)
+            assert pending_migrations(migration_records(mut db)?, migrations()) is .None
+            let applied = apply_migrations(mut db, migrations(), { name => started.push(name.clone()) })?
+            assert applied.len() == 14
+            assert started == applied
+        }
+        let db = open_db(path, 100)?
+        defer bsqlite.Database.close(move db)
+        assert apply_migrations(mut db, migrations(), { _ => () })?.is_empty()
+        assert pending_migrations(migration_records(mut db)?, migrations()) == .Some([])
+        let rows = db_query(mut db, "SELECT count(*), sum(applied_steps_count), min(length(id)), min(finished_at >= started_at) FROM _prisma_migrations WHERE logs IS NULL", [])?
+        assert cell_int(rows, 0, 0) == 14
+        assert cell_int(rows, 0, 1) == 14
+        assert cell_int(rows, 0, 2) == 36
+        assert cell_int(rows, 0, 3) == 1
+        let columns = db_query(mut db, "SELECT profile, playtime_ms, relogs FROM hiscore", [])?
+        assert columns.is_empty()
+    }
+}
+
+priv fn migrate_refusal(mut db: bsqlite.Database, plan: Vec<Migration>) -> Option<MigrateError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    try {
+        let _ = apply_migrations(mut db, plan, { _ => () })?
+        .None
+    } catch {
+        MigrateError.NotEmpty => .Some(.NotEmpty),
+        MigrateError.Unfinished { name, started_ms } => .Some(.Unfinished { name, started_ms }),
+        MigrateError.Failed { name, why } => .Some(.Failed { name, why }),
+        _ => ?
+    }
+}
+
+test "a failed migration is recorded, undone where it can be, and blocks later ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("migrate-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open_db(std.path.join(dir.path(), "db.sqlite"), 100)?
+        defer bsqlite.Database.close(move db)
+        let plan: Vec<Migration> = [
+            Migration { name: "1_good", sql: "CREATE TABLE a(x INTEGER);" },
+            Migration { name: "2_bad", sql: "BEGIN IMMEDIATE; CREATE TABLE b(x INTEGER); INSERT INTO nope VALUES(1); COMMIT;" },
+        ]
+        assert migrate_refusal(mut db, plan)? is .Some(.Failed { .. })
+        assert db_query(mut db, "SELECT name FROM sqlite_master WHERE name = 'b'", [])?.is_empty()
+        assert !db_query(mut db, "SELECT name FROM sqlite_master WHERE name = 'a'", [])?.is_empty()
+        assert pending_migrations(migration_records(mut db)?, plan) is .None
+        assert migrate_refusal(mut db, plan)? is .Some(.Unfinished { .. })
+    }
+}
+
+test "a database with tables of its own is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("migrate-own")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open_db(std.path.join(dir.path(), "db.sqlite"), 100)?
+        defer bsqlite.Database.close(move db)
+        db_script(mut db, "CREATE TABLE mine(x INTEGER)")?
+        assert migrate_refusal(mut db, migrations())? == .Some(.NotEmpty)
+    }
+}
+
+test "dates are stored as UTC seconds and read back in every stored form" {
+    let at = std.time.Timestamp { ns: 1_798_362_669_689_000_000 }
+    assert db_date(at) == "2026-12-27 09:11:09"
+    assert parse_db_date(sql_text("2026-12-27 09:11:09")) == .Some(std.time.Timestamp { ns: 1_798_362_669_000_000_000 })
+    assert parse_db_date(sql_text("2026-12-27T09:11:09.689Z")) == .Some(at)
+    assert parse_db_date(.Int(1_798_362_669_689)) == .Some(at)
+    assert parse_db_date(sql_text("2026-12-27 09:11:09.689")) == .Some(at)
+    assert parse_db_date(sql_text("2026-12-27T09:11:09.689+00:00")) == .Some(at)
+    assert parse_db_date(sql_text("1970-01-02")) == .Some(std.time.Timestamp { ns: 86_400_000_000_000 })
+    assert parse_db_date(sql_text("9999-12-31 23:59:59")) == .Some(std.time.Timestamp { ns: i64.MAX })
+    assert db_date(std.time.Timestamp { ns: i64.MAX }) == "2262-04-11 23:47:16"
+    assert parse_db_date(sql_text("9999-99-31 23:59:59")) is .None
+    assert parse_db_date(sql_text("yesterday")) is .None
+    assert parse_db_date(.Null) is .None
+}

@@ -1,0 +1,126 @@
+namespace client
+
+/// How many squares away the camera sees.
+priv const REACH: i32 = 25
+
+/// Squares across the area it may see.
+priv const SPAN: u64 = 51
+
+/// Where the camera is and what it can see.
+pub struct View {
+    pub cam: Camera = Camera { sin_pitch: 0, cos_pitch: 0, sin_yaw: 0, cos_yaw: 0 }
+    x: i32 = 0
+    y: i32 = 0
+    z: i32 = 0
+    tile_x: i32 = 0
+    tile_z: i32 = 0
+    // The squares near enough to draw.
+    min_x: i32 = 0
+    max_x: i32 = 0
+    min_z: i32 = 0
+    max_z: i32 = 0
+    /// By eight pitches, 32 yaws and the offset in x and z: whether such a square may be on screen.
+    visible: Vec<bool> = []
+    /// Where the current pitch and yaw start in `visible`.
+    facing: u64 = 0
+    /// Whether to find the square under the mouse in the next frame.
+    picking: bool = false
+    pick_x: i32 = 0
+    pick_y: i32 = 0
+    /// The square that was found, or -1.
+    pub picked_x: i32 = -1
+    pub picked_z: i32 = -1
+}
+
+pub fn View.new() -> View { View { visible: Vec.filled(8 * 32 * SPAN * SPAN, true) } }
+
+/// Finds the ground square under (`x`, `y`) while drawing the next frame.
+pub fn View.pick_ground(mut v: View, x: i32, y: i32) {
+    v.picking = true
+    v.pick_x = x
+    v.pick_y = y
+    v.picked_x = -1
+    v.picked_z = -1
+}
+
+/// Whether the square `dx`, `dz` from the camera's, each counted from -`REACH`, may be on screen.
+@inline
+pub fn View.may_see(v: View, dx: i32, dz: i32) -> bool {
+    if dx < 0 || dz < 0 || dx > REACH * 2 || dz > REACH * 2 { return false }
+    v.visible[v.facing + dx.to_u64() * SPAN + dz.to_u64()]
+}
+
+/// Whether any of these squares may be on screen.
+pub fn View.sees(v: View, x0: i32, x1: i32, z0: i32, z1: i32) -> bool {
+    for x in max(x0, 0)..min(x1, REACH * 2) + 1 {
+        for z in max(z0, 0)..min(z1, REACH * 2) + 1 { if v.may_see(x, z) { return true } }
+    }
+    false
+}
+
+/// Works out which squares may be on a `width` by `height` screen for every way the camera can face.
+/// `distances` holds how high the camera is at each pitch.
+pub fn View.survey(mut v: View, r: Raster, distances: [i32], below: i32, above: i32, width: i32, height: i32) {
+    let side = SPAN + 2
+    let seen: Vec<bool> = Vec.with_capacity(9 * 32 * side * side)
+    for pitch in 0..9 {
+        for yaw in 0..32 {
+            let p = 128 + pitch * 32
+            let cam = Camera { sin_pitch: r.sin[p], cos_pitch: r.cos[p], sin_yaw: r.sin[yaw * 64], cos_yaw: r.cos[yaw * 64] }
+            for dx in -REACH - 1..REACH + 2 {
+                for dz in -REACH - 1..REACH + 2 {
+                    let visible = false
+                    let y = -below
+                    while y <= above && !visible {
+                        visible = cam.on_screen(dx * 128, distances[pitch] + y, dz * 128, width, height)
+                        y += 128
+                    }
+                    seen.push(visible)
+                }
+            }
+        }
+    }
+    v.visible = Vec.filled(8 * 32 * SPAN * SPAN, false)
+    for pitch in 0..8 {
+        for yaw in 0..32 {
+            for x in 0..SPAN - 1 {
+                for z in 0..SPAN - 1 {
+                    let visible = false
+                    for at in 0..9 {
+                        let cell = (x + at / 3) * side + z + at % 3
+                        for p in pitch..pitch + 2 {
+                            let start = p * 32 * side * side
+                            if seen[start + yaw * side * side + cell] || seen[start + (yaw + 1) % 31 * side * side + cell] { visible = true }
+                        }
+                        if visible { break }
+                    }
+                    v.visible[((pitch * 32 + yaw) * SPAN + x) * SPAN + z] = visible
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Camera.on_screen(cam: Camera, x: i32, y: i32, z: i32, width: i32, height: i32) -> bool {
+    let px = (z * cam.sin_yaw + x * cam.cos_yaw) >> 16
+    let across = (z * cam.cos_yaw - x * cam.sin_yaw) >> 16
+    let pz = (y * cam.sin_pitch + across * cam.cos_pitch) >> 16
+    let py = (y * cam.cos_pitch - across * cam.sin_pitch) >> 16
+    if pz < NEAR || pz > FAR { return false }
+    let sx = width / 2 + (px << 9) / pz
+    let sy = height / 2 + (py << 9) / pz
+    sx >= 0 && sx <= width && sy >= 0 && sy <= height
+}
+
+/// Turns a position relative to the camera to face it.
+@inline
+@overflow(wrap)
+pub fn Camera.see(cam: Camera, x: i32, y: i32, z: i32) -> Point {
+    let across = (z * cam.cos_yaw - x * cam.sin_yaw) >> 16
+    Point {
+        x: (z * cam.sin_yaw + x * cam.cos_yaw) >> 16
+        y: (y * cam.cos_pitch - across * cam.sin_pitch) >> 16
+        z: (y * cam.sin_pitch + across * cam.cos_pitch) >> 16
+    }
+}

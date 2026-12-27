@@ -1,0 +1,71 @@
+namespace packer
+
+priv const TITLE_FONTS: [str; 4] = ["b12_full", "p11_full", "p12_full", "q8_full"]
+priv const TITLE_IMAGES: [str; 4] = ["logo", "runes", "titlebox", "titlebutton"]
+
+/// Writes the sprites called `name` to `<dir>/<as_name>.png`.
+priv fn unpack_picture(jag: rsio.Jagfile, name: str, dir: str, as_name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    rscache.unpack_sprites(jag, name, dir, as_name) catch {
+        rscache.SheetSize { columns, rows, count } => {
+            log(.Error, "wrong spritesheet size! you may have to manually define its dimensions: $columns x $rows != $count")
+        }
+        std.sys.IoError { path, kind } => fail io_error(std.sys.IoError { path, kind })
+        e => fail PackError { message: "$dir/$as_name.png: $e" }
+    }
+}
+
+/// Writes the title screen's picture, fonts and sprites.
+pub fn unpack_title() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let src = Settings.load()?.src
+    let title = read_cache_jag(open_client_cache(UNPACK_DIR)?, 1)?
+    if title.has("title.dat") { write_bytes("$src/binary/title.jpg", read_entry(title, "title.dat")?.data.view_of())? }
+    for name in TITLE_FONTS { unpack_picture(title, name, "$src/fonts", name)? }
+    for name in TITLE_IMAGES { unpack_picture(title, name, "$src/title", name)? }
+}
+
+pub fn unpack_textures() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let src = Settings.load()?.src
+    let jag = read_cache_jag(open_client_cache(UNPACK_DIR)?, 6)?
+    let ids = Ids.load("texture", src)?
+    for id in 0..TEXTURES {
+        let name = ids.name_or_set(id, "$id")
+        unpack_picture(jag, "$id", "$src/textures", name)?
+    }
+    ids.save(src)?
+}
+
+/// Writes the game's sprites. The pieces of the frame around the game are joined into `back.png`.
+pub fn unpack_media() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let dir = "${Settings.load()?.src}/sprites"
+    let media = read_cache_jag(open_client_cache(UNPACK_DIR)?, 4)?
+    let back = rscache.blank_sheet(BACK_SIZE.0, BACK_SIZE.1)
+    let pieces: Set<str> = Set.new()
+    for piece in BACK_PIECES {
+        pieces.insert(piece.name.clone())
+        let sprites = rscache.read_sprites(media, piece.name)
+        if sprites.is_empty() { fail PackError { message: "Unable to unpack ${piece.name}" } }
+        rscache.blit(mut back, sprites[0].image(), piece.x, piece.y)
+    }
+    write_picture("$dir/back.png", back)?
+
+    for entry in media.entries {
+        let file = if entry.name.is_empty() { rsio.known_name(entry.hash) } else { entry.name.clone() }
+        if file.is_empty() {
+            log(.Warn, "The cache holds a sprite file without a known name, hash ${entry.hash}")
+            continue
+        }
+        let name = stem(file, ".dat")
+        if pieces.contains(name) {
+            if exists("$dir/$name.png")? { remove_file("$dir/$name.png")? }
+            continue
+        }
+        unpack_picture(media, name, dir, name)?
+    }
+}
+
+priv fn write_picture(path: str, picture: image.Image) needs { std.sys.Fs } fails { PackError } {
+    rscache.write_png(path, picture) catch {
+        std.sys.IoError { path: at, kind } => fail io_error(std.sys.IoError { path: at, kind })
+        e => fail PackError { message: "$path: $e" }
+    }
+}

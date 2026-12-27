@@ -1,0 +1,54 @@
+namespace accounts
+
+priv fn sample_items() -> Vec<MarketItem> {
+    let names: Vec<str> = ["Rune scimitar", "Mithril scimitar", "Adamant platebody", "Blue dragonhide body", "Dragon dagger(p)", "Rune sword", "Rune 2h sword", "Oak logs", "Lobster", "Rune", "Rune arrow", "Rune scimitar"]
+    [MarketItem { id: i.to_i64() + 1, name: names[i].clone(), base_price: 1 } for i in 0..names.len()]
+}
+
+priv fn found_ids(s: ItemSearch, text: str, sort: MarketSort) -> Vec<i64> { [m.id for m in s.find(text, sort)] }
+
+test "item search ranks exact, phrase and near matches with fixed ties" {
+    let s = ItemSearch.new(sample_items())
+    assert s.find("Rune", .Relevance)[0].name == "Rune"
+    assert found_ids(s, "rune scmitar", .Relevance) == [1, 12]
+    assert s.find("runesword", .Relevance)[0].name == "Rune sword"
+    assert s.find("rune nonexistent", .Relevance).is_empty()
+    assert s.find("zx", .Relevance).is_empty()
+}
+
+test "item search knows the usual nicknames" {
+    let s = ItemSearch.new(sample_items())
+    let cases: Vec<(str, str)> = [
+        ("rscim", "Rune scimitar"),
+        ("addy pl8", "Adamant platebody"),
+        ("mith scim", "Mithril scimitar"),
+        ("blue d hide body", "Blue dragonhide body"),
+        ("dds", "Dragon dagger(p)"),
+        ("r2h", "Rune 2h sword"),
+        ("lobbies", "Lobster"),
+        ("ÓAK LOG", "Oak logs"),
+    ]
+    for (text, name) in cases { assert s.find(text, .Relevance)[0].name == name }
+}
+
+test "item search sorts by name both ways and lists everything for no text" {
+    let s = ItemSearch.new(sample_items())
+    let names = [m.name.clone() for m in s.find("rune", .Name)]
+    assert names == ["Rune", "Rune 2h sword", "Rune arrow", "Rune scimitar", "Rune scimitar", "Rune sword"]
+    let back = [m.name.clone() for m in s.find("rune", .NameDesc)]
+    back.reverse()
+    assert back == names
+    assert s.find("", .Relevance).len() == 12
+    let logs: Vec<MarketItem> = [MarketItem { id: 1, name: "Logs", base_price: 1 }]
+    assert ItemSearch.new(logs).find("rscim", .Relevance).is_empty()
+}
+
+test "names compare as the web pages order them" {
+    let order: Vec<str> = ["a", "A", "a b", "a b c", "a-b", "ab", "aB", "Ab", "AB", "ab c"]
+    for i in 1..order.len() {
+        assert compare_names(order[i - 1], order[i]) is .Less
+        assert compare_names(order[i], order[i - 1]) is .Greater
+    }
+    assert compare_names("dds ab", "Dds aa") is .Greater
+    assert compare_names("x", "x") is .Equal
+}

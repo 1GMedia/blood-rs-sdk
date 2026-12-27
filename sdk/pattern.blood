@@ -1,0 +1,147 @@
+namespace sdk
+
+/// A name to look for: a regular expression that ignores case, as in `"tree"`, `"^oak$"` or
+/// `"ore|coal"`.
+///
+/// Item names such as "Cake (1/3)" hold characters that mean something in a regular expression. If
+/// nothing matches such a text as an expression, lookups try it as plain text.
+pub struct Pattern {
+    /// The text it was made from.
+    pub text: str
+    priv matcher: Option<regex.Matcher>
+}
+
+pub fn Pattern.new(text: str) -> Pattern {
+    let options = regex.CompileOptions { budget: .Runtime }
+    // An invalid expression still works as plain text.
+    let matcher = try { Option<regex.Matcher>.Some(regex.Matcher.compile("(?i)$text", options)?) } catch {
+        regex.Refused { .. } => .None,
+    }
+    Pattern { text: text.clone(), matcher }
+}
+
+/// Matches exactly `name`, ignoring case.
+pub fn Pattern.exactly(name: str) -> Pattern { Pattern.new("^${escape_pattern(name)}$$") }
+
+/// Matches any name that contains `text`, ignoring case. Nothing in `text` is special.
+pub fn Pattern.containing(text: str) -> Pattern { Pattern.new(escape_pattern(text)) }
+
+pub fn Pattern.matches(p: Pattern, name: str) -> bool {
+    match p.matcher {
+        .Some(m) => regex.is_match(m, name),
+        .None => contains_text(name, p.text),
+    }
+}
+
+/// `text` with every character that is special in a regular expression made plain.
+pub fn escape_pattern(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if is_pattern_char(c) { out.push("\\") }
+        out.push_scalar(c)
+    }
+    out
+}
+
+priv fn is_pattern_char(c: u32) -> bool {
+    for special in ".*+?^$${}()|[]\\".chars() { if special == c { return true } }
+    false
+}
+
+/// Whether `name` contains `text`, ignoring case.
+pub fn contains_text(name: str, text: str) -> bool { name.lower().contains(text.lower()) }
+
+/// Whether it's worth trying the pattern as plain text after it found nothing.
+priv fn Pattern.has_special(p: Pattern) -> bool { escape_pattern(p.text) != p.text }
+
+/// The name as the game shows it ("Acct 74e9ad") and as the player logs in ("acct_74e9ad").
+pub fn player_name_forms(name: str) -> Vec<str> {
+    let login = name.lower().replace(" ", "_")
+    if login == name { [login] } else { [name.clone(), login] }
+}
+
+/// Whether `text` occurs in the player's shown or login name, ignoring case.
+pub fn matches_player_name(text: str, name: str) -> bool {
+    any_form(name, { form => contains_text(form, text) })
+}
+
+priv fn any_form(name: str, matches: (str) -> bool) -> bool {
+    for form in player_name_forms(name) { if matches(form) { return true } }
+    false
+}
+
+/// Something in the world or in an inventory that lookups find by name.
+pub trait Named {
+    fn name_of(x: Self) -> str from {};
+    /// False only when the client knows there is no path to it.
+    fn is_reachable(x: Self) -> bool;
+}
+
+impl Named for InventoryItem {
+    fn name_of(x: Self) -> str { x.name.clone() }
+    fn is_reachable(_x: Self) -> bool { true }
+}
+impl Named for BankItem {
+    fn name_of(x: Self) -> str { x.name.clone() }
+    fn is_reachable(_x: Self) -> bool { true }
+}
+impl Named for ShopItem {
+    fn name_of(x: Self) -> str { x.name.clone() }
+    fn is_reachable(_x: Self) -> bool { true }
+}
+impl Named for NearbyNpc {
+    fn name_of(x: Self) -> str { x.name.clone() }
+    fn is_reachable(x: Self) -> bool { x.reachable ?? true }
+}
+impl Named for NearbyPlayer {
+    fn name_of(x: Self) -> str { x.name.clone() }
+    fn is_reachable(x: Self) -> bool { x.reachable ?? true }
+}
+impl Named for NearbyLoc {
+    fn name_of(x: Self) -> str { x.name.clone() }
+    fn is_reachable(x: Self) -> bool { x.reachable ?? true }
+}
+impl Named for GroundItem {
+    fn name_of(x: Self) -> str { x.name.clone() }
+    fn is_reachable(x: Self) -> bool { x.reachable ?? true }
+}
+
+/// The best match: something reachable before something that isn't, then the shortest name, then the
+/// first in the list. So "hopper" finds "Hopper" and not a nearer "Hopper controls".
+///
+/// If no match is reachable it still returns one. Check its `reachable` before walking to it.
+pub fn best_match<T: Named + std.Clone>(items: [T], pattern: Pattern) -> Option<T> {
+    match best_index(items, { name => pattern.matches(name) }) {
+        .Some(i) => return .Some(items[i].clone()),
+        .None => (),
+    }
+    if !pattern.has_special() { return .None }
+    best_index(items, { name => contains_text(name, pattern.text) }).map({ move i => items[i].clone() })
+}
+
+/// `best_match` for players, who are found by their login name too.
+pub fn best_player(players: [NearbyPlayer], pattern: Pattern) -> Option<NearbyPlayer> {
+    match best_index(players, { name => any_form(name, { form => pattern.matches(form) }) }) {
+        .Some(i) => return .Some(players[i].clone()),
+        .None => (),
+    }
+    if !pattern.has_special() { return .None }
+    best_index(players, { name => matches_player_name(pattern.text, name) }).map({ move i => players[i].clone() })
+}
+
+priv fn best_index<T: Named>(items: [T], matches: (str) -> bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..items.len() {
+        let item = items[i]
+        if !matches(Named.name_of(item)) { continue }
+        let better = match best {
+            .None => true,
+            .Some(b) => {
+                let (mine, theirs) = (Named.is_reachable(item), Named.is_reachable(items[b]))
+                if mine != theirs { mine } else { Named.name_of(item).len() < Named.name_of(items[b]).len() }
+            }
+        }
+        if better { best = .Some(i) }
+    }
+    best
+}

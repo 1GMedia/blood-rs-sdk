@@ -1,0 +1,40 @@
+namespace engine
+
+/// Notices when the world stops ticking while the rest of the server goes on.
+@derive(Copy)
+pub struct Watchdog {
+    priv tick: i32
+    /// When `tick` was first seen, in milliseconds.
+    priv since: u64
+    priv timeout_ms: u64
+}
+
+pub const STALL_MS: u64 = 60_000
+
+pub fn Watchdog.new(tick: i32, now_ms: u64, timeout_ms: u64) -> Watchdog { Watchdog { tick, since: now_ms, timeout_ms } }
+
+/// For how long the world has stood still, once that is too long.
+pub fn Watchdog.check(mut w: Watchdog, tick: i32, now_ms: u64) -> Option<u64> {
+    if tick != w.tick {
+        w.tick = tick
+        w.since = now_ms
+        return .None
+    }
+    let still = std.u64.saturating_sub(now_ms, w.since)
+    if still >= w.timeout_ms { .Some(still) } else { .None }
+}
+
+/// Watches the world from a thread of its own until `is_over`. When the world stalls it says so
+/// and calls `on_stall`, once.
+pub fn watch_world(read_tick: () -> i32, is_over: () -> bool, on_stall: () -> ()) needs { std.sys.Clock, std.sys.Stdio } {
+    let w = Watchdog.new(read_tick(), std.sys.Clock.now() / 1_000_000, STALL_MS)
+    while !is_over() {
+        std.time.sleep(std.time.millis(500))
+        let tick = read_tick()
+        if w.check(tick, std.sys.Clock.now() / 1_000_000) is .Some(still) {
+            std.sys.Stdio.eprintln("[watchdog] World stalled at tick $tick for ${still}ms; exiting for restart")
+            on_stall()
+            return
+        }
+    }
+}

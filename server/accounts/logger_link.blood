@@ -1,0 +1,128 @@
+/// The game world's side of the logger.
+namespace accounts
+
+pub struct LoggerLinkConfig {
+    /// Whether moderation logs are kept. Movement and runite are sent either way, because the map
+    /// and the hiscores show them.
+    pub enabled: bool
+    pub host: str = "localhost"
+    pub port: u16 = 43501
+    pub node_id: i64
+    pub profile: str
+}
+
+/// Times are in milliseconds since 1970.
+pub struct SessionEvent {
+    pub session: str
+    pub at: i64
+    pub coord: i32
+    pub text: str
+    pub kind: i32
+}
+
+pub struct WealthItem {
+    pub id: Option<i32>
+    pub name: Option<str>
+    pub count: i64
+}
+
+pub struct WealthEvent {
+    pub at: i64
+    pub session: str
+    pub coord: i32
+    pub kind: i32
+    pub items: Vec<WealthItem>
+    pub value: i64
+    /// Whoever got the items, and what they gave in return.
+    pub other_session: Option<str> = .None
+    pub other_items: Option<Vec<WealthItem>> = .None
+    pub other_value: Option<i64> = .None
+}
+
+pub struct MovementSample {
+    pub at: i64
+    pub username: str
+    pub session: Option<str>
+    pub x: i32
+    pub z: i32
+    pub level: i32
+    pub ip: Option<str>
+    pub total_xp: i64
+    /// Every skill as JSON text, when a level changed since the last sample.
+    pub skills: Option<str>
+}
+
+pub enum LoggerOrder {
+    Sessions { events: Vec<SessionEvent> }
+    Wealth { events: Vec<WealthEvent> }
+    Movement { samples: Vec<MovementSample> }
+    Runite { at: i64, username: str }
+    Report { session: str, coord: i32, offender: str, reason: i32 }
+    InputTrack { session: str, at: i64, data: Vec<u8> }
+}
+
+/// Carries orders to the logger until the channel closes or the task scope is cancelled. While the
+/// logger cannot be reached they are lost, as nothing in the game waits for them.
+pub fn run_logger_link(config: LoggerLinkConfig, orders: std.sync.Channel<LoggerOrder>)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } fails { std.sys.IoError } {
+    let link = Link.new(config.host, config.port)?
+    defer Link.close(mut link)
+    while !std.tasks.scope_cancelled() {
+        loop {
+            match orders.try_recv() {
+                .Ok(order) => if config.enabled || order is .Movement { .. } || order is .Runite { .. } {
+                    link.tell(logger_message(config, order, std.sys.Clock.wall().ns / 1_000_000))
+                }
+                .Err(.Closed) => return
+                .Err(.Empty) => break
+            }
+        }
+        let _ = link.wait(LINK_POLL_MS)?
+    }
+}
+
+priv fn text_or_null(s: Option<str>) -> str {
+    match s {
+        .Some(text) => json_quote(text)
+        .None => "null"
+    }
+}
+
+priv fn list(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+
+priv fn items_json(items: [WealthItem]) -> str {
+    let out: Vec<str> = []
+    for i in items {
+        let id = if i.id is .Some(id) { "\"id\":$id," } else { "" }
+        out.push("{$id\"name\":${text_or_null(i.name)},\"count\":${i.count}}")
+    }
+    list(out)
+}
+
+priv fn wealth_json(e: WealthEvent) -> str {
+    let other = ""
+    if e.other_session is .Some(session) { other.push(",\"recipient_session\":${json_quote(session)}") }
+    if e.other_items is .Some(items) { other.push(",\"recipient_items\":${items_json(items)}") }
+    if e.other_value is .Some(value) { other.push(",\"recipient_value\":$value") }
+    "{\"timestamp\":${e.at},\"session_uuid\":${json_quote(e.session)},\"coord\":${e.coord},\"event_type\":${e.kind},\"account_items\":${items_json(e.items)},\"account_value\":${e.value}$other}"
+}
+
+pub fn logger_message(c: LoggerLinkConfig, order: LoggerOrder, now: i64) -> str {
+    let world = "\"world\":${c.node_id},\"profile\":${json_quote(c.profile)}"
+    match order {
+        .Sessions { events } => {
+            let logs = ["{\"session_uuid\":${json_quote(e.session)},\"timestamp\":${e.at},\"coord\":${e.coord},\"event\":${json_quote(e.text)},\"event_type\":${e.kind}}" for e in events]
+            "\"type\":\"session_log\",$world,\"logs\":${list(logs)}"
+        }
+        .Wealth { events } => "\"type\":\"wealth_event\",$world,\"events\":${list([wealth_json(e) for e in events])}"
+        .Movement { samples } => {
+            let rows = ["{\"timestamp\":${s.at},\"username\":${json_quote(s.username)},\"session_uuid\":${text_or_null(s.session)},\"x\":${s.x},\"z\":${s.z},\"level\":${s.level},\"ip\":${text_or_null(s.ip)},\"total_xp\":${s.total_xp},\"skills\":${text_or_null(s.skills)}}" for s in samples]
+            "\"type\":\"player_telemetry\",$world,\"events\":${list(rows)}"
+        }
+        .Runite { at, username } => "\"type\":\"runite_mine\",$world,\"event\":{\"timestamp\":$at,\"profile\":${json_quote(c.profile)},\"username\":${json_quote(username)}}"
+        .Report { session, coord, offender, reason } =>
+            "\"type\":\"report\",$world,\"session_uuid\":${json_quote(session)},\"timestamp\":$now,\"coord\":$coord,\"offender\":${json_quote(offender)},\"reason\":$reason"
+        .InputTrack { session, at, data } =>
+            "\"type\":\"input_track\",\"session_uuid\":${json_quote(session)},\"timestamp\":$at,\"buf\":\"${std.enc.base64_str(data, .Standard)}\""
+    }
+}

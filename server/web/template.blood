@@ -1,0 +1,56 @@
+namespace web
+
+/// A value a page template can show.
+pub enum Field {
+    Number(i64)
+    Flag(bool)
+    Text(str)
+}
+
+priv fn Field.is_set(f: Field) -> bool {
+    match f {
+        .Number(n) => n != 0
+        .Flag(on) => on
+        .Text(t) => !t.is_empty()
+    }
+}
+
+priv fn Field.text(f: Field) -> str {
+    match f {
+        .Number(n) => "$n"
+        .Flag(on) => "$on"
+        .Text(t) => escape_html(t)
+    }
+}
+
+/// Fills in a page template. `<%= name %>` shows a field and `<% if (name) { %>` .. `<% } %>` keeps
+/// what it encloses when the field is set. Anything else between the marks, and a name there is no
+/// field for, shows nothing.
+pub fn fill_template(template: str, fields: [(str, Field)]) -> str {
+    let out = std.text.with_capacity(template.len() + 256)
+    // For every open `if`, whether its text shows.
+    let shown: Vec<bool> = [true]
+    let at: u64 = 0
+    while (try template.find_from("<%", at)) is .Ok(open) {
+        let visible = shown[shown.len() - 1]
+        if visible { out.push(template[at..open]) }
+        let .Ok(close) = (try template.find_from("%>", open + 2)) else { return out }
+        let code = template[open + 2..close].trim()
+        if code.starts_with("=") {
+            if visible && find_field(fields, code[1..].trim()) is .Some(f) { out.push(f.text()) }
+        } else if code.starts_with("if (") && code.ends_with(") {") {
+            let set = if find_field(fields, code[4..code.len() - 3].trim()) is .Some(f) { f.is_set() } else { false }
+            shown.push(visible && set)
+        } else if code == "}" && shown.len() > 1 {
+            shown.truncate(shown.len() - 1)
+        }
+        at = close + 2
+    }
+    if shown[shown.len() - 1] { out.push(template[at..]) }
+    out
+}
+
+priv fn find_field(fields: [(str, Field)], name: str) -> Option<Field> {
+    for (key, value) in fields { if key == name { return .Some(value.clone()) } }
+    .None
+}

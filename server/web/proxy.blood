@@ -1,0 +1,94 @@
+namespace web
+
+/// The status and chat endpoints of the SDK gateway, and the movement traces of the logger, for
+/// deployments where only this server is public.
+priv fn proxy_reply(config: Config, ask: Ask) -> Option<http.Response> needs { http.Client } {
+    if ask.is_at("/playertraces") { return .Some(traces(config, ask)) }
+    if ask.is_at("/status") {
+        return .Some(status_reply("${config.gateway_url}/status", "Failed to fetch gateway status", false))
+    }
+    let .Some((route, name)) = bot_route(ask.path) else { return .None }
+    if route == "status" {
+        return .Some(status_reply("${config.gateway_url}/status/$name", "Failed to fetch bot status from gateway", true))
+    }
+    let posts = route == "say" || route == "dm"
+    if ask.method is .Post != posts {
+        return .Some(json_reply(405, error_json("$route expects ${if posts { "POST" } else { "GET" }}")))
+    }
+    let req = if posts {
+        let kind = if ask.content_type.is_empty() { "application/json" } else { ask.content_type.clone() }
+        let made = (try http.ClientRequest.post("${config.gateway_url}/$route/$name${ask.search()}").with_bytes_body(ask.body.clone()).with_header("Content-Type", kind))
+        let .Ok(ready) = made else { return .Some(plain_reply(400, "Bad content type")) }
+        ready
+    } else { http.ClientRequest.new(ask.method, "${config.gateway_url}/$route/$name${ask.search()}") }
+    .Some(match (try http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: 15_000 }))) {
+        .Ok(up) => http.Response.bytes(up.status, up.body.clone())
+            .with_content_type(up.header("content-type") ?? "application/json")
+            .with_header("Access-Control-Allow-Origin", "*")
+        .Err(e) => json_reply(503, failure_json("Failed to reach gateway /$route", fetch_failure(e)))
+    })
+}
+
+/// The parts of `/state/<name>` and its like.
+priv fn bot_route(path: str) -> Option<(str, str)> {
+    let parts = path.split("/")
+    let whole = parts.len() == 3 || (parts.len() == 4 && parts[3].is_empty())
+    if !whole || parts[2].is_empty() { return .None }
+    match parts[1] {
+        "state" | "chat" | "say" | "dm" | "status" => .Some((parts[1].clone(), parts[2].clone()))
+        _ => .None
+    }
+}
+
+/// The gateway's JSON, indented.
+priv fn status_reply(url: str, failure: str, keep_status: bool) -> http.Response needs { http.Client } {
+    match (try http.Client.execute(http.ClientRequest.get(url))) {
+        .Err(e) => json_reply(503, failure_json(failure, fetch_failure(e)))
+        .Ok(up) => match (try std.json.Value.parse_bytes(up.body)) {
+            .Ok(v) => json_reply(if keep_status { up.status } else { 200 }, std.json.encode_pretty(v))
+            .Err(_) => json_reply(503, failure_json(failure, "Failed to parse JSON"))
+        }
+    }
+}
+
+priv const MAX_TRACES: u64 = 256 * 1024 * 1024
+
+/// The traces come compressed from the logger, which may need most of a minute to collect them.
+priv fn traces(config: Config, ask: Ask) -> http.Response needs { http.Client } {
+    let hours = encode_component(query_value(ask.query, "hours") ?? "24")
+    let limits = http.ClientTimeout { headers_ms: 55_000, idle_ms: 55_000, total_ms: 55_000 }
+    let req = http.ClientRequest.get("http://${config.logger_host}:${config.logger_port.to_u32() + 1}/traces?hours=$hours")
+        .with_timeout(limits)
+        .with_max_response_bytes(MAX_TRACES)
+    if (try http.Client.execute(req)) is .Ok(up) && up.is_ok() {
+        return http.Response.bytes(200, up.body.clone())
+            .with_content_type("application/json")
+            .with_header("Content-Encoding", "gzip")
+            .with_header("Access-Control-Allow-Origin", "*")
+    }
+    json_reply(503, error_json("traces unavailable"))
+}
+
+/// Why a request to another server failed, in the words clients already know.
+priv fn fetch_failure(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } | .Dns { .. } => "Unable to connect. Is the computer able to access the url?"
+            .Timeout { .. } => "The operation timed out."
+            _ => "The connection was closed."
+        }
+        .Response { .. } => "The response could not be read."
+    }
+}
+
+/// `text` percent-encoded as one part of a URL.
+priv fn encode_component(text: str) -> str {
+    let out = ""
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || "-_.!~*'()".contains(std.text.from_utf8_lossy([b]))
+        if plain && b < 0x80 { out.push(std.text.from_utf8_lossy([b])) } else { out.push("%${std.enc.hex_str_in([b], .Upper)}") }
+    }
+    out
+}

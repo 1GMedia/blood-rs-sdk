@@ -1,0 +1,298 @@
+namespace runescript
+
+/// What a type is made from. Types of one kind compare by their inner types.
+@derive(Copy, Eq)
+priv enum TypeKind {
+    /// Not known yet.
+    None
+    Any
+    Nothing
+    Error
+    Unit
+    Primitive
+    Config
+    Tuple
+    Array
+    Script
+    /// `type<..>`: the name of a type, used as a value.
+    TypeName
+    Varp
+    Varbit
+    Varn
+    Vars
+    Column
+    Param
+}
+
+/// Which stack a value lives on.
+@derive(Copy, Eq)
+priv enum Base {
+    Int
+    Long
+    Text
+    /// Tuples have none of their own.
+    None
+}
+
+/// `code` for a type that has no character, and for one that may not be asked for it.
+const NO_CODE: i32 = 0
+const FORBIDDEN_CODE: i32 = -1
+
+@derive(Copy)
+priv struct Type {
+    kind: TypeKind = .None
+    /// The text it is written as. Types with equal texts match.
+    text: u32 = 0
+    /// The Latin-1 character that stands for it in bytecode.
+    code: i32 = NO_CODE
+    base: Base = .Int
+    /// What a variable of this type starts as, when `base` is `.Int`.
+    initial: i32 = -1
+    in_switch: bool = false
+    in_array: bool = false
+    in_declaration: bool = false
+    in_parameter: bool = false
+    /// The type wrapped by an array, variable, column, param or type name.
+    inner: u32 = 0
+    /// For a script reference: its trigger, parameters and returns.
+    trigger: u32 = 0
+    params: u32 = 0
+    returns: u32 = 0
+    /// For a tuple: its members, in `Types.members`.
+    kids: Span = Span {}
+}
+
+// Ids of the types created first, in this order.
+const NO_TYPE: u32 = 0
+const ANY: u32 = 1
+const NOTHING: u32 = 2
+const ERROR: u32 = 3
+const UNIT: u32 = 4
+const INT: u32 = 5
+const BOOLEAN: u32 = 6
+const COORD: u32 = 7
+const STRING: u32 = 8
+const CHAR: u32 = 9
+const LONG: u32 = 10
+const MAPZONE: u32 = 11
+const FIRST_CONFIG: u32 = 12
+
+/// The config types, with the code of each. Their ids follow `MAPZONE` in this order.
+const CONFIG_TYPES: [(str, i32); 41] = [
+    ("npc", 'n'), ("loc", 'l'), ("obj", 'o'), ("namedobj", 'O'), ("component", 'I'), ("interface", 'a'),
+    ("stat", 'S'), ("category", 'y'), ("enum", 'g'), ("struct", 'J'), ("dbrow", 0xD0), ("dbtable", 0xD8),
+    ("overlayinterface", 'L'), ("fontmetrics", 'f'), ("hunt", 'h'), ("inv", 'v'), ("idkit", 'K'), ("mesanim", 0xC1),
+    ("seq", 'A'), ("spotanim", 't'), ("locshape", 'H'), ("movespeed", 0xDD), ("npc_mode", 'N'), ("npc_stat", 'T'),
+    ("model", 'm'), ("synth", 'P'), ("midi", 'M'), ("jingle", 'j'), ("graphic", 'd'), ("area", 'R'),
+    ("writeinv", 'V'), ("wma", '`'), ("player_uid", 'p'), ("npc_uid", 'u'), ("texture", 'x'), ("mapelement", 0xB5),
+    ("hitmark", 0xD7), ("toplevelinterface", 'F'), ("entityoverlay", '-'), ("stringvector", 0xB8), ("verifyobj", 0xAE),
+]
+
+const NPC: u32 = 12
+const LOC: u32 = 13
+const OBJ: u32 = 14
+const NAMEDOBJ: u32 = 15
+const COMPONENT: u32 = 16
+const INTERFACE: u32 = 17
+const STAT: u32 = 18
+const CATEGORY: u32 = 19
+const ENUM: u32 = 20
+const STRUCT: u32 = 21
+const DBROW: u32 = 22
+const DBTABLE: u32 = 23
+const OVERLAYINTERFACE: u32 = 24
+const FONTMETRICS: u32 = 25
+const HUNT: u32 = 26
+const INV: u32 = 27
+const IDKIT: u32 = 28
+const MESANIM: u32 = 29
+const SEQ: u32 = 30
+const SPOTANIM: u32 = 31
+const LOCSHAPE: u32 = 32
+const MOVESPEED: u32 = 33
+const NPC_MODE: u32 = 34
+const NPC_STAT: u32 = 35
+const MODEL: u32 = 36
+const SYNTH: u32 = 37
+const MIDI: u32 = 38
+const JINGLE: u32 = 39
+const GRAPHIC: u32 = 40
+
+/// Every type in use. Asking for the same type twice gives the same id.
+priv struct Types {
+    all: Vec<Type>
+    members: Vec<u32>
+    /// Compound types by kind and parts.
+    made: Map<Vec<u32>, u32>
+    /// The types source text can name.
+    named: Map<u32, u32>
+}
+
+priv fn types_new(mut names: Names) -> Types {
+    let t = Types { all: [Type {}], members: [], made: Map.new(), named: Map.new() }
+    let basic = [("any", TypeKind.Any), ("nothing", TypeKind.Nothing), ("error", TypeKind.Error), ("unit", TypeKind.Unit)]
+    for (text, kind) in basic { t.all.push(Type { kind, text: intern(mut names, text), code: FORBIDDEN_CODE }) }
+    let primitives: [(str, i32, Base, i32); 7] = [
+        ("int", 'i', .Int, 0), ("boolean", '1', .Int, 0), ("coord", 'c', .Int, -1), ("string", 's', .Text, 0),
+        ("char", 'z', .Int, -1), ("long", 0xCF, .Long, 0), ("mapzone", '0', .Int, -1),
+    ]
+    for (text, code, base, initial) in primitives {
+        let ty = add_plain(mut t, mut names, text, .Primitive, code)
+        t.all[ty.to_u64()].base = base
+        t.all[ty.to_u64()].initial = initial
+    }
+    for wide in [STRING, LONG] {
+        t.all[wide.to_u64()].in_switch = false
+        t.all[wide.to_u64()].in_array = false
+    }
+    t.all[LONG.to_u64()].in_declaration = false
+    for (text, code) in CONFIG_TYPES { add_plain(mut t, mut names, text, .Config, code) }
+    t
+}
+
+priv fn add_plain(mut t: Types, mut names: Names, text: str, kind: TypeKind, code: i32) -> u32 {
+    let id = t.all.len().to_u32()
+    t.all.push(Type {
+        kind
+        text: intern(mut names, text)
+        code
+        in_switch: true
+        in_array: true
+        in_declaration: true
+        in_parameter: true
+    })
+    id
+}
+
+@inline
+priv fn type_of(t: Types, id: u32) -> Type { t.all[id.to_u64()] }
+
+priv fn type_text(t: Types, names: Names, id: u32) -> str { name_text(names, type_of(t, id).text).to_owned() }
+
+/// The members of a tuple. Any other type is one member: itself.
+priv fn member_count(t: Types, id: u32) -> u32 {
+    let ty = type_of(t, id)
+    if ty.kind == .Tuple { ty.kids.len } else { 1 }
+}
+
+priv fn member(t: Types, id: u32, i: u32) -> u32 {
+    let ty = type_of(t, id)
+    if ty.kind == .Tuple { t.members[(ty.kids.from + i).to_u64()] } else { id }
+}
+
+/// The values a type stands for: none for `unit`, `nothing` and an unknown type.
+priv fn values_of(t: Types, id: u32) -> Vec<u32> {
+    if id == NO_TYPE || id == UNIT || id == NOTHING { return [] }
+    let out: Vec<u32> = []
+    for i in 0..member_count(t, id) { out.push(member(t, id, i)) }
+    out
+}
+
+/// The type of a list of values.
+priv fn tuple_of(mut t: Types, mut names: Names, parts: Vec<u32>) -> u32 {
+    if parts.len() == 0 { return UNIT }
+    if parts.len() == 1 { return parts[0] }
+    let key: Vec<u32> = [TUPLE_KEY]
+    for p in parts {
+        for i in 0..member_count(t, p) { key.push(member(t, p, i)) }
+    }
+    if t.made.index_of_opt(key) is .Some(i) { return t.made.values_view()[i] }
+    let from = t.members.len().to_u32()
+    let text: str = ""
+    for i in 1..key.len() {
+        if i > 1 { text.push(",") }
+        text.push(name_text(names, type_of(t, key[i]).text))
+        t.members.push(key[i])
+    }
+    let len = (key.len() - 1).to_u32()
+    make(mut t, move key, Type { kind: .Tuple, text: intern(mut names, text), base: .None, kids: Span { from, len } })
+}
+
+// First parts of the keys in `Types.made`. The kinds in `wrapped` use their own.
+const TUPLE_KEY: u32 = 100
+const SCRIPT_KEY: u32 = 101
+
+priv fn make(mut t: Types, move key: Vec<u32>, ty: Type) -> u32 {
+    let id = t.all.len().to_u32()
+    t.all.push(ty)
+    t.made.insert(move key, id)
+    id
+}
+
+/// How a wrapping type is written, and the first part of its key.
+priv fn wrapper(kind: TypeKind) -> (str, u32) {
+    match kind {
+        .Array => ("", 1)
+        .TypeName => ("type", 2)
+        .Varp => ("varp", 3)
+        .Varbit => ("varbit", 4)
+        .Varn => ("varn", 5)
+        .Vars => ("vars", 6)
+        .Column => ("dbcolumn", 7)
+        .Param => ("param", 8)
+        _ => ("", 0)
+    }
+}
+
+priv fn wrapped(mut t: Types, mut names: Names, kind: TypeKind, inner: u32) -> u32 {
+    let (word, tag) = wrapper(kind)
+    let key: Vec<u32> = [tag, inner]
+    if t.made.index_of_opt(key) is .Some(i) { return t.made.values_view()[i] }
+    let inside: view str = name_text(names, type_of(t, inner).text)
+    let text = if kind == .Array {
+        "${inside}array"
+    } else if inner == ANY && (kind == .TypeName || kind == .Param) {
+        "$word"
+    } else {
+        "$word<$inside>"
+    }
+    make(mut t, move key, Type {
+        kind
+        text: intern(mut names, text)
+        code: if kind == .Array || kind == .TypeName { FORBIDDEN_CODE } else { NO_CODE }
+        in_switch: kind == .Array
+        in_declaration: kind == .Array
+        in_parameter: kind == .Array || kind == .Column || kind == .Param
+        inner
+    })
+}
+
+/// A reference to a script of `trigger`, written as the trigger's name.
+priv fn script_type(mut t: Types, trigger: u32, text: u32, params: u32, returns: u32) -> u32 {
+    let key: Vec<u32> = [SCRIPT_KEY, trigger, params, returns]
+    if t.made.index_of_opt(key) is .Some(i) { return t.made.values_view()[i] }
+    make(mut t, move key, Type { kind: .Script, text, code: FORBIDDEN_CODE, in_parameter: true, trigger, params, returns })
+}
+
+/// The type source text calls `name`, or 0.
+priv fn find_type(t: Types, name: u32) -> u32 {
+    if t.named.index_of_opt(name) is .Some(i) { t.named.values_view()[i] } else { NO_TYPE }
+}
+
+/// As `find_type`, and `xarray` is an array of `x`.
+priv fn find_type_or_array(mut t: Types, mut names: Names, name: u32) -> u32 {
+    let text = name_text(names, name).to_owned()
+    if !text.ends_with("array") { return find_type(t, name) }
+    let inner: view str = text[..text.len() - 5]
+    let found = find_type(t, intern(mut names, inner))
+    if found == NO_TYPE || !type_of(t, found).in_array { return NO_TYPE }
+    wrapped(mut t, mut names, .Array, found)
+}
+
+/// Whether a value of type `actual` fits where `wanted` is asked for.
+priv fn fits(t: Types, wanted: u32, actual: u32) -> bool {
+    if wanted == actual || wanted == ANY || wanted == ERROR || actual == ERROR { return true }
+    if wanted == OBJ && actual == NAMEDOBJ { return true }
+    let w = type_of(t, wanted)
+    let a = type_of(t, actual)
+    if w.text == a.text { return true }
+    if w.kind != a.kind { return false }
+    if w.kind == .Tuple {
+        if w.kids.len != a.kids.len { return false }
+        for i in 0..w.kids.len {
+            if !fits(t, member(t, wanted, i), member(t, actual, i)) { return false }
+        }
+        return true
+    }
+    w.inner != 0 && a.inner != 0 && fits(t, w.inner, a.inner)
+}

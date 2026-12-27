@@ -1,0 +1,566 @@
+namespace engine
+
+pub const PLAYER_SLOTS: u64 = 2048
+pub const NPC_SLOTS: u64 = 16384
+
+/// Who sees a player.
+@derive(Copy, Eq, Show)
+pub enum Visibility {
+    Default
+    Soft
+    /// Drawn for nobody else.
+    Hard
+}
+
+/// A player as `Infos` needs it, each tick.
+@derive(Eq, Show)
+pub struct PlayerState {
+    pub body: Appearance
+    /// The tile the player's own map is centred on.
+    pub origin_x: i32
+    pub origin_z: i32
+    pub visibility: Visibility = .Default
+    /// What the player wears, as the client reads it, and the tick it last changed.
+    pub look: Vec<u8> = []
+    pub look_tick: i32 = -1
+    pub chat: Option<ChatLine> = .None
+    pub exact_move: Option<ExactMove> = .None
+}
+
+/// What of an entity outlasts the making of its blocks.
+@derive(Copy)
+priv struct Shown {
+    present: bool = false
+    at: Coord = Coord { level: 0, x: 0, z: 0 }
+    tele: bool = false
+    jump: bool = false
+    walk_dir: i32 = -1
+    run_dir: i32 = -1
+    active: bool = false
+    masks: u32 = 0
+    face_entity: i32 = -1
+    face_x: i32 = -1
+    face_z: i32 = -1
+    orientation_x: i32 = -1
+    orientation_z: i32 = -1
+}
+
+priv fn Shown.update(mut s: Shown, a: Appearance) {
+    s.at = a.at
+    s.tele = a.tele
+    s.jump = a.jump
+    s.walk_dir = a.walk_dir
+    s.run_dir = a.run_dir
+    s.active = a.active
+    s.masks = a.masks
+    s.face_entity = a.face_entity
+    s.face_x = a.face_x
+    s.face_z = a.face_z
+    s.orientation_x = a.orientation_x
+    s.orientation_z = a.orientation_z
+}
+
+priv fn Shown.end_tick(mut s: Shown) {
+    s.walk_dir = -1
+    s.run_dir = -1
+    s.jump = false
+    s.tele = false
+    s.masks = 0
+    s.face_x = -1
+    s.face_z = -1
+}
+
+/// The half tile an entity faces, for someone who did not see it turn.
+priv fn Shown.facing(s: Shown) -> (i32, i32) {
+    if s.face_x != -1 { return (s.face_x, s.face_z) }
+    if s.orientation_x != -1 { return (s.orientation_x, s.orientation_z) }
+    (fine(s.at.x, 1), fine(s.at.z, 1))
+}
+
+@derive(Copy)
+priv struct PlayerExtra {
+    origin_x: i32 = 0
+    origin_z: i32 = 0
+    visibility: Visibility = .Default
+    look_tick: i32 = -1
+    exact_move: Option<ExactMove> = .None
+}
+
+/// Everything the player and npc info packets are made of. Each tick, `update_player` and
+/// `update_npc` take in what every entity did, then `player_info` and `npc_info` make each client's
+/// packets, then `end_tick` clears the news.
+///
+/// Calls about a slot that is out of range or empty do nothing.
+pub struct Infos {
+    priv players: Vec<Shown>
+    priv extras: Vec<PlayerExtra>
+    priv areas: Vec<Option<SeenArea>>
+    priv player_blocks: BlockCache
+    priv npcs: Vec<Shown>
+    priv npc_kinds: Vec<i32>
+    /// How many clients know of each npc.
+    priv observers: Vec<i32>
+    priv npc_blocks: BlockCache
+    priv zones: std.Map<i32, ZoneIds>
+    /// The players on each tile this tick.
+    priv tiles: std.Map<i32, Vec<u64>>
+}
+
+pub fn Infos.new() -> Infos {
+    let areas: Vec<Option<SeenArea>> = []
+    for _ in 0..PLAYER_SLOTS { areas.push(.None) }
+    Infos {
+        players: [Shown {} for _ in 0..PLAYER_SLOTS]
+        extras: [PlayerExtra {} for _ in 0..PLAYER_SLOTS]
+        areas
+        player_blocks: BlockCache.new(PLAYER_SLOTS)
+        npcs: [Shown {} for _ in 0..NPC_SLOTS]
+        npc_kinds: Vec.filled(NPC_SLOTS, -1)
+        observers: Vec.filled(NPC_SLOTS, 0)
+        npc_blocks: BlockCache.new(NPC_SLOTS)
+        zones: std.Map.new()
+        tiles: std.Map.new()
+    }
+}
+
+/// The slot as an index, when something is there.
+priv fn occupied(list: [Shown], slot: i32) -> Option<u64> {
+    if slot < 0 || slot.to_u64() >= list.len() || !list[slot.to_u64()].present { return .None }
+    .Some(slot.to_u64())
+}
+
+pub fn Infos.add_player(mut f: Infos, slot: i32) {
+    if slot < 0 || slot.to_u64() >= PLAYER_SLOTS { return }
+    let i = slot.to_u64()
+    f.players[i] = Shown { present: true }
+    f.extras[i] = PlayerExtra {}
+    f.areas[i] = .Some(SeenArea.new())
+}
+
+pub fn Infos.remove_player(mut f: Infos, slot: i32) {
+    let .Some(i) = occupied(f.players, slot) else { return }
+    f.leave_zone(f.players[i].at, i, .Player)
+    if std.mem.replace(mut f.areas[i], .None) is .Some(area) {
+        for nid in area.npcs.ids { f.unwatch(nid) }
+    }
+    f.player_blocks.forget(i)
+    f.players[i] = Shown {}
+}
+
+pub fn Infos.add_npc(mut f: Infos, slot: i32, kind: i32) {
+    if slot < 0 || slot.to_u64() >= NPC_SLOTS || kind == -1 { return }
+    let i = slot.to_u64()
+    f.npcs[i] = Shown { present: true }
+    f.npc_kinds[i] = kind
+    f.observers[i] = 0
+}
+
+pub fn Infos.remove_npc(mut f: Infos, slot: i32) {
+    let .Some(i) = occupied(f.npcs, slot) else { return }
+    f.leave_zone(f.npcs[i].at, i, .Npc)
+    f.npc_blocks.forget(i)
+    f.npcs[i] = Shown {}
+    f.observers[i] = 0
+}
+
+priv fn Infos.unwatch(mut f: Infos, nid: u64) { if f.observers[nid] > 0 { f.observers[nid] -= 1 } }
+
+@derive(Copy, Eq)
+priv enum Kind { Player, Npc }
+
+priv fn Infos.leave_zone(mut f: Infos, at: Coord, id: u64, kind: Kind) {
+    let i = f.zones.ensure(zone_key(at), ZoneIds { players: [], npcs: [] })
+    f.zones.with_value_mut(i) { mut z =>
+        if kind == .Player { z.players.retain { other => other != id } } else { z.npcs.retain { other => other != id } }
+    }
+}
+
+priv fn Infos.enter_zone(mut f: Infos, at: Coord, id: u64, kind: Kind) {
+    let i = f.zones.ensure(zone_key(at), ZoneIds { players: [], npcs: [] })
+    f.zones.with_value_mut(i) { mut z => if kind == .Player { z.players.push(id) } else { z.npcs.push(id) } }
+}
+
+/// Takes in what a player did this tick.
+pub fn Infos.update_player(mut f: Infos, slot: i32, state: PlayerState) {
+    let .Some(i) = occupied(f.players, slot) else { return }
+    let old = f.players[i].at
+    let at = state.body.at
+    if zone_key(old) != zone_key(at) {
+        f.leave_zone(old, i, .Player)
+        f.enter_zone(at, i, .Player)
+    }
+    f.players[i].update(state.body)
+    f.extras[i] = PlayerExtra {
+        origin_x: state.origin_x
+        origin_z: state.origin_z
+        visibility: state.visibility
+        look_tick: state.look_tick
+        exact_move: state.exact_move
+    }
+    if state.body.masks != 0 { f.player_blocks.add_player(i, state) }
+    f.tiles.push_entry(at.pack(), i)
+}
+
+/// Takes in what an npc of type `kind` did this tick.
+pub fn Infos.update_npc(mut f: Infos, slot: i32, kind: i32, state: Appearance) {
+    let .Some(i) = occupied(f.npcs, slot) else { return }
+    if kind == -1 { return }
+    let old = f.npcs[i].at
+    if zone_key(old) != zone_key(state.at) {
+        f.leave_zone(old, i, .Npc)
+        f.enter_zone(state.at, i, .Npc)
+    }
+    f.npcs[i].update(state)
+    f.npc_kinds[i] = kind
+    if state.masks != 0 { f.npc_blocks.add_npc(i, kind, state) }
+}
+
+/// Forgets this tick's news.
+pub fn Infos.end_tick(mut f: Infos) {
+    f.tiles.clear()
+    f.player_blocks.end_tick()
+    f.npc_blocks.end_tick()
+    for s in mut f.players { s.end_tick() }
+    for s in mut f.npcs { s.end_tick() }
+}
+
+/// Makes a client start over, as when it logs in again.
+pub fn Infos.clear_seen(mut f: Infos, slot: i32) {
+    let .Some(i) = occupied(f.players, slot) else { return }
+    let .Some(area) = std.mem.replace(mut f.areas[i], .None) else { return }
+    area.clear()
+    f.areas[i] = .Some(area)
+}
+
+/// Whether the client of player `slot` is shown the player in slot `other`.
+pub fn Infos.sees_player(f: Infos, slot: i32, other: i32) -> bool {
+    let .Some(i) = occupied(f.players, slot) else { return false }
+    other >= 0 && f.areas[i] is .Some(area) && area.players.contains(other.to_u64())
+}
+
+pub fn Infos.sees_npc(f: Infos, slot: i32, npc: i32) -> bool {
+    let .Some(i) = occupied(f.players, slot) else { return false }
+    npc >= 0 && f.areas[i] is .Some(area) && area.npcs.contains(npc.to_u64())
+}
+
+/// How many clients are shown an npc.
+pub fn Infos.npc_observers(f: Infos, slot: i32) -> i32 {
+    let .Some(i) = occupied(f.npcs, slot) else { return 0 }
+    f.observers[i]
+}
+
+/// The two halves of an info packet: moves, a bit at a time, and the blocks that go after them.
+priv struct InfoPacket {
+    moves: rsio.Packet
+    blocks: rsio.Packet
+    /// The size of the blocks so far, counting those left out for want of room too.
+    spent: u64
+}
+
+priv fn InfoPacket.new(spent: u64) -> InfoPacket { InfoPacket { moves: rsio.Packet.new(), blocks: rsio.Packet.new(), spent } }
+
+/// Whether `bits` more of moves and `bytes` more of blocks still leave the packet at the size a
+/// client can take.
+priv fn InfoPacket.fits(p: InfoPacket, bits: u64, bytes: u64) -> bool { ((p.moves.bit_pos + bits + 7) >> 3) + p.spent + bytes <= 4997 }
+
+/// Joins the halves. `end`, of `bits` bits, tells the client that blocks follow.
+priv fn InfoPacket.finish(move p: InfoPacket, bits: u64, end: i32) -> Vec<u8> {
+    if p.blocks.pos > 0 { p.moves.pbit(bits, end) }
+    p.moves.bit_end()
+    p.moves.pdata(p.blocks.written())
+    p.moves.written().to_vec()
+}
+
+/// Writes how an entity the client knows moved, and says whether its blocks follow: `news` bytes,
+/// if there are any and they fit.
+priv fn InfoPacket.put_step(mut p: InfoPacket, s: Shown, news: u64) -> bool {
+    let bits: u64 = if s.run_dir != -1 { 10 } else if s.walk_dir != -1 { 7 } else { 3 }
+    let follow = news > 0 && p.fits(bits, news)
+    let flag = if follow { 1 } else { 0 }
+    if s.run_dir != -1 {
+        p.moves.pbit(3, 6)
+        p.moves.pbit(3, s.walk_dir)
+        p.moves.pbit(3, s.run_dir)
+        p.moves.pbit(1, flag)
+    } else if s.walk_dir != -1 {
+        p.moves.pbit(3, 5)
+        p.moves.pbit(3, s.walk_dir)
+        p.moves.pbit(1, flag)
+    } else if follow {
+        p.moves.pbit(3, 4)
+    } else {
+        p.moves.pbit(1, 0)
+    }
+    follow
+}
+
+/// The player info packet of the client in `slot`, or no bytes when there is none. `spent` counts
+/// towards the size limit. The player moved `dx`, `dz` since the last packet, and `rebuild` starts
+/// over with whom it sees.
+pub fn Infos.player_info(mut f: Infos, spent: u64, slot: i32, dx: i32, dz: i32, rebuild: bool) -> Vec<u8> {
+    let .Some(me) = occupied(f.players, slot) else { return [] }
+    let .Some(area) = std.mem.replace(mut f.areas[me], .None) else { return [] }
+    let here = f.players[me].at
+    if rebuild || dx > area.view || dz > area.view {
+        area.players.clear()
+        area.calm_ticks = 0
+        area.view = VIEW
+        if f.players_by_distance(area, me).len() >= MAX_PLAYERS_SEEN { area.view -= 1 }
+    } else {
+        area.resize()
+    }
+
+    let p = InfoPacket.new(0)
+    f.put_self(mut p, me)
+    p.spent = f.player_blocks.news[me] + spent
+
+    p.moves.pbit(8, area.players.ids.len().to_i32())
+    for id in area.players.ids.clone() {
+        let s = f.players[id]
+        if !s.present || s.tele || s.at.level != here.level || !within(here, s.at, area.view) || !s.active || f.extras[id].visibility == .Hard {
+            p.moves.pbit(3, 7)
+            area.players.remove(id)
+            continue
+        }
+        let news = f.player_blocks.news[id]
+        p.spent += 2
+        if p.put_step(s, news) { f.put_player_blocks(mut p.blocks, me, id, s.masks) }
+        p.spent += news
+    }
+
+    let found = if area.view < VIEW { f.players_by_distance(area, me) } else { f.players_by_zone(area, me) }
+    for id in found {
+        if area.players.contains(id) { continue }
+        if area.players.ids.len() >= MAX_PLAYERS_SEEN { break }
+        if f.extras[id].visibility == .Hard { continue }
+        let size = f.player_blocks.first_sight[id] + f.player_blocks.news[id]
+        p.spent += 2
+        if !p.fits(23, size) { break }
+        let s = f.players[id]
+        p.moves.pbit(11, id.to_i32())
+        p.moves.pbit(5, s.at.x - here.x)
+        p.moves.pbit(5, s.at.z - here.z)
+        p.moves.pbit(1, if s.jump { 1 } else { 0 })
+        p.moves.pbit(1, 1)
+        let masks = f.introduce_player(mut area, id)
+        f.put_player_blocks(mut p.blocks, me, id, masks)
+        area.players.add(id)
+        p.spent += size
+    }
+    f.areas[me] = .Some(area)
+    InfoPacket.finish(move p, 11, 2047)
+}
+
+/// Writes the client's own player, which it sees wherever it goes.
+priv fn Infos.put_self(mut f: Infos, mut p: InfoPacket, me: u64) {
+    let s = f.players[me]
+    let news = f.player_blocks.news[me]
+    // Nobody hears their own chat from the server.
+    let masks = s.masks & ~engine.player_mask.CHAT
+    if s.tele {
+        p.moves.pbit(3, 7)
+        p.moves.pbit(2, s.at.level)
+        p.moves.pbit(7, s.at.x - zone_origin(f.extras[me].origin_x))
+        p.moves.pbit(7, s.at.z - zone_origin(f.extras[me].origin_z))
+        p.moves.pbit(1, if s.jump { 1 } else { 0 })
+        p.moves.pbit(1, if news > 0 { 1 } else { 0 })
+        if news > 0 { f.put_player_blocks(mut p.blocks, me, me, masks) }
+    } else if p.put_step(s, news) {
+        f.put_player_blocks(mut p.blocks, me, me, masks)
+    }
+}
+
+/// Makes what a client that meets player `id` needs, and returns the mask to send it.
+priv fn Infos.introduce_player(mut f: Infos, mut area: SeenArea, id: u64) -> u32 {
+    let s = f.players[id]
+    let masks = s.masks & ~engine.player_mask.APPEARANCE
+    let tick = f.extras[id].look_tick.to_i64()
+    if tick != -1 && area.looks[id] != tick {
+        area.looks[id] = tick
+        masks |= engine.player_mask.APPEARANCE
+    }
+    // Only the first client to meet the player this tick is told whom it faces.
+    if s.face_entity != -1 && f.player_blocks.add(id, .FaceEntity, number_block(s.face_entity)) > 0 { masks |= engine.player_mask.FACE_ENTITY }
+    let (x, z) = s.facing()
+    let _ = f.player_blocks.add(id, .FaceCoord, pair_block(x, z))
+    masks | engine.player_mask.FACE_COORD
+}
+
+/// Writes the blocks of player `id` that `masks` names, for the client of player `me`.
+priv fn Infos.put_player_blocks(f: Infos, mut p: rsio.Packet, me: u64, id: u64, masks: u32) {
+    let sent = masks
+    for (bit, kind) in PLAYER_ORDER { if sent & bit != 0 && !f.player_blocks.has(id, kind) { sent &= ~bit } }
+    let exact = f.extras[id].exact_move
+    if exact.is_none() { sent &= ~engine.player_mask.EXACT_MOVE }
+    if sent > 0xff { p.ip2((sent | engine.player_mask.BIG).to_i32()) } else { p.p1(sent.to_i32()) }
+    for (bit, kind) in PLAYER_ORDER { if sent & bit != 0 { p.pdata(f.player_blocks.blocks[id * BLOCKS + kind.slot()]) } }
+    if sent & engine.player_mask.EXACT_MOVE != 0 && exact is .Some(e) {
+        let x = zone_origin(f.extras[me].origin_x)
+        let z = zone_origin(f.extras[me].origin_z)
+        p.p1(e.start_x - x)
+        p.p1(e.start_z - z)
+        p.p1(e.end_x - x)
+        p.p1(e.end_z - z)
+        p.p2(e.begin)
+        p.p2(e.finish)
+        p.p1(e.dir)
+    }
+    if sent & engine.player_mask.DAMAGE2 != 0 { p.pdata(f.player_blocks.blocks[id * BLOCKS + Block.Hit2.slot()]) }
+}
+
+/// The blocks before an exact move, in the order the client reads them. The second hit goes after it.
+priv const PLAYER_ORDER: [(u32, Block); 8] = [
+    (engine.player_mask.APPEARANCE, Block.Look)
+    (engine.player_mask.ANIM, Block.Anim)
+    (engine.player_mask.FACE_ENTITY, Block.FaceEntity)
+    (engine.player_mask.SAY, Block.Say)
+    (engine.player_mask.DAMAGE, Block.Hit)
+    (engine.player_mask.FACE_COORD, Block.FaceCoord)
+    (engine.player_mask.CHAT, Block.Chat)
+    (engine.player_mask.SPOT_ANIM, Block.SpotAnim)
+]
+
+priv const NPC_ORDER: [(u32, Block); 8] = [
+    (engine.npc_mask.DAMAGE2, Block.Hit2)
+    (engine.npc_mask.ANIM, Block.Anim)
+    (engine.npc_mask.FACE_ENTITY, Block.FaceEntity)
+    (engine.npc_mask.SAY, Block.Say)
+    (engine.npc_mask.DAMAGE, Block.Hit)
+    (engine.npc_mask.CHANGE_TYPE, Block.ChangeType)
+    (engine.npc_mask.SPOT_ANIM, Block.SpotAnim)
+    (engine.npc_mask.FACE_COORD, Block.FaceCoord)
+]
+
+/// Whether the client of `me` could be shown player `id`, who it does not know yet.
+priv fn Infos.is_new_player(f: Infos, area: SeenArea, me: u64, id: u64) -> bool {
+    let s = f.players[id]
+    let here = f.players[me].at
+    s.present && id != me && !area.players.contains(id) && s.at.level == here.level && within(s.at, here, area.view)
+}
+
+priv fn Infos.players_by_zone(f: Infos, area: SeenArea, me: u64) -> Vec<u64> {
+    let room = MAX_PLAYERS_SEEN - area.players.ids.len()
+    let found: Vec<u64> = []
+    let here = f.players[me].at
+    let (x0, x1) = zones_around(here.x)
+    let (z0, z1) = zones_around(here.z)
+    for x in x0..x1 + 1 {
+        for z in z0..z1 + 1 {
+            let .Some(zone) = f.zones.get_view(zone_key(Coord { level: here.level, x: x << 3, z: z << 3 })) else { continue }
+            for id in zone.players {
+                if found.len() >= room { return found }
+                if f.is_new_player(area, me, id) { found.push(id) }
+            }
+        }
+    }
+    found
+}
+
+/// Players the client of `me` does not know yet, nearest first: tile by tile along a spiral.
+priv fn Infos.players_by_distance(f: Infos, area: SeenArea, me: u64) -> Vec<u64> {
+    let room = MAX_PLAYERS_SEEN - area.players.ids.len()
+    let found: Vec<u64> = []
+    let here = f.players[me].at
+    let reach = area.view
+    let (dx, dz): (i32, i32) = (0, 0)
+    let (step_x, step_z): (i32, i32) = (0, -1)
+    for _ in 0..reach * reach * 4 {
+        if found.len() >= room { return found }
+        if -reach < dx && dx <= reach && -reach < dz && dz <= reach {
+            let tile = Coord { level: here.level, x: here.x + dx, z: here.z + dz }
+            if f.tiles.get_view(tile.pack()) is .Some(ids) {
+                for id in ids[..] {
+                    if found.len() >= room { return found }
+                    if f.is_new_player(area, me, id) { found.push(id) }
+                }
+            }
+        }
+        if dx == dz || dx < 0 && dx == -dz || dx > 0 && dx == 1 - dz {
+            let turned = -step_z
+            step_z = step_x
+            step_x = turned
+        }
+        dx += step_x
+        dz += step_z
+    }
+    found
+}
+
+/// The npc info packet of the client in `slot`, with the same parameters as `player_info`.
+pub fn Infos.npc_info(mut f: Infos, spent: u64, slot: i32, dx: i32, dz: i32, rebuild: bool) -> Vec<u8> {
+    let .Some(me) = occupied(f.players, slot) else { return [] }
+    let .Some(area) = std.mem.replace(mut f.areas[me], .None) else { return [] }
+    let here = f.players[me].at
+    // The npcs keep their observer counts here, so an npc seen again counts twice.
+    if rebuild || dx > VIEW || dz > VIEW { area.npcs.clear() }
+
+    let p = InfoPacket.new(spent)
+    p.moves.pbit(8, area.npcs.ids.len().to_i32())
+    for id in area.npcs.ids.clone() {
+        let s = f.npcs[id]
+        if !s.present || s.tele || s.at.level != here.level || !within(here, s.at, VIEW) || !s.active {
+            p.moves.pbit(3, 7)
+            area.npcs.remove(id)
+            if s.present { f.unwatch(id) }
+            continue
+        }
+        let news = f.npc_blocks.news[id]
+        p.spent += 1
+        if p.put_step(s, news) { f.put_npc_blocks(mut p.blocks, id, s.masks) }
+        p.spent += news
+    }
+
+    for id in f.new_npcs(area, here) {
+        let size = f.npc_blocks.first_sight[id] + f.npc_blocks.news[id]
+        p.spent += 1
+        if !p.fits(36, size) { break }
+        let s = f.npcs[id]
+        p.moves.pbit(14, id.to_i32())
+        p.moves.pbit(11, f.npc_kinds[id])
+        p.moves.pbit(5, s.at.x - here.x)
+        p.moves.pbit(5, s.at.z - here.z)
+        p.moves.pbit(1, if s.jump { 1 } else { 0 })
+        p.moves.pbit(1, 1)
+        let masks = f.introduce_npc(id)
+        f.put_npc_blocks(mut p.blocks, id, masks)
+        area.npcs.add(id)
+        f.observers[id] += 1
+        p.spent += size
+    }
+    f.areas[me] = .Some(area)
+    InfoPacket.finish(move p, 14, 16383)
+}
+
+priv fn Infos.introduce_npc(mut f: Infos, id: u64) -> u32 {
+    let s = f.npcs[id]
+    let masks = s.masks
+    if s.face_entity != -1 && f.npc_blocks.add(id, .FaceEntity, number_block(s.face_entity)) > 0 { masks |= engine.npc_mask.FACE_ENTITY }
+    let (x, z) = s.facing()
+    let _ = f.npc_blocks.add(id, .FaceCoord, pair_block(x, z))
+    masks | engine.npc_mask.FACE_COORD
+}
+
+priv fn Infos.put_npc_blocks(f: Infos, mut p: rsio.Packet, id: u64, masks: u32) {
+    let sent = masks
+    for (bit, kind) in NPC_ORDER { if sent & bit != 0 && !f.npc_blocks.has(id, kind) { sent &= ~bit } }
+    p.p1(sent.to_i32())
+    for (bit, kind) in NPC_ORDER { if sent & bit != 0 { p.pdata(f.npc_blocks.blocks[id * BLOCKS + kind.slot()]) } }
+}
+
+priv fn Infos.new_npcs(f: Infos, area: SeenArea, here: Coord) -> Vec<u64> {
+    let room = MAX_NPCS_SEEN - area.npcs.ids.len()
+    let found: Vec<u64> = []
+    let (x0, x1) = zones_around(here.x)
+    let (z0, z1) = zones_around(here.z)
+    for x in x0..x1 + 1 {
+        for z in z0..z1 + 1 {
+            let .Some(zone) = f.zones.get_view(zone_key(Coord { level: here.level, x: x << 3, z: z << 3 })) else { continue }
+            for id in zone.npcs {
+                if found.len() >= room { return found }
+                let s = f.npcs[id]
+                if s.present && s.active && !area.npcs.contains(id) && s.at.level == here.level && within(s.at, here, VIEW) { found.push(id) }
+            }
+        }
+    }
+    found
+}

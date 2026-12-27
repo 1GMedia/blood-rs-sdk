@@ -1,0 +1,68 @@
+/// The web server with nobody in the game, to look at its pages and try its connections:
+/// `blood run web.preview.main` from the server directory. A game connection gets back what it
+/// sends, unless it starts with the file service's handshake.
+namespace web.preview
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.TlsRoots.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } { start() }
+}
+
+priv fn start() -> u8 needs { std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let config = web.Config { revision: 289, feed: web.FeedConfig { enabled: true, token: "secret", max_clients: 2 } }.with_env()
+    if web.parse_int(std.sys.Env.var("WEB_PORT") ?? "") is .Some(p) && p > 0 && p < 65530 {
+        config.port = p.to_u16()
+        config.management_port = p.to_u16() + 1
+        config.logger_port = p.to_u16() + 2
+    }
+    if run(config, accounts.market_database_path()) { return 0 }
+    std.sys.Stdio.eprintln("[web] could not start")
+    1
+}
+
+priv fn run(config: web.Config, ledger_path: str) -> bool
+    needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    // Without packed content the site works, but the exchange trades nothing.
+    let files: Option<rsio.FileStream> = try rsio.FileStream.open(config.pack_dir)
+    let cache: Option<rscache.Cache> = try rscache.Cache.load(config.pack_dir, files ?? rsio.FileStream.new(), config.members)
+    let items: Vec<accounts.MarketItem> = if cache is .Some(c) { web.exchange_items(c.objs) } else { [] }
+    let .Ok(ledger) = (try web.LedgerReader.open(ledger_path, items)) else { return false }
+    defer ledger.release()
+    let board = web.Switchboard.new()
+    defer board.release()
+    provide {
+        web.World.None, web.Market.Ledger(ledger), web.Mounts.None, web.SpritePainter.None, web.Sockets.On(board)
+        web.Site.Live(config), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        scope {
+            let echo = fork { answer() }
+            let done: Option<()> = try web.serve(config)
+            std.tasks.Task.cancel(echo)
+            done.is_some()
+        }
+    }
+}
+
+priv fn answer() needs { web.Sockets } {
+    while !std.tasks.scope_cancelled() {
+        web.Sockets.wait(100)
+        while web.Sockets.game_event() is .Some(e) {
+            let .Data { id } = e else { continue }
+            let .Some(bytes) = web.Sockets.read(id, web.Sockets.available(id)) else { continue }
+            if bytes.is_empty() { continue }
+            if bytes[0] == 15 {
+                web.Sockets.send(id, [0, 0, 0, 0, 0, 0, 0, 0])
+                web.Sockets.to_ondemand(id)
+            } else if bytes[0] == 255 {
+                web.Sockets.send(id, bytes)
+                web.Sockets.close(id)
+            } else { web.Sockets.send(id, bytes) }
+        }
+        while web.Sockets.feed_event() is .Some(e) {
+            match e {
+                .Opened { id, address } => web.Sockets.send_text(id, "{\"t\":\"hello\",\"from\":\"$address\"}")
+                .Message { id, text } => web.Sockets.send_text(id, text)
+                _ => {}
+            }
+        }
+    }
+}

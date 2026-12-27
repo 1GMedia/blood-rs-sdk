@@ -1,0 +1,155 @@
+namespace runescript
+
+/// The entities and values a script can rely on while it runs, in the order they are checked.
+const POINTER_NAMES: [str; 22] = [
+    "active_player", ".active_player", "p_active_player", ".p_active_player", "active_npc", ".active_npc",
+    "active_loc", ".active_loc", "active_obj", ".active_obj", "find_player", "find_npc", "find_loc", "find_obj",
+    "find_db", "last_com", "last_int", "last_item", "last_slot", "last_targetslot", "last_useitem", "last_useslot",
+]
+
+// Sets of pointers, one bit for each entry of `POINTER_NAMES`.
+const PLAYER: u32 = 1
+const PLAYER2: u32 = 1 << 1
+const P_PLAYER: u32 = 1 << 2
+const P_PLAYER2: u32 = 1 << 3
+const ON_NPC: u32 = 1 << 4
+const ON_NPC2: u32 = 1 << 5
+const ON_LOC: u32 = 1 << 6
+const ON_OBJ: u32 = 1 << 8
+const LAST_COM: u32 = 1 << 15
+const LAST_INT: u32 = 1 << 16
+const LAST_ITEM: u32 = 1 << 17
+const LAST_SLOT: u32 = 1 << 18
+const LAST_TARGETSLOT: u32 = 1 << 19
+const LAST_USE: u32 = (1 << 20) | (1 << 21)
+const EVERY_POINTER: u32 = (1 << 22) - 1
+
+/// The pointer that symbol data calls `name`, as a set of one, or 0. Data writes the secondary
+/// pointers as `active_player2` rather than `.active_player`.
+priv fn pointer_named(name: str) -> u32 {
+    let lower = std.text.lower(name)
+    for i in 0..POINTER_NAMES.len() {
+        let known = POINTER_NAMES[i]
+        let matches = if known.starts_with(".") { "${known[1..]}2" == lower } else { known == lower }
+        if matches { return 1u32 << i.to_u32() }
+    }
+    0
+}
+
+/// What a trigger's subject, the text after its comma, may be.
+@derive(Copy, Eq)
+priv enum Subject {
+    /// Only `_`.
+    Global
+    /// Any name.
+    Name
+    /// A symbol of a type, and maybe `_category` or `_`.
+    Symbol { ty: u32, category: bool, global: bool }
+}
+
+@derive(Copy)
+priv struct Trigger {
+    id: i32
+    name: u32
+    subject: Subject
+    params: bool
+    returns: bool
+    /// The pointers that are set when a script of this trigger starts.
+    pointers: u32
+}
+
+// Indexes of the triggers the compiler itself refers to.
+const COMMAND: u32 = 0
+const PROC: u32 = 1
+const LABEL: u32 = 2
+const DEBUGPROC: u32 = 3
+const QUEUE: u32 = 4
+const SOFTTIMER: u32 = 5
+const TIMER: u32 = 6
+const WALKTRIGGER: u32 = 7
+
+// Ids of the triggers for clicks on an interface.
+const IF_BUTTON_ID: i32 = 147
+const INV_BUTTON1_ID: i32 = 149
+const INV_BUTTOND_ID: i32 = 154
+
+priv fn of_type(ty: u32) -> Subject { .Symbol { ty, category: true, global: true } }
+
+priv fn only_type(ty: u32) -> Subject { .Symbol { ty, category: false, global: false } }
+
+priv fn triggers_new(mut names: Names) -> Vec<Trigger> {
+    let v: Vec<Trigger> = []
+    let busy = PLAYER | P_PLAYER
+    add_named(mut v, mut names, -1, "command", true, 0)
+    add_named(mut v, mut names, 0, "proc", true, EVERY_POINTER)
+    add_named(mut v, mut names, 1, "label", false, EVERY_POINTER)
+    add_named(mut v, mut names, 2, "debugproc", false, PLAYER)
+    add_named(mut v, mut names, 116, "queue", false, busy)
+    add_named(mut v, mut names, 137, "softtimer", false, PLAYER)
+    add_named(mut v, mut names, 138, "timer", false, busy)
+    v.push(Trigger { id: 155, name: intern(mut names, "walktrigger"), subject: .Name, params: false, returns: false, pointers: busy })
+
+    add_ops(mut v, mut names, 3, "apnpc", of_type(NPC), busy | ON_NPC)
+    add_ops(mut v, mut names, 10, "opnpc", of_type(NPC), busy | ON_NPC)
+    add_ops(mut v, mut names, 31, "apobj", of_type(NAMEDOBJ), busy | ON_OBJ)
+    add_ops(mut v, mut names, 38, "opobj", of_type(NAMEDOBJ), busy | ON_OBJ)
+    add_ops(mut v, mut names, 59, "aploc", of_type(LOC), busy | ON_LOC)
+    add_ops(mut v, mut names, 66, "oploc", of_type(LOC), busy | ON_LOC)
+    add_ops(mut v, mut names, 87, "applayer", .Global, busy | PLAYER2)
+    add_ops(mut v, mut names, 94, "opplayer", .Global, busy | PLAYER2)
+    add_ops(mut v, mut names, 140, "opheld", of_type(NAMEDOBJ), busy | LAST_ITEM | LAST_SLOT)
+
+    let npc = of_type(NPC)
+    add_numbered(mut v, mut names, 17, "ai_apnpc", 5, npc, ON_NPC | ON_NPC2)
+    add_numbered(mut v, mut names, 24, "ai_opnpc", 5, npc, ON_NPC | ON_NPC2)
+    add_numbered(mut v, mut names, 45, "ai_apobj", 5, npc, ON_NPC | ON_OBJ)
+    add_numbered(mut v, mut names, 52, "ai_opobj", 5, npc, ON_NPC | ON_OBJ)
+    add_numbered(mut v, mut names, 73, "ai_aploc", 5, npc, ON_NPC | ON_LOC)
+    add_numbered(mut v, mut names, 80, "ai_oploc", 5, npc, ON_NPC | ON_LOC)
+    add_numbered(mut v, mut names, 101, "ai_applayer", 5, npc, ON_NPC | PLAYER)
+    add_numbered(mut v, mut names, 108, "ai_opplayer", 5, npc, ON_NPC | PLAYER)
+    add_numbered(mut v, mut names, 117, "ai_queue", 20, npc, ON_NPC | LAST_INT)
+    add(mut v, mut names, 139, "ai_timer", npc, ON_NPC)
+    add(mut v, mut names, 166, "ai_spawn", npc, ON_NPC)
+    add(mut v, mut names, 167, "ai_despawn", npc, ON_NPC)
+
+    let component = only_type(COMPONENT)
+    add(mut v, mut names, 147, "if_button", component, PLAYER | LAST_COM)
+    add(mut v, mut names, 148, "if_close", of_type(INTERFACE), PLAYER)
+    for word in ["inv_button", "if_button"] {
+        add_numbered(mut v, mut names, 149, word, 5, component, PLAYER | LAST_ITEM | LAST_SLOT)
+        add(mut v, mut names, 154, "${word}d", component, PLAYER | LAST_SLOT | LAST_TARGETSLOT)
+    }
+
+    add(mut v, mut names, 157, "login", .Global, busy)
+    add(mut v, mut names, 158, "logout", .Global, busy)
+    add(mut v, mut names, 159, "tutorial", .Global, busy)
+    add(mut v, mut names, 160, "advancestat", of_type(STAT), busy)
+    add(mut v, mut names, 161, "mapzone", of_type(MAPZONE), busy)
+    add(mut v, mut names, 162, "mapzoneexit", of_type(MAPZONE), busy)
+    add(mut v, mut names, 163, "zone", of_type(COORD), busy)
+    add(mut v, mut names, 164, "zoneexit", of_type(COORD), busy)
+    add(mut v, mut names, 165, "changestat", of_type(STAT), busy)
+    v
+}
+
+priv fn add(mut v: Vec<Trigger>, mut names: Names, id: i32, name: str, subject: Subject, pointers: u32) {
+    v.push(Trigger { id, name: intern(mut names, name), subject, params: false, returns: false, pointers })
+}
+
+/// A trigger whose scripts go by any name and take parameters.
+priv fn add_named(mut v: Vec<Trigger>, mut names: Names, id: i32, name: str, returns: bool, pointers: u32) {
+    v.push(Trigger { id, name: intern(mut names, name), subject: .Name, params: true, returns, pointers })
+}
+
+priv fn add_numbered(mut v: Vec<Trigger>, mut names: Names, id: i32, name: str, count: i32, subject: Subject, pointers: u32) {
+    for i in 0..count { add(mut v, mut names, id + i, "$name${i + 1}", subject, pointers) }
+}
+
+/// The five options of an entity, then an item used on it, then a spell cast on it.
+priv fn add_ops(mut v: Vec<Trigger>, mut names: Names, id: i32, name: str, subject: Subject, pointers: u32) {
+    add_numbered(mut v, mut names, id, name, 5, subject, pointers)
+    let used = if subject == .Global { Subject.Symbol { ty: NAMEDOBJ, category: true, global: false } } else { subject }
+    add(mut v, mut names, id + 5, "${name}u", used, pointers | LAST_USE)
+    add(mut v, mut names, id + 6, "${name}t", only_type(COMPONENT), pointers)
+}

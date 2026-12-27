@@ -1,0 +1,120 @@
+namespace engine
+
+/// A change inside one zone of 8 by 8 tiles. `coord` is the tile within the zone, as
+/// `pack_zone_coord` makes it.
+@derive(Copy, Eq, Show)
+pub enum ZoneMessage {
+    LocAddChange { coord: i32, loc: i32, shape: i32, angle: i32 }
+    LocDel { coord: i32, shape: i32, angle: i32 }
+    LocAnim { coord: i32, shape: i32, angle: i32, seq: i32 }
+    /// Draws a loc as part of a player for a while, so that the two sort as one. The four sides are
+    /// world coordinates.
+    LocMerge {
+        x: i32, z: i32, shape: i32, angle: i32, loc: i32
+        start_cycle: i32, end_cycle: i32, player_slot: i32
+        east: i32, south: i32, west: i32, north: i32
+    }
+    ObjAdd { coord: i32, obj: i32, count: i32 }
+    ObjDel { coord: i32, obj: i32 }
+    ObjCount { coord: i32, obj: i32, old_count: i32, new_count: i32 }
+    /// Shows a player's item to everyone but `receiver`, who already sees it.
+    ObjReveal { coord: i32, obj: i32, count: i32, receiver: i32 }
+    MapAnim { coord: i32, spotanim: i32, height: i32, delay: i32 }
+    /// `target` is 0 for a tile, an npc's slot plus one, or a player's slot plus one, negated.
+    MapProjAnim {
+        x: i32, z: i32, to_x: i32, to_z: i32, target: i32, spotanim: i32
+        from_height: i32, to_height: i32, start_delay: i32, end_delay: i32, peak: i32, arc: i32
+    }
+}
+
+pub fn ZoneMessage.opcode(m: ZoneMessage) -> i32 {
+    match m {
+        .LocMerge { .. } => 83
+        .LocAnim { .. } => 106
+        .ObjDel { .. } => 71
+        .ObjReveal { .. } => 176
+        .LocAddChange { .. } => 90
+        .MapProjAnim { .. } => 87
+        .LocDel { .. } => 194
+        .ObjCount { .. } => 117
+        .MapAnim { .. } => 233
+        .ObjAdd { .. } => 60
+    }
+}
+
+priv fn pack_shape(shape: i32, angle: i32) -> i32 { (shape << 2) | (angle & 3) }
+
+priv fn pile(count: i32) -> i32 { if count > 65535 { 65535 } else { count } }
+
+/// Writes the body, without the opcode.
+@overflow(wrap)
+pub fn ZoneMessage.encode(m: ZoneMessage, mut p: rsio.Packet) {
+    match m {
+        .LocAddChange { coord, loc, shape, angle } => {
+            p.p1(coord)
+            p.p1(pack_shape(shape, angle))
+            p.p2(loc)
+        }
+        .LocDel { coord, shape, angle } => {
+            p.p1(coord)
+            p.p1(pack_shape(shape, angle))
+        }
+        .LocAnim { coord, shape, angle, seq } => {
+            p.p1(coord)
+            p.p1(pack_shape(shape, angle))
+            p.p2(seq)
+        }
+        .LocMerge { x, z, shape, angle, loc, start_cycle, end_cycle, player_slot, east, south, west, north } => {
+            p.p1(pack_zone_coord(x, z))
+            p.p1(pack_shape(shape, angle))
+            p.p2(loc)
+            p.p2(start_cycle)
+            p.p2(end_cycle)
+            p.p2(player_slot)
+            p.p1(east - x)
+            p.p1(south - z)
+            p.p1(west - x)
+            p.p1(north - z)
+        }
+        .ObjAdd { coord, obj, count } => {
+            p.p1(coord)
+            p.p2(obj)
+            p.p2(pile(count))
+        }
+        .ObjDel { coord, obj } => {
+            p.p1(coord)
+            p.p2(obj)
+        }
+        .ObjCount { coord, obj, old_count, new_count } => {
+            p.p1(coord)
+            p.p2(obj)
+            p.p2(pile(old_count))
+            p.p2(pile(new_count))
+        }
+        .ObjReveal { coord, obj, count, receiver } => {
+            p.p1(coord)
+            p.p2(obj)
+            p.p2(pile(count))
+            p.p2(receiver)
+        }
+        .MapAnim { coord, spotanim, height, delay } => {
+            p.p1(coord)
+            p.p2(spotanim)
+            p.p1(height)
+            p.p2(delay)
+        }
+        .MapProjAnim { x, z, to_x, to_z, target, spotanim, from_height, to_height, start_delay, end_delay, peak, arc } => {
+            p.p1(pack_zone_coord(x, z))
+            p.p1(to_x - x)
+            p.p1(to_z - z)
+            p.p2(target)
+            p.p2(spotanim)
+            p.p1(from_height)
+            p.p1(to_height)
+            p.p2(start_delay)
+            p.p2(end_delay)
+            p.p1(peak)
+            p.p1(arc)
+        }
+    }
+}

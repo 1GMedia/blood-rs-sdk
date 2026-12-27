@@ -1,0 +1,60 @@
+namespace routefinder
+
+/// The way of an npc that does not look around: straight at the target's side, then diagonally until
+/// something stops it. Returns where that ends.
+///
+/// A walker that overlaps the target takes one step in the direction that `pick`, any random number,
+/// chooses.
+@overflow(wrap)
+pub fn Collision.naive_path(c: Collision, level: i32, from: Area, to: Area, extra: u32, terrain: Terrain, pick: u64) -> Tile {
+    if overlap(from, to) {
+        let (dx, dz) = [(-1i32, 0i32), (1, 0), (0, 1), (0, -1)][pick % 4]
+        return tile_at(from.x + dx, from.z + dz)
+    }
+    let (x, z) = beside_corner(from, to.x, to.z)
+    let at = tile_at(x, z)
+    let there = Area { x: at.x, z: at.z, width: from.width, height: from.height }
+    if overlap(there, to) || diagonal(there, to) { return at }
+    x = at.x
+    z = at.z
+    while x != to.x && z != to.z {
+        let dx = if to.x > x { 1 } else { -1 }
+        let dz = if to.z > z { 1 } else { -1 }
+        if c.can_step(level, x, z, dx, dz, from.width, extra, terrain) {
+            x += dx
+            z += dz
+        } else if c.can_step(level, x, z, dx, 0, from.width, extra, terrain) {
+            x += dx
+        } else if c.can_step(level, x, z, 0, dz, from.width, extra, terrain) {
+            z += dz
+        } else {
+            break
+        }
+    }
+    tile_at(x, z)
+}
+
+@overflow(wrap)
+priv fn overlap(a: Area, b: Area) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.z < b.z + b.height && a.z + a.height > b.z
+}
+
+/// Whether two areas touch only at a corner.
+@overflow(wrap)
+priv fn diagonal(a: Area, b: Area) -> bool {
+    (a.x + a.width == b.x || a.x == b.x + b.width) && (a.z + a.height == b.z || a.z == b.z + b.height)
+}
+
+/// Where a walker from `from` first stands against the tile `x`, `z`, on whichever side it comes
+/// from. The two diagonals through the tile divide the sides.
+@overflow(wrap)
+priv fn beside_corner(from: Area, x: i32, z: i32) -> (i32, i32) {
+    let w = from.width
+    let h = from.height
+    let sum = from.x - x + from.z - z
+    let diff = from.x - x - (from.z - z)
+    if diff < 0 && sum < 1 - w { return (x - w, z - (if sum < -w && diff > -w { w + diff } else { 0 })) }
+    if diff <= w - h && sum >= 1 - w { return (x + (if diff < -1 && sum < 1 { std.num.max(sum - 1, 1 - w) } else { 0 }), z + 1) }
+    if diff > w - h && sum > 1 - h { return (x + 1, z + (if diff <= 1 { 1 - diff } else if sum < 1 { std.num.max(sum - 1, 1 - h) } else { 0 })) }
+    (x + (if sum <= -h && diff < h { std.num.max(diff - h, 1 - h) } else { 0 }), z - h)
+}

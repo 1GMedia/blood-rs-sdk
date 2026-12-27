@@ -1,0 +1,18 @@
+namespace web
+
+test "behind our proxy, X-Real-IP is the address" {
+    assert trusted_ip(.Some("203.0.113.9"), true) == .Some("203.0.113.9")
+    assert trusted_ip(.Some("2a09:bac1:5500::3e3:2c"), true) == .Some("2a09:bac1:5500::3e3:2c")
+    assert trusted_ip(.Some(" 203.0.113.9 "), true) == .Some("203.0.113.9")
+}
+
+test "a missing or malformed header says nothing" {
+    assert trusted_ip(.None, true).is_none()
+    for bad in ["", "not-an-ip", "203.0.113", "203.0.113.9, 198.51.100.1", "203.0.113.9:80"] {
+        assert trusted_ip(.Some(bad.clone()), true).is_none()
+    }
+}
+
+test "without a proxy the header is only the client's word" {
+    assert trusted_ip(.Some("203.0.113.9"), false).is_none()
+}

@@ -1,0 +1,451 @@
+namespace web
+
+/// The far end of a connection that the hub serves.
+priv struct Far {
+    fd: i32
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Frame { first: u8, payload: Vec<u8> }
+
+priv fn listen_here() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+/// A client whose upgrade was just answered, and what the server knows it by.
+priv fn connect_client(terms: Terms) -> (u64, Far) needs { Sockets, std.sys.Net } fails { std.sys.IoError } {
+    let listener = listen_here()?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener)?
+    let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let raw = std.os.into_raw(move far)
+    let near = std.os.into_raw(std.sys.Net.accept(listener)?)
+    set_nonblocking(raw)
+    let flight = Sockets.expect(terms)
+    if !Sockets.join(flight, near, "127.0.0.1", []) { close_fd(near) }
+    (flight, Far { fd: raw })
+}
+
+priv fn Far.write(f: Far, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let sent: u64 = 0
+    for _ in 0..2000 {
+        if sent == bytes.len() { return }
+        match send_some(f.fd, tx, sent) {
+            .Some(0) => std.time.sleep(std.time.millis(2))
+            .Some(n) => sent += n
+            .None => return
+        }
+    }
+}
+
+priv fn Far.send_frame(f: Far, first: u8, payload: [u8]) needs { std.sys.Net, std.sys.Clock } { f.write(client_frame(first, payload)) }
+
+/// Waits for bytes. False when the connection ended, or nothing came for some seconds.
+priv fn Far.more(mut f: Far) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..2500 {
+        match receive(f.fd, mut f.rx) {
+            .Data => return true
+            .Ended => return false
+            .Nothing => std.time.sleep(std.time.millis(2))
+        }
+    }
+    false
+}
+
+/// The next frame from the server, or a frame of 0 when the connection ended.
+priv fn Far.next(mut f: Far) -> Frame needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let rx = f.rx.view_of()
+        if rx.len() >= 2 {
+            let short = (rx[1] & 0x7f).to_u64()
+            let head: u64 = if short == 126 { 4 } else if short == 127 { 10 } else { 2 }
+            if rx.len() >= head {
+                let size = short
+                if head > 2 {
+                    size = 0
+                    for b in rx[2..head] { size = size * 256 + b.to_u64() }
+                }
+                if rx.len() >= head + size {
+                    let frame = Frame { first: rx[0], payload: rx[head..head + size].to_vec() }
+                    let rest = rx[head + size..].to_vec()
+                    f.rx = std.bytes.Bytes.new()
+                    f.rx.push_bytes(rest)
+                    return frame
+                }
+            }
+        }
+        if !f.more() { return Frame { first: 0, payload: [] } }
+    }
+}
+
+priv fn Far.next_text(mut f: Far) -> str needs { std.sys.Net, std.sys.Clock } {
+    let frame = f.next()
+    if frame.first == 0 { return "(ended)" }
+    if frame.first & 0x0f != 1 { return "(opcode ${frame.first & 0x0f})" }
+    if frame.first & 0x40 == 0 { return std.text.from_utf8_lossy(frame.payload) }
+    let .Some(plain) = inflate_message(frame.payload) else { return "(broken)" }
+    std.text.from_utf8_lossy(plain)
+}
+
+/// Plays the gateway for the next connection: answers its upgrade.
+priv fn accept_gateway(listener: std.os.Fd) -> (str, Far) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let far = Far { fd: std.os.into_raw(std.sys.Net.accept(listener)?) }
+    set_nonblocking(far.fd)
+    while !std.text.from_utf8_lossy(far.rx.view_of()).contains("\r\n\r\n") { if !far.more() { break } }
+    let head = std.text.from_utf8_lossy(far.rx.view_of())
+    far.rx = std.bytes.Bytes.new()
+    let key = ""
+    for line in head.split("\r\n") { if line.lower().starts_with("sec-websocket-key:") { key = line[18..].trim() } }
+    far.write(std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"))
+    (head, far)
+}
+
+/// The messages the hub sent to the gateway, once there are `count` of them.
+priv fn gateway_texts(mut far: Far, mut peer: WsPeer, count: u64) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let got: Vec<WsMessage> = []
+    loop {
+        let bytes = far.rx.view_of().to_vec()
+        far.rx = std.bytes.Bytes.new()
+        if !peer.receive(bytes, mut got) { break }
+        if got.len() >= count || !far.more() { break }
+    }
+    let texts: Vec<str> = []
+    for m in got { texts.push(match m {
+        .Text(t) => t.clone()
+        .Close { code, reason } => "close $code $reason"
+        _ => "(other)"
+    }) }
+    texts
+}
+
+priv fn next_game_event() -> Option<SocketEvent> needs { Sockets } {
+    for _ in 0..50 {
+        if Sockets.game_event() is .Some(e) { return .Some(e) }
+        Sockets.wait(100)
+    }
+    .None
+}
+
+/// Whether the world hears that a game connection ended.
+priv fn hears_close(id: u64) -> bool needs { Sockets } {
+    while next_game_event() is .Some(e) {
+        if e is .Closed { id: gone } && gone == id { return true }
+    }
+    false
+}
+
+test "game bytes pass in order, and a close waits for what was sent" {
+    let board = Switchboard.new()
+    defer board.release()
+    let config = Config { agent_port: 1 }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(config)
+    } {
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (id, far) = connect_client(Terms { deflate: true })?
+            assert next_game_event() is .Some(.Opened { .. })
+            far.send_frame(0x82, [1, 2, 3])
+            far.send_frame(0x82, [4, 5])
+            while Sockets.available(id) < 5 { if next_game_event().is_none() { break } }
+            assert Sockets.read(id, 4) == .Some([1, 2, 3, 4])
+            assert Sockets.read(id, 2).is_none()
+            assert Sockets.read(id, 1) == .Some([5])
+
+            let at = std.sys.Clock.now()
+            Sockets.begin_batch()
+            Sockets.send(id, [9, 8])
+            Sockets.send(id, many(100_000, 7))
+            Sockets.end_batch()
+            Sockets.close(id)
+            // One message, and never compressed, whatever the client offered.
+            let frame = far.next()
+            assert frame.first == 0x82
+            assert frame.payload.len() == 100_002
+            assert frame.payload[..3].to_vec() == [9, 8, 7]
+            assert far.next().first == 0x88
+            assert std.sys.Clock.now() - at >= 900_000_000
+            close_fd(far.fd)
+            assert hears_close(id)
+        }
+    }
+}
+
+priv fn run_quietly(config: Config) needs { Sockets, Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let _: Option<()> = try run_hub(config)
+}
+
+test "the relay keeps the order of early messages, packs only the client's side and passes a close on" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(Config {})
+    } {
+        let listener = listen_here()?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let config = Config { agent_port: std.sys.Net.local_port(listener)? }
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (_, bot) = connect_client(Terms { kind: .Gateway, deflate: true, label: "?ip=9.8.7.6" })?
+            bot.send_frame(0x81, std.bytes.of_str("first"))
+            bot.send_frame(0x81, std.bytes.of_str("second"))
+            let (head, gateway) = accept_gateway(listener)?
+            assert head.starts_with("GET /?ip=9.8.7.6 HTTP/1.1\r\n")
+            assert !head.lower().contains("permessage-deflate")
+            bot.send_frame(0x81, std.bytes.of_str("third"))
+            let peer = WsPeer {}
+            let got = gateway_texts(mut gateway, mut peer, 1)
+            while got.len() < 3 {
+                let more = gateway_texts(mut gateway, mut peer, 1)
+                if more.is_empty() { break }
+                for m in more { got.push(m.clone()) }
+            }
+            assert got == ["first", "second", "third"]
+
+            let answer = "state ".repeat(500)
+            let out = std.bytes.Bytes.new()
+            put_frame(mut out, 0x81, std.bytes.of_str(answer))
+            put_close(mut out, 4001, "replaced")
+            gateway.write(out.view_of())
+            let packed = bot.next()
+            assert packed.first == 0xc1
+            assert packed.payload.len() < 100
+            assert inflate_message(packed.payload) == .Some(std.bytes.of_str(answer))
+            let last = bot.next()
+            assert last.first == 0x88
+            assert last.payload == [15u8, 161, 114, 101, 112, 108, 97, 99, 101, 100].to_vec()
+            close_fd(bot.fd)
+            close_fd(gateway.fd)
+        }
+    }
+}
+
+test "a client that writes too much before the gateway answers is dropped" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(Config {})
+    } {
+        let listener = listen_here()?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let config = Config { agent_port: std.sys.Net.local_port(listener)? }
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (_, many_small) = connect_client(Terms { kind: .Gateway })?
+            for _ in 0..65 { many_small.send_frame(0x81, std.bytes.of_str("pending")) }
+            assert many_small.next().first == 0
+            let (_, one_big) = connect_client(Terms { kind: .Gateway })?
+            one_big.send_frame(0x81, many(600_000, 120))
+            assert one_big.next().first == 0
+            close_fd(many_small.fd)
+            close_fd(one_big.fd)
+        }
+    }
+}
+
+test "a gateway that goes away takes the client with it, and the other way round" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(Config {})
+    } {
+        let listener = listen_here()?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let config = Config { agent_port: std.sys.Net.local_port(listener)? }
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (_, bot) = connect_client(Terms { kind: .Gateway })?
+            let (_, gateway) = accept_gateway(listener)?
+            close_fd(gateway.fd)
+            assert bot.next().first == 0
+            let (_, second) = connect_client(Terms { kind: .Gateway })?
+            let (_, other) = accept_gateway(listener)?
+            close_fd(second.fd)
+            let peer = WsPeer {}
+            let said = gateway_texts(mut other, mut peer, 1)
+            assert said.is_empty() || said[0].starts_with("close ")
+            close_fd(bot.fd)
+            close_fd(other.fd)
+        }
+    }
+}
+
+test "a client that does not read is dropped, and the others stay" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(Config {})
+    } {
+        let listener = listen_here()?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let config = Config { agent_port: std.sys.Net.local_port(listener)? }
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (slow, far) = connect_client(Terms {})?
+            let (well, reader) = connect_client(Terms {})?
+            let _ = next_game_event()
+            let _ = next_game_event()
+            for _ in 0..64 { Sockets.send(slow, many(262_144, 1)) }
+            assert hears_close(slow)
+            Sockets.send(well, [5])
+            assert reader.next().payload == [5u8].to_vec()
+            Sockets.wait(300)
+            let p = Sockets.pressure()
+            assert p.connections == 1
+            assert p.buffered_bytes == 0
+            assert p.closed_for_pressure == 1
+            close_fd(far.fd)
+            close_fd(reader.fd)
+        }
+    }
+}
+
+test "viewers are counted, get their messages in order, and long ones from them are ignored" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(Config {})
+    } {
+        let listener = listen_here()?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let config = Config { agent_port: std.sys.Net.local_port(listener)? }
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (one, first) = connect_client(Terms { kind: .Feed, max_viewers: 1 })?
+            assert Sockets.viewers() == 1
+            let (_, refused) = connect_client(Terms { kind: .Feed, max_viewers: 1 })?
+            assert refused.next().first == 0
+            for i in 0..20 { Sockets.send_text(one, "tick $i") }
+            for i in 0..20 { assert first.next_text() == "tick $i" }
+            first.send_frame(0x81, many(1025, 97))
+            first.send_frame(0x81, std.bytes.of_str("ping"))
+            let heard = ""
+            for _ in 0..50 {
+                match Sockets.feed_event() {
+                    .Some(.Message { text, .. }) => {
+                        heard = text
+                        break
+                    }
+                    .Some(_) => {}
+                    .None => Sockets.wait(100)
+                }
+            }
+            assert heard == "ping"
+            Sockets.terminate(one)
+            assert first.next().first == 0
+            for _ in 0..50 { if Sockets.viewers() > 0 { Sockets.wait(20) } }
+            assert Sockets.viewers() == 0
+            close_fd(first.fd)
+            close_fd(refused.fd)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next_seed(seed: u32) -> u32 { seed * 1664525 + 1013904223 }
+
+/// Gives the board what a client sent.
+priv fn bring(id: u64, bytes: [u8]) -> Turn needs { Sockets } {
+    let turn = Turn { received: [(id, bytes.to_vec())] }
+    Sockets.trade(mut turn)
+    turn
+}
+
+test "reads take whole packets, however the bytes arrived" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide { Sockets.On(board) } {
+        let id = Sockets.expect(Terms {})
+        assert Sockets.join(id, 3, "1.2.3.4", [])
+        let queue: Vec<u8> = []
+        let seed: u32 = 12345
+        for round in 0u32..600 {
+            seed = next_seed(seed)
+            let fresh: Vec<u8> = []
+            for i in 0..seed % 400 { fresh.push(((i + round) & 255).to_u8()) }
+            let _ = bring(id, fresh)
+            queue.push_bytes(fresh)
+            let want = (seed >> 8).to_u64() % 402
+            let got = Sockets.read(id, want)
+            if want > queue.len() { assert got.is_none() } else {
+                assert got == .Some(queue[..want].to_vec())
+                queue = queue[want..].to_vec()
+            }
+            assert Sockets.available(id) == queue.len()
+        }
+    }
+}
+
+test "a client that sends more than the world reads is dropped" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide { Sockets.On(board) } {
+        let id = Sockets.expect(Terms {})
+        assert Sockets.join(id, 3, "1.2.3.4", [])
+        assert bring(id, many(65535, 1)).orders.is_empty()
+        assert bring(id, [1]).orders[0].1 is .Drop
+        assert Sockets.available(id) == 65535
+    }
+}
+
+test "the board keeps to its terms" {
+    let board = Switchboard.new()
+    defer board.release()
+    provide { Sockets.On(board) } {
+        assert !Sockets.join(77, 3, "1.2.3.4", [])
+        let id = Sockets.expect(Terms { address: "5.6.7.8" })
+        assert Sockets.join(id, 3, "1.2.3.4", [])
+        assert !Sockets.join(id, 3, "1.2.3.4", [])
+        let .Some(.Opened { address, .. }) = Sockets.game_event() else { assert false }
+        assert address == "5.6.7.8"
+
+        // Bytes sent in a batch wait for its end.
+        Sockets.begin_batch()
+        Sockets.send(id, [1])
+        assert bring(id, [9]).orders.is_empty()
+        Sockets.send(id, [2])
+        Sockets.end_batch()
+        assert Sockets.buffered(id) == 2
+        let turn = bring(id, [9])
+        assert turn.orders.len() == 1
+        assert turn.orders[0].1 is .Bytes(both) && both == [1u8, 2].to_vec()
+
+        // What was not read goes to the file service, and so does everything after it.
+        Sockets.to_ondemand(id)
+        let handed = bring(id, [7])
+        assert handed.orders[0].1 is .Files(left) && left == [9u8, 9].to_vec()
+        assert bring(id, [8]).orders[0].1 is .Files(_)
+    }
+}

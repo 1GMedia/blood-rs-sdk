@@ -1,0 +1,590 @@
+namespace rsaudio
+
+/// Samples per second as the synthesiser's arithmetic uses it.
+priv const RATE: f32 = 22050.0
+
+/// Frames rendered between two looks at the song. Envelopes and vibrato also move once per block.
+priv const BLOCK: u64 = 64
+
+/// Notes sounding at once. Further ones are dropped. Real songs stay far below it.
+priv const MAX_VOICES: u64 = 512
+
+/// Seconds a voice takes to fade when it is cut off.
+priv const QUICK_RELEASE: f32 = 0.01
+
+@derive(Copy, Eq)
+priv enum Stage { Start, Delay, Attack, Hold, Decay, Sustain, Release, Done }
+
+/// An envelope of one voice, moved a block at a time.
+@derive(Copy)
+priv struct Contour {
+    stage: Stage = .Start
+    /// Whether `slope` multiplies the level rather than adding to it.
+    curved: bool = false
+    is_volume: bool
+    velocity: i32
+    level: f32 = 0.0
+    slope: f32 = 0.0
+    left: i32 = 0
+    shape: Stages
+}
+
+priv fn samples_of(seconds: f32) -> i32 { (seconds * RATE).to_i32() }
+
+/// Level in dB as a factor.
+priv fn gain_f32(db: f32) -> f32 { if db > -100.0 { pow_f32(10.0, db * 0.05) } else { 0.0 } }
+
+priv fn decibels(gain: f32) -> f32 {
+    if gain <= 0.00001 { -100.0 } else { (20.0 * std.f64.log10(gain.to_f64())).to_f32() }
+}
+
+/// A pitch in cents above MIDI key 0 as a frequency.
+priv fn hertz(cents: f32) -> f32 { 8.176 * exp2_f32(cents / 1200.0) }
+
+/// A stage length that depends on the key, in seconds.
+priv fn keyed(timecents: f32, per_key: f32, key: i32) -> f32 {
+    if per_key == 0.0 { return timecents }
+    let own = timecents + per_key * (60.0 - key.to_f32())
+    if own < -10000.0 { 0.0 } else { exp2_f32(own / 1200.0) }
+}
+
+priv fn new_contour(shape: Stages, key: i32, velocity: i32, is_volume: bool) -> Contour {
+    let own = shape
+    own.hold = keyed(shape.hold, shape.key_to_hold, key)
+    own.decay = keyed(shape.decay, shape.key_to_decay, key)
+    let c = Contour { is_volume, velocity, shape: own }
+    c.leave(.Start)
+    c
+}
+
+priv fn Contour.enter(mut c: Contour, stage: Stage, level: f32, slope: f32) {
+    c.stage = stage
+    c.curved = false
+    c.level = level
+    c.slope = slope
+}
+
+priv fn Contour.is_held(c: Contour) -> bool { c.stage != .Release && c.stage != .Done }
+
+/// Moves to the stage after `from`. Stages without length are passed over.
+priv fn Contour.leave(mut c: Contour, from: Stage) {
+    match from {
+        .Start => {
+            c.left = samples_of(c.shape.delay)
+            if c.left > 0 { c.enter(.Delay, 0.0, 0.0) } else { c.leave(.Delay) }
+        }
+        .Delay => {
+            c.left = samples_of(c.shape.attack)
+            if c.left <= 0 { return c.leave(.Attack) }
+            // Harder strikes shorten the modulation envelope's attack.
+            if !c.is_volume { c.left = samples_of(c.shape.attack * ((145 - c.velocity).to_f32() / 144.0)) }
+            c.enter(.Attack, 0.0, 1.0 / c.left.to_f32())
+        }
+        .Attack => {
+            c.left = samples_of(c.shape.hold)
+            if c.left > 0 { c.enter(.Hold, 1.0, 0.0) } else { c.leave(.Hold) }
+        }
+        .Hold => {
+            c.left = samples_of(c.shape.decay)
+            if c.left <= 0 { return c.leave(.Decay) }
+            if c.is_volume {
+                let fall: f32 = -9.226 / c.left.to_f32()
+                c.enter(.Decay, 1.0, exp_f32(fall))
+                c.curved = true
+                if c.shape.sustain > 0.0 { c.left = (std.f64.ln(c.shape.sustain.to_f64()) / fall.to_f64()).to_i32() }
+            } else {
+                c.enter(.Decay, 1.0, -1.0 / c.left.to_f32())
+                c.left = samples_of(c.shape.decay * (1.0 - c.shape.sustain))
+            }
+        }
+        .Decay => {
+            c.enter(.Sustain, c.shape.sustain, 0.0)
+            c.left = std.i32.MAX
+        }
+        .Sustain => {
+            c.left = samples_of(if c.shape.release <= 0.0 { QUICK_RELEASE } else { c.shape.release })
+            if c.is_volume {
+                c.enter(.Release, c.level, exp_f32(-9.226 / c.left.to_f32()))
+                c.curved = true
+            } else {
+                c.enter(.Release, c.level, -c.level / c.left.to_f32())
+            }
+        }
+        .Release | .Done => {
+            c.enter(.Done, 0.0, 0.0)
+            c.left = std.i32.MAX
+        }
+    }
+}
+
+priv fn Contour.step(mut c: Contour) {
+    if c.slope != 0.0 {
+        if c.curved { c.level = c.level * pow_f32(c.slope, BLOCK.to_f32()) } else { c.level = c.level + c.slope * BLOCK.to_f32() }
+    }
+    c.left -= BLOCK.to_i32()
+    let stage = c.stage
+    if c.left <= 0 { c.leave(stage) }
+}
+
+/// A triangle wave that starts after a delay.
+@derive(Copy)
+priv struct Wobble {
+    wait: i32
+    level: f32 = 0.0
+    delta: f32
+}
+
+priv fn new_wobble(delay: f32, cents: i32) -> Wobble {
+    Wobble { wait: samples_of(delay), delta: 4.0 * hertz(cents.to_f32()) / RATE }
+}
+
+priv fn Wobble.step(mut w: Wobble) {
+    let n = BLOCK.to_i32()
+    if w.wait > n {
+        w.wait -= n
+        return
+    }
+    w.level = w.level + w.delta * n.to_f32()
+    if w.level > 1.0 {
+        w.delta = -w.delta
+        w.level = 2.0 - w.level
+    } else if w.level < -1.0 {
+        w.delta = -w.delta
+        w.level = -2.0 - w.level
+    }
+}
+
+/// A resonant low-pass filter.
+@derive(Copy)
+priv struct LowPass {
+    active: bool = false
+    q_inverse: f64
+    a0: f64 = 0.0
+    a1: f64 = 0.0
+    b1: f64 = 0.0
+    b2: f64 = 0.0
+    z1: f64 = 0.0
+    z2: f64 = 0.0
+}
+
+/// Sets the cutoff, in cents. One near half the sample rate switches the filter off.
+priv fn LowPass.tune(mut f: LowPass, cents: f32) {
+    let cutoff: f32 = if cents <= 13500.0 { hertz(cents) / RATE } else { 1.0 }
+    f.active = cutoff < 0.499
+    if !f.active { return }
+    let k = std.f64.tan(3.14159265 * cutoff.to_f64())
+    let kk = k * k
+    let norm = 1.0 / (1.0 + k * f.q_inverse + kk)
+    f.a0 = kk * norm
+    f.a1 = 2.0 * f.a0
+    f.b1 = 2.0 * (kk - 1.0) * norm
+    f.b2 = (1.0 - k * f.q_inverse + kk) * norm
+}
+
+@inline
+priv fn LowPass.pass(mut f: LowPass, x: f64) -> f32 {
+    let y = x * f.a0 + f.z1
+    f.z1 = x * f.a1 + f.z2 - f.b1 * y
+    f.z2 = x * f.a0 - f.b2 * y
+    y.to_f32()
+}
+
+/// One sample being played for one note.
+@derive(Copy)
+priv struct Voice {
+    on: bool = true
+    /// Set when the key was released while the sustain pedal was down.
+    pedalled: bool = false
+    preset: u64
+    key: i32
+    channel: u64
+    /// Which note this voice belongs to. A note may need several.
+    note: u32
+    sound: Region
+    cents: f64 = 0.0
+    speed: f64 = 0.0
+    position: f64
+    gain_db: f32
+    left: f32 = 1.0
+    right: f32 = 1.0
+    loop_start: u32 = 0
+    loop_end: u32 = 0
+    volume: Contour
+    modulation: Contour
+    filter: LowPass
+    mod_lfo: Wobble
+    vib_lfo: Wobble
+}
+
+/// Lets go of the voice's key.
+priv fn Voice.release(mut v: Voice) {
+    v.volume.leave(.Sustain)
+    v.modulation.leave(.Sustain)
+    if v.sound.loop_mode == .UntilRelease { v.loop_end = v.loop_start }
+}
+
+priv fn Voice.cut(mut v: Voice) {
+    v.volume.shape.release = 0.0
+    v.modulation.shape.release = 0.0
+    v.volume.leave(.Sustain)
+    v.modulation.leave(.Sustain)
+}
+
+/// Whether cutting the voice would end it sooner.
+priv fn Voice.lingers(v: Voice) -> bool { v.on && (v.volume.is_held() || v.volume.shape.release != 0.0) }
+
+/// Works out the playing speed, `shift` semitones off the key.
+priv fn Voice.bend(mut v: Voice, shift: f32) {
+    let root = v.sound.root_key.to_f64()
+    let note = (v.key + v.sound.transpose).to_f64() + v.sound.tune.to_f64() / 100.0
+    let pitch = root + (note - root) * (v.sound.key_tracking.to_f64() / 100.0) + shift.to_f64()
+    v.cents = pitch * 100.0
+    v.speed = v.sound.sample_rate.to_f64() / (std.f64.exp2(root * 100.0 / 1200.0) * RATE.to_f64())
+}
+
+priv fn Voice.pan(mut v: Voice, offset: f32) {
+    let at = v.sound.pan + offset
+    v.left = if at <= -0.5 { 1.0 } else if at >= 0.5 { 0.0 } else { std.f32.sqrt(0.5 - at) }
+    v.right = if at <= -0.5 { 0.0 } else if at >= 0.5 { 1.0 } else { std.f32.sqrt(0.5 + at) }
+}
+
+/// Adds the voice's next block to `out`, left and right in turn.
+priv fn Voice.render(mut v: Voice, samples: [f32], mut out: [f32]) {
+    let s = v.sound
+    let mod_level = v.mod_lfo.level
+    let env_level = v.modulation.level
+    if s.mod_lfo_to_filter != 0 || s.mod_env_to_filter != 0 {
+        v.filter.tune(s.filter_cutoff.to_f32() + mod_level * s.mod_lfo_to_filter.to_f32() + env_level * s.mod_env_to_filter.to_f32())
+    }
+    let shift = mod_level * s.mod_lfo_to_pitch.to_f32() + v.vib_lfo.level * s.vib_lfo_to_pitch.to_f32() + env_level * s.mod_env_to_pitch.to_f32()
+    let step = std.f64.exp2((v.cents + shift.to_f64()) / 1200.0) * v.speed
+    let db = v.gain_db
+    if s.mod_lfo_to_volume != 0 { db = db + mod_level * (s.mod_lfo_to_volume.to_f32() * 0.1) }
+    let gain = gain_f32(db) * v.volume.level
+
+    v.volume.step()
+    if s.mod_env_to_pitch != 0 || s.mod_env_to_filter != 0 { v.modulation.step() }
+    if s.mod_lfo_to_pitch != 0 || s.mod_lfo_to_filter != 0 || s.mod_lfo_to_volume != 0 { v.mod_lfo.step() }
+    if s.vib_lfo_to_pitch != 0 { v.vib_lfo.step() }
+
+    v.mix(samples, step, gain, mut out)
+    if !(v.position < s.end.to_f64()) || v.volume.stage == .Done { v.on = false }
+}
+
+@inline
+priv fn sample_at(samples: [f32], i: u64) -> f32 { if i < samples.len() { samples[i] } else { 0.0 } }
+
+priv fn Voice.mix(mut v: Voice, samples: [f32], step: f64, gain: f32, mut out: [f32]) {
+    let left = gain * v.left
+    let right = gain * v.right
+    let end = v.sound.end.to_f64()
+    let loops = v.loop_start < v.loop_end
+    let loop_start = v.loop_start.to_u64()
+    let loop_end = v.loop_end.to_u64()
+    let wrap_at = loop_end.to_f64() + 1.0
+    let wrap_by = loop_end.to_f64() - loop_start.to_f64() + 1.0
+    let at = v.position
+    let filter = v.filter
+    for i in 0..BLOCK {
+        if !(at < end) { break }
+        let pos = at.to_u64()
+        let next = if loops && pos >= loop_end { loop_start } else { pos + 1 }
+        let part = (at - pos.to_f64()).to_f32()
+        let value = sample_at(samples, pos) * (1.0 - part) + sample_at(samples, next) * part
+        if filter.active { value = filter.pass(value.to_f64()) }
+        out[i * 2] = out[i * 2] + value * left
+        out[i * 2 + 1] = out[i * 2 + 1] + value * right
+        at += step
+        if loops && at >= wrap_at { at -= wrap_by }
+    }
+    v.position = at
+    v.filter = filter
+}
+
+/// What a song has set for one MIDI channel. Two-part controllers are 14-bit numbers.
+@derive(Copy)
+priv struct Channel {
+    preset: u64 = 0
+    bank: i32 = 0
+    /// The last bank choice was only the coarse half.
+    coarse_bank: bool = false
+    bend: i32 = 8192
+    pan: i32 = 8192
+    volume: i32 = 16383
+    expression: i32 = 16383
+    parameter: Option<i32> = .None
+    data: i32 = 0
+    pedal: bool = false
+    pan_offset: f32 = 0.0
+    gain_db: f32 = 0.0
+    bend_range: f32 = 2.0
+    tuning: f32 = 0.0
+}
+
+/// The channel's bend and tuning in semitones.
+priv fn Channel.shift(c: Channel) -> f32 {
+    if c.bend == 8192 { return c.tuning }
+    c.bend.to_f32() / 16383.0 * c.bend_range * 2.0 - c.bend_range + c.tuning
+}
+
+/// Which half of a two-part controller a message sets.
+priv fn with_half(old: i32, value: i32, coarse: bool) -> i32 {
+    if coarse { old & 0x7f | value << 7 } else { old & 0x3f80 | value }
+}
+
+/// Plays notes with the instruments of a SoundFont.
+pub struct Synth {
+    font: SoundFont
+    voices: Vec<Voice> = []
+    /// Channels up to the highest one a song has set anything for. Notes on others are ignored.
+    channels: Vec<Channel> = []
+    notes: u32 = 0
+}
+
+priv fn Synth.find(s: Synth, bank: i32, program: i32) -> Option<u64> {
+    for i in 0..s.font.presets.len() {
+        if s.font.presets[i].bank == bank && s.font.presets[i].program == program { return .Some(i) }
+    }
+    .None
+}
+
+/// Prepares for another song. What still sounds fades out quickly.
+pub fn Synth.reset(mut s: Synth) {
+    for v in mut s.voices { if v.lingers() { v.cut() } }
+    s.channels.clear()
+    s.open(DRUMS)
+    if s.find(128, 0) is .Some(i) {
+        s.channels[DRUMS].preset = i
+        s.channels[DRUMS].bank = 128
+    }
+}
+
+priv const DRUMS: u64 = 9
+
+priv fn Synth.open(mut s: Synth, channel: u64) {
+    while s.channels.len() <= channel { s.channels.push(Channel {}) }
+}
+
+pub fn Synth.send(mut s: Synth, e: MidiEvent) {
+    match e.kind {
+        .NoteOff => s.key_up(e.channel, e.a)
+        .NoteOn => {
+            if e.channel >= s.channels.len() { return }
+            if e.b == 0 { s.silence(s.channels[e.channel].preset, e.a) } else { s.key_down(e.channel, e.a, e.b.to_f32() / 127.0) }
+        }
+        .Control => {
+            s.open(e.channel)
+            s.control(e.channel, e.a, e.b)
+        }
+        .Program => {
+            s.open(e.channel)
+            s.choose(e.channel, e.a)
+        }
+        .PitchBend => {
+            s.open(e.channel)
+            if s.channels[e.channel].bend != e.a {
+                s.channels[e.channel].bend = e.a
+                s.rebend(e.channel)
+            }
+        }
+        .Other => {}
+    }
+}
+
+priv fn Synth.choose(mut s: Synth, channel: u64, program: i32) {
+    let bank = s.channels[channel].bank
+    let found: Option<u64> = .None
+    if channel == DRUMS {
+        found = s.find(128 | bank, program)
+        if found.is_none() { found = s.find(128, program) }
+        if found.is_none() { found = s.find(128, 0) }
+    }
+    if found.is_none() { found = s.find(bank, program) }
+    if found.is_none() { found = s.find(0, program) }
+    if found is .Some(i) { s.channels[channel].preset = i }
+}
+
+priv fn Synth.rebend(mut s: Synth, channel: u64) {
+    let shift = s.channels[channel].shift()
+    for v in mut s.voices { if v.on && v.channel == channel { v.bend(shift) } }
+}
+
+priv fn Synth.set_gain(mut s: Synth, channel: u64, gain: f32) {
+    let db = decibels(gain)
+    let change = db - s.channels[channel].gain_db
+    if change == 0.0 { return }
+    for v in mut s.voices { if v.on && v.channel == channel { v.gain_db = v.gain_db + change } }
+    s.channels[channel].gain_db = db
+}
+
+/// `pan` runs from 0 (left) to 1.
+priv fn Synth.set_pan(mut s: Synth, channel: u64, pan: f32) {
+    for v in mut s.voices { if v.on && v.channel == channel { v.pan(pan - 0.5) } }
+    s.channels[channel].pan_offset = pan - 0.5
+}
+
+priv fn Synth.set_bend_range(mut s: Synth, channel: u64, range: f32) {
+    if s.channels[channel].bend_range == range { return }
+    s.channels[channel].bend_range = range
+    if s.channels[channel].bend != 8192 { s.rebend(channel) }
+}
+
+priv fn Synth.set_tuning(mut s: Synth, channel: u64, tuning: f32) {
+    if s.channels[channel].tuning == tuning { return }
+    s.channels[channel].tuning = tuning
+    s.rebend(channel)
+}
+
+/// Handles a control change, by its number in the MIDI standard.
+priv fn Synth.control(mut s: Synth, channel: u64, number: i32, value: i32) {
+    let c = s.channels[channel]
+    match number {
+        0 => {
+            c.bank = value
+            c.coarse_bank = true
+        }
+        32 => {
+            c.bank = if c.coarse_bank { (c.bank & 0x7f) << 7 | value } else { value }
+            c.coarse_bank = false
+        }
+        7 | 39 => c.volume = with_half(c.volume, value, number == 7)
+        11 | 43 => c.expression = with_half(c.expression, value, number == 11)
+        10 | 42 => c.pan = with_half(c.pan, value, number == 10)
+        6 | 38 => c.data = with_half(c.data, value, number == 6)
+        101 | 100 => c.parameter = .Some(with_half(c.parameter ?? 0, value, number == 101))
+        98 | 99 => c.parameter = .None
+        64 => c.pedal = value >= 64
+        121 => {
+            c.volume = 16383
+            c.expression = 16383
+            c.pan = 8192
+            c.bank = 0
+            c.coarse_bank = false
+            c.parameter = .None
+            c.data = 0
+        }
+        _ => {}
+    }
+    let had_pedal = s.channels[channel].pedal
+    s.channels[channel] = c
+    match number {
+        7 | 39 | 11 | 43 => s.set_gain(channel, pow_f32(c.volume.to_f32() / 16383.0 * (c.expression.to_f32() / 16383.0), 3.0))
+        10 | 42 => s.set_pan(channel, c.pan.to_f32() / 16383.0)
+        6 | 38 => s.set_parameter(channel, c, number == 6)
+        64 => if had_pedal && !c.pedal {
+            for v in mut s.voices { if v.on && v.channel == channel && v.pedalled && v.volume.is_held() { v.release() } }
+        }
+        120 => { for v in mut s.voices { if v.channel == channel && v.lingers() { v.cut() } } }
+        123 => { for v in mut s.voices { if v.on && v.channel == channel && v.volume.is_held() { v.release() } } }
+        121 => {
+            s.set_gain(channel, 1.0)
+            s.set_pan(channel, 0.5)
+            s.set_bend_range(channel, 2.0)
+            s.set_tuning(channel, 0.0)
+        }
+        _ => {}
+    }
+}
+
+/// Applies a data entry to the registered parameter chosen before it.
+priv fn Synth.set_parameter(mut s: Synth, channel: u64, c: Channel, coarse: bool) {
+    let whole = c.tuning.to_i32().to_f32()
+    match c.parameter ?? -1 {
+        0 => s.set_bend_range(channel, (c.data >> 7).to_f32() + 0.01 * (c.data & 0x7f).to_f32())
+        1 => s.set_tuning(channel, whole + (c.data.to_f32() - 8192.0) / 8192.0)
+        2 => if coarse { s.set_tuning(channel, (c.data >> 7).to_f32() - 64.0 + (c.tuning - whole)) }
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+priv fn Synth.key_down(mut s: Synth, channel: u64, key: i32, velocity: f32) {
+    let c = s.channels[channel]
+    if c.preset >= s.font.presets.len() { return }
+    let strike = (velocity * 127.0).to_i32()
+    let note = s.notes
+    s.notes += 1
+    for i in 0..s.font.presets[c.preset].regions.len() {
+        let r = s.font.presets[c.preset].regions[i]
+        if key < r.low_key || key > r.high_key || strike < r.low_velocity || strike > r.high_velocity { continue }
+        // Sounds of one group silence each other, as an open and a closed hi-hat do.
+        if r.group != 0 {
+            for v in mut s.voices { if v.on && v.preset == c.preset && v.sound.group == r.group { v.cut() } }
+        }
+        let voice = new_voice(r, c, note, key, strike)
+        voice.channel = channel
+        voice.gain_db = 0.0 - r.attenuation - decibels(1.0 / velocity) + c.gain_db
+        voice.bend(c.shift())
+        voice.pan(c.pan_offset)
+        s.place(voice)
+    }
+}
+
+priv fn new_voice(r: Region, c: Channel, note: u32, key: i32, strike: i32) -> Voice {
+    let loops = r.loop_mode != .Off && r.loop_start < r.loop_end
+    let filter = LowPass { q_inverse: 1.0 / std.f64.pow(10.0, (r.filter_q.to_f32() / 10.0).to_f64() / 20.0) }
+    filter.tune(r.filter_cutoff.to_f32())
+    Voice {
+        preset: c.preset
+        key
+        channel: 0
+        note
+        sound: r
+        position: r.offset.to_f64()
+        gain_db: 0.0
+        loop_start: if loops { r.loop_start } else { 0 }
+        loop_end: if loops { r.loop_end } else { 0 }
+        volume: new_contour(r.volume, key, strike, true)
+        modulation: new_contour(r.modulation, key, strike, false)
+        filter
+        mod_lfo: new_wobble(r.mod_lfo_delay, r.mod_lfo_pitch)
+        vib_lfo: new_wobble(r.vib_lfo_delay, r.vib_lfo_pitch)
+    }
+}
+
+/// Puts a voice in the first free place. The order decides how sums round.
+priv fn Synth.place(mut s: Synth, voice: Voice) {
+    for i in 0..s.voices.len() {
+        if !s.voices[i].on {
+            s.voices[i] = voice
+            return
+        }
+    }
+    if s.voices.len() < MAX_VOICES { s.voices.push(voice) }
+}
+
+/// Releases the oldest note still held on a key.
+priv fn Synth.key_up(mut s: Synth, channel: u64, key: i32) {
+    let oldest: Option<u32> = .None
+    for v in s.voices {
+        if v.answers(channel, key) && v.note < (oldest ?? std.u32.MAX) { oldest = .Some(v.note) }
+    }
+    let .Some(note) = oldest else { return }
+    let pedal = channel < s.channels.len() && s.channels[channel].pedal
+    for v in mut s.voices {
+        if !v.answers(channel, key) || v.note != note { continue }
+        if pedal { v.pedalled = true } else { v.release() }
+    }
+}
+
+/// Releases the oldest note still held on a key by a strike of no force. That goes by instrument
+/// instead of channel and overrides the pedal, as the reference synthesiser does.
+priv fn Synth.silence(mut s: Synth, preset: u64, key: i32) {
+    let oldest: Option<u32> = .None
+    for v in s.voices {
+        if v.on && v.preset == preset && v.key == key && v.volume.is_held() && v.note < (oldest ?? std.u32.MAX) { oldest = .Some(v.note) }
+    }
+    let .Some(note) = oldest else { return }
+    for v in mut s.voices {
+        if v.on && v.preset == preset && v.key == key && v.volume.is_held() && v.note == note { v.release() }
+    }
+}
+
+priv fn Voice.answers(v: Voice, channel: u64, key: i32) -> bool {
+    v.on && v.channel == channel && v.key == key && v.volume.is_held() && !v.pedalled
+}
+
+/// Adds one block of every voice to `out`.
+pub fn Synth.render(mut s: Synth, mut out: [f32]) {
+    for v in mut s.voices { if v.on { v.render(s.font.samples, mut out) } }
+}

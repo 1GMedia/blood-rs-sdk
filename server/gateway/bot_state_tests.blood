@@ -1,0 +1,36 @@
+namespace gateway
+
+priv fn frame(tick: i64, revision: i64, extra: str) -> BotState {
+    BotState.read("{\"tick\":$tick,\"revision\":$revision,\"inGame\":true,\"player\":{\"name\":\"bot\",\"worldX\":3222,\"worldZ\":3218}$extra}").0
+}
+
+test "a frame that differs only in its revision is a repeat" {
+    assert repeats_last(frame(10, 5, ""), frame(10, 6, ""))
+    assert repeats_last(frame(10, 9, ""), frame(10, 10, ""))
+}
+
+test "any other difference goes out" {
+    assert !repeats_last(frame(10, 5, ""), frame(10, 6, ",\"inventory\":[{\"id\":1}]"))
+    assert !repeats_last(frame(10, 5, ",\"a\":1"), frame(10, 5, ",\"a\":2"))
+}
+
+test "a new tick goes out even with the same content" {
+    assert !repeats_last(frame(10, 5, ""), frame(11, 6, ""))
+}
+
+test "frames without a revision compare as they are" {
+    let a = BotState.read(r#"{"tick":3,"inGame":true}"#).0
+    assert repeats_last(a, BotState.read(r#"{"tick":3,"inGame":true}"#).0)
+    assert !repeats_last(a, BotState.read(r#"{"tick":3,"inGame":false}"#).0)
+    assert !repeats_last(a, BotState.read(r#"{"tick":3,"revision":1,"inGame":true}"#).0)
+}
+
+test "the gateway reads what it needs and tolerates the rest" {
+    let (s, chat) = BotState.read(r#"{"tick":7,"inGame":true,"player":{"name":"Bob","worldX":1,"worldZ":2,"new":[1]},"gameMessages":[{"type":2,"text":"hi","sender":"Al","tick":7,"observationId":3}]}"#)
+    assert s.tick == 7 && s.in_game
+    assert s.player is .Some(p) && p.name == "Bob" && p.world_x == 1 && p.world_z == 2
+    assert chat.len() == 1 && chat[0].text == "hi"
+    let (odd, none) = BotState.read(r#"{"tick":"x","inGame":null,"player":null,"gameMessages":{},"revision":{"a":[1,"]"]}}"#)
+    assert odd.json[odd.revision_from..odd.revision_to] == r#"{"a":[1,"]"]}"#
+    assert odd.tick == 0 && !odd.in_game && odd.player.is_none() && none.is_empty()
+}

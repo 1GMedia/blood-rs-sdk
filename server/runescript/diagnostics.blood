@@ -1,0 +1,64 @@
+namespace runescript
+
+/// Writes the collected diagnostics as text, each with the line it is about. One in the text of a
+/// macro is about the line that uses it, with a note about the line in the macro.
+priv fn print_diagnostics(c: Compiler, mut out: str) {
+    let lines: Vec<Vec<u64>> = Vec.filled(c.files.len(), [])
+    for d in c.log {
+        let line = d.line
+        let col = d.col
+        let origin = find_origin(c, d.file, line, col)
+        if origin is .Some(o) {
+            line = o.call_line
+            col = o.call_col
+        }
+        out.push("${c.files[d.file.to_u64()].path}:$line:$col: ${severity_text(d.severity)}: ${d.text}\n")
+        if line_text(c, mut lines, d.file, line) is .Some(text) { print_line(text, col, mut out) }
+        let .Some(o) = origin else { continue }
+        let m = c.macros[o.macro]
+        out.push("${c.files[m.file.to_u64()].path}:${o.line}:${o.col}: NOTE: expanded from macro '${m.name}'\n")
+        if line_text(c, mut lines, m.file, o.line) is .Some(text) && text.len() > 0 { print_line(text, o.col, mut out) }
+    }
+}
+
+priv fn severity_text(s: Severity) -> str {
+    match s {
+        .Hint => "HINT"
+        .Warning => "WARNING"
+        .Error => "ERROR"
+        .Syntax => "SYNTAX_ERROR"
+    }
+}
+
+/// Where each line of a text begins, with the end of the text after the last.
+priv fn line_starts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == '\n' { out.push(i + 1) }
+    }
+    out.push(b.len() + 1)
+    out
+}
+
+/// A line of a file, unless it has fewer lines.
+priv fn line_text(c: Compiler, mut lines: Vec<Vec<u64>>, file: u32, line: i32) -> Option<str> {
+    let s: view str = c.files[file.to_u64()].text
+    if lines[file.to_u64()].len() == 0 { lines[file.to_u64()] = line_starts(s) }
+    let starts = lines[file.to_u64()].view_of()
+    if line < 1 || line.to_u64() >= starts.len() { return .None }
+    let from = starts[line.to_u64() - 1]
+    let to = starts[line.to_u64()] - 1
+    if to > from && s.byte(to - 1) == '\r' && to < s.len() { to -= 1 }
+    .Some(s[from..to].clone())
+}
+
+/// Prints a line with a mark under a column. Tabs are shown as four spaces, and every one on the
+/// line moves the mark.
+priv fn print_line(text: str, col: i32, mut out: str) {
+    let tabs = text.split("\t").len() - 1
+    let shown = text.replace("\t", "    ")
+    out.push("    > $shown\n    > ")
+    for _ in 0..tabs * 3 + (std.num.max(col, 1) - 1).to_u64() { out.push(" ") }
+    out.push("^\n")
+}

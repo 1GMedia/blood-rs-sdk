@@ -1,0 +1,304 @@
+namespace engine
+
+/// How many skills there are, two of them unused.
+pub const STAT_COUNT: u64 = 21
+
+/// When a queued script may run.
+@derive(Copy, Eq, Show)
+pub enum QueueKind {
+    Normal
+    /// Like `Normal`, but its first argument says whether to run it at once when the player logs out.
+    Long
+    /// Queued by the engine itself.
+    Engine
+    /// Dropped when the player does something else.
+    Weak
+    /// Closes the open interfaces first.
+    Strong
+    Soft
+}
+
+pub struct QueuedScript {
+    pub kind: QueueKind
+    pub script: ScriptRef
+    pub args: Vec<ScriptArg>
+    /// Ticks left before it may run.
+    pub delay: i32
+    pub last_int: i32 = 0
+    /// Tells it from others in its queue.
+    pub ticket: u64
+}
+
+/// A script that runs every `interval` ticks. A normal one waits while the player is busy.
+pub struct ScriptTimer {
+    pub soft: bool
+    pub script: ScriptRef
+    pub args: Vec<ScriptArg>
+    pub interval: i32
+    /// The tick it last ran.
+    pub clock: i32
+}
+
+/// An inventory a client is shown.
+@derive(Copy)
+pub struct InvListener {
+    pub inv: i32
+    pub com: i32
+    /// The uid of the player it belongs to, or -1 when it is the world's.
+    pub source: i32
+    pub first_seen: bool
+}
+
+/// A camera move that waits for the client to have the map.
+@derive(Copy)
+pub struct CameraCue {
+    /// Whether it turns the camera to the place rather than moving it there.
+    pub look: bool
+    pub x: i32
+    pub z: i32
+    pub height: i32
+    pub speed: i32
+    pub multiplier: i32
+}
+
+/// What a client has loaded of the world around its player.
+pub struct BuildArea {
+    /// The zones the client was told the contents of.
+    pub loaded: std.Set<i32> = std.Set.new()
+    /// The zones it should know, in the order they are sent.
+    pub active: Vec<i32> = []
+    /// Map squares as x << 8 | z.
+    pub squares: std.Set<i32> = std.Set.new()
+    pub last_build: i32 = -1
+    /// The player's zone, the map's centre and the level that `active` was made for.
+    pub made_for: Option<(i32, i32, i32, i32, i32)> = .None
+    pub zones_changed: bool = true
+}
+
+/// The kinds of interface open. The bits of `Player.modals`.
+namespace engine.modal
+
+pub const NONE: u32 = 0
+pub const MAIN: u32 = 1
+pub const CHAT: u32 = 2
+pub const SIDE: u32 = 4
+pub const TUTORIAL: u32 = 8
+
+namespace engine
+
+/// An option on the menu of other players.
+@derive(Eq, Show)
+pub struct PlayerOp {
+    pub text: str
+    pub primary: i32
+}
+
+/// The connection of a player's client.
+pub struct Client {
+    /// What the web server calls it.
+    pub socket: u64
+    pub address: str = "unknown"
+    pub reader: PacketReader
+    pub writer: PacketWriter
+    /// Bytes to send.
+    pub out: Vec<u8> = []
+    /// Whether to hang up once they are sent.
+    pub closing: bool = false
+}
+
+/// A player in the world, or on the way in. -1 stands for none in the numbers.
+pub struct Player {
+    pub mob: Mob
+    pub serial: u64 = 0
+    /// What the client calls it, or -1 when it is not in the world.
+    pub slot: i32 = -1
+    /// What scripts call it. A player gets a new one with every login.
+    pub uid: i32 = -1
+    pub username: str = ""
+    pub name37: i64 = 0
+    pub display_name: str = ""
+    pub client: Option<Client> = .None
+    pub session: str = "headless"
+    pub reconnecting: bool = false
+    pub low_memory: bool = false
+    pub web_client: bool = false
+    pub members: bool = true
+    pub staff_level: i32 = 0
+    pub visibility: Visibility = .Default
+    /// Milliseconds since 1970, or 0.
+    pub muted_until: i64 = 0
+    pub message_count: i32 = 0
+    pub last_login: i64 = 0
+
+    pub body: [i32; 7] = [0, 10, 18, 26, 33, 36, 42]
+    pub colors: [i32; 5] = [0; 5]
+    pub gender: i32 = 0
+    pub head_icons: i32 = 0
+    pub skill_level: i32 = 0
+    pub combat_level: i32 = 3
+    /// The inventory it is seen to wear, what clients read of its looks, and the tick those changed.
+    pub appearance_inv: i32 = -1
+    pub look: Vec<u8> = []
+    pub look_tick: i32 = 0
+    pub ready_anim: i32 = -1
+    pub turn_anim: i32 = -1
+    pub walk_anim: i32 = -1
+    pub walk_anim_back: i32 = -1
+    pub walk_anim_left: i32 = -1
+    pub walk_anim_right: i32 = -1
+    pub run_anim: i32 = -1
+    pub anim_protect: bool = false
+    /// The npc it looks like.
+    pub npc_kind: i32 = -1
+    pub chat: Option<ChatLine> = .None
+    pub exact_move: Option<ExactMove> = .None
+
+    pub run: bool = false
+    /// Runs until it stops.
+    pub temp_run: bool = false
+    pub run_energy: i32 = 10000
+    pub last_run_energy: i32 = -1
+    /// In grams.
+    pub run_weight: i32 = 0
+
+    /// Experience in tenths, and the levels now and without boosts.
+    pub stats: [i32; 21] = [0; 21]
+    pub levels: [i32; 21] = [0; 21]
+    pub base_levels: [i32; 21] = [0; 21]
+    pub last_stats: [i32; 21] = [-1; 21]
+    pub last_levels: [i32; 21] = [-1; 21]
+    pub vars: Vec<i32> = []
+    pub text_vars: Vec<str> = []
+    pub invs: Vec<Inventory> = []
+    pub inv_listeners: Vec<InvListener> = []
+    /// Items that had no room when they came back to the player.
+    pub recovery: Vec<Item> = []
+    pub hero_points: HeroPoints = HeroPoints {}
+
+    /// Ticks and milliseconds played, and the same when each level was reached.
+    pub playtime: i32 = 0
+    pub playtime_ms: f64 = 0.0
+    pub level_playtime: [i32; 21] = [0; 21]
+    pub level_playtime_ms: [f64; 21] = [0.0; 21]
+    /// Logins after the first, and how many there were when each level was reached.
+    pub relogs: i32 = 0
+    pub level_relogs: [i32; 21] = [0; 21]
+    pub ironman: Ironman = Ironman {}
+
+    pub public_chat: i32 = 0
+    pub private_chat: i32 = 0
+    pub trade_duel: i32 = 0
+    pub social_protect: bool = false
+    pub report_protect: bool = false
+    /// What it said this tick, for the chat log.
+    pub log_message: Option<str> = .None
+
+    /// The target chosen by the script that ran for the last one.
+    pub next_target: Target = .None
+    pub allow_design: bool = false
+    pub afk_event_ready: bool = false
+    pub move_click_request: bool = false
+    /// Where it last stood outside a delayed script. Saves made during one use this.
+    pub safe_at: Coord = NOWHERE
+    /// The packed corners of the areas it lingers in, and for how many ticks.
+    pub afk_zones: [i32; 2] = [0; 2]
+    pub last_afk_zone: i32 = 0
+    pub last_map_zone: i32 = -1
+    pub last_zone: i32 = -1
+
+    pub request_logout: bool = false
+    pub request_idle_logout: bool = false
+    pub logging_out: bool = false
+    pub prevent_logout_message: Option<str> = .None
+    pub prevent_logout_until: i32 = -1
+    /// The ticks its client last sent something and was last connected.
+    pub last_response: i32 = -1
+    pub last_connected: i32 = -1
+
+    pub queue: Vec<QueuedScript> = []
+    pub weak_queue: Vec<QueuedScript> = []
+    pub engine_queue: Vec<QueuedScript> = []
+    pub next_ticket: u64 = 1
+    pub timers: Vec<ScriptTimer> = []
+    /// Whether a script has protected access to it.
+    pub protect: bool = false
+    /// The script waiting for it. While that script runs it is not here, and only its id is.
+    pub active_script: Option<ScriptState> = .None
+    pub active_script_id: u64 = 0
+    pub resume_buttons: Vec<i32> = []
+    pub last_item: i32 = -1
+    pub last_slot: i32 = -1
+    pub last_use_item: i32 = -1
+    pub last_use_slot: i32 = -1
+    pub last_target_slot: i32 = -1
+    pub last_com: i32 = -1
+
+    pub tabs: [i32; 14] = [-1; 14]
+    pub modals: u32 = engine.modal.NONE
+    pub modal_main: i32 = -1
+    pub modal_chat: i32 = -1
+    pub modal_side: i32 = -1
+    pub modal_tutorial: i32 = -1
+    pub overlay: i32 = -1
+    /// What the client was last told is open.
+    pub last_modal_main: i32 = -1
+    pub last_modal_chat: i32 = -1
+    pub last_modal_side: i32 = -1
+    pub last_overlay: i32 = -1
+    pub refresh_modal: bool = false
+    pub refresh_modal_close: bool = false
+    pub request_modal_close: bool = false
+    /// What only the client shows, kept for a new client that takes over.
+    pub player_ops: Vec<Option<PlayerOp>> = []
+    pub minimap_state: i32 = 0
+    /// The tile the client's map is centred on.
+    pub origin_x: i32 = -1
+    pub origin_z: i32 = -1
+    pub area: BuildArea = BuildArea {}
+    pub camera_cues: Vec<CameraCue> = []
+
+    pub input: InputTracking = InputTracking {}
+    pub telemetry: PlayerTelemetry = PlayerTelemetry {}
+}
+
+/// Where a new account starts.
+priv const TUTORIAL_ISLAND: Coord = Coord { level: 0, x: 3094, z: 3106 }
+
+/// An empty place for a player.
+pub fn Player.blank() -> Player { Player { mob: Mob.new(TUTORIAL_ISLAND, .Player, .Smart) } }
+
+/// A player called `name`, who has not been in the world before.
+pub fn Player.new(cache: rscache.Cache, name: str, strategy: MoveStrategy) -> Player {
+    let name37 = rsio.to_base37(name)
+    let username = rsio.from_base37(name37)
+    Player {
+        mob: Mob.new(TUTORIAL_ISLAND, .Player, strategy)
+        name37
+        display_name: rsio.to_display_name(username)
+        username
+        vars: [start_value(v.var_type) for v in cache.varps.all]
+        text_vars: Vec.filled(cache.varps.all.len(), "")
+    }
+}
+
+/// What a variable of a type holds at first.
+priv fn start_value(var_type: i32) -> i32 { if var_type == rscache.var_type.INT || var_type == rscache.var_type.STRING { 0 } else { -1 } }
+
+/// Whether a main or chat interface is open.
+pub fn Player.has_modal(p: Player) -> bool { p.modals & (engine.modal.MAIN | engine.modal.CHAT) != 0 }
+
+pub fn Player.is_busy(p: Player) -> bool { p.mob.delayed || p.has_modal() }
+
+pub fn Player.is_connected(p: Player) -> bool { p.client is .Some(_) }
+
+/// Whether other entities can find it and act on it.
+pub fn Player.is_valid(p: Player) -> bool { !p.logging_out && p.visibility == .Default && p.mob.active }
+
+/// Whether the player is where players can fight each other.
+pub fn Player.is_in_wilderness(p: Player) -> bool {
+    let at = p.mob.at
+    at.x >= 2944 && at.x < 3392 && (at.z >= 3520 && at.z < 6400 || at.z >= 9920 && at.z < 12800)
+}
+
+/// The place of its inventory of a type in `invs`.
+pub fn Player.inv_index(p: Player, inv: i32) -> Option<u64> { p.invs.find_index({ held => held.inv == inv }) }

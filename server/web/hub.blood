@@ -1,0 +1,625 @@
+namespace web
+
+/// Everything about the live connections that touches the network: game clients, viewers of the
+/// world feed and the two halves of each relay to the SDK gateway. One thread owns it all.
+priv struct Hub {
+    poller: std.sys.Poller
+    links: std.Map<u64, Link> = std.Map.new()
+    /// The protocol side of the connections to the gateway.
+    clients: std.Map<u64, http.WsClient> = std.Map.new()
+    files: OnDemand = OnDemand.new()
+    turn: Turn = Turn {}
+    /// Connections to be dropped, and whether the other half of a relay goes at once too.
+    doomed: Vec<(u64, bool)> = []
+    now: u64 = 0
+    next_upstream: u64 = FIRST_UPSTREAM
+    masks: Vec<u8> = []
+    gateway_port: u16
+}
+
+/// Connections we make are numbered apart from those that come in.
+priv const FIRST_UPSTREAM: u64 = 0x4000_0000_0000_0000
+
+@derive(Copy, std.Eq)
+priv enum LinkKind { Game, Files, Feed, GatewayClient, GatewayServer }
+
+priv struct Link {
+    fd: i32
+    kind: LinkKind
+    raw: bool = false
+    peer: WsPeer = WsPeer {}
+    /// Bytes to send, of which `sent` are out.
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    wants_write: bool = false
+    /// When it was last heard from, in milliseconds.
+    heard: u64
+    pinged: bool = false
+    /// When to close it politely and when to give up on it; 0 for never.
+    close_at: u64 = 0
+    drop_at: u64 = 0
+    /// Whether our close frame is on its way.
+    closing: bool = false
+    /// Drop it as soon as everything is sent.
+    finish: bool = false
+    /// The other half of a relay.
+    other: u64 = 0
+    /// Messages for a gateway that has not answered yet.
+    waiting: Vec<WsMessage> = []
+    waiting_bytes: u64 = 0
+    open: bool = false
+    /// Whether the connection to the gateway is still being made.
+    connecting: bool = false
+    /// A part of a request for a file.
+    asked: Vec<u8> = []
+}
+
+/// The most that may wait for one slow reader. Game packets and feed updates cannot be skipped, so
+/// a client further behind has to connect again.
+priv const MAX_QUEUED: u64 = 2 * 1024 * 1024
+/// The most that may wait for all of them, and what is left after the slowest are dropped.
+priv const MAX_QUEUED_TOTAL: u64 = 64 * 1024 * 1024
+priv const QUEUED_AFTER: u64 = 48 * 1024 * 1024
+/// Files for one client wait while this much is on its way to it.
+priv const MAX_FILES_QUEUED: u64 = 256 * 1024
+priv const MAX_WAITING: u64 = 64
+priv const MAX_WAITING_BYTES: u64 = 512 * 1024
+priv const UPSTREAM_MS: u64 = 10_000
+priv const CLOSE_DELAY_MS: u64 = 1000
+priv const CLOSE_WAIT_MS: u64 = 5000
+priv const PING_AFTER_MS: u64 = 112_000
+priv const IDLE_MS: u64 = 120_000
+/// Plain TCP clients cannot be pinged, but the game's own keep-alive comes more often than this.
+priv const RAW_IDLE_MS: u64 = 30_000
+priv const READ_BYTES: u64 = 65536
+priv const TICK_MS: u64 = 100
+/// The largest message a viewer may send. Longer ones are ignored.
+priv const MAX_FEED_MESSAGE: u64 = 1024
+/// How many file chunks go out between two looks at the network.
+priv const FILE_TURNS: u64 = 32
+
+/// Runs the live connections until `Sockets.stop`.
+pub fn run_hub(config: Config)
+    needs { Sockets, Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let h = Hub { poller: std.sys.Poll.open()?, gateway_port: config.agent_port }
+    Sockets.attach(.Some(h.poller.waker(std.sys.WAKE_TOKEN)?))
+    let events: Vec<std.sys.PollEvent> = []
+    let next_tick: u64 = 0
+    loop {
+        h.now = std.sys.Clock.now() / 1_000_000
+        Sockets.trade(mut h.turn)
+        if h.turn.stopping { break }
+        take_turn(mut h)
+        if h.now >= next_tick {
+            next_tick = h.now + TICK_MS
+            run_timers(mut h)
+        }
+        let more = send_files(mut h)
+        reap(mut h)
+        relieve(mut h)
+        let busy = more || !h.turn.gone.is_empty() || !h.turn.received.is_empty() || !h.turn.messages.is_empty()
+        if (try std.sys.Poll.wait(mut h.poller, mut events, .Some(if busy { 0 } else { TICK_MS * 1_000_000 }))) is .Err(e) {
+            std.sys.Stdio.eprintln("[web] waiting for connections failed: $e")
+            break
+        }
+        for e in events {
+            if e.token == std.sys.WAKE_TOKEN { continue }
+            on_event(mut h, e.token.raw, e.readable || e.hangup || e.error, e.writable)
+            reap(mut h)
+        }
+    }
+    for id in h.links.keys() { h.doomed.push((id, true)) }
+    reap(mut h)
+    Sockets.trade(mut h.turn)
+    Sockets.attach(.None)
+    std.sys.Poll.close(mut h.poller)?
+}
+
+/// New connections and what the world wants done.
+priv fn take_turn(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for j in std.mem.replace(mut h.turn.joined, []) {
+        adopt(mut h, j)
+        reap(mut h)
+    }
+    for (id, order) in std.mem.replace(mut h.turn.orders, []) {
+        match order {
+            .Bytes(bytes) => send_message(mut h, id, false, bytes, false)
+            .Text(text) => send_message(mut h, id, true, text, true)
+            .Close => {
+                let at = h.now + CLOSE_DELAY_MS
+                let _ = h.links.modify(id) { mut l => l.close_at = at }
+            }
+            .Drop => h.doomed.push((id, true))
+            .Files(bytes) => {
+                let _ = h.links.modify(id) { mut l => l.kind = .Files }
+                ask_files(mut h, id, bytes)
+            }
+        }
+        reap(mut h)
+    }
+}
+
+priv fn adopt(mut h: Hub, j: Joined) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let kind: LinkKind = match j.terms.kind { .Game => .Game, .Feed => .Feed, .Gateway => .GatewayClient }
+    set_nonblocking(j.fd)
+    let watched = watch(mut h.poller, j.fd, j.id)
+    h.links.insert(j.id, Link { fd: j.fd, kind, raw: j.terms.raw, peer: WsPeer { deflate: j.terms.deflate }, heard: h.now })
+    if !watched || (kind == .GatewayClient && !open_upstream(mut h, j.id, j.terms.label)) {
+        h.doomed.push((j.id, true))
+        return
+    }
+    if !j.early.is_empty() { on_bytes(mut h, j.id, j.early) }
+}
+
+/// Starts the connection to the gateway for a relay.
+priv fn open_upstream(mut h: Hub, id: u64, label: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Ok(nonce) = (try std.sys.Random.bytes(16)) else { return false }
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = nonce[i] }
+    let limits = http.WsClientConfig { max_frame_bytes: MAX_UPSTREAM_MESSAGE, max_message_bytes: MAX_UPSTREAM_MESSAGE }
+    let .Ok(client) = (try http.WsClient.connect("127.0.0.1:${h.gateway_port}", "/$label", key, [], .None, limits)) else { return false }
+    let .Some(fd) = start_connect(h.gateway_port) else { return false }
+    let up = h.next_upstream
+    h.next_upstream += 1
+    if !watch(mut h.poller, fd, up) {
+        close_fd(fd)
+        return false
+    }
+    h.links.insert(up, Link { fd, kind: .GatewayServer, heard: h.now, other: id, drop_at: h.now + UPSTREAM_MS, connecting: true, wants_write: true })
+    rearm(mut h.poller, fd, up, true)
+    h.clients.insert(up, client)
+    let _ = h.links.modify(id) { mut l => l.other = up }
+    drain_client(mut h, up)
+    true
+}
+
+priv const MAX_UPSTREAM_MESSAGE: u64 = 64 * 1024 * 1024
+
+priv fn on_event(mut h: Hub, id: u64, readable: bool, writable: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if writable {
+        if h.links.get_view(id) is .Some(l) && l.connecting && !is_connected(l.fd) {
+            h.doomed.push((id, true))
+            return
+        }
+        let _ = h.links.modify(id) { mut l => l.connecting = false }
+        pump(mut h, id)
+    }
+    if !readable { return }
+    let .Some(link) = h.links.get_view(id) else { return }
+    let bytes = std.bytes.Bytes.new()
+    let state = receive(link.fd, mut bytes)
+    if state == .Data { on_bytes(mut h, id, bytes.view_of()) }
+    if state == .Ended {
+        // A connection to the gateway that breaks without a goodbye takes the client with it.
+        let upstream = h.clients.contains(id)
+        h.doomed.push((id, upstream))
+    }
+}
+
+priv fn on_bytes(mut h: Hub, id: u64, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if h.clients.contains(id) {
+        on_gateway_bytes(mut h, id, bytes)
+        return
+    }
+    let messages: Vec<WsMessage> = []
+    let good = true
+    let now = h.now
+    let known = h.links.modify(id) { mut l =>
+        l.heard = now
+        l.pinged = false
+        if l.raw { messages.push(.Binary(bytes.to_vec())) } else { good = l.peer.receive(bytes, mut messages) }
+    }
+    if !known { return }
+    for m in messages { on_message(mut h, id, m) }
+    if !good { h.doomed.push((id, false)) }
+}
+
+priv fn on_message(mut h: Hub, id: u64, m: WsMessage) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(l) = h.links.get_view(id) else { return }
+    let kind = l.kind
+    let closing = l.closing
+    let leaving = l.close_at != 0
+    let other = l.other
+    match m {
+        .Ping(payload) => {
+            let pong = std.bytes.Bytes.new()
+            put_frame(mut pong, 0x8a, payload)
+            if !closing { queue(mut h, id, pong.view_of()) }
+            return
+        }
+        .Pong => return
+        .Close { code, reason } => {
+            if closing {
+                h.doomed.push((id, false))
+                return
+            }
+            let frame = std.bytes.Bytes.new()
+            if code == 1005 { put_frame(mut frame, 0x88, []) } else { put_close(mut frame, code, reason) }
+            let _ = h.links.modify(id) { mut link =>
+                link.closing = true
+                link.finish = true
+            }
+            if other != 0 { say_goodbye(mut h, other, code, reason) }
+            queue(mut h, id, frame.view_of())
+            return
+        }
+        _ => {}
+    }
+    if closing { return }
+    if kind == .GatewayClient {
+        relay_up(mut h, id, other, m)
+        return
+    }
+    let body: Vec<u8> = match m {
+        .Text(text) => std.bytes.of_str(text)
+        .Binary(bytes) => bytes.clone()
+        _ => []
+    }
+    if kind == .Feed {
+        if body.len() <= MAX_FEED_MESSAGE && (try std.bytes.to_str(body)) is .Ok(text) { h.turn.messages.push((id, text.clone())) }
+    } else if leaving {
+        h.doomed.push((id, true))
+    } else if kind == .Files {
+        ask_files(mut h, id, body)
+    } else {
+        h.turn.received.push((id, body))
+    }
+}
+
+/// Passes a client's message on to the gateway, or keeps it until the gateway answers.
+priv fn relay_up(mut h: Hub, id: u64, up: u64, m: WsMessage) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(gateway) = h.links.get_view(up) else { return }
+    if gateway.open {
+        send_up(mut h, up, m)
+        return
+    }
+    let full = false
+    let _ = h.links.modify(id) { mut l =>
+        let size: u64 = match m {
+            .Text(text) => utf16_len(text) * 2
+            .Binary(bytes) => bytes.len()
+            _ => 0
+        }
+        full = l.waiting.len() >= MAX_WAITING || l.waiting_bytes + size > MAX_WAITING_BYTES
+        if full { return }
+        l.waiting_bytes += size
+        l.waiting.push(m.clone())
+    }
+    if full { h.doomed.push((id, true)) }
+}
+
+priv fn send_up(mut h: Hub, up: u64, m: WsMessage) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let mask = next_mask(mut h)
+    let failed = false
+    let _ = h.clients.modify(up) { mut c =>
+        failed = match m {
+            .Text(text) => (try c.send_text(text, mask)) is .Err(_)
+            .Binary(bytes) => (try c.send_binary(bytes, mask)) is .Err(_)
+            _ => false
+        }
+    }
+    if failed { h.doomed.push((up, true)) }
+    drain_client(mut h, up)
+}
+
+priv fn on_gateway_bytes(mut h: Hub, up: u64, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let events: Vec<http.WsEvent> = []
+    let failed = false
+    let _ = h.clients.modify(up) { mut c => failed = (try c.receive(bytes, mut events)) is .Err(_) }
+    drain_client(mut h, up)
+    let .Some(l) = h.links.get_view(up) else { return }
+    let down = l.other
+    for e in events {
+        match e {
+            .Opened { .. } => {
+                let _ = h.links.modify(up) { mut link =>
+                    link.open = true
+                    link.drop_at = 0
+                }
+                let early: Vec<WsMessage> = []
+                let _ = h.links.modify(down) { mut link =>
+                    early = std.mem.replace(mut link.waiting, [])
+                    link.waiting_bytes = 0
+                }
+                for m in early { send_up(mut h, up, m) }
+            }
+            .Message(m) => match m {
+                .Text(text) => send_message(mut h, down, true, text, true)
+                .Binary(data) => send_message(mut h, down, false, data, true)
+            }
+            .Closed(how) => {
+                let _ = h.links.modify(up) { mut link =>
+                    link.closing = true
+                    link.finish = true
+                }
+                match how {
+                    .Clean(c) => match c {
+                        .Status { code, reason } => say_goodbye(mut h, down, code, reason)
+                        .NoStatus => say_goodbye(mut h, down, 1005, "")
+                    }
+                    .Abnormal => h.doomed.push((up, true))
+                }
+                pump(mut h, up)
+            }
+            _ => {}
+        }
+    }
+    if failed { h.doomed.push((up, true)) }
+}
+
+/// Moves what the protocol side wants sent to its connection.
+priv fn drain_client(mut h: Hub, up: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    let mask = next_mask(mut h)
+    let again = next_mask(mut h)
+    let _ = h.clients.modify(up) { mut c =>
+        // There is at most a pong and a close to answer with.
+        if c.has_pending_reply() { let _ = c.encode_next_reply(mask) }
+        if c.has_pending_reply() { let _ = c.encode_next_reply(again) }
+        out.push_bytes(c.tx_view())
+        c.consume_tx(out.len())
+    }
+    queue(mut h, up, out.view_of())
+}
+
+priv fn next_mask(mut h: Hub) -> [u8; 4] needs { std.sys.Random } {
+    // Masks only keep old proxies from being fooled, and there is none on the way to the gateway.
+    if h.masks.len() < 4 && (try std.sys.Random.bytes(4096)) is .Ok(fresh) { h.masks = fresh }
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4 { out[i] = h.masks.pop() ?? 0 }
+    out
+}
+
+/// Closes a connection politely, with a code the other half of its relay ended with.
+priv fn say_goodbye(mut h: Hub, id: u64, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(l) = h.links.get_view(id) else { return }
+    if l.closing { return }
+    let raw = l.raw
+    let until = h.now + CLOSE_WAIT_MS
+    let _ = h.links.modify(id) { mut link =>
+        link.closing = true
+        link.finish = raw
+        link.drop_at = until
+    }
+    let (sent, why): (u16, str) = if is_close_code(code) { (code, reason.clone()) } else { (1000, "") }
+    if h.clients.contains(id) {
+        let mask = next_mask(mut h)
+        let failed = false
+        let _ = h.clients.modify(id) { mut c => failed = (try c.close(.Status { code: sent, reason: why.clone() }, mask)) is .Err(_) }
+        if failed { h.doomed.push((id, true)) }
+        drain_client(mut h, id)
+        return
+    }
+    if raw {
+        pump(mut h, id)
+        return
+    }
+    let frame = std.bytes.Bytes.new()
+    put_close(mut frame, sent, why)
+    queue(mut h, id, frame.view_of())
+}
+
+priv fn send_message(mut h: Hub, id: u64, is_text: bool, payload: [u8], compress: bool) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(l) = h.links.get_view(id) else { return }
+    if l.closing { return }
+    if l.raw {
+        queue(mut h, id, payload)
+        return
+    }
+    let frame = std.bytes.Bytes.with_capacity(payload.len() + 14)
+    put_message(l.peer, mut frame, is_text, payload, compress)
+    queue(mut h, id, frame.view_of())
+}
+
+priv fn queue(mut h: Hub, id: u64, bytes: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    if bytes.is_empty() { return }
+    let _ = h.links.modify(id) { mut l => l.tx.push_bytes(bytes) }
+    pump(mut h, id)
+    let .Some(l) = h.links.get_view(id) else { return }
+    if l.tx.len() - l.sent > MAX_QUEUED {
+        h.turn.pressure.closed_for_pressure += 1
+        h.doomed.push((id, true))
+    }
+}
+
+/// Sends as much as the network takes.
+priv fn pump(mut h: Hub, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(l) = h.links.get_view(id) else { return }
+    if l.connecting { return }
+    let sent = l.sent
+    let failed = false
+    let blocked = false
+    while sent < l.tx.len() && !failed && !blocked {
+        match send_some(l.fd, l.tx, sent) {
+            .Some(n) => { if n == 0 { blocked = true } else { sent += n } }
+            .None => failed = true
+        }
+    }
+    let left = l.tx.len() - sent
+    let finish = l.finish
+    let fd = l.fd
+    let waits = left > 0 && !failed
+    let switch = waits != l.wants_write
+    let _ = h.links.modify(id) { mut link =>
+        link.wants_write = waits
+        if left == 0 {
+            link.tx = std.bytes.Bytes.new()
+            link.sent = 0
+        } else if sent > READ_BYTES * 4 {
+            let rest = std.bytes.Bytes.with_capacity(left)
+            rest.push_bytes(link.tx.view_of()[sent..])
+            link.tx = rest
+            link.sent = 0
+        } else {
+            link.sent = sent
+        }
+    }
+    h.turn.queues.push((id, left))
+    if switch { rearm(mut h.poller, fd, id, waits) }
+    if failed || (finish && left == 0) { h.doomed.push((id, false)) }
+}
+
+/// Takes in requests for files, four bytes each.
+priv fn ask_files(mut h: Hub, id: u64, bytes: [u8]) {
+    let asked: Vec<u8> = []
+    let known = h.links.modify(id) { mut l =>
+        asked = std.mem.replace(mut l.asked, [])
+        asked.push_bytes(bytes)
+    }
+    if !known { return }
+    let at: u64 = 0
+    let bad = false
+    while asked.len() - at >= REQUEST_BYTES && !bad {
+        match FileRequest.parse(asked[at..]) {
+            .Some(r) => bad = h.files.request(id, r) is .Close
+            .None => bad = true
+        }
+        at += REQUEST_BYTES
+    }
+    let close_at = h.now + CLOSE_DELAY_MS
+    let _ = h.links.modify(id) { mut l =>
+        l.asked = asked[at..].to_vec()
+        if bad { l.close_at = close_at }
+    }
+}
+
+/// Sends some of the files that clients wait for. True when there is more to send right away.
+priv fn send_files(mut h: Hub) -> bool needs { Site, std.sys.Net, std.sys.Poll } {
+    if h.files.is_idle() { return false }
+    let full: std.Set<u64> = std.Set.new()
+    h.links.for_each { id, l => if l.kind == .Files && l.tx.len() - l.sent > MAX_FILES_QUEUED { let _ = full.insert(id) } }
+    for _ in 0..FILE_TURNS {
+        let .Some((id, bytes)) = h.files.serve(full, { archive, file => Site.cache_read(archive, file) }) else { return false }
+        send_message(mut h, id, false, bytes.view_of(), false)
+    }
+    !h.files.is_idle()
+}
+
+priv fn run_timers(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let now = h.now
+    let pings: Vec<u64> = []
+    let closes: Vec<u64> = []
+    let drops: Vec<u64> = []
+    h.links.for_each { id, l =>
+        let quiet = std.num.max(now, l.heard) - l.heard
+        let idle = l.kind != .GatewayServer && quiet >= (if l.raw { RAW_IDLE_MS } else { IDLE_MS })
+        if idle || (l.drop_at != 0 && now >= l.drop_at) {
+            drops.push(id)
+        } else if l.close_at != 0 && now >= l.close_at && !l.closing {
+            closes.push(id)
+        } else if l.kind != .GatewayServer && !l.raw && !l.pinged && !l.closing && quiet >= PING_AFTER_MS {
+            pings.push(id)
+        }
+    }
+    for id in pings {
+        let _ = h.links.modify(id) { mut l => l.pinged = true }
+        let ping = std.bytes.Bytes.new()
+        put_frame(mut ping, 0x89, [])
+        queue(mut h, id, ping.view_of())
+    }
+    for id in closes { say_goodbye(mut h, id, 1000, "") }
+    for id in drops { h.doomed.push((id, true)) }
+}
+
+/// Drops the slowest readers while all of them together have too much waiting.
+priv fn relieve(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let total: u64 = 0
+    let queues: Vec<(u64, u64)> = []
+    h.links.for_each { id, l =>
+        let n = l.tx.len() - l.sent
+        if n > 0 {
+            total += n
+            queues.push((n, id))
+        }
+    }
+    h.turn.pressure.peak_buffered_bytes = std.num.max(h.turn.pressure.peak_buffered_bytes, total)
+    if total > MAX_QUEUED_TOTAL {
+        queues.sort()
+        while total > QUEUED_AFTER && !queues.is_empty() {
+            let (n, id) = queues[queues.len() - 1]
+            queues.truncate(queues.len() - 1)
+            total -= n
+            h.turn.pressure.closed_for_pressure += 1
+            h.doomed.push((id, true))
+        }
+        reap(mut h)
+    }
+    h.turn.pressure.connections = h.links.len()
+    h.turn.pressure.buffered_bytes = total
+}
+
+/// Ends the connections that are due.
+priv fn reap(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while !h.doomed.is_empty() {
+        for (id, at_once) in std.mem.replace(mut h.doomed, []) {
+            let .Some(l) = h.links.remove(id) else { continue }
+            let _ = h.clients.remove(id)
+            h.files.forget(id)
+            let _ = (try std.sys.Poll.deregister(mut h.poller, l.fd))
+            close_fd(l.fd)
+            if l.kind == .Game || l.kind == .Files || l.kind == .Feed { h.turn.gone.push(id) }
+            if l.other == 0 { continue }
+            // A half that is saying goodbye already may finish that.
+            if at_once {
+                let leaving = if h.links.get_view(l.other) is .Some(o) { o.closing } else { true }
+                if !leaving { h.doomed.push((l.other, true)) }
+            } else { say_goodbye(mut h, l.other, 1000, "") }
+        }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum Received { Data, Nothing, Ended }
+
+priv fn receive(fd: i32, mut into: std.bytes.Bytes) -> Received needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    match (try std.sys.Net.recv_upto(f, mut into, READ_BYTES)) {
+        .Ok(n) => if n == 0 { .Ended } else { .Data }
+        .Err(e) => if e.kind == .WouldBlock { .Nothing } else { .Ended }
+    }
+}
+
+/// How many bytes went out, 0 when the network takes no more now, or none when the connection broke.
+priv fn send_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    match (try std.sys.Net.send_from(f, tx, from)) {
+        .Ok(n) => .Some(n)
+        .Err(e) => if e.kind == .WouldBlock { .Some(0) } else { .None }
+    }
+}
+
+priv fn set_nonblocking(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    // One that cannot be switched fails on its first read.
+    let _ = (try std.sys.Net.set_nonblocking(f, true))
+}
+
+priv fn start_connect(port: u16) -> Option<i32> needs { std.sys.Net } {
+    match (try std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port))) {
+        .Ok(.Connected { fd }) | .Ok(.InProgress { fd }) => .Some(std.os.into_raw(move fd))
+        .Err(_) => .None
+    }
+}
+
+/// Finishes making a connection.
+priv fn is_connected(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    (try std.sys.Net.connect_finish(f)) is .Ok(_)
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+priv fn watch(mut p: std.sys.Poller, fd: i32, id: u64) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Ok(_)
+}
+
+priv fn rearm(mut p: std.sys.Poller, fd: i32, id: u64, writes: bool) needs { std.sys.Poll } {
+    let interest = std.sys.Interest.of(.Readable)
+    if writes { interest = interest.with(.Writable) }
+    let _ = (try std.sys.Poll.modify(mut p, fd, std.sys.Token { raw: id }, interest))
+}

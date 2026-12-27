@@ -1,0 +1,136 @@
+namespace packer
+
+priv fn parse_npc_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "name" | "desc" | "op1" | "op2" | "op3" | "op4" | "op5" | "multivar" | "multinpc" => parse_text(value)
+        "size" => parse_range(value, 0, 5)
+        "resizex" | "resizey" | "resizez" | "resizeh" | "resizev" => parse_range(value, 0, 512)
+        "wanderrange" | "maxrange" | "huntrange" | "attackrange" => parse_range(value, 0, 32767)
+        "hitpoints" | "attack" | "strength" | "defence" | "magic" | "ranged" => parse_range(value, 0, 5000)
+        "timer" | "respawnrate" | "regenrate" => parse_range(value, 0, 12000)
+        "ambient" | "contrast" | "headicon" | "turnspeed" => parse_number(value)
+        "minimap" | "members" | "givechase" | "alwaysontop" => parse_flag(value)
+        "readyanim" => parse_id(b.ids.seq, value)
+        "walkanim" => parse_walk(b, value)
+        "vislevel" => if value == "hide" { .Value(.Number(0)) } else { parse_leading(value) }
+        "category" => parse_id(b.ids.category, value)
+        "param" => parse_param(b, value)
+        "moverestrict" => parse_choice(value, ["normal", "blocked", "blocked+normal", "indoors", "outdoors", "nomove", "passthru"])
+        "blockwalk" => parse_choice(value, ["none", "NPC", "all"])
+        "huntmode" => parse_id(b.ids.hunt, value)
+        "defaultmode" => parse_choice(value, ["none", "wander", "patrol"])
+        _ if key.starts_with("model") || key.starts_with("head") => parse_id(b.ids.model, value)
+        _ if key.starts_with("recol") => parse_leading(value)
+        _ if key.starts_with("patrol") => parse_patrol(value)
+        _ => .BadKey
+    }
+}
+
+/// Reads one animation for every direction, or four: ahead, about, left and right.
+priv fn parse_walk(b: Build, value: str) -> Parsed {
+    let ids: Vec<i64> = []
+    for name in value.split(",") {
+        let .Some(id) = b.ids.seq.find(name) else { return .BadValue }
+        ids.push(id.to_i64())
+    }
+    if ids.len() == 1 || ids.len() == 4 { .Value(.Numbers(move ids)) } else { .BadValue }
+}
+
+/// Reads a stop on a patrol: `coord` or `coord,ticks_to_wait`.
+priv fn parse_patrol(value: str) -> Parsed {
+    let parts = value.split(",")
+    let .Some(coord) = read_coord(parts[0]) else { return .BadValue }
+    let wait = if parts.len() > 1 { leading_number(parts[1]) ?? 0 } else { 0 }
+    .Value(.Numbers([coord.to_i64(), wait]))
+}
+
+priv fn pack_npc(mut b: Build, mut out: Halves, name: str, props: [Property]) fails { PackError } {
+    let recolour = Recolour {}
+    let title = name.clone()
+    let models = Numbered {}
+    let heads = Numbered {}
+    let multi = Multi {}
+    let has_level = false
+    let stops: i32 = 0
+    for p in props {
+        match p.key {
+            "name" => title = p.text()
+            "param" => ()
+            "desc" => out.client.op_str(3, p.text())
+            "size" => out.client.op1(12, p.number())
+            "readyanim" => out.client.op2(13, p.number())
+            "walkanim" => if p.value is .Numbers(ids) {
+                out.client.op(if ids.len() == 4 { 17 } else { 14 })
+                for id in ids { out.client.dat.p2(id.to_i32()) }
+            }
+            "category" => out.server.op2(18, p.number())
+            "wanderrange" => out.server.op2(26, p.number())
+            "maxrange" => out.server.op2(27, p.number())
+            "op1" => out.client.op_str(30, p.text())
+            "op2" => out.client.op_str(31, p.text())
+            "op3" => out.client.op_str(32, p.text())
+            "op4" => out.client.op_str(33, p.text())
+            "op5" => out.client.op_str(34, p.text())
+            "attack" => out.server.op2(74, p.number())
+            "defence" => out.server.op2(75, p.number())
+            "strength" => out.server.op2(76, p.number())
+            "hitpoints" => out.server.op2(77, p.number())
+            "ranged" => out.server.op2(78, p.number())
+            "magic" => out.server.op2(79, p.number())
+            "resizex" => out.client.op2(90, p.number())
+            "resizey" => out.client.op2(91, p.number())
+            "resizez" => out.client.op2(92, p.number())
+            "minimap" => out.client.op(93, p.is(false))
+            "vislevel" => {
+                out.client.op2(95, p.number())
+                has_level = true
+            }
+            "resizeh" => out.client.op2(97, p.number())
+            "resizev" => out.client.op2(98, p.number())
+            "alwaysontop" => out.client.op(99)
+            "ambient" => out.client.op1(100, p.number())
+            "contrast" => out.client.op1(101, p.number())
+            "headicon" => out.client.op2(102, p.number())
+            "turnspeed" => out.client.op2(103, p.number())
+            "huntrange" => out.server.op1(202, p.number())
+            "timer" => out.server.op2(203, p.number())
+            "respawnrate" => out.server.op2(204, p.number())
+            "moverestrict" => out.server.op1(206, p.number())
+            "attackrange" => out.server.op2(207, p.number())
+            "blockwalk" => out.server.op1(208, p.number())
+            "huntmode" => out.server.op1(209, p.number())
+            "defaultmode" => out.server.op1(210, p.number())
+            "members" => out.server.op(211, p.is(true))
+            "givechase" => out.server.op(213, p.is(false))
+            "regenrate" => out.server.op2(214, p.number())
+            "multivar" => multi.add_var(b, name, p.text())?
+            "multinpc" => multi.add_pick(b.ids.npc, name, p.text())?
+            _ if p.key.starts_with("model") => {
+                models.set(name, p.key["model".len()..], p.number())?
+                b.flag_model(p.number(), packer.model_use.NPC)
+            }
+            _ if p.key.starts_with("head") => {
+                heads.set(name, p.key["head".len()..], p.number())?
+                b.flag_model(p.number(), packer.model_use.NPC)
+            }
+            _ if p.key.starts_with("patrol") => stops += 1
+            _ => recolour.add(name, p)?
+        }
+    }
+    recolour.pack(mut out.client, true)
+    out.client.op_str(2, title)
+    out.client.op_list(1, models)
+    out.client.op_list(60, heads)
+    if !has_level { out.client.op2(95, 1) }
+    multi.pack(mut out.client, 106)
+    if stops > 0 {
+        out.server.op1(212, stops)
+        for p in props {
+            if !p.key.starts_with("patrol") { continue }
+            let (coord, wait) = p.pair()
+            out.server.dat.p4(coord)
+            out.server.dat.p1(wait)
+        }
+    }
+    out.server.params(props)
+}

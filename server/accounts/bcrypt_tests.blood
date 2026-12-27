@@ -1,0 +1,68 @@
+namespace accounts
+
+priv struct BcryptVector {
+    priv password: str,
+    priv hash: str,
+}
+
+/// OpenBSD's published vectors (jBCrypt's test set).
+priv fn published_vectors() -> Vec<BcryptVector> {
+    [
+        BcryptVector { password: "a", hash: r"$2a$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe" },
+        BcryptVector { password: "abc", hash: r"$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i" },
+        BcryptVector { password: "abcdefghijklmnopqrstuvwxyz", hash: r"$2a$06$.rCVZVOThsIa97pEDOxvGuRRgzG64bvtJ0938xuqzv18d3ZpQhstC" },
+        BcryptVector { password: "~!@#$$%^&*()      ~!@#$$%^&*()PNBFRD", hash: r"$2a$06$fPIsBO8qRqkjj273rfaOI.HtSV9jLDpTbZn782DC6/t7qT67P6FfO" },
+        BcryptVector { password: "U*U", hash: r"$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW" },
+        BcryptVector { password: "U*U*", hash: r"$2a$05$CCCCCCCCCCCCCCCCCCCCC.VGOzA784oUp/Z0DY336zx7pLYAy0lwK" },
+        BcryptVector { password: "U*U*U", hash: r"$2a$05$XXXXXXXXXXXXXXXXXXXXXOAcXxm9kjPGEMsLznoKqmqw7tc8WCx4a" },
+    ]
+}
+
+test "published bcrypt vectors verify and nothing else does" {
+    for v in published_vectors() {
+        assert bcrypt_verify(v.password, v.hash)
+        assert !bcrypt_verify("${v.password}x", v.hash)
+    }
+}
+
+test "hashes made by bcrypt-ts verify" {
+    let x72 = "x".repeat(72)
+    let x71 = "x".repeat(71)
+    assert bcrypt_verify("a", r"$2a$04$ABCDEFGHIJKLMNOPQRSTUuZJa/G3hyAawVenh3YYezbZrCC0nDK.O")
+    assert bcrypt_verify("correct horse battery", r"$2b$05$......................qQntMbffSLmHiyGdIU5NtaOgpOclJue")
+    assert bcrypt_verify("pässwörd", r"$2b$04$N9qo8uLOickgx2ZMRZoMyeVE0Gfkvlqp6DLtAlfhGw0O/hgr/H5Z6")
+    assert bcrypt_verify(x72, r"$2b$04$N9qo8uLOickgx2ZMRZoMyedlslr.Jty7xCSm4JGSxc8PDTmSzo582")
+    assert bcrypt_verify(x71, r"$2b$04$N9qo8uLOickgx2ZMRZoMyeZrqiuBCXDngG.tCZJiJthtnQxo7i/dO")
+    assert bcrypt_verify("hunter2", r"$2b$10$F2lVYQvh9RhpPeYWek45Z.juOUJBxYIiRMipHXAUK9KH6jpjKet2q")
+    assert bcrypt_verify("nul\0tail", r"$2b$04$N9qo8uLOickgx2ZMRZoMyee9oaxqOgnQG5GPX56Vef.HjJ1vSzKOC")
+    assert !bcrypt_verify("nul", r"$2b$04$N9qo8uLOickgx2ZMRZoMyee9oaxqOgnQG5GPX56Vef.HjJ1vSzKOC")
+}
+
+test "hashes made by Bun verify, long passwords included" {
+    let x100 = "x".repeat(100)
+    assert bcrypt_verify("hunter2", r"$2b$10$vMdWYFUw0ONLfW88X6M3HOVLcZ1ouypsose1Akvo8a9MISC.Hh3La")
+    assert bcrypt_verify(x100, r"$2b$04$umtMxV6F3OFMitZLi4SKT.yr0cdKxx9CWT7t71i7Mx1iqdmkVq4oO")
+    assert !bcrypt_verify(x100[..72], r"$2b$04$umtMxV6F3OFMitZLi4SKT.yr0cdKxx9CWT7t71i7Mx1iqdmkVq4oO")
+}
+
+test "a new hash verifies and is salted" {
+    provide { std.sys.Host } {
+        let first = bcrypt_hash("whip", 4)?
+        let second = bcrypt_hash("whip", 4)?
+        assert first.starts_with(r"$2b$04$")
+        assert first.len() == 60
+        assert first != second
+        assert bcrypt_verify("whip", first)
+        assert !bcrypt_verify("Whip", first)
+    }
+}
+
+test "text that is no bcrypt hash matches nothing" {
+    let good = r"$2b$04$N9qo8uLOickgx2ZMRZoMyedlslr.Jty7xCSm4JGSxc8PDTmSzo582"
+    assert !bcrypt_verify("x".repeat(72), good[..59])
+    assert !bcrypt_verify("", r"$2b$04$abcdefghijklmnopqrstuubyCG3zY1GIXMyxfivm.ClDiInHzxjiq")
+    for bad in ["", "garbage", r"$2x$04$N9qo8uLOickgx2ZMRZoMye", "$good.", r"$2b$99$N9qo8uLOickgx2ZMRZoMyedlslr.Jty7xCSm4JGSxc8PDTmSzo582", r"$2b$04$N9qo8uLOickgx2ZMRZoMy!dlslr.Jty7xCSm4JGSxc8PDTmSzo582"] {
+        assert !bcrypt_verify("x".repeat(72), bad)
+    }
+}
+

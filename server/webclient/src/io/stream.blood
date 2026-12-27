@@ -1,0 +1,65 @@
+namespace client
+
+/// The most bytes the game may have waiting to leave, less a little.
+priv const WRITE_LIMIT: u64 = 4900
+/// How long one that owes an answer may stay silent, in milliseconds.
+pub const PATIENCE: f64 = 30000.0
+
+@derive(Copy, Eq)
+pub enum StreamState { Opening, Open, Closed }
+
+/// A connection to the game server. Bytes arrive through `Stream.receive`.
+pub struct Stream {
+    pub id: i32
+    pub state: StreamState = .Opening
+    inbox: Vec<u8> = []
+    at: u64 = 0
+}
+
+pub fn Stream.open() -> Stream needs { webhost.Browser } {
+    let scheme = if webhost.info("protocol") == "https:" { "wss" } else { "ws" }
+    Stream { id: webhost.Browser.socket_open("$scheme://${webhost.info("host")}", "binary") }
+}
+
+/// A connection that was never made.
+pub fn Stream.none() -> Stream { Stream { id: -1, state: .Closed } }
+
+pub fn Stream.available(s: Stream) -> u64 { s.inbox.len() - s.at }
+
+/// Adds bytes that arrived.
+pub fn Stream.receive(mut s: Stream, bytes: [u8]) {
+    if s.at == s.inbox.len() {
+        s.inbox.clear()
+        s.at = 0
+    } else if s.at > 65536 {
+        s.inbox = s.inbox[s.at..].to_vec()
+        s.at = 0
+    }
+    s.inbox.push_bytes(bytes)
+}
+
+/// Takes `n` bytes, or as many as there are.
+pub fn Stream.take(mut s: Stream, n: u64) -> Vec<u8> {
+    let end = std.num.min(s.at + n, s.inbox.len())
+    let out = s.inbox[s.at..end].to_vec()
+    s.at = end
+    out
+}
+
+/// Takes one byte, or 0 when there is none.
+pub fn Stream.byte(mut s: Stream) -> i32 {
+    if s.at >= s.inbox.len() { return 0 }
+    s.at += 1
+    s.inbox[s.at - 1].to_i32()
+}
+
+/// Sends `bytes`, or returns false when the connection is gone or the server has stopped reading.
+pub fn Stream.write(mut s: Stream, bytes: [u8]) -> bool needs { webhost.Browser } {
+    if s.state != .Open || bytes.len() + webhost.Browser.socket_buffered(s.id).to_u64() >= WRITE_LIMIT { return false }
+    webhost.Browser.socket_send(s.id, bytes)
+}
+
+pub fn Stream.close(mut s: Stream) needs { webhost.Browser } {
+    if s.state != .Closed { webhost.Browser.socket_close(s.id) }
+    s.state = .Closed
+}

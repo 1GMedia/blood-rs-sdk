@@ -1,0 +1,145 @@
+namespace client
+
+/// A value at each corner of a square.
+@derive(Copy)
+pub struct Corners {
+    pub sw: i32
+    pub se: i32
+    pub ne: i32
+    pub nw: i32
+}
+
+pub fn Corners.level(c: Corners) -> bool { c.sw == c.se && c.sw == c.ne && c.sw == c.nw }
+
+/// The colour of a square's corner where nothing is drawn.
+pub const NO_COLOUR: i32 = 12345678
+
+/// The points of each ground shape: 1 to 8 go around the edge from the south-west corner, 9 to 12
+/// are a quarter in from each edge's middle, and 13 to 16 a quarter in from each corner.
+priv const SHAPE_POINTS: [[i32; 6]; 13] = [
+    [1, 3, 5, 7, 0, 0]
+    [1, 3, 5, 7, 0, 0]
+    [1, 3, 5, 7, 0, 0]
+    [1, 3, 5, 7, 6, 0]
+    [1, 3, 5, 7, 6, 0]
+    [1, 3, 5, 7, 6, 0]
+    [1, 3, 5, 7, 6, 0]
+    [1, 3, 5, 7, 2, 6]
+    [1, 3, 5, 7, 2, 8]
+    [1, 3, 5, 7, 2, 8]
+    [1, 3, 5, 7, 11, 12]
+    [1, 3, 5, 7, 11, 12]
+    [1, 3, 5, 7, 13, 14]
+]
+
+/// The faces of each ground shape, each its three points in decimal, plus 1000 for overlay. 0 is none.
+priv const SHAPE_FACES: [[i32; 6]; 13] = [
+    [123, 13, 0, 0, 0, 0]
+    [1123, 1013, 0, 0, 0, 0]
+    [123, 1013, 0, 0, 0, 0]
+    [12, 24, 1043, 0, 0, 0]
+    [14, 43, 1124, 0, 0, 0]
+    [43, 1012, 1024, 0, 0, 0]
+    [124, 1014, 1043, 0, 0, 0]
+    [412, 425, 1045, 1053, 0, 0]
+    [412, 423, 435, 1045, 0, 0]
+    [45, 1412, 1423, 1435, 0, 0]
+    [15, 145, 124, 1053, 1543, 1423]
+    [1015, 1145, 1124, 53, 543, 423]
+    [1054, 1015, 43, 453, 523, 125]
+]
+
+@derive(Copy)
+priv struct GroundFace {
+    a: u8
+    b: u8
+    c: u8
+    texture: i32
+    shade_a: i32
+    shade_b: i32
+    shade_c: i32
+}
+
+/// The floor of a square that is part underlay and part overlay.
+priv struct Ground {
+    points: Vec<Point> = []
+    faces: Vec<GroundFace> = []
+    flat: bool = false
+    shape: i32 = 0
+    turn: i32 = 0
+    under_rgb: i32 = 0
+    over_rgb: i32 = 0
+}
+
+pub fn Ground.new(x: i32, z: i32, shape: i32, turn: i32, texture: i32, y: Corners, under: Corners, over: Corners, under_rgb: i32, over_rgb: i32) -> Ground {
+    let form = if shape < 0 || shape > 12 { 0 } else { shape }
+    let g = Ground { flat: y.level(), shape: form, turn: turn & 3, under_rgb, over_rgb }
+    let shades: Vec<(i32, i32)> = []
+    for i in 0..6 {
+        let at = SHAPE_POINTS[form.to_u64()][i]
+        if at == 0 { break }
+        if at & 1 == 0 && at <= 8 {
+            at = (at - turn - turn - 1 & 7) + 1
+        } else if at > 12 {
+            at = (at - turn - 13 & 3) + 13
+        } else if at > 8 {
+            at = (at - turn - 9 & 3) + 9
+        }
+        let (dx, dz): (i32, i32) = match at {
+            1 => (0, 0)
+            2 => (64, 0)
+            3 => (128, 0)
+            4 => (128, 64)
+            5 => (128, 128)
+            6 => (64, 128)
+            7 => (0, 128)
+            8 => (0, 64)
+            9 => (64, 32)
+            10 => (96, 64)
+            11 => (64, 96)
+            12 => (32, 64)
+            13 => (32, 32)
+            14 => (96, 32)
+            15 => (96, 96)
+            _ => (32, 96)
+        }
+        g.points.push(Point { x: x * 128 + dx, y: y.at(at), z: z * 128 + dz })
+        shades.push((under.at(at), over.at(at)))
+    }
+    for f in SHAPE_FACES[form.to_u64()] {
+        if f == 0 { break }
+        let overlay = f >= 1000
+        let a = turned(f / 100 % 10, turn)
+        let b = turned(f / 10 % 10, turn)
+        let c = turned(f % 10, turn)
+        let (a0, a1) = shades[a.to_u64()]
+        let (b0, b1) = shades[b.to_u64()]
+        let (c0, c1) = shades[c.to_u64()]
+        g.faces.push(GroundFace {
+            a
+            b
+            c
+            texture: if overlay { texture } else { -1 }
+            shade_a: if overlay { a1 } else { a0 }
+            shade_b: if overlay { b1 } else { b0 }
+            shade_c: if overlay { c1 } else { c0 }
+        })
+    }
+    g
+}
+
+priv fn turned(point: i32, turn: i32) -> u8 { (if point < 4 { point - turn & 3 } else { point }).to_u8() }
+
+/// The value at point `at` of a ground shape: a corner's own, or half way between two.
+priv fn Corners.at(c: Corners, at: i32) -> i32 {
+    match at {
+        1 | 13 => c.sw
+        3 | 14 => c.se
+        5 | 15 => c.ne
+        7 | 16 => c.nw
+        2 | 9 => c.sw + c.se >> 1
+        4 | 10 => c.se + c.ne >> 1
+        6 | 11 => c.ne + c.nw >> 1
+        _ => c.nw + c.sw >> 1
+    }
+}

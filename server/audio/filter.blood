@@ -1,0 +1,151 @@
+namespace rsaudio
+
+/// Pole pairs one direction of a filter can hold.
+priv const MAX_PAIRS: u64 = 4
+
+/// Input (0) and output (1) pole pairs of a resonant filter that sweeps from one setting to another.
+pub struct Filter {
+    priv pairs: [u64; 2] = [0, 0]
+    priv unity: [i32; 2] = [0, 0]
+    /// By direction, then sweep end, then pair.
+    priv frequencies: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    priv ranges: [i32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// A filter's 16.16 coefficients at one point of its sweep.
+@derive(Copy)
+priv struct Coefficients {
+    gain: i32 = 0
+    input: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    output: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+priv fn slot(direction: u64, end: u64, pair: u64) -> u64 { direction * 8 + end * 4 + pair }
+
+/// Reads a filter, and into `sweep` the points of the envelope that moves it.
+pub fn Filter.parse(mut p: rsio.Packet, mut sweep: Envelope) -> Filter {
+    let f = Filter {}
+    let count = p.g1().to_u64()
+    if count == 0 { return f }
+    let pairs: [u64; 2] = [count >> 4, count & 0xf]
+    f.unity[0] = p.g2()
+    f.unity[1] = p.g2()
+    let moves = p.g1()
+    for direction in 0..2 {
+        for pair in 0..pairs[direction] {
+            let frequency = p.g2()
+            let range = p.g2()
+            if pair < MAX_PAIRS {
+                f.frequencies[slot(direction, 0, pair)] = frequency
+                f.ranges[slot(direction, 0, pair)] = range
+            }
+        }
+    }
+    for direction in 0..2 {
+        for pair in 0..pairs[direction] {
+            let from = slot(direction, 0, std.num.min(pair, MAX_PAIRS - 1))
+            let frequency = f.frequencies[from]
+            let range = f.ranges[from]
+            if moves.to_u32() >> (direction * 4 + pair).to_u32() & 1 != 0 {
+                frequency = p.g2()
+                range = p.g2()
+            }
+            if pair < MAX_PAIRS {
+                f.frequencies[slot(direction, 1, pair)] = frequency
+                f.ranges[slot(direction, 1, pair)] = range
+            }
+        }
+        f.pairs[direction] = std.num.min(pairs[direction], MAX_PAIRS)
+    }
+    if moves != 0 || f.unity[1] != f.unity[0] { sweep.read_points(mut p) }
+    f
+}
+
+pub fn Filter.is_active(f: Filter) -> bool { f.pairs[0] > 0 || f.pairs[1] > 0 }
+
+/// Rounds to single precision, where the reference arithmetic does.
+priv fn fround(x: f64) -> f64 { x.to_f32().to_f64() }
+
+priv fn mix(values: [i32], direction: u64, pair: u64, t: f64) -> f64 {
+    let from = values[slot(direction, 0, pair)].to_f64()
+    let to = values[slot(direction, 1, pair)].to_f64()
+    fround(from + fround(t * (to - from)))
+}
+
+priv fn Filter.radius(f: Filter, direction: u64, pair: u64, t: f64) -> f64 {
+    let scaled = fround(mix(f.ranges, direction, pair, t) * fround(0.0015258789))
+    fround(1.0 - fround(std.f64.pow(10.0, fround(-scaled / 20.0))))
+}
+
+priv fn Filter.angle(f: Filter, direction: u64, pair: u64, t: f64) -> f64 {
+    let octave = fround(mix(f.frequencies, direction, pair, t) * fround(1.2207031e-4))
+    let hz = fround(fround(std.f64.pow(2.0, octave)) * fround(32.703197))
+    fround(fround(hz * fround(3.1415927)) / 11025.0)
+}
+
+/// The coefficients at `t` (0 to 1) of the sweep.
+priv fn Filter.at(f: Filter, t: f64) -> Coefficients {
+    let unity = fround(f.unity[0].to_f64() + fround((f.unity[1] - f.unity[0]).to_f64() * t))
+    let gain = fround(std.f64.pow(0.1, fround(fround(unity * fround(0.0030517578)) / 20.0)))
+    Coefficients {
+        gain: trunc32(gain * 65536.0)
+        input: f.expand(0, t, gain)
+        output: f.expand(1, t, 1.0)
+    }
+}
+
+/// Multiplies out one direction's pole pairs.
+priv fn Filter.expand(f: Filter, direction: u64, t: f64, gain: f64) -> [i32; 8] {
+    let c: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let out: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let pairs = f.pairs[direction]
+    if pairs == 0 { return out }
+    let r = f.radius(direction, 0, t)
+    c[0] = fround(fround(-2.0 * r) * fround(std.f64.cos(f.angle(direction, 0, t))))
+    c[1] = fround(r * r)
+    for pair in 1..pairs {
+        r = f.radius(direction, pair, t)
+        let a = fround(fround(-2.0 * r) * fround(std.f64.cos(f.angle(direction, pair, t))))
+        let b = fround(r * r)
+        c[pair * 2 + 1] = fround(c[pair * 2 - 1] * b)
+        c[pair * 2] = fround(fround(c[pair * 2 - 1] * a) + fround(c[pair * 2 - 2] * b))
+        let i = pair * 2 - 1
+        while i >= 2 {
+            c[i] = fround(c[i] + fround(fround(c[i - 1] * a) + fround(c[i - 2] * b)))
+            i -= 1
+        }
+        c[1] = fround(c[1] + fround(fround(c[0] * a) + b))
+        c[0] = fround(c[0] + a)
+    }
+    for i in 0..pairs * 2 { out[i] = trunc32(fround(c[i] * gain) * 65536.0) }
+    out
+}
+
+priv fn mul16(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 16).to_i32() }
+
+/// Filters `buf` in place over a sound of `length` samples. Coefficients follow `sweep` in steps of
+/// 128 samples.
+@overflow(wrap)
+pub fn Filter.run(f: Filter, mut sweep: Envelope, mut buf: Vec<i32>, length: u64) {
+    let inputs = f.pairs[0] * 2
+    let outputs = f.pairs[1] * 2
+    if length < inputs + outputs || length > buf.len() { return }
+    let span = length.to_i32() + 1
+    sweep.rewind()
+    let level = sweep.next(span)
+    let c = f.at(level.to_f64() / 65536.0)
+    let next: u64 = 128
+    for sample in 0..length {
+        if sample >= next && sample < length - inputs {
+            c = f.at(level.to_f64() / 65536.0)
+            next += 128
+        }
+        let value: i32 = 0
+        if sample + inputs < length { value = mul16(buf[sample + inputs], c.gain) }
+        let from = if sample + inputs >= length { sample + inputs - length } else { 0 }
+        for i in from..inputs { value += mul16(buf[sample + inputs - i - 1], c.input[i]) }
+        for i in 0..std.num.min(sample, outputs) { value -= mul16(buf[sample - i - 1], c.output[i]) }
+        buf[sample] = value
+        level = sweep.next(span)
+    }
+}

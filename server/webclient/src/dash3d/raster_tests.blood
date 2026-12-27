@@ -1,0 +1,92 @@
+namespace client
+
+/// A checksum of what a canvas shows, for comparing whole pictures.
+@overflow(wrap)
+priv fn digest(px: [i32]) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    for p in px {
+        h = (h ^ (p & 0xffffff).to_u32()) * 0x0100_0193
+        h = h ^ h >> 15
+    }
+    h
+}
+
+/// Fixed but arbitrary scenes.
+@derive(Copy)
+pub struct Dice { random: JavaRandom }
+
+pub fn Dice.of(mut d: Dice, from: i32, to: i32) -> i32 {
+    from + ((d.random.next().to_u32() >> 8) % (to - from).to_u32()).to_i32()
+}
+
+pub fn Dice.textures(mut d: Dice, mut r: Raster) {
+    r.textures = []
+    for t in 0..4 {
+        let size: i32 = if t == 3 { 64 } else { 128 }
+        let pal: Vec<i32> = [0]
+        for _ in 1..16 { pal.push(d.of(0, 0x1000000)) }
+        let data: Vec<u8> = []
+        for _ in 0..size * size { data.push(d.of((t & 1).to_i32(), 16).to_u8()) }
+        let image = Pix8 { data: move data, pal: move pal, w: size, h: size, full_w: size, full_h: size }
+        if r.low_mem && size == 128 { image.halve() }
+        r.textures.push(Texture { image: move image })
+    }
+    r.set_brightness(0.8)
+}
+
+/// Draws `count` triangles of up to `spread` pixels: flat, shaded or textured by `kind`.
+pub fn Dice.scene(mut d: Dice, mut r: Raster, kind: i32, count: i32, spread: i32) {
+    r.to.clear()
+    for _ in 0..count {
+        let x = d.of(-20, 532)
+        let y = d.of(-20, 354)
+        let xa = x + d.of(-spread, spread)
+        let ya = y + d.of(-spread, spread)
+        let xb = x + d.of(-spread, spread)
+        let yb = y + d.of(-spread, spread)
+        let xc = x + d.of(-spread, spread)
+        let yc = y + d.of(-spread, spread)
+        let last = r.to.last_x()
+        r.crosses = min(min(xa, xb), xc) < 0 || max(max(xa, xb), xc) > last
+        r.trans = if d.of(0, 4) == 0 { d.of(1, 256) } else { 0 }
+        let hue = d.of(0, 512) << 7
+        let t = Tri { xa, xb, xc, ya, yb, yc, a: d.of(2, 127), b: d.of(2, 127), c: d.of(2, 127) }
+        if kind == 0 {
+            r.flat(t, r.colours[(hue + t.a).to_u64()])
+        } else if kind == 1 {
+            r.gouraud(Tri { a: hue + t.a, b: hue + t.b, c: hue + t.c, ..t })
+        } else {
+            let p = Plane {
+                x: d.of(-600, 600), y: d.of(-600, 600), z: d.of(-600, 600) + 700
+                xb: d.of(-600, 600), yb: d.of(-600, 600), zb: d.of(-600, 600) + 700
+                xc: d.of(-600, 600), yc: d.of(-600, 600), zc: d.of(-600, 600) + 700
+            }
+            r.textured(t, p, d.of(0, 4))
+        }
+    }
+}
+
+test "random triangles match the original pixel for pixel" {
+    let r = Raster.new(Canvas.new(512, 334))
+    let d = Dice { random: JavaRandom.new(1234) }
+    d.textures(mut r)
+    assert digest(r.sin) == 0x66a3ecc0
+    assert digest(r.colours) == 0x0e820d40
+    let shown: Vec<u32> = []
+    for low_mem in 0..2 {
+        for low_detail in 0..2 {
+            for kind in 0..3 {
+                r.low_mem = low_mem == 1
+                r.low_detail = low_detail == 1
+                d.textures(mut r)
+                d.scene(mut r, kind.to_i32(), 400, 60)
+                shown.push(digest(r.to.px))
+            }
+        }
+    }
+    let want: [u32; 12] = [
+        0x1b0b2da9, 0x8c195919, 0x1ab02b58, 0xcfe4b03d, 0x0d815bb3, 0x972cf1bf
+        0x1125f859, 0x6e1cb83e, 0xe3977d5b, 0x4c849aaf, 0xdb61eea3, 0xfef7b302
+    ]
+    for i in 0..shown.len() { assert shown[i] == want[i] }
+}

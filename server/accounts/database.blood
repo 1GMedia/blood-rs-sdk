@@ -1,0 +1,117 @@
+/// The SQLite files this package keeps, over `bsqlite`: how they are opened, one call each for reads
+/// and writes, and typed reads of result cells.
+namespace accounts
+
+/// Opens `path`, creating it when missing; `:memory:` is a database of its own that no file holds. A statement that meets another process's lock waits up
+/// to `busy_ms`.
+pub fn open_db(path: str, busy_ms: i64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail bsqlite.Error.Io }
+    let db = if path == ":memory:" {
+        bsqlite.Database.open_memory_rw_with_key(key)?
+    } else {
+        bsqlite.Database.open_rw_trusted_with_key(path, key)?
+    }
+    db.set_busy_timeout(std.time.millis(busy_ms))
+    db
+}
+
+/// Opens the account database the way every program that shares it does: WAL, `synchronous=NORMAL`
+/// and a ten-second busy timeout.
+pub fn open_account_db(path: str) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let db = open_db(path, 10_000)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
+    db
+}
+
+/// Runs one statement and returns its rows.
+pub fn db_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.returning_params(sql, params)?
+}
+
+/// Runs one statement for its effect and returns how many rows it changed.
+pub fn db_run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.exec_params(sql, params)?
+}
+
+/// A script of several statements, such as a schema.
+pub fn db_script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = db.exec(sql)?
+}
+
+/// Undoes an open transaction after a failure inside it.
+pub fn db_rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+}
+
+/// The integer in a cell; NULL, text and missing cells read as 0.
+pub fn cell_int(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    cell_int_opt(rows, row, column) ?? 0
+}
+
+pub fn cell_int_opt(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    let cell = rows.cell(row, column)?
+    match cell {
+        .Int(v) => .Some(v),
+        .Real(v) => .Some(v.to_i64()),
+        _ => .None,
+    }
+}
+
+/// The text in a cell; anything else reads as "".
+pub fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    cell_text_opt(rows, row, column) ?? ""
+}
+
+pub fn cell_text_opt(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let cell = rows.cell(row, column)?
+    cell.as_str()
+}
+
+pub fn cell_blob(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<Vec<u8>> {
+    let cell = rows.cell(row, column)?
+    match cell {
+        .Blob(data) | .Text(data) => .Some(data.clone()),
+        _ => .None,
+    }
+}
+
+pub fn sql_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+pub fn sql_text_opt(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(text) => bsqlite.OwnedVal.text(text),
+        .None => .Null,
+    }
+}
+
+/// The text form dates are stored in: `YYYY-MM-DD HH:MM:SS`, UTC.
+pub fn db_date(at: std.time.Timestamp) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: std.i64.div_floor(at.ns, 1_000_000_000) * 1_000_000_000 })
+    "${text[0..10]} ${text[11..19]}"
+}
+
+/// Reads a stored date back: [[db_date]]'s form, RFC 3339, a date alone, or milliseconds since 1970.
+/// Without a zone it is UTC. A timestamp cannot reach beyond 2262, so a later date, such as the end
+/// of a ban for good, becomes the last one that can.
+pub fn parse_db_date(cell: bsqlite.OwnedVal) -> Option<std.time.Timestamp> {
+    match cell {
+        .Int(ms) => .Some(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) }),
+        .Text(data) => {
+            let text = std.bytes.to_str(data) ?? return .None
+            if text.len() < 10 || !text.is_ascii() { return .None }
+            let time = if text.len() == 10 { "00:00:00" } else { text[11..] }
+            let zone = if time.ends_with("Z") || time.contains("+") || time.contains("-") { "" } else { "Z" }
+            if (try std.time.parse_rfc3339("${text[0..10]}T$time$zone")) is .Ok(at) { return .Some(at) }
+            let day = std.time.parse_date(text[0..10]) ?? return .None
+            if day.year >= 2262 { .Some(std.time.Timestamp { ns: i64.MAX }) } else { .None }
+        }
+        _ => .None,
+    }
+}
