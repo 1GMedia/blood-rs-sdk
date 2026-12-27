@@ -1,0 +1,169 @@
+/// The messages between game clients, the gateway and SDK programs: one JSON object per WebSocket
+/// text frame, told apart by `type`.
+///
+/// `state`, `action` and `result` hold JSON text, empty when absent. The gateway passes them on
+/// unread, so fields it doesn't know survive.
+namespace sdk
+
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum ConnectionMode {
+    /// Can send any action. Connecting disconnects the bot's previous controller.
+    Control
+    /// Can read everything and send chat. It never disconnects anyone.
+    Observe
+}
+
+/// From a game client to the gateway: `connected`, `state`, `actionResult`, `setGoal` or
+/// `screenshot_response`.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct BotClientMessage {
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(raw: true, omit_empty: true)
+    pub state: str = ""
+    @std.Json(raw: true, omit_empty: true)
+    pub result: str = ""
+    /// The action a result answers.
+    @std.Json(omit_empty: true)
+    pub action_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub goal: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub client_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub username: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub password: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub data_url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub screenshot_id: Option<str> = .None
+    /// The server's chat limit, which the gateway passes on to SDK programs.
+    @std.Json(omit_empty: true)
+    pub max_message_length: Option<i32> = .None
+}
+
+/// From the gateway to a game client: `action`, `thinking`, `error`, `status`,
+/// `screenshot_request` or `save_and_disconnect`.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SyncToBotMessage {
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(raw: true, omit_empty: true)
+    pub action: str = ""
+    @std.Json(omit_empty: true)
+    pub action_id: Option<str> = .None
+    /// How long the sender waits, so the client can drop the action if it's still queued then.
+    @std.Json(omit_empty: true)
+    pub action_timeout_ms: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub thinking: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub status: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub screenshot_id: Option<str> = .None
+    /// Why the session is being replaced.
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None
+}
+
+/// From an SDK program to the gateway: `sdk_connect`, `sdk_action` or `sdk_screenshot_request`.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SdkMessage {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub username: str = ""
+    @std.Json(omit_empty: true)
+    pub password: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub client_id: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub mode: Option<ConnectionMode> = .None
+    @std.Json(omit_empty: true)
+    pub action_id: Option<str> = .None
+    @std.Json(raw: true, omit_empty: true)
+    pub action: str = ""
+    @std.Json(omit_empty: true)
+    pub action_timeout_ms: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub screenshot_id: Option<str> = .None
+}
+
+/// From the gateway to an SDK program: `sdk_connected`, `sdk_state`, `sdk_action_result`,
+/// `sdk_error`, `sdk_screenshot_response` or `sdk_info`.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SyncToSdkMessage {
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub success: Option<bool> = .None
+    @std.Json(raw: true, omit_empty: true)
+    pub state: str = ""
+    /// When the gateway received the state, in Unix milliseconds.
+    @std.Json(omit_empty: true)
+    pub state_received_at: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub action_id: Option<str> = .None
+    @std.Json(raw: true, omit_empty: true)
+    pub result: str = ""
+    @std.Json(omit_empty: true)
+    pub error: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub screenshot_id: Option<str> = .None
+    /// The picture, as a `data:image/png;base64,` URL.
+    @std.Json(omit_empty: true)
+    pub data_url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub mode: Option<ConnectionMode> = .None
+    @std.Json(omit_empty: true)
+    pub other_controllers: Option<i32> = .None
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub max_message_length: Option<i32> = .None
+}
+
+/// Whether a raw field holds a value: it isn't absent and isn't `null`.
+pub fn has_json(raw: str) -> bool { !raw.is_empty() && raw.trim() != "null" }
+
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum SessionStatus {
+    /// The client is sending states.
+    Active
+    /// A client is connected but its last state is old.
+    Stale
+    /// No client is connected.
+    Dead
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct BotStatus.Player {
+    pub name: str = ""
+    pub world_x: i32 = 0
+    pub world_z: i32 = 0
+}
+
+/// What the gateway's `/status/{username}` answers.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct BotStatus {
+    pub status: SessionStatus = .Dead
+    pub in_game: bool = false
+    /// Milliseconds since the last state, if there was one.
+    pub state_age: Option<i64> = .None
+    /// The game server's chat limit, once a client has reported it.
+    pub max_message_length: Option<i32> = .None
+    /// SDK programs that control the bot, and those that only watch it.
+    pub controllers: Vec<str> = []
+    pub observers: Vec<str> = []
+    pub player: Option<BotStatus.Player> = .None
+}
