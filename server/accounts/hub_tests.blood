@@ -1,5 +1,28 @@
 namespace accounts
 
+/// The port `listen` got.
+pub fn Hub.port(h: Hub) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(h.listener)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.local_port(fd)?
+}
+
+/// Waits until a server that another task starts listens on `port`.
+pub fn wait_for_server(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    loop {
+        let tried = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move tried {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            .Err(e) => if timer.elapsed_ms() > 20_000 { fail e }
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
 /// Runs both ends until `want` events came to `a`, or two seconds passed.
 priv fn pump(mut a: Hub, mut b: Hub, want: u64, mut seen_b: Vec<HubEvent>) -> Vec<HubEvent>
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {

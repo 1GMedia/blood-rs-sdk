@@ -7,7 +7,6 @@ namespace accounts
 
 pub const MAX_GP: i64 = 2_147_483_647
 pub const OFFER_SLOTS: i64 = 12
-pub const MARKET_DAY_MS: i64 = 86_400_000
 
 priv const MARKET_SCHEMA: str = """
     PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -131,32 +130,11 @@ pub struct MarketQuote {
     pub last_trade_at: Option<i64>,
 }
 
-/// Average price per unit traded.
-pub fn MarketQuote.vwap(q: MarketQuote) -> Option<f64> {
-    if q.volume == 0 { .None } else { .Some(q.gross.to_f64() / q.volume.to_f64()) }
-}
-
 @derive(Eq, Show)
 pub struct MarketOverview {
     pub quote: MarketQuote,
     /// The last price before the period began.
     pub reference_price: Option<i64>,
-}
-
-pub fn MarketOverview.change(o: MarketOverview) -> Option<i64> {
-    .Some(o.quote.last_price? - o.reference_price?)
-}
-
-pub fn MarketOverview.change_percent(o: MarketOverview) -> Option<f64> {
-    let before = o.reference_price?
-    if before == 0 { return .None }
-    .Some(o.change()?.to_f64() / before.to_f64() * 100.0)
-}
-
-/// The last price times what is on sale. Only that supply is known, so this is not the worth of
-/// every unit in the game.
-pub fn MarketOverview.market_cap(o: MarketOverview) -> Option<f64> {
-    .Some(o.quote.last_price?.to_f64() * o.quote.sell_quantity.to_f64())
 }
 
 @derive(Copy, Eq, Show)
@@ -173,6 +151,7 @@ pub struct MarketCandle {
 
 pub linear struct MarketStore {
     pub db: bsqlite.Database,
+    priv at: DbAt,
 }
 
 /// Checks that a number from a player is one the exchange can hold.
@@ -189,14 +168,12 @@ pub fn MarketStore.open(path: str) -> MarketStore needs { std.sys.Fs, std.sys.Cl
     if path != ":memory:" {
         try { std.sys.Fs.make_dir_all(std.path.parent(database_path(path)?)?)? } catch { _ => fail bsqlite.Error.Io }
     }
-    let db = open_db(path, 5000)?
-    errdefer bsqlite.Database.close(move db)
-    db_script(mut db, MARKET_SCHEMA)?
-    MarketStore { db }
+    let at = DbAt { path: path.clone(), busy_ms: 5000, setup: MARKET_SCHEMA }
+    MarketStore { db: at.open()?, at }
 }
 
 pub fn MarketStore.close(move s: MarketStore) needs { std.sys.Fs } {
-    let MarketStore { db } = move s
+    let MarketStore { db, at: _ } = move s
     bsqlite.Database.close(move db)
 }
 
@@ -268,14 +245,14 @@ pub fn MarketStore.saved(mut s: MarketStore, owner: str) -> Option<Vec<u8>> need
 }
 
 /// Stores every save in one transaction, enrolling owners the ledger has not seen.
-pub fn MarketStore.checkpoint_all(mut s: MarketStore, saves: [PlayerSave]) needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+pub fn MarketStore.checkpoint_all(mut s: MarketStore, saves: [PlayerSave]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { MarketError } {
     let ran = try {
         let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
         for save in saves { s.checkpoint(save.owner, save.bytes, true)? }
         let _ = market_run(mut s, "COMMIT", [])?
     }
     if ran is .Err(e) {
-        db_rollback(mut s.db)
+        s.at.recover(mut s.db)
         fail e
     }
 }
@@ -344,7 +321,7 @@ pub fn MarketStore.place<C, A: MarketAccount<C>>(
     price: i64,
     coins: i64,
     slot: Option<i64>,
-) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+) -> Offer needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { MarketError } {
     let _ = market_positive(item, "Item")?
     let _ = market_positive(quantity, "Quantity")?
     let _ = market_positive(price, "Price")?
@@ -360,7 +337,7 @@ pub fn MarketStore.place<C, A: MarketAccount<C>>(
     match move ran {
         .Ok(offer) => move offer,
         .Err(e) => {
-            db_rollback(mut s.db)
+            s.at.recover(mut s.db)
             account.rollback()
             fail e
         }
@@ -401,7 +378,7 @@ priv fn post_offer<C, A: MarketAccount<C>>(
 }
 
 /// Withdraws an open offer. What it still held waits in the slot to be collected.
-pub fn MarketStore.cancel(mut s: MarketStore, owner: str, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+pub fn MarketStore.cancel(mut s: MarketStore, owner: str, id: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { MarketError } {
     let ran = try {
         let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
         let o = owned_offer(mut s, owner, id)?
@@ -417,7 +394,7 @@ pub fn MarketStore.cancel(mut s: MarketStore, owner: str, id: i64) needs { std.s
         let _ = market_run(mut s, "COMMIT", [])?
     }
     if ran is .Err(e) {
-        db_rollback(mut s.db)
+        s.at.recover(mut s.db)
         fail e
     }
 }
@@ -425,7 +402,7 @@ pub fn MarketStore.cancel(mut s: MarketStore, owner: str, id: i64) needs { std.s
 /// Hands over what fits of every claimed offer in one transaction with one save, and frees the slots
 /// of finished offers that are now empty. What doesn't fit stays.
 pub fn MarketStore.collect<C, A: MarketAccount<C>>(mut s: MarketStore, mut account: A, about: C, claims: [Claim], coins: i64) -> Collected
-    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { MarketError } {
     let owner = account.owner()
     let offers: Vec<Offer> = []
     for c in claims {
@@ -443,7 +420,7 @@ pub fn MarketStore.collect<C, A: MarketAccount<C>>(mut s: MarketStore, mut accou
         let _ = market_run(mut s, "COMMIT", [])?
     }
     if ran is .Err(e) {
-        db_rollback(mut s.db)
+        s.at.recover(mut s.db)
         account.rollback()
         fail e
     }
