@@ -1,7 +1,7 @@
 namespace accounts
 
 /// A folder with an empty one, `volume`, in it.
-priv fn with_volume() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+priv fn with_volume() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("links")?
     errdefer std.r#test.TempDir.close_quiet(move temp)
     std.sys.Fs.make_dir_all(std.path.join(temp.path(), "volume"))?
@@ -96,5 +96,23 @@ test "links that lead in a circle are refused, and a database in memory has no f
             .Err(e) => { assert e is .Io }
         }
         assert database_path(":memory:")? == ":memory:"
+    }
+}
+
+test "a printed query shows its values, but no password hash" {
+    let hash = "$$2b$$10$$${std.text.repeat("a", 53)}"
+    let text = query_text("INSERT INTO account VALUES (?, ?, ?, ?, ?)", [sql_text("bob \"b\"\n"), sql_text(hash), .Int(7), .Null, bsqlite.OwnedVal.blob([1, 2])])
+    assert text == "INSERT INTO account VALUES (?, ?, ?, ?, ?)\n[\"bob \\\"b\\\"\\n\", (a password hash), 7, null, (2 bytes)]"
+    provide { std.sys.Host } { assert is_bcrypt_hash(bcrypt_hash("secret", 4)?) }
+}
+
+test "statements are printed only when that is wanted" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let db = open_db(":memory:", 100)?
+        defer bsqlite.Database.close(move db)
+        let _ = QueryLog {}.run(mut db, "CREATE TABLE t (x)", [])?
+        let _ = QueryLog { on: true }.run(mut db, "INSERT INTO t VALUES (?)", [.Int(3)])?
+        assert QueryLog { on: true }.query(mut db, "SELECT x FROM t", [])?.len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "INSERT INTO t VALUES (?)\n[3]\nSELECT x FROM t\n[]\n"
     }
 }

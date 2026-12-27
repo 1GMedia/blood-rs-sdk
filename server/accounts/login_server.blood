@@ -24,6 +24,7 @@ pub struct LoginServerConfig {
     /// `LOGIN_TAKEOVER_MIN_MS`. Scripts that crash and log in again every 300 ms would otherwise
     /// have the world save, reload and drop the player each time.
     pub takeover_ms: i64 = 10_000
+    pub log: QueryLog = QueryLog {}
 }
 
 /// The cost of new bcrypt hashes.
@@ -164,12 +165,14 @@ pub fn LoginServer.job_done(mut s: LoginServer, result: PasswordResult)
     }
 }
 
-priv fn LoginServer.change(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
-    let _ = try { db_run(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
+priv fn LoginServer.change(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+    let log = s.config.log
+    let _ = try { log.run(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
 }
 
-priv fn LoginServer.rows(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
-    try { db_query(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
+priv fn LoginServer.rows(mut s: LoginServer, sql: str, cells: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
+    let log = s.config.log
+    try { log.query(mut s.db, sql, cells)? } catch { e => fail LoginFault.Store(e) }
 }
 
 /// An account, with where it is logged in on one profile.
@@ -188,7 +191,7 @@ priv struct Account {
     priv logout_time: Option<std.time.Timestamp>
 }
 
-priv fn LoginServer.account(mut s: LoginServer, name: str, profile: str) -> Option<Account> needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+priv fn LoginServer.account(mut s: LoginServer, name: str, profile: str) -> Option<Account> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     let rows = s.rows("SELECT a.id, a.password, a.staffmodlevel, a.members, a.muted_until, a.banned_until, l.account_id, l.logged_in, l.logged_out, l.logout_time FROM account AS a LEFT JOIN account_login AS l ON l.account_id = a.id AND l.profile = ? WHERE a.username = ?",
         [sql_text(profile), sql_text(name)])?
     if rows.len() == 0 { return .None }
@@ -299,7 +302,8 @@ priv fn LoginServer.register(mut s: LoginServer, held: Held, hash: Option<str>)
         return
     }
     let from = if is_sdk(held.msg) { sql_text("sdk") } else { json_cell(held.msg, "remoteAddress") }
-    let made = try { db_run(mut s.db, "INSERT INTO account (username, password, registration_ip, registration_date) VALUES (?, ?, ?, ?)",
+    let log = s.config.log
+    let made = try { log.run(mut s.db, "INSERT INTO account (username, password, registration_ip, registration_date) VALUES (?, ?, ?, ?)",
         [sql_text(held.name), sql_text(stored), from, now_cell()])? }
     if made is .Err(e) {
         errdefer s.finish(held.msg)
@@ -423,7 +427,7 @@ priv fn LoginServer.enter(mut s: LoginServer, peer: u64, msg: std.json.Value, na
     }
 }
 
-priv fn LoginServer.add_session(mut s: LoginServer, msg: std.json.Value, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { LoginFault } {
+priv fn LoginServer.add_session(mut s: LoginServer, msg: std.json.Value, id: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { LoginFault } {
     s.change("INSERT INTO session (uuid, account_id, profile, world, timestamp, uid, ip) VALUES (?, ?, ?, ?, ?, ?, ?)", [
         json_cell(msg, "socket"), .Int(id), json_cell(msg, "profile"), json_cell(msg, "nodeId"),
         json_date(msg, "nodeTime"), json_cell(msg, "uid"), json_cell(msg, "remoteAddress"),
@@ -477,7 +481,7 @@ priv fn LoginServer.logout(mut s: LoginServer, peer: u64, msg: std.json.Value) n
     let bytes = std.enc.base64_decode_vec(json_text(msg, "save"), .Standard) ?? []
     let player = kept ?? (read_save(bytes, s.game.invs, s.game.varps) ?? return)
     if account is .Some(a) {
-        try { update_hiscores(mut s.db, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
+        try { update_hiscores(mut s.db, s.config.log, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
     }
 }
 
@@ -485,7 +489,7 @@ priv fn LoginServer.autosave(mut s: LoginServer, msg: std.json.Value) needs { st
     let player = s.keep_save(msg)? ?? return
     let profile = json_text(msg, "profile")
     let a = s.account(json_text(msg, "username"), profile)? ?? return
-    try { update_extras(mut s.db, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
+    try { update_extras(mut s.db, s.config.log, s.game, score_account(a), player, profile)? } catch { e => fail LoginFault.Store(e) }
 }
 
 /// Answers whether a name and password go together, for bots that are run from elsewhere.
