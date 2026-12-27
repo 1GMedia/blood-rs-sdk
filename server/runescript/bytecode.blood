@@ -1,0 +1,239 @@
+namespace runescript
+
+/// The opcodes the server gives instructions that are not commands. Those marked with a high bit
+/// here take a four-byte operand, the others one byte.
+const WIDE: i32 = 0x1_0000
+
+/// The opcode of an instruction that does not depend on its operand's type, or -1.
+priv fn opcode(op: Op) -> i32 {
+    match op {
+        .PushInt | .PushSymbol => WIDE
+        .PushText => 3
+        .Branch => WIDE | 6
+        .BranchNot => WIDE | 7
+        .BranchEquals => WIDE | 8
+        .BranchLess => WIDE | 9
+        .BranchGreater => WIDE | 10
+        .Return => 21
+        .Switch => WIDE | 24
+        .BranchLessEquals => WIDE | 31
+        .BranchGreaterEquals => WIDE | 32
+        .Join => WIDE | 37
+        .DiscardInt => 38
+        .DiscardText => 39
+        .Gosub => WIDE | 40
+        .Jump => WIDE | 41
+        .DefineArray => WIDE | 44
+        .Add => 4600
+        .Sub => 4601
+        .Multiply => 4602
+        .Divide => 4603
+        .Modulo => 4611
+        .And => 4614
+        .Or => 4615
+        _ => -1
+    }
+}
+
+/// The opcode that reads (or with `pops` writes) a variable of a type, or -1.
+priv fn variable_opcode(ty: Type, pops: bool) -> i32 {
+    match ty.kind {
+        .Varp => if pops { 2 } else { 1 }
+        .Varn => if pops { 5 } else { 4 }
+        .Vars => if pops { 12 } else { 11 }
+        .Varbit => if pops { 27 } else { 25 }
+        .Array => if pops { 46 } else { 45 }
+        _ => match ty.base {
+            .Int => if pops { 34 } else { 33 }
+            .Text => if pops { 36 } else { 35 }
+            _ => -1
+        }
+    }
+}
+
+/// Text as the server reads it: the low byte of each UTF-16 unit, then a 0.
+priv fn put_text(mut p: rsio.Packet, s: str) {
+    let b: [u8] = s
+    let ascii = true
+    for x in b { ascii = ascii && x < 128 }
+    if ascii {
+        p.pdata(b)
+    } else {
+        for ch in s.chars() {
+            if ch > 0xFFFF {
+                p.p1((0xD800 + ((ch - 0x1_0000) >> 10)).to_i32())
+                p.p1((0xDC00 + ((ch - 0x1_0000) & 0x3FF)).to_i32())
+            } else {
+                p.p1(ch.to_i32())
+            }
+        }
+    }
+    p.p1(0)
+}
+
+/// Writes an instruction. `opcode` may carry `WIDE`.
+priv fn put(mut p: rsio.Packet, opcode: i32, operand: i32) {
+    p.p2(opcode & 0xFFFF)
+    if opcode & WIDE != 0 { p.p4(operand) } else { p.p1(operand) }
+}
+
+/// What the server finds a script by: its trigger and subject, or -1 for one found by name.
+@overflow(wrap)
+priv fn lookup_key(c: Compiler, s: Code) -> i32 {
+    let t = c.triggers[s.trigger.to_u64()]
+    if t.subject == .Name { return -1 }
+    if s.subject == 0 { return t.id }
+    let subject = symbol(c, s.subject)
+    let kind = if subject.ty == CATEGORY { 1 } else { 2 }
+    t.id + ((kind << 8) | (subject.id << 10))
+}
+
+/// Reports an instruction that the server has no way to run.
+priv fn refuse(mut c: Compiler, s: u64, i: Instruction, move text: str) {
+    let code = c.scripts[s]
+    let known = i.line != NO_LINE
+    c.log.push(Diagnostic {
+        severity: .Error
+        file: code.file
+        line: if known { i.line } else { code.line }
+        col: if known { i.col } else { code.col }
+        text
+    })
+}
+
+/// The bytes of a compiled script.
+priv fn assemble(mut c: Compiler, s: u64) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    let name = full_name(c, c.scripts[s].symbol)
+    put_text(mut p, name)
+    put_text(mut p, c.files[c.scripts[s].file.to_u64()].path)
+    p.p4(lookup_key(c, c.scripts[s]))
+    put_parameters(mut c, mut p, s)
+    let count = c.scripts[s].code.len()
+
+    let lines: Vec<(i32, i32)> = []
+    let line = -1
+    for i in 0..count {
+        let at = c.scripts[s].code[i].line
+        if at != NO_LINE && at != line {
+            line = at
+            lines.push((i.to_i32(), at))
+        }
+    }
+    if lines.len() > 0xFFFF || c.scripts[s].switches.len() > 0xFF { too_large(mut c, s) }
+    p.p2(lines.len().to_i32())
+    for (i, at) in lines {
+        p.p4(i)
+        p.p4(at)
+    }
+
+    let tables = rsio.Packet.new()
+    for i in 0..count { put_instruction(mut c, mut p, mut tables, s, i) }
+    p.p4(count.to_i32())
+    for n in [c.scripts[s].int_locals, c.scripts[s].text_locals, c.scripts[s].int_params, c.scripts[s].text_params] {
+        if n > 0xFFFF { too_large(mut c, s) }
+        p.p2(n.to_i32())
+    }
+    p.p1(c.scripts[s].switches.len().to_i32())
+    if tables.pos >= 0xFFFF { too_large(mut c, s) }
+    p.pdata(tables.written())
+    p.p2((tables.pos + 1).to_i32())
+    p.written().to_vec()
+}
+
+priv fn too_large(mut c: Compiler, s: u64) { refuse(mut c, s, Instruction { op: .Return }, "Script is too large.") }
+
+/// A script's name with its trigger, such as `[proc,name]`.
+priv fn full_name(c: Compiler, id: u32) -> str {
+    let s = symbol(c, id)
+    "[${text_of(c, c.triggers[s.trigger.to_u64()].name)},${text_of(c, s.name)}]"
+}
+
+/// The types of the parameters of a script that is called from chat, which come as text.
+priv fn put_parameters(mut c: Compiler, mut p: rsio.Packet, s: u64) {
+    if c.scripts[s].trigger != DEBUGPROC {
+        p.p1(0)
+        return
+    }
+    let types = values_of(c.types, symbol(c, c.scripts[s].symbol).params)
+    if types.len() > 0xFF { too_large(mut c, s) }
+    p.p1(types.len().to_i32())
+    for ty in types {
+        let code = type_of(c.types, ty).code
+        if code == FORBIDDEN_CODE || code > 127 {
+            let text = "Type '${show(c, ty)}' cannot be a parameter of a debugproc."
+            refuse(mut c, s, Instruction { op: .Return }, text)
+        }
+        p.p1(if code == NO_CODE { -1 } else { code })
+    }
+}
+
+priv fn put_instruction(mut c: Compiler, mut p: rsio.Packet, mut tables: rsio.Packet, s: u64, at: u64) {
+    let i = c.scripts[s].code[at]
+    let operand = i.operand.to_i32()
+    if i.long {
+        refuse(mut c, s, i, "The server cannot do this with a 'long' value.")
+        return
+    }
+    match i.op {
+        .PushText => {
+            p.p2(3)
+            put_text(mut p, name_text(c.names, i.operand))
+        }
+        .PushSymbol => put(mut p, WIDE, symbol_value(mut c, s, i))
+        .PushLocal | .PopLocal => {
+            let local = symbol(c, i.operand)
+            let code = variable_opcode(type_of(c.types, local.ty), i.op == .PopLocal)
+            if code < 0 { refuse(mut c, s, i, "The server cannot do this with a 'long' value.") }
+            put(mut p, WIDE | code, local.slot.to_i32())
+        }
+        .PushVar | .PopVar | .PushVar2 | .PopVar2 => {
+            let v = symbol(c, i.operand)
+            let code = variable_opcode(type_of(c.types, v.ty), i.op == .PopVar || i.op == .PopVar2)
+            let second = i.op == .PushVar2 || i.op == .PopVar2
+            put(mut p, WIDE | code, if second { v.id.wrapping_add(0x1_0000) } else { v.id })
+        }
+        .DefineArray => {
+            let array = symbol(c, i.operand)
+            let code = type_of(c.types, type_of(c.types, array.ty).inner).code
+            put(mut p, opcode(i.op), ((array.slot << 16) | code.to_u32()).to_i32())
+        }
+        .Switch => {
+            put(mut p, opcode(i.op), operand)
+            let keys: u64 = 0
+            for case in c.scripts[s].switches[i.operand.to_u64()] { keys += case.keys.len() }
+            tables.p2(keys.to_i32())
+            for case in c.scripts[s].switches[i.operand.to_u64()] {
+                let target = c.scripts[s].labels[case.label.to_u64()].to_i32()
+                for key in case.keys {
+                    tables.p4(key)
+                    tables.p4(target - at.to_i32() - 1)
+                }
+            }
+        }
+        .Branch | .BranchNot | .BranchEquals | .BranchLess | .BranchGreater | .BranchLessEquals | .BranchGreaterEquals => {
+            let target = c.scripts[s].labels[i.operand.to_u64()].to_i32()
+            put(mut p, opcode(i.op), target - at.to_i32() - 1)
+        }
+        .Gosub | .Jump => put(mut p, opcode(i.op), symbol(c, i.operand).id)
+        .Command => {
+            let command = symbol(c, i.operand)
+            let name = text_of(c, command.name)
+            if command.id < 0 || command.id > 0xFFFF { refuse(mut c, s, i, "Missing opcode id for command $name") }
+            put(mut p, command.id & 0xFFFF, if name.starts_with(".") { 1 } else { 0 })
+        }
+        .PushLong | .DiscardLong => refuse(mut c, s, i, "The server cannot do this with a 'long' value.")
+        _ => put(mut p, opcode(i.op), operand)
+    }
+}
+
+/// The number a symbol is pushed as.
+priv fn symbol_value(mut c: Compiler, s: u64, i: Instruction) -> i32 {
+    let v = symbol(c, i.operand)
+    if v.kind == .Local { return v.slot.to_i32() }
+    if v.kind != .Config || type_of(c.types, v.ty).kind != .TypeName { return v.id }
+    let named = type_of(c.types, v.ty).inner
+    let code = type_of(c.types, named).code
+    if code == NO_CODE || code == FORBIDDEN_CODE { refuse(mut c, s, i, "Type '${show(c, named)}' has no character representation.") }
+    code
+}

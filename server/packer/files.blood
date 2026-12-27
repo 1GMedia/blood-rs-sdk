@@ -1,0 +1,123 @@
+namespace packer
+
+/// A file below a listed directory.
+pub struct FoundFile {
+    pub path: str
+    /// When it last changed, in nanoseconds since 1970.
+    pub modified: i64
+    pub size: u64
+}
+
+/// The content tree as it was when the build began, so one build sees one state of it.
+pub struct Files {
+    priv found: Vec<FoundFile> = []
+    /// Where each directory's files stand in `found`.
+    priv ranges: Map<str, (u64, u64)> = Map.new()
+    /// When the program itself was built. Files made by older packing rules are out of date.
+    pub program_built: i64 = 0
+}
+
+/// Lists everything below `root`, in the order the system lists it. A directory's files come where
+/// the directory itself does. The ids of configs and scripts without a fixed id follow this order.
+pub fn Files.scan(root: str, program: str) -> Files needs { std.sys.Fs, std.os.Libc } fails { PackError } {
+    let f = Files { program_built: modified(program)? }
+    if exists(root)? { walk(mut f, root)? }
+    f
+}
+
+priv fn walk(mut f: Files, dir: str) needs { std.sys.Fs, std.os.Libc } fails { PackError } {
+    let from = f.found.len()
+    let entries = std.os.list_dir(dir) catch { e => fail io_error(std.sys.io_of(e.code, dir)) }
+    for entry in entries {
+        let path = "$dir/${entry.name}"
+        if entry.kind is .Dir { walk(mut f, path)? } else { f.found.push(found_file(path)?) }
+    }
+    f.ranges.insert(dir.clone(), (from, f.found.len()))
+}
+
+priv fn found_file(path: str) -> FoundFile needs { std.sys.Fs } fails { PackError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail io_error(e) }
+    FoundFile { path: path.clone(), modified: st.modified.ns, size: st.len }
+}
+
+/// Every file below `dir`, or none when there is no such directory.
+pub fn Files.under(f: Files, dir: str) -> [FoundFile] {
+    let range = f.ranges.get_cloned_str(dir) ?? (0, 0)
+    f.found.view_of()[range.0..range.1]
+}
+
+/// The paths below `dir` that end in `ext`, in listing order.
+pub fn Files.with_ext(f: Files, dir: str, ext: str) -> Vec<str> {
+    [file.path.clone() for file in f.under(dir) if file.path.ends_with(ext)]
+}
+
+/// The files below `dir` that end in `ext`, in listing order.
+pub fn Files.of_kind(f: Files, dir: str, ext: str) -> Vec<FoundFile> {
+    [file.clone() for file in f.under(dir) if file.path.ends_with(ext)]
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    std.sys.Fs.exists(path) catch { e => fail io_error(e) }
+}
+
+/// When `path` last changed, following links, or 0 when it is missing.
+pub fn modified(path: str) -> i64 needs { std.sys.Fs } fails { PackError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0
+        e => fail io_error(e)
+    }
+    st.modified.ns
+}
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { PackError } {
+    std.sys.Fs.read(path) catch { e => fail io_error(e) }
+}
+
+/// Reads UTF-8 text. Bad bytes become the replacement character.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { PackError } {
+    std.text.from_utf8_lossy(read_bytes(path)?)
+}
+
+pub fn read_jag(path: str) -> rsio.Jagfile needs { std.sys.Fs } fails { PackError } {
+    let bytes = read_bytes(path)?
+    rsio.Jagfile.parse(bytes) catch { e => fail jag_error(path, e) }
+}
+
+/// Writes `bytes`, creating the directory they go in.
+pub fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { PackError } {
+    rsio.write_file(path, bytes) catch { e => fail io_error(e) }
+}
+
+/// Writes `bytes` unless the file already holds them, so its age keeps saying when it changed.
+pub fn write_if_changed(path: str, bytes: [u8]) needs { std.sys.Fs } fails { PackError } {
+    if exists(path)? && read_bytes(path)?.view_of() == bytes { return }
+    write_bytes(path, bytes)?
+}
+
+/// Whether `out` is missing or older than a file below `dir` that ends in `ext`.
+pub fn Files.outdated(f: Files, dir: str, ext: str, out: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    let built = modified(out)?
+    if built == 0 { return true }
+    for file in f.under(dir) { if file.modified > built && file.path.ends_with(ext) { return true } }
+    false
+}
+
+/// Whether `out` is missing or older than one of `paths` or the program. Missing paths don't count.
+pub fn Files.older_than(f: Files, paths: [str], out: str) -> bool needs { std.sys.Fs } fails { PackError } {
+    let built = modified(out)?
+    if built == 0 || f.program_built > built { return true }
+    for path in paths { if modified(path)? > built { return true } }
+    false
+}
+
+/// Whether any of `paths` changed since `stamp` was written, which then records them anew.
+pub fn stamp_changed(stamp: str, paths: [str]) -> bool needs { std.sys.Fs } fails { PackError } {
+    let state = ""
+    for path in paths {
+        if !state.is_empty() { state.push("\n") }
+        state.push("$path=${modified(path)? / 1_000_000}")
+    }
+    if exists(stamp)? && read_text(stamp)? == state { return false }
+    write_bytes(stamp, state)?
+    true
+}

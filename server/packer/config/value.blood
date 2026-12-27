@@ -1,0 +1,155 @@
+namespace packer
+
+/// A config property as its type's parser reads it.
+@derive(Show)
+pub enum Value {
+    Number(i64)
+    Flag(bool)
+    Text(str)
+    Numbers(Vec<i64>)
+    Param { id: i32, value: rscache.Value }
+    /// A condition such as `>5` on a player variable, or on an item an inventory holds.
+    Check { first: i32, second: i32, condition: str, value: i64 }
+}
+
+/// What a parser makes of one `key=value` line.
+pub enum Parsed {
+    Value(Value)
+    BadValue
+    BadKey
+}
+
+pub struct Property {
+    pub key: str
+    pub value: Value
+}
+
+pub fn Property.number(p: Property) -> i32 {
+    match p.value {
+        .Number(n) => n.to_i32()
+        .Flag(b) => if b { 1 } else { 0 }
+        _ => 0
+    }
+}
+
+pub fn Property.is(p: Property, flag: bool) -> bool { if p.value is .Flag(b) { b == flag } else { false } }
+
+pub fn Property.text(p: Property) -> str { if p.value is .Text(s) { s.clone() } else { "" } }
+
+/// Values longer than this are refused.
+const MAX_TEXT: u64 = 1000
+
+pub fn parse_text(value: str) -> Parsed {
+    if value.len() > MAX_TEXT { .BadValue } else { .Value(.Text(value.clone())) }
+}
+
+/// Reads a whole number, in decimal or as `0x` hex.
+pub fn read_number(value: str) -> Option<i64> {
+    if value.starts_with("+") || value.starts_with("0x-") || value.starts_with("0x+") { return .None }
+    if value.starts_with("0x") { return (try std.num.parse_i64_radix(value[2..], 16)).ok() }
+    (try std.num.parse_i64(value)).ok()
+}
+
+pub fn parse_number(value: str) -> Parsed {
+    if read_number(value) is .Some(n) { .Value(.Number(n)) } else { .BadValue }
+}
+
+/// Reads a whole number between `low` and `high`.
+pub fn parse_range(value: str, low: i64, high: i64) -> Parsed {
+    let .Some(n) = read_number(value) else { return .BadValue }
+    if n < low || n > high { .BadValue } else { .Value(.Number(n)) }
+}
+
+pub fn read_flag(value: str) -> Option<bool> {
+    match value {
+        "yes" | "true" | "1" => .Some(true)
+        "no" | "false" | "0" => .Some(false)
+        _ => .None
+    }
+}
+
+pub fn parse_flag(value: str) -> Parsed {
+    if read_flag(value) is .Some(b) { .Value(.Flag(b)) } else { .BadValue }
+}
+
+pub fn parse_id(ids: Ids, name: str) -> Parsed {
+    if ids.find(name) is .Some(id) { .Value(.Number(id.to_i64())) } else { .BadValue }
+}
+
+/// The position of `value` in `names`.
+pub fn parse_choice(value: str, names: [str]) -> Parsed {
+    for i in 0..names.len() { if names[i] == value { return .Value(.Number(i.to_i64())) } }
+    .BadValue
+}
+
+/// The number `text` starts with, ignoring what follows it.
+pub fn leading_number(text: str) -> Option<i64> {
+    let s = text.trim_start()
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    let hex = s[from..].starts_with("0x") || s[from..].starts_with("0X")
+    let start = if hex { from + 2 } else { from }
+    let end = s.skip_bytes(start) { b => if hex { std.text.is_ascii_hexdigit(b) } else { std.text.is_ascii_digit(b) } }
+    if end == start { return .None }
+    let n = std.num.parse_i64_radix(s[start..end], if hex { 16 } else { 10 }) ?? return .None
+    .Some(if s.starts_with("-") { -n } else { n })
+}
+
+/// A tile as `level_mapx_mapz_x_z`, packed into one number.
+pub fn read_coord(value: str) -> Option<i32> {
+    let parts = value.split("_")
+    if parts.len() != 5 { return .None }
+    let limits: [i64; 5] = [3, 255, 255, 63, 63]
+    let n: [i64; 5] = [0; 5]
+    for i in 0..5 {
+        n[i] = leading_number(parts[i])?
+        if n[i] < 0 || n[i] > limits[i] { return .None }
+    }
+    let x = n[1] * 64 + n[3]
+    let z = n[2] * 64 + n[4]
+    .Some((z | (x << 14) | (n[0] << 28)).to_i32())
+}
+
+/// Splits on commas outside `"quotes"` and drops the quotes.
+pub fn split_quoted(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part: Vec<u8> = []
+    let quoted = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' { quoted = !quoted }
+        else if c == ',' && !quoted {
+            out.push(part.to_str() ?? "")
+            part.clear()
+        }
+        else { part.push(c) }
+    }
+    out.push(part.to_str() ?? "")
+    out
+}
+
+/// A list whose entries are numbered in the config (`recol1s`, `frame12`), with gaps allowed.
+pub struct Numbered {
+    pub entries: Vec<Option<i32>> = []
+}
+
+/// No packed list is this long. It bounds what a mistyped number can make the packer allocate.
+const MAX_NUMBERED: i64 = 65535
+
+/// Sets the entry `text` numbers, counting from 1. Text that is no such number is ignored.
+pub fn Numbered.set(mut n: Numbered, name: str, text: str, value: i32) fails { PackError } {
+    if leading_number(text) is .Some(number) { n.set_at(name, number - 1, value)? }
+}
+
+pub fn Numbered.set_at(mut n: Numbered, name: str, index: i64, value: i32) fails { PackError } {
+    if index < 0 { return }
+    if index >= MAX_NUMBERED { fail PackError.in_record(name, "Number ${index + 1} is too large") }
+    while n.entries.len() <= index.to_u64() { n.entries.push(.None) }
+    n.entries[index.to_u64()] = .Some(value)
+}
+
+pub fn Numbered.len(n: Numbered) -> u64 { n.entries.len() }
+
+/// Entry `i`, or `other` for a gap.
+pub fn Numbered.at(n: Numbered, i: u64, other: i32 = 0) -> i32 {
+    if n.entries.get_view(i) is .Some(.Some(v)) { v } else { other }
+}

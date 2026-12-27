@@ -1,0 +1,36 @@
+namespace runescript
+
+/// Compiles every script below `options.source_paths` and writes the result. Returns the
+/// warnings, as text to print. Nothing is written when there are errors.
+pub fn compile(symbols: Symbols, options: Options) -> str needs { std.sys.Fs } fails { CompileError, std.sys.IoError } {
+    let sources: Vec<Source> = []
+    for kind in [".macro", ".rs2"] {
+        if kind == ".macro" && !options.features.macros { continue }
+        for dir in options.source_paths {
+            for entry in std.fs_ops.walk_dir(absolute(dir)?)? {
+                if entry.is_dir || !entry.path.ends_with(kind) { continue }
+                let text = std.text.from_utf8_lossy(std.sys.Fs.read(entry.path)?)
+                sources.push(Source { path: entry.path, text })
+            }
+        }
+    }
+    let excluded: Vec<str> = []
+    for path in options.exclude_paths { excluded.push(absolute(path)?) }
+    let settings = Options { exclude_paths: excluded, check_pointers: options.check_pointers, features: options.features }
+    let done = compile_sources(move sources, symbols, settings)?
+    match options.output {
+        .Jag { dir } => {
+            let (data, sizes) = pack_jag(done.scripts)
+            rsio.write_file(std.path.join(dir, "script.dat"), data)?
+            rsio.write_file(std.path.join(dir, "script.idx"), sizes)?
+        }
+        .Js5 { path } => rsio.write_file(path, pack_js5(done.scripts))?
+    }
+    done.log
+}
+
+/// The full path of a file or folder, without looking at links along the way.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(std.sys.Fs.resolve(".")?, path))
+}

@@ -1,0 +1,250 @@
+namespace runescript
+
+/// Language features that can be turned off. Using one that is off is an error.
+@derive(Copy)
+pub struct Features {
+    pub booleans: bool = true
+    pub enums: bool = true
+    pub structs: bool = true
+    pub dbtables: bool = true
+    /// Procs, script parameters and local variables.
+    pub procs: bool = true
+    /// The `queue*(..)(..)` commands, which check the arguments of the queued script.
+    pub queue_typed: bool = true
+    /// Local variables may only be declared outside of blocks.
+    pub top_level_def_only: bool = false
+    pub calc: bool = true
+    pub logical_and: bool = true
+    pub relational_equals: bool = true
+    pub macros: bool = true
+    /// `command = false` guards the pointers `command` finds, as `command = true` does.
+    pub pointer_inversion: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum Severity {
+    Hint
+    Warning
+    Error
+    Syntax
+}
+
+priv struct Diagnostic {
+    severity: Severity
+    file: u32
+    line: i32
+    col: i32
+    text: str
+}
+
+/// The compiler cannot go on, for a reason that has no place in the source.
+priv struct Stop {
+    message: str
+}
+
+@derive(Copy, Eq)
+priv enum SymbolKind {
+    Script
+    Local
+    Config
+    Constant
+}
+
+@derive(Copy)
+priv struct Symbol {
+    kind: SymbolKind
+    name: u32
+    /// The type of a local or config symbol.
+    ty: u32 = 0
+    /// The config id, or what a zone subject packs to.
+    id: i32 = 0
+    protected: bool = false
+    trigger: u32 = 0
+    params: u32 = 0
+    returns: u32 = 0
+    /// For a command, its entry in `Compiler.effects`, or 0.
+    effects: u32 = 0
+    /// For a script with a body, its index in `Compiler.scripts` plus one.
+    script: u32 = 0
+    /// The text of a constant.
+    value: u32 = 0
+    /// For a local, its slot in the bytecode.
+    slot: u32 = 0
+}
+
+/// One symbol of a name. Entries of a name are linked in the order their kinds first appeared.
+@derive(Copy)
+priv struct Entry {
+    order: u32
+    symbol: u32
+    next: u32
+}
+
+/// The symbols every script can see. Config symbols are found by folded name, the rest exactly.
+priv struct Table {
+    entries: Vec<Entry>
+    /// The first entry of each name, or 0.
+    exact: Vec<u32>
+    folded: Vec<u32>
+    /// When each trigger, config type and constants first got a symbol, or 0.
+    trigger_order: Vec<u32>
+    type_order: Vec<u32>
+    constant_order: u32
+    orders: u32
+}
+
+/// What a command or script does with pointers, as sets.
+@derive(Copy, Eq)
+priv struct Effects {
+    required: u32 = 0
+    sets: u32 = 0
+    corrupts: u32 = 0
+    /// The command returns whether it did set them.
+    conditional: bool = false
+}
+
+/// Everything known while compiling one set of sources.
+priv struct Compiler {
+    files: Vec<Source>
+    names: Names
+    tree: Tree
+    types: Types
+    triggers: Vec<Trigger>
+    trigger_ids: Map<u32, u32>
+    /// Symbol 0 stands for "no symbol".
+    symbols: Vec<Symbol>
+    table: Table
+    /// The local variables in scope, innermost last.
+    locals: Vec<u32>
+    handlers: Map<u32, Handler>
+    effects: Vec<Effects>
+    /// The entry in `effects` of each command that has one, `.name` ones included.
+    effects_of: Map<u32, u32>
+    command_ids: Map<u32, i32>
+    /// Script ids by full name, such as `[proc,name]`.
+    script_ids: Map<u32, i32>
+    /// The overlay interfaces, by folded name.
+    overlays: Set<str>
+    features: Features
+    log: Vec<Diagnostic>
+    /// The file being worked on.
+    file: u32 = 0
+    /// The trigger and return type of the script being checked.
+    trigger: u32 = NO_TRIGGER
+    returns: u32 = NO_TYPE
+    /// The constants being evaluated, outermost first.
+    evaluating: Vec<u32>
+    scripts: Vec<Code>
+}
+
+const NO_TRIGGER: u32 = 0xFFFF_FFFF
+
+priv fn compiler_new(features: Features) -> Compiler {
+    let names = names_new()
+    let types = types_new(mut names)
+    let triggers = triggers_new(mut names)
+    let trigger_ids: Map<u32, u32> = Map.new()
+    for i in 0..triggers.len() { trigger_ids.insert(triggers[i].name, i.to_u32()) }
+    let trigger_order = Vec.filled(triggers.len(), 0u32)
+    let c = Compiler {
+        files: []
+        names
+        tree: tree_new()
+        types
+        triggers
+        trigger_ids
+        symbols: [Symbol { kind: .Constant, name: 0 }]
+        table: Table {
+            entries: [Entry { order: 0, symbol: 0, next: 0 }]
+            exact: []
+            folded: []
+            trigger_order
+            type_order: []
+            constant_order: 0
+            orders: 0
+        }
+        locals: []
+        handlers: Map.new()
+        effects: [Effects {}]
+        effects_of: Map.new()
+        command_ids: Map.new()
+        script_ids: Map.new()
+        overlays: Set.new()
+        features
+        log: []
+        evaluating: []
+        scripts: []
+    }
+    name_types(mut c)
+    add_handlers(mut c)
+    c
+}
+
+/// Gives names to the types source text can use.
+priv fn name_types(mut c: Compiler) {
+    let f = c.features
+    for id in ANY..FIRST_CONFIG + CONFIG_TYPES.len().to_u32() {
+        if id == NOTHING || id == ERROR || id == UNIT { continue }
+        if (id == ENUM && !f.enums) || (id == STRUCT && !f.structs) { continue }
+        if (id == DBROW || id == DBTABLE) && !f.dbtables { continue }
+        c.types.named.insert(type_of(c.types, id).text, id)
+    }
+    name_type(mut c, "type", ANY)
+    if f.procs { name_script_type(mut c, PROC, UNIT, UNIT) }
+    name_script_type(mut c, LABEL, UNIT, NOTHING)
+    for trigger in [WALKTRIGGER, QUEUE, TIMER, SOFTTIMER] { name_script_type(mut c, trigger, ANY, NOTHING) }
+    let param = wrapped(mut c.types, mut c.names, .Param, ANY)
+    name_type(mut c, "param", param)
+    let int_param = wrapped(mut c.types, mut c.names, .Param, INT)
+    name_type(mut c, "intparam", int_param)
+    let varp = wrapped(mut c.types, mut c.names, .Varp, ANY)
+    name_type(mut c, "varp", varp)
+    let varbit = wrapped(mut c.types, mut c.names, .Varbit, ANY)
+    name_type(mut c, "varbit", varbit)
+    if f.dbtables {
+        let column = wrapped(mut c.types, mut c.names, .Column, ANY)
+        name_type(mut c, "dbcolumn", column)
+    }
+}
+
+priv fn name_type(mut c: Compiler, name: str, ty: u32) {
+    let id = intern(mut c.names, name)
+    c.types.named.insert(id, ty)
+}
+
+priv fn name_script_type(mut c: Compiler, trigger: u32, params: u32, returns: u32) {
+    let name = c.triggers[trigger.to_u64()].name
+    let ty = script_type(mut c.types, trigger, name, params, returns)
+    c.types.named.insert(name, ty)
+}
+
+@inline
+priv fn symbol(c: Compiler, id: u32) -> Symbol { c.symbols[id.to_u64()] }
+
+priv fn add_symbol(mut c: Compiler, s: Symbol) -> u32 {
+    let id = c.symbols.len().to_u32()
+    c.symbols.push(s)
+    id
+}
+
+/// The text of a name, copied so that the compiler can change meanwhile.
+priv fn text_of(c: Compiler, name: u32) -> str { name_text(c.names, name).to_owned() }
+
+/// How a type is shown in messages.
+priv fn show(c: Compiler, ty: u32) -> str {
+    if ty == NO_TYPE { "<null>" } else { type_text(c.types, c.names, ty) }
+}
+
+priv fn report(mut c: Compiler, at: u32, severity: Severity, move text: str) {
+    let n = node(c.tree, at)
+    c.log.push(Diagnostic { severity, file: c.file, line: n.line, col: n.col, text })
+}
+
+priv fn error(mut c: Compiler, at: u32, move text: str) { report(mut c, at, .Error, move text) }
+
+priv fn has_errors(c: Compiler) -> bool {
+    for d in c.log {
+        if d.severity == .Error || d.severity == .Syntax { return true }
+    }
+    false
+}

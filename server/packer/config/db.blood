@@ -1,0 +1,130 @@
+namespace packer
+
+priv fn parse_table_line(key: str, value: str) -> Parsed {
+    if key == "column" || key == "default" { .Value(.Text(value.clone())) } else { .BadKey }
+}
+
+priv struct Column {
+    name: str
+    types: Vec<i32> = []
+    props: i32 = 0
+    default: Option<Vec<str>> = .None
+}
+
+/// Reads `name,type,..,PROPERTY,..`. Several types make the column a tuple.
+priv fn read_column(name: str, text: str) -> Column fails { PackError } {
+    let parts = split_quoted(text)
+    let column = Column { name: parts[0].clone() }
+    for part in parts.view_of()[1..] {
+        if std.text.upper(part) == part {
+            column.props |= match part {
+                "INDEXED" => rscache.DB_INDEXED
+                "REQUIRED" => rscache.DB_REQUIRED
+                "LIST" => rscache.DB_LIST
+                "CLIENTSIDE" => rscache.DB_CLIENTSIDE
+                _ => 0
+            }
+        } else {
+            let .Some(code) = rscache.var_type.from_name(part) else { fail PackError.in_record(name, "Invalid column type \"$part\"") }
+            column.types.push(code)
+        }
+    }
+    if column.props & rscache.DB_INDEXED != 0 && column.props & rscache.DB_REQUIRED == 0 {
+        fail PackError.in_record(name, "INDEXED columns must be marked REQUIRED as well")
+    }
+    column
+}
+
+priv fn pack_table(b: Build, mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let columns: Vec<Column> = []
+    for p in props {
+        if p.key == "column" {
+            columns.push(read_column(name, p.text())?)
+            continue
+        }
+        let parts = split_quoted(p.text())
+        let wanted = parts[0].clone()
+        let .Some(i) = columns.find_index({ c => c.name == wanted }) else {
+            fail PackError.in_record(name, "Could not assign default to column \"$wanted\" - column does not exist")
+        }
+        if columns[i].props & rscache.DB_REQUIRED != 0 {
+            fail PackError.in_record(name, "Could not assign default to column \"$wanted\" - no default value is allowed because the column is marked REQUIRED")
+        }
+        columns[i].default = .Some(parts.view_of()[1..].to_vec())
+    }
+    if columns.is_empty() { return }
+
+    out.op1(1, columns.len().to_i32())
+    for i in 0..columns.len() {
+        let column = columns.view_of()[i..i + 1]
+        out.dat.p1(if column[0].default.is_some() { i.to_i32() | 0x80 } else { i.to_i32() })
+        out.dat.p1(column[0].types.len().to_i32())
+        for t in column[0].types { out.dat.p1(t) }
+        if column[0].default is .Some(values) {
+            out.dat.p1(1)
+            pack_tuple(b, mut out, name, "default", column[0].name, column[0].types, values)?
+        }
+    }
+    out.dat.p1(255)
+    out.op1(251, columns.len().to_i32())
+    for column in columns { out.dat.pjstr(column.name) }
+    out.op1(252, columns.len().to_i32())
+    for column in columns { out.dat.p1(column.props) }
+}
+
+/// Writes one tuple of a column, which must have a value for each of its types.
+priv fn pack_tuple(b: Build, mut out: Records, name: str, key: str, column: str, types: Vec<i32>, values: Vec<str>) fails { PackError } {
+    let whole = values.len() == types.len()
+    for i in 0..types.len() {
+        if whole && lookup_value(b, types[i], values[i]) is .Some(v) { out.value(v) } else {
+            fail PackError.in_record(name, "Data invalid in ${if key == "data" { "row" } else { "column" }}, double-check the reference exists: $key=$column,${std.text.join(values, ",")}")
+        }
+    }
+}
+
+priv fn parse_row_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "table" => parse_id(b.ids.dbtable, value)
+        "data" => .Value(.Text(value.clone()))
+        _ => .BadKey
+    }
+}
+
+priv fn pack_row(b: Build, mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let table_id = -1i32
+    for p in props { if p.key == "table" { table_id = p.number() } }
+    let .Some(table) = b.tables.get(table_id) else { fail PackError.in_record(name, "No table defined for dbrow") }
+
+    let data: Vec<Vec<str>> = []
+    for p in props {
+        if p.key != "data" { continue }
+        let parts = split_quoted(p.text())
+        if !table.columns.any({ c => c.name == parts[0] }) {
+            fail PackError.in_record(name, "Data invalid in row, double-check the column exists: data=${p.text()}")
+        }
+        data.push(move parts)
+    }
+
+    if !data.is_empty() {
+        out.op1(3, table.columns.len().to_i32())
+        for i in 0..table.columns.len() {
+            let column = table.columns[i].name.clone()
+            let types = table.columns[i].types.clone()
+            let flags = table.columns[i].props
+            out.dat.p1(i.to_i32())
+            out.dat.p1(types.len().to_i32())
+            for t in types { out.dat.p1(t) }
+            let fields = [d.len() for d in data if d[0] == column].len()
+            if flags & rscache.DB_REQUIRED != 0 && fields == 0 {
+                fail PackError.in_record(name, "$column column is marked REQUIRED, please add data for it")
+            }
+            if flags & rscache.DB_LIST == 0 && fields > 1 {
+                fail PackError.in_record(name, "$column column has multiple data values but is not marked as LIST")
+            }
+            out.dat.p1(fields.to_i32())
+            for d in data { if d[0] == column { pack_tuple(b, mut out, name, "data", column, types, d.view_of()[1..].to_vec())? } }
+        }
+        out.dat.p1(255)
+    }
+    out.op2(4, table.id)
+}

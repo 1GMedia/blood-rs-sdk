@@ -1,0 +1,122 @@
+// What spotanims, idks, locs, npcs and objs share: models and recolouring.
+
+namespace packer
+
+/// How a model is used, for the client to know which to fetch first. The bits are the client's own.
+namespace packer.model_use
+
+pub const NPC: i32 = 0x2
+pub const LOC: i32 = 0x4
+pub const WORN_FREE: i32 = 0x8
+pub const WORN_MEMBERS: i32 = 0x10
+pub const OBJ_FREE: i32 = 0x20
+pub const OBJ_MEMBERS: i32 = 0x40
+pub const PLAYER: i32 = 0x80
+
+namespace packer
+
+/// The number in a key such as `recol3s`, counting from 1.
+priv fn colour_index(key: str) -> Option<i64> { leading_number(key["recol".len()..]) }
+
+priv fn parse_rgb15(value: str) -> Parsed {
+    if leading_number(value) is .Some(rgb) { .Value(.Number(hsl_of_rgb15(rgb.to_i32()).to_i64())) } else { .BadValue }
+}
+
+/// The colours a model's own are swapped for, in pairs.
+pub struct Recolour {
+    from: Numbered = Numbered {}
+    to: Numbered = Numbered {}
+}
+
+/// Takes `recol1s=..` as the first colour to swap and `recol1d=..` as what it becomes.
+pub fn Recolour.add(mut r: Recolour, name: str, p: Property) fails { PackError } {
+    let number = colour_index(p.key) ?? return
+    if p.key.ends_with("s") { r.from.set_at(name, number - 1, p.number())? } else { r.to.set_at(name, number - 1, p.number())? }
+}
+
+/// Writes the pairs as opcode 40. Objs and npcs give them as RGB, unless both are below 100: those
+/// are textures.
+pub fn Recolour.pack(r: Recolour, mut out: Records, is_rgb: bool) {
+    if r.from.len() == 0 { return }
+    out.op1(40, r.from.len().to_i32())
+    for i in 0..r.from.len() {
+        let (from, to) = (r.from.at(i), r.to.at(i))
+        let convert = is_rgb && (from >= 100 || to >= 100)
+        out.dat.p2(if convert { hsl_of_rgb15(from) } else { from })
+        out.dat.p2(if convert { hsl_of_rgb15(to) } else { to })
+    }
+}
+
+priv fn parse_spotanim_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "resizeh" | "resizev" => parse_range(value, 0, 512)
+        "angle" => parse_range(value, 0, 360)
+        "ambient" | "contrast" => parse_range(value, -128, 127)
+        "model" => parse_id(b.ids.model, value)
+        "anim" => parse_id(b.ids.seq, value)
+        _ if key.starts_with("recol") => parse_rgb15(value)
+        _ => .BadKey
+    }
+}
+
+priv fn pack_spotanim(mut b: Build, mut out: Records, props: [Property]) {
+    for p in props {
+        match p.key {
+            "model" => {
+                out.op2(1, p.number())
+                b.flag_model(p.number(), packer.model_use.NPC)
+            }
+            "anim" => out.op2(2, p.number())
+            "resizeh" => out.op2(4, p.number())
+            "resizev" => out.op2(5, p.number())
+            "angle" => out.op2(6, p.number())
+            "ambient" => out.op1(7, p.number())
+            "contrast" => out.op1(8, p.number())
+            _ => {
+                let index = (colour_index(p.key) ?? 1) - 1
+                out.op2(index.to_i32() + if p.key.ends_with("s") { 40 } else { 50 }, p.number())
+            }
+        }
+    }
+}
+
+/// Body parts in the order the client numbers them.
+priv const BODY_PARTS: [str; 14] = [
+    "man_hair", "man_jaw", "man_torso", "man_arms", "man_hands", "man_legs", "man_feet",
+    "woman_hair", "woman_jaw", "woman_torso", "woman_arms", "woman_hands", "woman_legs", "woman_feet",
+]
+
+priv fn parse_idk_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "disable" => parse_flag(value)
+        "type" => parse_choice(value, BODY_PARTS)
+        _ if key.starts_with("model") || key.starts_with("head") => parse_id(b.ids.model, value)
+        _ if key.starts_with("recol") => parse_rgb15(value)
+        _ => .BadKey
+    }
+}
+
+priv fn pack_idk(mut b: Build, mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let recolour = Recolour {}
+    let models = Numbered {}
+    let heads = Numbered {}
+    for p in props {
+        match p.key {
+            "type" => out.op1(1, p.number())
+            "disable" => out.op(3, p.is(true))
+            _ if p.key.starts_with("model") => {
+                models.set(name, p.key["model".len()..], p.number())?
+                b.flag_model(p.number(), packer.model_use.PLAYER)
+            }
+            _ if p.key.starts_with("head") => {
+                heads.set(name, p.key["head".len()..], p.number())?
+                b.flag_model(p.number(), packer.model_use.PLAYER)
+            }
+            _ => recolour.add(name, p)?
+        }
+    }
+    for i in 0..recolour.from.len() { out.op2(40 + i.to_i32(), recolour.from.at(i)) }
+    for i in 0..recolour.to.len() { out.op2(50 + i.to_i32(), recolour.to.at(i)) }
+    for i in 0..heads.len() { out.op2(60 + i.to_i32(), heads.at(i)) }
+    out.op_list(2, models)
+}

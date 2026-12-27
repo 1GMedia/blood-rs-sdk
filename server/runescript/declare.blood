@@ -1,0 +1,225 @@
+namespace runescript
+
+/// Declares every script of a file and checks their headers.
+priv fn declare_file(mut c: Compiler, scripts: Span) {
+    for i in 0..scripts.len { declare(mut c, item(c.tree, scripts, i)) }
+}
+
+priv fn declare(mut c: Compiler, id: u32) {
+    let n = node(c.tree, id)
+    let trigger_name = node(c.tree, n.a).text
+    let trigger = if c.trigger_ids.index_of_opt(trigger_name) is .Some(i) { c.trigger_ids.values_view()[i] } else { NO_TRIGGER }
+    let disabled = trigger == PROC && !c.features.procs
+    if trigger == NO_TRIGGER {
+        error(mut c, n.a, "'${text_of(c, trigger_name)}' is not a valid trigger type.")
+    } else if disabled {
+        error(mut c, n.a, "Trigger '${text_of(c, trigger_name)}' is disabled.")
+    }
+    if n.value != 0 && trigger != COMMAND { error(mut c, n.b, "Using a '*' is only allowed for commands.") }
+    let subject = if trigger == NO_TRIGGER { 0 } else { check_subject(mut c, n, trigger) }
+
+    c.locals.clear()
+    let types: Vec<u32> = []
+    for i in 0..n.kids.len { types.push(declare_parameter(mut c, item(c.tree, n.kids, i), trigger)) }
+    let params = tuple_of(mut c.types, mut c.names, types)
+    if trigger != NO_TRIGGER && !c.triggers[trigger.to_u64()].params && n.kids.len > 0 {
+        let at = item(c.tree, n.kids, 0)
+        error(mut c, at, "The trigger type '${text_of(c, trigger_name)}' is not allowed to have parameters defined.")
+    }
+
+    let may_return = trigger != NO_TRIGGER && c.triggers[trigger.to_u64()].returns
+    let returns = if n.more.len > 0 { declare_returns(mut c, n.more) } else if trigger == NO_TRIGGER {
+        ERROR
+    } else if may_return {
+        UNIT
+    } else {
+        NOTHING
+    }
+    if trigger != NO_TRIGGER && !may_return && returns != NOTHING {
+        error(mut c, id, "The trigger type '${text_of(c, trigger_name)}' is not allowed to return values.")
+    }
+
+    let found: u32 = 0
+    if trigger != NO_TRIGGER && !disabled {
+        let name = script_name(mut c, n)
+        found = declare_script(mut c, trigger, name, params, returns)
+        if found == 0 {
+            error(mut c, id, "[${text_of(c, trigger_name)},${text_of(c, name)}] is already defined.")
+        }
+    }
+    let at = id.to_u64()
+    c.tree.nodes[at].symbol = found
+    c.tree.nodes[at].hint = subject
+    c.tree.nodes[at].ty = returns
+    c.tree.nodes[at].number = trigger.to_i64()
+}
+
+/// The name of a script or command node, with its `*` if it has one.
+priv fn script_name(mut c: Compiler, n: Node) -> u32 {
+    let name = node(c.tree, if n.kind == .Script { n.b } else { n.a }).text
+    if n.value == 0 { return name }
+    let starred = "${text_of(c, name)}*"
+    intern(mut c.names, starred)
+}
+
+priv fn declare_returns(mut c: Compiler, tokens: Span) -> u32 {
+    let types: Vec<u32> = []
+    for i in 0..tokens.len {
+        let at = item(c.tree, tokens, i)
+        let name = node(c.tree, at).text
+        if is_disabled_type(c, name) {
+            error(mut c, at, "Type '${text_of(c, name)}' is disabled.")
+            types.push(ERROR)
+            continue
+        }
+        let ty = find_type(c.types, name)
+        if ty == NO_TYPE {
+            error(mut c, at, "'${text_of(c, name)}' is not a valid type.")
+            ty = ERROR
+        }
+        types.push(ty)
+    }
+    tuple_of(mut c.types, mut c.names, types)
+}
+
+/// Declares a parameter and returns its type.
+priv fn declare_parameter(mut c: Compiler, id: u32, trigger: u32) -> u32 {
+    let n = node(c.tree, id)
+    let type_name = node(c.tree, n.a).text
+    let ty = ERROR
+    if !c.features.procs && trigger != COMMAND {
+        error(mut c, id, "Local variables are disabled.")
+    } else if is_disabled_type(c, type_name) {
+        error(mut c, id, "Type '${text_of(c, type_name)}' is disabled.")
+    } else {
+        ty = find_type_or_array(mut c.types, mut c.names, type_name)
+        if ty == NO_TYPE {
+            error(mut c, id, "'${text_of(c, type_name)}' is not a valid type.")
+            ty = ERROR
+        } else if trigger != COMMAND && !type_of(c.types, ty).in_parameter {
+            error(mut c, n.a, "'${show(c, ty)}' is not allowed to be used as a parameter.")
+        }
+    }
+    let name = node(c.tree, n.b).text
+    let local = add_symbol(mut c, Symbol { kind: .Local, name, ty })
+    if !declare_local(mut c, local) { error(mut c, id, "'$$${text_of(c, name)}' is already defined.") }
+    c.tree.nodes[id.to_u64()].symbol = local
+    ty
+}
+
+priv fn is_disabled_type(c: Compiler, name: u32) -> bool {
+    let f = c.features
+    if f.booleans && f.enums && f.structs && f.dbtables { return false }
+    let lower = std.text.lower(name_text(c.names, name))
+    let base: view str = if lower.ends_with("array") { lower[..lower.len() - 5] } else { lower }
+    (!f.booleans && base == "boolean") || (!f.enums && base == "enum") || (!f.structs && base == "struct")
+        || (!f.dbtables && (base == "dbtable" || base == "dbrow" || base == "dbcolumn"))
+}
+
+/// Checks what a script is about and returns the symbol of its subject, or 0.
+priv fn check_subject(mut c: Compiler, n: Node, trigger: u32) -> u32 {
+    let mode = c.triggers[trigger.to_u64()].subject
+    let name = text_of(c, node(c.tree, n.b).text)
+    let trigger_name = text_of(c, c.triggers[trigger.to_u64()].name)
+    match mode {
+        .Symbol { ty, category, global } => {
+            if name == "_" {
+                if !global { error(mut c, n.b, "Trigger '$trigger_name' does not allow global subjects.") }
+                return 0
+            }
+            if !name.starts_with("_") { return find_subject(mut c, n.b, name, ty) }
+            if !category {
+                error(mut c, n.b, "Trigger '$trigger_name' does not allow category subjects.")
+                return 0
+            }
+            let rest: view str = name[1..]
+            find_subject(mut c, n.b, rest, CATEGORY)
+        }
+        _ => {
+            if name.contains(" ") {
+                error(mut c, n.b, "Trigger '$trigger_name' does not allow spaces in subjects.")
+            } else if mode == .Global && name != "_" {
+                error(mut c, n.b, "Trigger '$trigger_name' only allows global subjects.")
+            }
+            0
+        }
+    }
+}
+
+priv fn find_subject(mut c: Compiler, at: u32, name: str, ty: u32) -> u32 {
+    if ty == MAPZONE || ty == COORD {
+        let packed = if ty == MAPZONE { parse_mapzone(mut c, at, name) } else { parse_zone(mut c, at, name) }
+        let text = intern(mut c.names, name)
+        return add_symbol(mut c, Symbol { kind: .Config, name: text, ty, id: packed })
+    }
+    let text = intern(mut c.names, name)
+    let found = find_config(mut c, ty, text)
+    if found == 0 { error(mut c, at, "'$name' could not be resolved to a symbol.") }
+    found
+}
+
+/// Packs `0_mapx_mapz`.
+priv fn parse_mapzone(mut c: Compiler, at: u32, name: str) -> i32 {
+    let v = subject_numbers(name)
+    if v.len() != 3 {
+        error(mut c, at, "Mapzone subject must be of the form: 'level_mx_mz'.")
+        return -1
+    }
+    if !in_range(v[1], 255) || !in_range(v[2], 255) { error(mut c, at, "Invalid mapzone coord.") }
+    if v[0] != .Some(0) {
+        error(mut c, at, "Mapzone affect all level, just specify '0'.")
+        return -1
+    }
+    let x = (v[1] ?? 0) << 6
+    let z = (v[2] ?? 0) << 6
+    ((z & 0x3FFF) | ((x & 0x3FFF) << 14)).to_i32()
+}
+
+/// Packs `level_mapx_mapz_localx_localz`, rounded down to a zone.
+priv fn parse_zone(mut c: Compiler, at: u32, name: str) -> i32 {
+    let v = subject_numbers(name)
+    if v.len() != 5 {
+        error(mut c, at, "Zone subject must be of the form: 'level_mx_mz_lx_lz'.")
+        return -1
+    }
+    let valid = in_range(v[0], 3) && in_range(v[1], 255) && in_range(v[2], 255) && in_range(v[3], 63) && in_range(v[4], 63)
+    if !valid { error(mut c, at, "Invalid zone coord.") }
+    let lx = v[3] ?? 1
+    let lz = v[4] ?? 1
+    if lx % 8 != 0 || lz % 8 != 0 {
+        error(mut c, at, "Local zone coord must be a multiple of 8")
+        return -1
+    }
+    let x = ((v[1] ?? 0) << 6) | lx
+    let z = ((v[2] ?? 0) << 6) | lz
+    let level = (v[0] ?? 0) & 3
+    ((z & 0x3FFF) | ((x & 0x3FFF) << 14) | (level << 28)).to_i32()
+}
+
+/// Whether a number is from 0 to `max`. A part that is no number passes and counts as 0.
+priv fn in_range(v: Option<i64>, max: i64) -> bool {
+    let n = v ?? 0
+    n >= 0 && n <= max
+}
+
+/// The number each part between underscores starts with, held to a million either way.
+priv fn subject_numbers(name: str) -> Vec<Option<i64>> {
+    let out: Vec<Option<i64>> = []
+    for part in name.split("_") { out.push(leading_number(part)) }
+    out
+}
+
+priv fn leading_number(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    let negative = i < b.len() && b[i] == '-'
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    if i >= b.len() || !is_digit(b[i]) { return .None }
+    let n: i64 = 0
+    while i < b.len() && is_digit(b[i]) {
+        n = std.num.min(n * 10 + (b[i] - '0').to_i64(), 1_000_000)
+        i += 1
+    }
+    .Some(if negative { -n } else { n })
+}

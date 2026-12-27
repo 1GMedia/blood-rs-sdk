@@ -1,0 +1,63 @@
+namespace runescript
+
+/// Interned text. A name is its index, so equal texts have equal ids; id 0 is the empty text.
+priv struct Names {
+    ids: Map<str, u32>
+    /// For each name, the id of its case-folded, space-free form plus one, or 0 until asked for.
+    folded: Vec<u32>
+}
+
+priv fn names_new() -> Names {
+    let n = Names { ids: Map.new(), folded: [] }
+    let _ = intern(mut n, "")
+    n
+}
+
+priv fn intern(mut n: Names, s: str) -> u32 {
+    if n.ids.index_of_str_opt(s) is .Some(i) { return i.to_u32() }
+    let id = n.ids.len().to_u32()
+    n.ids.insert_str_view(s, id)
+    n.folded.push(0)
+    id
+}
+
+priv fn name_text(n: Names, id: u32) -> view str { n.ids.keys_view()[id.to_u64()] }
+
+/// The name config symbols are looked up by: lowercase, with runs of white space as `_`.
+priv fn fold_name(mut n: Names, id: u32) -> u32 {
+    let known = n.folded[id.to_u64()]
+    if known != 0 { return known - 1 }
+    let text = name_text(n, id).to_owned()
+    let folded = if is_folded(text) { id } else { intern(mut n, fold_text(text)) }
+    n.folded[id.to_u64()] = folded + 1
+    folded
+}
+
+priv fn is_folded(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c <= ' ' || c >= 128 || (c >= 'A' && c <= 'Z') { return false }
+    }
+    true
+}
+
+priv fn fold_text(s: str) -> str {
+    let out: str = ""
+    let in_space = false
+    for c in std.text.lower(s).chars() {
+        if is_js_space(c) {
+            if !in_space { out.push("_") }
+            in_space = true
+        } else {
+            out.push_scalar(c)
+            in_space = false
+        }
+    }
+    out
+}
+
+/// White space as JavaScript's `\s` and `trim` see it.
+priv fn is_js_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}

@@ -1,0 +1,109 @@
+namespace packer
+
+// Expected bytes and colours come from the TypeScript implementation this package replaced.
+
+priv fn message_of<T>(outcome: Result<T, PackError>) -> str {
+    match outcome {
+        .Ok(_) => "no error"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "colours become the client's hue, saturation and lightness" {
+    assert [hsl_of_rgb15(c) for c in [0i32, 32767, 61, 16000, 9000, 31744]] == [0, 127, 43963, 14249, 22084, 960]
+    assert [hsl_of_rgb24(c) for c in [0x808080i32, 0xff0000, 0x35720a]] == [64, 959, 17183]
+    let all = rsio.Packet.new()
+    for c in 0i32..32768 { all.p2(hsl_of_rgb15(c)) }
+    assert std.hash.crc32(all.written()) == 270599596
+    let some = rsio.Packet.new()
+    for i in 0i32..4096 { some.p2(hsl_of_rgb24(i * 4095)) }
+    assert std.hash.crc32(some.written()) == 1348828129
+}
+
+test "pictures lose their empty borders and are split into tiles" {
+    provide { std.sys.MemFs } {
+        write_bytes("one.png", std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000006000000040806000000ad044e43000000244944415478016dc1b10d00200cc0b084ff7f0e038201d5368ac1e211936bf191c328061ba5210704bb46b5220000000049454e44ae426082")?)?
+        write_bytes("sheet.png", std.enc.hex_decode_vec("89504e470d0a1a0a0000000d4948445200000004000000040806000000a9f19e7e000000234944415478015dc1410a00200cc0b076ffff73c583304c0c82b84c868f512c2320f21c547f07050f46ff570000000049454e44ae426082")?)?
+        write_bytes("meta/sheet.opt", "2x2\n")?
+        let index = rsio.Packet.new()
+        let one = encode_file(mut index, ".", "one")?
+        let sheet = encode_file(mut index, ".", "sheet")?
+        assert std.enc.hex_str(one.written()) == "0000010102020003"
+        assert std.enc.hex_str(sheet.written()) == "001501010202030400000000"
+        assert std.enc.hex_str(index.written()) == "0006000404ff000000ff000000ff020100030002010002000205ff000000ff000000ff00000000000001000200010000010002000001000200010000000002000200"
+
+        write_bytes("meta/sheet.opt", "3x2\n")?
+        assert message_of(try encode_file(mut index, ".", "sheet")) == "Invalid image metadata: ./sheet.png is 4x4, and its .opt file says 3x2"
+        assert message_of(try encode_file(mut index, ".", "gone")) == "Missing image: ./gone.png"
+        write_bytes("bad.png", "GIF89a")?
+        assert message_of(try Picture.load("bad.png")).starts_with("bad.png is not a PNG file")
+    }
+}
+
+test "a picture with too many colours is refused" {
+    let p = Picture { w: 300, h: 1, rgb: [i.to_u32() for i in 0..300] }
+    assert message_of(try p.palette("big.png")).starts_with("big.png has 300 colours")
+}
+
+test "a map square packs its four parts" {
+    let m = MapSquare.parse("m1_1.jm2", "==== MAP ====\n0 0 0: h30 o5;2;1 f1 u48\r\n0 0 1: o7\n\n==== LOC ====\n1 2 3: 900 0 3\n0 0 1: 4\n0 0 0: 4 22\n==== NPC ====\n0 0 5: 7\n0 0 5: 9\n==== OBJ ====\n3 63 63: 995 10\n")?
+    let land = m.encode_land()
+    assert std.enc.hex_str(land.written()[0..12]) == "0b053281011e020700000000"
+    assert std.enc.hex_str(m.encode_locs().written()) == "05015802280083809084030000"
+    assert std.enc.hex_str(m.encode_npcs().written()) == "00050200070009"
+    assert std.enc.hex_str(m.encode_objs().written()) == "3fff0103e30a"
+}
+
+test "a bad map line is reported with its place" {
+    for (text, want) in [
+        ("==== MAP ====\n0 0 64: u1\n", "Not a tile"),
+        ("==== MAP ====\n0 0: u1\n", "Not a tile"),
+        ("==== MAP ====\n0 0 1: q1\n", "Bad map line"),
+        ("==== MAP ====\n0 0 1: h99999999999999999999\n", "Bad map line"),
+        ("==== LOC ====\n0 0 1: 5 23\n", "Bad map line"),
+        ("==== NPC ====\n0 0 1: \n", "Bad map line"),
+        ("==== WAT ====\n0 0 1: 1\n", "Unknown section"),
+        ("\n0 0 1: 1\n", "in no section"),
+    ] {
+        let message = message_of(try MapSquare.parse("maps/m1_1.jm2", text))
+        assert message.contains("maps/m1_1.jm2:") && message.contains(want)
+    }
+}
+
+test "id lists read and write their file form" {
+    let ids = Ids.new("npc")
+    ids.parse("npc.pack", "3=man\n\n# note\n1=guard=old\r\n")?
+    assert ids.max == 4 && ids.id_of("man") == 3 && ids.id_of("guard") == 1 && ids.id_of("x") == -1
+    ids.add_missing(["man", "cow"])
+    assert ids.format() == "1=guard\n3=man\n4=cow\n"
+    ids.set(3, "woman")
+    assert !ids.has("man") && ids.has("woman")
+    let bad = Ids.new("npc")
+    assert message_of(try bad.parse("npc.pack", "1=a\n2=\n")) == "Pack file has an empty name npc.pack:2"
+    assert message_of(try bad.parse("npc.pack", "99999999999999999999=a\n")) == "Pack file has an ID that is too large npc.pack:1"
+}
+
+test "comments leave a source's lines" {
+    assert strip_comments("a", "one // x\n/* two */ three\nfour /* five\nsix\n*/ seven\n\n") ? == ["one", "three", "four", "seven"]
+    assert message_of(try strip_comments("a.rs2", "x\n/* y\n")) == "a.rs2 has an unclosed multi-line comment! Line: 2"
+}
+
+test "constants stand for text up to a comma, a space or the end" {
+    let constants: Map<str, str> = Map.new()
+    constants.insert("max", "5")
+    constants.insert("longname", "7")
+    assert expand_constants(constants, "a,^max,^longname,^max") == "a,5,7,5"
+    assert expand_constants(constants, "^max ^gone ^") == "5 ^gone ^"
+}
+
+test "coords pack a level and a tile" {
+    assert read_coord("0_50_50_1_2") == .Some((3201 << 14) | 3202)
+    assert read_coord("4_50_50_1_2") == .None && read_coord("0_50_50_64_2") == .None && read_coord("0_50_50_1") == .None && read_coord("0_a_50_1_2") == .None
+}
+
+test "settings come from world.json, or from an old .env" {
+    let s = Settings.from_json("{\"build\":{\"verify\":\"false\",\"verifyPack\":false,\"srcDir\":\"c\"}}")?
+    assert !s.verify && !s.verify_pack && s.verify_folder && s.src == "c"
+    let old = Settings.from_env("# x\nexport BUILD_VERIFY=false\nBUILD_SRC_DIR=\"../c\"\nBUILD_VERIFY_FOLDER=what\n")
+    assert !old.verify && old.verify_folder && old.src == "../c"
+}
