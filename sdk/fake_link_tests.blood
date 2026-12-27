@@ -3,6 +3,9 @@ namespace sdk
 /// What the fake gateway does when the bot sends something that contains `on`. Each rule works once,
 /// in order.
 ///
+/// A web request can meet a rule too, as `GET http://...`. Then `say` is the status and the body.
+/// Without a rule, the answer is the layer's `page`.
+///
 /// `$ID` in `say` becomes the request's id. `!close` ends the connection and `!wait 500` lets 500 ms
 /// pass.
 pub struct Rule {
@@ -50,10 +53,11 @@ pub layer Link.Fake(rules: Vec<Rule>, page: str): Link, FakeCtl {
     }
     fn receive(deadline: u64) -> LinkEvent { slot.with { mut s => fake_receive(mut s, deadline) } }
     fn close() { slot.with { mut s => s.open = false } }
-    fn get(_url: str, _timeout_ms: u64) -> Fetched fails { LinkError } {
-        let page = slot.with { mut s => s.page.clone() }
-        if page.is_empty() { fail LinkError { why: "refused" } }
-        Fetched { status: 200, body: page }
+    fn get(url: str, _timeout_ms: u64) -> Fetched fails { LinkError } {
+        match slot.with({ mut s => fake_get(mut s, url) }) {
+            .Some(got) => got,
+            .None => fail LinkError { why: "refused" },
+        }
     }
     fn now() -> u64 { slot.with { mut s => s.now } }
     fn unix_ms() -> i64 { slot.with { mut s => 1_700_000_000_000 + s.now.to_i64() } }
@@ -93,6 +97,19 @@ priv fn fake_send(mut s: FakeState, text: str) -> bool {
     }
     fake_walk(mut s, text, id)
     true
+}
+
+priv fn fake_get(mut s: FakeState, url: str) -> Option<Fetched> {
+    let request = "GET $url"
+    s.sent.push(request.clone())
+    for i in 0..s.rules.len() {
+        if !request.contains(s.rules[i].on) { continue }
+        let say = s.rules[i].say.clone()
+        s.rules[i].times -= 1
+        if s.rules[i].times == 0 { let _ = try s.rules.remove(i) }
+        return .Some(Fetched { status: (say[0].parse_u64() ?? 0).to_i32(), body: say[1].clone() })
+    }
+    if s.page.is_empty() { .None } else { .Some(Fetched { status: 200, body: s.page.clone() }) }
 }
 
 /// Answers a walk that no rule covers: the character arrives a tick later.

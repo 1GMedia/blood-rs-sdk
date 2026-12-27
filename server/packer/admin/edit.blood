@@ -1,0 +1,303 @@
+/// Edits to the save of a player who is not in the world.
+///
+/// The world keeps a player's character in memory while they play and writes it back when they
+/// leave, and it prefers the exchange ledger's copy of a save over the file. So an edit waits until
+/// the player is gone and their file stays quiet, changes both copies, and then looks a while longer
+/// for a late save that undoes it.
+namespace packer.admin
+
+pub enum SaveEdit {
+    Move { x: i32, z: i32, level: i32 }
+    /// Put a stack into the first free slot of the bank.
+    Grant { obj: i32, count: i64 }
+    /// Take every stack of these objects out of every inventory.
+    Remove { objs: Vec<i32> }
+}
+
+/// Whose save to edit, and where its two copies are.
+pub struct EditTarget {
+    pub user: str
+    pub save_path: str
+    pub ledger_path: str
+    /// The address of the web server that knows who is playing.
+    pub web: str
+    /// Where to copy both saves before the first change.
+    pub backup_dir: Option<str> = .None
+    /// Wait for the player to leave, rather than give up when they are playing.
+    pub wait: bool = false
+    pub quiet_ms: i64 = 15_000
+    pub verify_ms: i64 = 90_000
+}
+
+/// Reads the flags the editing commands share.
+pub fn EditTarget.new(flags: Flags, username: str) -> EditTarget needs { std.sys.Env } fails { packer.PackError } {
+    let user = save_name(username)
+    let players = flags.get("players-dir") ?? PLAYERS_DIR
+    EditTarget {
+        save_path: "$players/$user.sav"
+        ledger_path: flags.get("db") ?? std.sys.Env.var_non_empty("GE_DATABASE") ?? LEDGER_PATH
+        web: flags.get("web") ?? "http://localhost:8080"
+        wait: flags.on("wait")
+        quiet_ms: env_ms("QUIET_MS", 15_000)?
+        verify_ms: env_ms("VERIFY_MS", 90_000)?
+        user
+    }
+}
+
+pub const PLAYERS_DIR: str = "data/players/main"
+pub const LEDGER_PATH: str = "data/market.sqlite"
+
+priv fn env_ms(name: str, other: i64) -> i64 needs { std.sys.Env } fails { packer.PackError } {
+    let text = std.sys.Env.var_non_empty(name) ?? return other
+    number_in(text) ?? fail refused("$name must be a number of milliseconds, not '$text'")
+}
+
+/// Whether the edit is already in `bytes`.
+pub fn SaveEdit.is_done(e: SaveEdit, bytes: [u8]) -> bool fails { packer.PackError } {
+    match e {
+        .Move { x, z, level } => {
+            let at = save_place(bytes)?
+            at.x == x && at.z == z && at.level == level
+        }
+        .Grant { obj, .. } => SaveFile.open(bytes)?.bank_slot(obj).is_some()
+        .Remove { objs } => SaveFile.open(bytes)?.held(objs) == 0
+    }
+}
+
+/// The save with the edit made, and what changed.
+pub fn SaveEdit.apply(e: SaveEdit, bytes: [u8]) -> (Vec<u8>, str) fails { packer.PackError } {
+    match e {
+        .Move { x, z, level } => (moved_save(bytes, x, z, level)?, "moved to $x, $z, level $level")
+        .Grant { obj, count } => grant(SaveFile.open(bytes)?, obj, count)?
+        .Remove { objs } => remove(SaveFile.open(bytes)?, objs)
+    }
+}
+
+/// What `bytes` holds of the things this edit changes.
+pub fn SaveEdit.describe(e: SaveEdit, bytes: [u8]) -> str fails { packer.PackError } {
+    match e {
+        .Move { .. } => {
+            let at = save_place(bytes)?
+            "at ${at.x}, ${at.z}, level ${at.level}, version ${at.version}"
+        }
+        .Grant { obj, .. } => {
+            let save = SaveFile.open(bytes)?
+            let bank = if save.inv(BANK) is .Some(inv) { "${inv.used()}/${inv.slots.len()} used" } else { "absent" }
+            let slot = if save.bank_slot(obj) is .Some(at) { "in slot $at" } else { "not in it" }
+            "${save.invs.len()} invs, bank $bank, obj $obj $slot"
+        }
+        .Remove { objs } => {
+            let save = SaveFile.open(bytes)?
+            let stacks: Vec<str> = []
+            for inv in save.invs {
+                for at in 0..inv.slots.len() {
+                    if inv.slots[at] is .Some(item) && objs.contains(item.obj) {
+                        stacks.push("inv${inv.kind}[$at] obj ${item.obj} x${item.count}")
+                    }
+                }
+            }
+            "holds ${save.held(objs)} [${if stacks.is_empty() { "none" } else { std.text.join(stacks, ", ") }}]"
+        }
+    }
+}
+
+priv fn SaveFile.held(s: SaveFile, objs: Vec<i32>) -> i64 {
+    let n: i64 = 0
+    for inv in s.invs {
+        for slot in inv.slots { if slot is .Some(item) && objs.contains(item.obj) { n += item.count } }
+    }
+    n
+}
+
+priv fn grant(save: SaveFile, obj: i32, count: i64) -> (Vec<u8>, str) fails { packer.PackError } {
+    let invs = save.invs.clone()
+    // A player who has never banked has no bank in their save.
+    let at = invs.find_index({ inv => inv.kind == BANK }) ?? {
+        let empty: Vec<Option<SaveItem>> = [.None for _ in 0..BANK_SLOTS]
+        invs.push(SaveInv { kind: BANK, slots: empty })
+        invs.len() - 1
+    }
+    if save.bank_slot(obj) is .Some(slot) { fail refused("bank already has obj $obj in slot $slot") }
+    let free = invs[at].slots.find_index({ slot => slot.is_none() }) ?? fail refused("bank is full")
+    invs[at].slots[free] = .Some(SaveItem { obj, count })
+    let used = "bank ${invs[at].used()}/${invs[at].slots.len()} used"
+    (save.with_invs(invs), "put obj $obj x$count in bank slot $free ($used)")
+}
+
+priv fn remove(save: SaveFile, objs: Vec<i32>) -> (Vec<u8>, str) {
+    let invs: Vec<SaveInv> = []
+    for inv in save.invs {
+        let kept = inv.clone()
+        for i in 0..kept.slots.len() {
+            if kept.slots[i] is .Some(item) && objs.contains(item.obj) { kept.slots[i] = .None }
+        }
+        if inv.kind == BANK {
+            // The game never leaves a hole in a bank.
+            let size = kept.slots.len()
+            kept.slots.retain({ slot => slot.is_some() })
+            kept.slots.append_move([.None for _ in kept.slots.len()..size])
+        }
+        invs.push(kept)
+    }
+    (save.with_invs(invs), "removed ${save.held(objs)}")
+}
+
+/// Reads the ledger's copy of `user`'s save, if there is a ledger and it has one.
+pub fn ledger_save(path: str, user: str) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { packer.PackError } {
+    if !packer.exists(path)? { return .None }
+    let ledger = accounts.MarketStore.open(path) catch { e => fail db_error(path, e) }
+    defer accounts.MarketStore.close(move ledger)
+    ledger.saved(user) catch { e => fail market_error(path, e) }
+}
+
+priv fn write_ledger(path: str, user: str, save: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { packer.PackError } {
+    let ledger = accounts.MarketStore.open(path) catch { e => fail db_error(path, e) }
+    defer accounts.MarketStore.close(move ledger)
+    ledger.checkpoint(user, save, false) catch { e => fail market_error(path, e) }
+}
+
+/// Whether the player is in the world, or `.None` when the web server does not say.
+priv fn EditTarget.online(t: EditTarget) -> Option<bool>
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.ClientFetch(policy) } {
+        let reply = http.Client.get("${t.web}/playerpositions", http.RequestOptions {}) catch {
+            e => {
+                note("playerpositions fetch failed: $e")
+                return .None
+            }
+        }
+        let names = player_names(std.text.from_utf8_lossy(reply.body)) catch {
+            e => {
+                note("playerpositions fetch failed: ${e.format()}")
+                return .None
+            }
+        }
+        .Some(names.any({ name => save_name(name) == t.user }))
+    }
+}
+
+/// The names in the web server's list of players.
+pub fn player_names(text: str) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Value.parse(text)?
+    let names: Vec<str> = []
+    for i in 0..root.len() {
+        if root.at_view(i) is .Some(player) { names.push(accounts.json_text(player, "name")) }
+    }
+    names
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Makes `edit` in both copies of the target's save, once it is safe to.
+pub fn run_edit(t: EditTarget, edit: SaveEdit, inspect: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { packer.PackError } {
+    if !packer.exists(t.save_path)? { fail refused("${t.save_path} does not exist") }
+    let ledger = if ledger_save(t.ledger_path, t.user)? is .Some(save) { edit.describe(save)? } else { "absent" }
+    let playing = match t.online() {
+        .Some(on) => "$on"
+        .None => "unknown"
+    }
+    note("${t.user}: file ${edit.describe(packer.read_bytes(t.save_path)?)?}; ledger $ledger; online $playing")
+    if inspect { return }
+    if edit_stands(t, edit)? {
+        note("nothing to change")
+        return
+    }
+    let backed_up = false
+    loop {
+        wait_until_gone(t)?
+        wait_until_quiet(t)?
+        if t.online() ?? false {
+            note("back online before the change; waiting again")
+            continue
+        }
+        if !backed_up {
+            back_up(t)?
+            backed_up = true
+        }
+        change_copies(t, edit)?
+        if keep_checking(t, edit)? { break }
+    }
+    let after = if ledger_save(t.ledger_path, t.user)? is .Some(save) { "; ledger ${edit.describe(save)?}" } else { "" }
+    note("done: ${t.user}'s file ${edit.describe(packer.read_bytes(t.save_path)?)?}$after")
+}
+
+/// Whether both copies already hold the edit.
+priv fn edit_stands(t: EditTarget, edit: SaveEdit) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { packer.PackError } {
+    if !edit.is_done(packer.read_bytes(t.save_path)?)? { return false }
+    let ledger = ledger_save(t.ledger_path, t.user)? ?? return true
+    edit.is_done(ledger)?
+}
+
+priv fn wait_until_gone(t: EditTarget)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { packer.PackError } {
+    loop {
+        let online = t.online()
+        if online is .Some(on) && !on { break }
+        if !t.wait {
+            fail refused(if online.is_some() { "${t.user} is online; rerun with --wait" } else { "cannot reach web server" })
+        }
+        pause(10_000)
+    }
+    note("${t.user} is offline")
+}
+
+/// Waits until the save the world wrote when the player left has landed.
+priv fn wait_until_quiet(t: EditTarget) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { packer.PackError } {
+    let written = packer.modified(t.save_path)?
+    let since = now_ms()
+    while now_ms() - since < t.quiet_ms {
+        pause(1000)
+        let latest = packer.modified(t.save_path)?
+        if latest == written { continue }
+        written = latest
+        since = now_ms()
+        note("save file changed, waiting for quiet")
+    }
+}
+
+priv fn change_copies(t: EditTarget, edit: SaveEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { packer.PackError } {
+    let file = packer.read_bytes(t.save_path)?
+    if !edit.is_done(file)? {
+        let (bytes, what) = edit.apply(file)?
+        std.sys.Fs.write_atomic(t.save_path, bytes) catch { e => fail refused("$e") }
+        note("${t.save_path}: $what")
+    }
+    let .Some(ledger) = ledger_save(t.ledger_path, t.user)? else { return }
+    if !edit.is_done(ledger)? {
+        let (bytes, what) = edit.apply(ledger)?
+        write_ledger(t.ledger_path, t.user, bytes)?
+        note("${t.ledger_path}: $what")
+    }
+}
+
+/// Watches for a late save that undoes the edit. False when the player is back, so that the change
+/// has to wait for them again.
+priv fn keep_checking(t: EditTarget, edit: SaveEdit) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { packer.PackError } {
+    let until = now_ms() + t.verify_ms
+    while now_ms() < until {
+        pause(3000)
+        if edit_stands(t, edit)? { continue }
+        if t.online() ?? false {
+            note("logged in before the change held; waiting again")
+            return false
+        }
+        note("save was overwritten; changing it again")
+        change_copies(t, edit)?
+    }
+    true
+}
+
+priv fn back_up(t: EditTarget) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { packer.PackError } {
+    let dir = t.backup_dir.clone() ?? return
+    let stamp = std.text.replace(std.text.replace(iso_time(now_ms()), ":", "-"), ".", "-")
+    packer.write_bytes("$dir/${t.user}.$stamp.sav", packer.read_bytes(t.save_path)?)?
+    if ledger_save(t.ledger_path, t.user)? is .Some(save) { packer.write_bytes("$dir/${t.user}.$stamp.ledger.sav", save)? }
+    note("backed up to $dir/${t.user}.$stamp.*")
+}

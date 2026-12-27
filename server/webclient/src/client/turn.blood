@@ -101,7 +101,8 @@ pub fn Client.flush(mut c: Client) needs { webhost.Browser } {
 priv fn Client.report_input_events(mut c: Client) {
     if !c.mouse_track.on { c.mouse_track.points.clear() } else if c.shell.click.button != 0 || c.mouse_track.points.len() >= MOUSE_BATCH { c.report_mouse() }
     if c.shell.click.button != 0 {
-        let delta = min(((c.shell.click.time - c.mouse_track.clicked) / 50.0).to_i32(), 4095)
+        // The first click after a login counts from 1970, and only its low bits are sent.
+        let delta = min((((c.shell.click.time - c.mouse_track.clicked) / 50.0).to_i64() & 0xffffffff).to_u32().to_i32(), 4095)
         c.mouse_track.clicked = c.shell.click.time
         let spot = std.num.clamp(c.shell.click.y, 0, 502) * 765 + std.num.clamp(c.shell.click.x, 0, 764)
         c.send(OUT_EVENT_MOUSE_CLICK)
