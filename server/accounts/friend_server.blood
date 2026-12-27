@@ -57,6 +57,7 @@ priv struct Person {
 
 pub linear struct FriendServer {
     pub db: bsqlite.Database,
+    priv log: QueryLog,
     priv profile: str,
     priv worlds: Vec<FriendWorld>,
     priv people: std.OrderedMap<str, Person>,
@@ -68,9 +69,10 @@ pub linear struct FriendServer {
     pub cut: Vec<u64>,
 }
 
-pub fn FriendServer.open(database: str, profile: str) -> FriendServer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
+pub fn FriendServer.open(database: str, profile: str, log: QueryLog) -> FriendServer needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
     FriendServer {
         db: open_account_db(database)?,
+        log,
         profile: profile.clone(),
         worlds: [],
         people: std.OrderedMap.new(),
@@ -81,7 +83,7 @@ pub fn FriendServer.open(database: str, profile: str) -> FriendServer needs { st
 }
 
 pub fn FriendServer.close(move f: FriendServer) needs { std.sys.Fs } {
-    let FriendServer { db, profile: _, worlds: _, people: _, speakers: _, outbox: _, cut: _ } = move f
+    let FriendServer { db, log: _, profile: _, worlds: _, people: _, speakers: _, outbox: _, cut: _ } = move f
     bsqlite.Database.close(move db)
 }
 
@@ -105,7 +107,7 @@ pub fn FriendServer.receive(mut f: FriendServer, peer: u64, text: str) needs { s
     let kind = json_int(msg, "type") ?? -1
     if kind == FROM_PUBLIC_CHAT {
         try {
-            let _ = db_run(mut f.db, "INSERT INTO public_chat (session_uuid, timestamp, coord, message) VALUES (?, ?, ?, ?)",
+            let _ = f.log.run(mut f.db, "INSERT INTO public_chat (session_uuid, timestamp, coord, message) VALUES (?, ?, ?, ?)",
                 [json_cell(msg, "session_uuid"), json_date(msg, "nodeTime"), json_cell(msg, "coord"), json_cell(msg, "chat")])?
         } catch { e => fail FriendFault.Store(e) }
         return
@@ -264,8 +266,8 @@ priv fn contains_id(list: [i64], id: i64) -> bool {
     false
 }
 
-priv fn FriendServer.load_names(mut f: FriendServer, player: i64, sql: str) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows = db_query(mut f.db, sql, [sql_text(rsio.from_base37(player)), sql_text(f.profile)])?
+priv fn FriendServer.load_names(mut f: FriendServer, player: i64, sql: str) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let rows = f.log.query(mut f.db, sql, [sql_text(rsio.from_base37(player)), sql_text(f.profile)])?
     [rsio.to_base37(cell_text(rows, i, 0)) for i in 0..rows.len()]
 }
 
@@ -311,29 +313,29 @@ priv fn FriendServer.tell_followers(mut f: FriendServer, player: i64) {
 }
 
 /// The account's id and whether it has membership.
-priv fn FriendServer.account(mut f: FriendServer, player: i64) -> Option<(i64, bool)> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let rows = db_query(mut f.db, "SELECT id, members FROM account WHERE username = ?", [sql_text(rsio.from_base37(player))])?
+priv fn FriendServer.account(mut f: FriendServer, player: i64) -> Option<(i64, bool)> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+    let rows = f.log.query(mut f.db, "SELECT id, members FROM account WHERE username = ?", [sql_text(rsio.from_base37(player))])?
     if rows.len() == 0 { return .None }
     .Some((cell_int(rows, 0, 0), cell_int(rows, 0, 1) != 0))
 }
 
-priv fn FriendServer.add_friend(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn FriendServer.add_friend(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let friends = f.friends_of(player)
     f.change(player, { mut p => p.friends = .Some(friends.clone()) })
     if contains_id(friends, target) { return }
     let (id, members) = f.account(player)? ?? return
     let (friend, _) = f.account(target)? ?? return
-    let count = cell_int(db_query(mut f.db, "SELECT count(*) FROM friendlist WHERE account_id = ?", [.Int(id)])?, 0, 0)
+    let count = cell_int(f.log.query(mut f.db, "SELECT count(*) FROM friendlist WHERE account_id = ?", [.Int(id)])?, 0, 0)
     if count >= (if members { 200 } else { 100 }) { return }
-    let _ = db_run(mut f.db, "INSERT INTO friendlist (account_id, profile, friend_account_id) VALUES (?, ?, ?)", [.Int(id), sql_text(f.profile), .Int(friend)])?
+    let _ = f.log.run(mut f.db, "INSERT INTO friendlist (account_id, profile, friend_account_id) VALUES (?, ?, ?)", [.Int(id), sql_text(f.profile), .Int(friend)])?
     friends.push(target)
     f.change(player, { mut p => p.friends = .Some(friends.clone()) })
 }
 
-priv fn FriendServer.delete_friend(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn FriendServer.delete_friend(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     let friends = f.friends_of(player)
     if !contains_id(friends, target) { return }
-    let _ = db_run(mut f.db, "DELETE FROM friendlist WHERE profile = ? AND account_id IN (SELECT id FROM account WHERE username = ?) AND friend_account_id IN (SELECT id FROM account WHERE username = ?)",
+    let _ = f.log.run(mut f.db, "DELETE FROM friendlist WHERE profile = ? AND account_id IN (SELECT id FROM account WHERE username = ?) AND friend_account_id IN (SELECT id FROM account WHERE username = ?)",
         [sql_text(f.profile), sql_text(rsio.from_base37(player)), sql_text(rsio.from_base37(target))])?
     friends.retain({ id => id != target })
     f.change(player, { mut p => p.friends = .Some(friends.clone()) })
@@ -344,19 +346,19 @@ priv fn FriendServer.ignores(f: FriendServer, player: i64, target: i64) -> bool 
     contains_id(person.ignores, target)
 }
 
-priv fn FriendServer.add_ignore(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn FriendServer.add_ignore(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     if f.ignores(player, target) { return }
     let (id, _) = f.account(player)? ?? return
-    let count = cell_int(db_query(mut f.db, "SELECT count(*) FROM ignorelist WHERE account_id = ?", [.Int(id)])?, 0, 0)
+    let count = cell_int(f.log.query(mut f.db, "SELECT count(*) FROM ignorelist WHERE account_id = ?", [.Int(id)])?, 0, 0)
     if count >= 100 { return }
-    let _ = db_run(mut f.db, "INSERT INTO ignorelist (account_id, profile, value) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+    let _ = f.log.run(mut f.db, "INSERT INTO ignorelist (account_id, profile, value) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
         [.Int(id), sql_text(f.profile), sql_text(rsio.from_base37(target))])?
     f.change(player, { mut p => p.ignores.push(target) })
 }
 
-priv fn FriendServer.delete_ignore(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn FriendServer.delete_ignore(mut f: FriendServer, player: i64, target: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
     if !f.ignores(player, target) { return }
-    let _ = db_run(mut f.db, "DELETE FROM ignorelist WHERE profile = ? AND value = ? AND account_id IN (SELECT id FROM account WHERE username = ?)",
+    let _ = f.log.run(mut f.db, "DELETE FROM ignorelist WHERE profile = ? AND value = ? AND account_id IN (SELECT id FROM account WHERE username = ?)",
         [sql_text(f.profile), sql_text(rsio.from_base37(target)), sql_text(rsio.from_base37(player))])?
     f.change(player, { mut p => p.ignores.retain({ id => id != target }) })
 }
@@ -367,7 +369,7 @@ priv fn FriendServer.log_private(mut f: FriendServer, player: i64, target: i64, 
         let to = f.account(target)?
         if from is .Some((from_id, _)) && to is .Some((to_id, _)) {
             let now = db_date(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
-            let _ = db_run(mut f.db, "INSERT INTO private_chat (account_id, profile, to_account_id, timestamp, coord, message) VALUES (?, ?, ?, ?, ?, ?)",
+            let _ = f.log.run(mut f.db, "INSERT INTO private_chat (account_id, profile, to_account_id, timestamp, coord, message) VALUES (?, ?, ?, ?, ?, ?)",
                 [.Int(from_id), json_cell(msg, "profile"), .Int(to_id), sql_text(now), json_cell(msg, "coord"), json_cell(msg, "chat")])?
         } else {
             std.sys.Stdio.eprintln("[Friends]: failed to log private chat: no result")
@@ -399,9 +401,9 @@ priv fn FriendServer.relay(mut f: FriendServer, kind: i64, msg: std.json.Value) 
 }
 
 /// Runs the friend server on `port` until its task scope is cancelled.
-pub fn run_friend_server(port: u16, database: str, profile: str)
+pub fn run_friend_server(port: u16, database: str, profile: str, log: QueryLog)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
-    let server = FriendServer.open(database, profile)?
+    let server = FriendServer.open(database, profile, log)?
     defer FriendServer.close(move server)
     let hub = Hub.listen(port)?
     defer Hub.close(mut hub)

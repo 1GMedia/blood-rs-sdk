@@ -10,6 +10,7 @@ pub struct HiscoreConfig {
     pub profile: str = "main"
     /// How old a ranking may be.
     pub cache_ms: i64 = 300_000
+    pub log: accounts.QueryLog = accounts.QueryLog {}
 }
 
 /// `c` with the setting only these pages read, `HISCORES_CACHE_MS`.
@@ -280,17 +281,17 @@ priv fn BoardState.read(s: BoardState, through: Mutex<bsqlite.Database>, f: Figu
         let now = now_ms()
         match f.kind {
             .Ranking(category) => {
-                let found = told(try accounts.ranked_board(mut db, filter, category))
+                let found = told(try accounts.ranked_board(mut db, s.config.log, filter, category))
                 let all: Option<Standings> = if found is .Some(rows) { .Some(standings(move rows)) } else { .None }
                 Mutex.with(s.kept) { mut k => k.rankings.settle(key, now, move all) }
             }
             .Miners(days) => {
                 let since: Option<std.time.Timestamp> = if days == 0 { .None } else { .Some(std.time.Timestamp { ns: (now - days * DAY_MS) * 1_000_000 }) }
-                let found = told(try accounts.runite_board(mut db, filter, since, 10))
+                let found = told(try accounts.runite_board(mut db, s.config.log, filter, since, 10))
                 Mutex.with(s.kept) { mut k => k.runite.settle(key, now, move found) }
             }
             .Banks => {
-                let found = told(try accounts.bank_board(mut db, filter, -1))
+                let found = told(try accounts.bank_board(mut db, s.config.log, filter, -1))
                 let banks: Option<Vec<Bank>> = if found is .Some(rows) { .Some(stored_banks(rows)) } else { .None }
                 Mutex.with(s.kept) { mut k => k.banks.settle(key, now, move banks) }
             }

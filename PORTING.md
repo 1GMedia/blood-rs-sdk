@@ -175,6 +175,9 @@ reference output. Print reference values from the original code and put them in 
 - `accounts` login server: an empty password gets "invalid credentials", not silence. A name that would
   leave the save folder is refused. Saves are written to a second file and then renamed. All boards of a
   logout change in one transaction. The original's counters per address are gone, as nothing read them.
+- `KYSELY_VERBOSE` prints each query of `db.sqlite` that worked, with its values, in the login, friend, logger
+  and hiscore servers. Password hashes are left out, which the original printed. Private chat and
+  addresses are printed, as before.
 - `accounts` logger skips a damaged part of a stored trace, and compacts only days whose file exists.
 - The hiscore pages live in `web`, and `app.services.main hiscores` serves them on their own port:
   - The markup has no indentation; everything a browser shows is the same.

@@ -244,7 +244,7 @@ pub fn BoardState.player_page(s: BoardState, ask: Ask, name: str) -> Option<http
     let a = BoardAsk.read(ask.query)
     let typed = decode_form(name.replace("+", "%2B"))
     let hidden = s.config.hidden
-    let .Some(player) = told(Mutex.with(s.db, { mut db => try accounts.board_player(mut db, typed, hidden) })) else { return .None }
+    let .Some(player) = told(Mutex.with(s.db, { mut db => try accounts.board_player(mut db, s.config.log, typed, hidden) })) else { return .None }
     let .Some((id, username)) = player else {
         return .Some(typed_reply(404, "text/html", "Player \"${escape_html(typed)}\" not found."))
     }
@@ -253,7 +253,7 @@ pub fn BoardState.player_page(s: BoardState, ask: Ask, name: str) -> Option<http
     for (kind, skill) in SKILLS { boards.push((kind, "<img src=\"/img/skill/${skill.lower()}.png\" width=\"16\" height=\"16\" style=\"vertical-align:middle;margin-right:4px\">$skill")) }
     boards.push((accounts.QUEST_POINTS_TYPE, "<img src=\"/img/quest.png\" width=\"16\" height=\"16\" style=\"image-rendering:pixelated;vertical-align:middle;margin-right:4px\">Quest Points"))
     let kinds = [kind for (kind, _) in boards]
-    let .Some(scores) = told(Mutex.with(s.db, { mut db => try accounts.scores_of(mut db, id, a.profile, kinds) })) else { return .None }
+    let .Some(scores) = told(Mutex.with(s.db, { mut db => try accounts.scores_of(mut db, s.config.log, id, a.profile, kinds) })) else { return .None }
     let rows = ""
     for (kind, label) in boards {
         let (rank, level, time) = ("-", "-", "-")
@@ -297,7 +297,7 @@ priv fn number_i32(v: Option<view std.json.Value>) -> i32 {
 /// The 50 most expensive outfits, the first ten with a picture of the player.
 pub fn BoardState.outfit_page(s: BoardState, ask: Ask) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let a = BoardAsk.read(ask.query)
-    let found = told(Mutex.with(s.db, { mut db => try accounts.outfit_board(mut db, s.filter(a), 50) }))?
+    let found = told(Mutex.with(s.db, { mut db => try accounts.outfit_board(mut db, s.config.log, s.filter(a), 50) }))?
     let rows = ""
     for i in 0..found.len() {
         let r = found[i]
@@ -325,7 +325,7 @@ pub fn BoardState.bank_page(s: BoardState, ask: Ask) -> Option<str> needs { std.
     let term = escape_html(search)
     let rows = ""
     if search.is_empty() {
-        let found = told(Mutex.with(s.db, { mut db => try accounts.bank_board(mut db, s.filter(a), 50) }))?
+        let found = told(Mutex.with(s.db, { mut db => try accounts.bank_board(mut db, s.config.log, s.filter(a), 50) }))?
         for i in 0..found.len() {
             let r = found[i]
             let items = if stored_items(r.items) is .Some(list) { bank_items(list) } else { escape_html(r.items) }
