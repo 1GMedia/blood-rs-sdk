@@ -72,10 +72,10 @@ pub fn Bot.use_item_on_npc<I: ItemTarget, N: NpcTarget>(mut b: Bot, item: I, tar
     b.finish_use(held.name, there.name, mark, before, timeout_ms)?
 }
 
-/// Chops a tree and waits for the logs.
+/// Chops a tree and waits for the logs. `""` is any plain tree.
 pub fn Bot.chop_tree<L: LocTarget>(mut b: Bot, target: L) -> Outcome needs { Link } fails { Halt } {
     b.dismiss_blocking_ui()?
-    let tree = b.pick_loc(LocTarget.choose_loc(target)) ?? return did_not("loc_not_found", "No tree found")
+    let tree = b.pick_loc(LocTarget.choose_loc(target).or_usual("^tree$$")) ?? return did_not("loc_not_found", "No tree found")
     let logs = Pattern.new("logs")
     let before = count_matching(b.state.inventory, logs)
     let sent = b.send_interact_loc(tree.x, tree.z, tree.id)?
@@ -90,11 +90,11 @@ pub fn Bot.chop_tree<L: LocTarget>(mut b: Bot, target: L) -> Outcome needs { Lin
     did_not("timeout", "Timed out waiting for logs from tree chop")
 }
 
-/// Lights logs from the inventory and waits for the experience.
+/// Lights logs from the inventory and waits for the experience. `""` is any logs.
 pub fn Bot.burn_logs<I: ItemTarget>(mut b: Bot, target: I) -> Outcome needs { Link } fails { Halt } {
     b.dismiss_blocking_ui()?
     let tinderbox = b.item("tinderbox") ?? return did_not("item_not_found", "No tinderbox in inventory")
-    let held = b.pick_item(ItemTarget.choose_item(target)) ?? return did_not("item_not_found", "No logs in inventory")
+    let held = b.pick_item(ItemTarget.choose_item(target).or_usual("logs")) ?? return did_not("item_not_found", "No logs in inventory")
     let before = b.state.xp("Firemaking")
     let mark = b.message_mark()
     let sent = b.send_use_item_on_item(tinderbox.slot, held.slot)?
@@ -228,10 +228,10 @@ pub fn Bot.talk_to<N: NpcTarget>(mut b: Bot, target: N) -> Outcome needs { Link 
     if b.wait_until(2_000, { s => s.dialog.is_open })? { did("Talking to ${npc.name}") } else { did_not("timeout", "Dialog did not open") }
 }
 
-/// Opens a door or gate, walking to it if needed. `"door|gate"` takes the nearest one by name.
+/// Opens a door or gate, walking to it if needed. `""` is any door or gate.
 pub fn Bot.open_door<L: LocTarget>(mut b: Bot, target: L) -> Outcome needs { Link } fails { Halt } {
     b.dismiss_blocking_ui()?
-    let first = b.pick_loc(LocTarget.choose_loc(target)) ?? return did_not("door_not_found", "No door found nearby")
+    let first = b.pick_loc(LocTarget.choose_loc(target).or_usual("door|gate")) ?? return did_not("door_not_found", "No door found nearby")
     match cannot_open(first) { .Some(o) => return o, .None => () }
     let door = first.clone()
     if first.distance > 2 {
