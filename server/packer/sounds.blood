@@ -1,0 +1,37 @@
+namespace packer
+
+priv const WORDENC_FILE: (u64, u64) = (0, 7)
+priv const SOUNDS_FILE: (u64, u64) = (0, 8)
+
+priv const WORDENC_CRC: i32 = 455063218
+priv const SOUNDS_CRC: i32 = 806733232
+
+/// The chat filter's word lists come ready-made.
+pub fn pack_wordenc(mut b: Build) needs { std.sys.Fs } fails { PackError } {
+    let packed = read_bytes("data/raw/wordenc")?
+    if b.settings.verify { check_crc("wordenc", packed, WORDENC_CRC)? }
+    let _ = b.cache.write(WORDENC_FILE.0, WORDENC_FILE.1, packed)
+}
+
+/// Packs every sound effect into one file, in the order `synth.order` gives.
+pub fn pack_sounds(mut b: Build) needs { std.sys.Fs } fails { PackError } {
+    let src = b.settings.src.clone()
+    let out = b.out("client/sounds")
+    let order = "$src/pack/synth.order"
+    if b.is_stale(["$src/synth"], [order.clone(), b.ids.synth.path(src)], out)? {
+        let paths: Map<str, str> = Map.new()
+        for path in b.files.with_ext("$src/synth", ".synth") { paths.insert(stem(path, ".synth"), path.clone()) }
+        let dat = rsio.Packet.new()
+        for line in read_text(order)?.lines() {
+            let .Some(id) = leading_number(line) else { continue }
+            let .Some(path) = paths.get_view_str(b.ids.synth.name_of(id.to_i32())) else { continue }
+            dat.p2(id.to_i32())
+            dat.pdata(read_bytes(path)?)
+        }
+        dat.p2(-1)
+        let jag = rsio.Jagfile.new()
+        jag.write("sounds.dat", dat.written())
+        write_bytes(out, jag.encode())?
+    }
+    b.store_jag("sounds", SOUNDS_FILE, SOUNDS_CRC)?
+}

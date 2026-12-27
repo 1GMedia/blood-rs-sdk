@@ -1,0 +1,398 @@
+namespace packer
+
+/// How the world map paints each floor, by floor id: its colour blended with its neighbours', in
+/// the client's packed form, and its plain RGB colour.
+priv const FLOOR_COLOURS: [(u32, u32); 103] = [
+    (0x00000038, 0x00847776), // cliff
+    (0x00000016, 0x00504746), // cliff2
+    (0x00000022, 0x00564d4d), // cliff3
+    (0x0000002d, 0x00766a69), // cliff4
+    (0x00000000, 0x003a1c0c), // woodenfloor
+    (0x00000000, 0x004f648d), // water
+    (0x00000000, 0x001f6248), // gungywater
+    (0x0000001e, 0x00504746), // greyroof
+    (0x01500053, 0x00bbb9b2), // desertroof
+    (0x0000001a, 0x00463f3f), // road
+    (0x0000000b, 0x00100f0f), // darkstone
+    (0x00000000, 0x003f3934), // pebblefloor
+    (0x0000a822, 0x0095342f), // redfloor
+    (0x0090ec0c, 0x00503911), // mudfloor
+    (0x0090ec0c, 0x003b250c), // mudfloor_bump
+    (0x00715411, 0x00674204), // mudfloor2
+    (0x00715411, 0x004f3a03), // mudfloor2_bump
+    (0x03815422, 0x0012068c), // bluefloor
+    (0x00000000, 0x00e15f15), // lava
+    (0x00000000, 0x004d4d4f), // marble
+    (0x00915419, 0x00887006), // sandfloor
+    (0x00a09419, 0x00544a24), // l_brownfloor1
+    (0x00a09419, 0x00605528), // l_brownfloor1_bump
+    (0x00000000, 0x0038322d), // cliff_textured
+    (0x00b09435, 0x00c09757), // sand_cliff
+    (0x00c06821, 0x00786d42), // sand_rock
+    (0x00000000, 0x00282011), // oldbrick
+    (0x00000000, 0x00595650), // brick
+    (0x01611c14, 0x0036760f), // grass
+    (0x0150004f, 0x00aea5a4), // ice_overlay
+    (0x00a11012, 0x003b3507), // upass_floor
+    (0x00000000, 0x00363029), // stone_texture
+    (0x0150004a, 0x00b6babe), // ice_overlay_blue
+    (0x0000001a, 0x003e3836), // road_bridge
+    (0x00000000, 0x003a1c0c), // woodenfloor_bridge
+    (0x0080f013, 0x005b4d14), // mud5_overlay
+    (0x00000000, 0x00060404), // black
+    (0x03106027, 0x0058697c), // lightblue
+    (0x00000000, 0x00799ed7), // water_fountain
+    (0x03808427, 0x00404995), // bluefloor2
+    (0x03107420, 0x00324a5b), // waterfallblue
+    (0xff21542a, 0x00503000), // invisible
+    (0xff21542a, 0x00503000), // invisible_occ
+    (0x0000001a, 0x0046403f), // road_no_occlude
+    (0x00000000, 0x003a1c0c), // woodenfloor_no_occlude
+    (0x00000000, 0x00282011), // oldbrick_no_occlude
+    (0x00000000, 0x00595650), // brick_no_occlude
+    (0x01611c14, 0x00154301), // grassland
+    (0x01011413, 0x002c3306), // muddygrass
+    (0x00c11c15, 0x0064630c), // vmuddygrass
+    (0x0141181f, 0x00569006), // lightgrass
+    (0x0110ac21, 0x00747a26), // sandygrass
+    (0x00d10c0f, 0x003f3407), // swamp
+    (0x0250e011, 0x0014412b), // swamp2
+    (0x00000027, 0x00544b4a), // lightrock
+    (0x00000019, 0x00423b3b), // darkrock
+    (0x0000000f, 0x001b1717), // verydarkrock
+    (0x0150004f, 0x00aea4a4), // ice
+    (0x01500049, 0x009699a2), // blueice
+    (0x01500049, 0x0097a498), // greenice
+    (0x00c0742b, 0x00847349), // desert1
+    (0x00b0a436, 0x00cdbe41), // desert2
+    (0x0090ec0c, 0x004a3817), // mud1
+    (0x0090b415, 0x003c351a), // mud2
+    (0x00a11012, 0x0045310f), // mud3
+    (0x00715411, 0x005b3303), // mud4
+    (0x0080f013, 0x00382906), // mud5
+    (0x00b09435, 0x00a39845), // sand
+    (0x0090b415, 0x005b431c), // mud2_skew
+    (0x00a11012, 0x004a3003), // mud3_skew
+    (0x00715411, 0x004f2d03), // mud4_skew
+    (0x00000001, 0x00060404), // black_rock
+    (0x03106027, 0x004b6387), // dullblue
+    (0xffd06027, 0x00745453), // purple_pink
+    (0x03106027, 0x00416075), // lightblue_underlay
+    (0x00b0a82d, 0x00a47a33), // desert_shadow
+    (0x0080782f, 0x00816648), // duel_arena
+    (0x0080283c, 0x00bfa054), // duelarena
+    (0x00b06826, 0x00817a38), // hive
+    (0x0080a41c, 0x00775032), // agility
+    (0x00909012, 0x00483c28), // brownmud
+    (0x0090301a, 0x003a3529), // mountain_overlay
+    (0x00903014, 0x0028261c), // mountain_dark_overlay
+    (0x00000000, 0x007c693b), // elfbrick
+    (0x01203c0f, 0x002c321c), // elf_wastelands
+    (0x00015407, 0x000a0100), // dark_red
+    (0x0390601d, 0x00322d50), // grey_blue
+    (0x00a04417, 0x00605435), // viking_town_overlay
+    (0x0090b814, 0x00362811), // viking_mud_overlay
+    (0x00903c0d, 0x000f0e0b), // viking_cave_overlay
+    (0x00909012, 0x002f271a), // legendssword_cave
+    (0x0090301a, 0x00494133), // mountain
+    (0x01906416, 0x00344e2b), // darkgrass
+    (0x00903014, 0x002b251e), // mountain_dark
+    (0x03108c23, 0x00295163), // grey_blue_underlay
+    (0x00a0c40f, 0x004e4818), // autumnal
+    (0x00a04419, 0x00443e30), // viking_town
+    (0x00a0440d, 0x001d1b15), // viking_town_dark
+    (0x01c0a018, 0x00224f22), // jungle_green
+    (0x0150dc13, 0x00466b17), // jungle_dark_green
+    (0x00a0c011, 0x0055431b), // mm_town_overlay
+    (0x01203c0f, 0x00303224), // slayer_tower
+    (0x02605c07, 0x00030704), // morytania_dark_green
+]
+
+/// Files the world map draws that no map square holds.
+priv const WORLDMAP_LISTS: [str; 4] = ["labels.txt", "multiway.csv", "free2play.csv", "ignore.csv"]
+
+/// The loc picture the map leaves out.
+priv const HIDDEN_SCENE: i32 = 22
+
+/// Bridge tiles carry this flag on level 1. What stands on them shows one level lower.
+priv const BRIDGE: i32 = 0x2
+
+priv const WALL_STRAIGHT: i32 = 0
+priv const WALL_L: i32 = 2
+priv const WALLDECOR_STRAIGHT: i32 = 4
+priv const WALL_DIAGONAL: i32 = 9
+
+priv fn worldmap_is_stale(b: Build) -> bool needs { std.sys.Fs } fails { PackError } {
+    let src = b.settings.src.clone()
+    let sources: Vec<str> = ["$src/fonts/b12_full.png", b.out("server/loc.dat"), b.out("server/npc.dat"), b.out("server/flo.dat")]
+    for name in WORLDMAP_LISTS { sources.push("$src/maps/$name") }
+    for name in ["mapscene", "mapfunction", "mapdots"] { sources.push("$src/sprites/$name.png") }
+    b.files.older_than(sources, b.out("mapview/worldmap.jag"))?
+}
+
+/// Every tile that `<name>.csv` lists, one coord per line for an 8 by 8 zone or `from,to` for an
+/// area.
+priv fn read_area(b: Build, name: str) -> Set<i32> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let path = "${b.settings.src}/maps/$name.csv"
+    let out: Set<i32> = Set.new()
+    let number: u64 = 0
+    for line in read_text(path)?.lines() {
+        number += 1
+        if line.is_empty() || line.starts_with("//") { continue }
+        let ends = line.split(",")
+        let from = read_coord(ends[0]) ?? fail PackError.at_line(path, number, "Bad coord: $line")
+        if ends.len() != 2 {
+            for x in 0i32..8 { for z in 0i32..8 { out.insert(from + (x << 14) + z) } }
+            continue
+        }
+        let to = read_coord(ends[1]) ?? fail PackError.at_line(path, number, "Bad coord: $line")
+        let (x1, z1, x2, z2) = (from >> 14 & 0x3fff, from & 0x3fff, to >> 14 & 0x3fff, to & 0x3fff)
+        let aligned = x1 % 8 == 0 && z1 % 8 == 0 && x2 % 8 == 7 && z2 % 8 == 7
+        if !aligned || x2 >> 6 < x1 >> 6 || z2 >> 6 < z1 >> 6 || x2 & 63 < x1 & 63 || z2 & 63 < z1 & 63 {
+            log(.Warn, "$name map not aligned to a zone $line")
+        }
+        let overlaps = false
+        let level = from >> 28 << 28
+        for x in x1..x2 + 1 { for z in z1..z2 + 1 { if !out.insert(level | x << 14 | z) { overlaps = true } } }
+        if overlaps { log(.Warn, "Overlapping $name map $line") }
+    }
+    out
+}
+
+/// The layers of the world map while its squares are added.
+priv struct WorldMap {
+    underlay: rsio.Packet = rsio.Packet.new()
+    overlay: rsio.Packet = rsio.Packet.new()
+    loc: rsio.Packet = rsio.Packet.new()
+    obj: rsio.Packet = rsio.Packet.new()
+    npc: rsio.Packet = rsio.Packet.new()
+    multi: rsio.Packet = rsio.Packet.new()
+    free: rsio.Packet = rsio.Packet.new()
+}
+
+/// Draws the world map from the packed squares in `server`.
+priv fn pack_worldmap(b: Build, server: Store) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let floors = b.ids.flo.max.to_u64()
+    if floors > FLOOR_COLOURS.len() { fail PackError { message: "The world map has colours for ${FLOOR_COLOURS.len()} floors, and there are $floors" } }
+    let locs = load_split<rscache.LocType>(b, "loc")?
+    let npcs = load_split<rscache.NpcType>(b, "npc")?
+    let multiway = read_area(b, "multiway")?
+    let free2play = read_area(b, "free2play")?
+    let ignored = read_area(b, "ignore")?
+
+    let w = WorldMap {}
+    for id in 0..b.ids.map.max {
+        let name = b.ids.map.name_of(id)
+        if !name.starts_with("m") { continue }
+        let square = name[1..].clone()
+        let parts = square.split("_")
+        let mx = (leading_number(parts[0]) ?? -1).to_i32()
+        let mz = if parts.len() == 2 { (leading_number(parts[1]) ?? -1).to_i32() } else { -1 }
+        if mx < 0 || mx > 255 || mz < 0 || mz > 255 { fail PackError { message: "map: $name is not named after a map square, like m50_50" } }
+        if ignored.contains(mx << 20 | mz << 6) { continue }
+        let .Some(land) = server.bytes("m$square") else { continue }
+        let .Some(placed) = server.bytes("l$square") else { continue }
+
+        // The underground pass is drawn one level up.
+        let level: i32 = if mx == 33 && mz >= 71 && mz <= 73 { 1 } else { 0 }
+        let ground = read_land(land)
+        draw_ground(mut w, ground, mx, mz, level)
+        draw_locs(mut w, ground, locs, placed, mx, mz, level, name)?
+
+        let objs = server.spawns("o$square", true)
+        if !objs.is_empty() { draw_dots(mut w.obj, [spawn.tile for spawn in objs], mx, mz, level) }
+        let spawned = server.spawns("n$square", false)
+        if !spawned.is_empty() {
+            let shown: Vec<i32> = []
+            for spawn in spawned { if npcs.get(spawn.id) is .Some(npc) && npc.minimap { shown.push(spawn.tile) } }
+            draw_dots(mut w.npc, shown, mx, mz, level)
+        }
+        draw_area(mut w.multi, multiway, mx, mz)
+        draw_area(mut w.free, free2play, mx, mz)
+    }
+
+    let colours = rsio.Packet.new()
+    colours.p2(floors.to_i32())
+    for i in 0..floors {
+        colours.p4(FLOOR_COLOURS[i].0.to_i32())
+        colours.p4(FLOOR_COLOURS[i].1.to_i32())
+    }
+
+    let src = b.settings.src.clone()
+    let index = rsio.Packet.new()
+    let mapscene = encode_file(mut index, "$src/sprites", "mapscene")?
+    let mapfunction = encode_file(mut index, "$src/sprites", "mapfunction")?
+    let b12 = encode_file(mut index, "$src/fonts", "b12_full")?
+    let mapdots = encode_file(mut index, "$src/sprites", "mapdots")?
+
+    let jag = rsio.Jagfile.new()
+    jag.write("underlay.dat", w.underlay.written())
+    jag.write("overlay.dat", w.overlay.written())
+    jag.write("loc.dat", w.loc.written())
+    jag.write("obj.dat", w.obj.written())
+    jag.write("npc.dat", w.npc.written())
+    jag.write("multi.dat", w.multi.written())
+    jag.write("free.dat", w.free.written())
+    jag.write("floorcol.dat", colours.written())
+    jag.write("mapscene.dat", mapscene.written())
+    jag.write("mapfunction.dat", mapfunction.written())
+    jag.write("b12_full.dat", b12.written())
+    for name in ["f11", "f12", "f14", "f17", "f19", "f22", "f26", "f30"] { jag.write("$name.dat", read_bytes("$src/fonts/$name.fm")?) }
+    jag.write("mapdots.dat", mapdots.written())
+    jag.write("index.dat", index.written())
+    jag.write("labels.dat", read_labels("$src/maps/labels.txt")?.written())
+    write_bytes(b.out("mapview/worldmap.jag"), jag.encode())?
+}
+
+/// Reads `=text,x,z,size` lines.
+priv fn read_labels(path: str) -> rsio.Packet needs { std.sys.Fs } fails { PackError } {
+    let out = rsio.Packet.new()
+    let count: i32 = 0
+    let number: u64 = 0
+    for line in read_text(path)?.lines() {
+        number += 1
+        if !line.starts_with("=") { continue }
+        let parts = line[1..].clone().split(",")
+        if parts.len() != 4 { fail PackError.at_line(path, number, "A label is written as \"=text,x,z,size\": $line") }
+        out.pjstr(parts[0])
+        for i in 1..4 {
+            let n = leading_number(parts[i]) ?? fail PackError.at_line(path, number, "Bad number in label: $line")
+            if i == 3 { out.p1(n.to_i32()) } else { out.p2(n.to_i32()) }
+        }
+        count += 1
+    }
+    let whole = rsio.Packet.new()
+    whole.p2(count)
+    whole.pdata(out.written())
+    whole
+}
+
+/// The ground of a packed square as the client understands it.
+priv struct Ground {
+    /// Overlay floors and underlay floors by tile, or -1.
+    overlay: Vec<i32>
+    underlay: Vec<i32>
+    /// Shape and rotation of the overlay in one number.
+    shape: Vec<i32>
+    flags: Vec<i32>
+}
+
+priv fn read_land(bytes: Vec<u8>) -> Ground {
+    let g = Ground { overlay: Vec.filled(SQUARE_TILES, -1i32), underlay: Vec.filled(SQUARE_TILES, -1i32), shape: Vec.filled(SQUARE_TILES, 0i32), flags: Vec.filled(SQUARE_TILES, 0i32) }
+    let dat = rsio.Packet.of(bytes)
+    for i in 0..SQUARE_TILES {
+        while true {
+            let code = dat.g1()
+            if code == 0 { break }
+            if code == 1 {
+                dat.skip(1)
+                break
+            }
+            if code <= 49 {
+                g.overlay[i] = dat.g1()
+                g.shape[i] = code - 2
+            } else if code <= 81 {
+                g.flags[i] = code - 49
+            } else {
+                g.underlay[i] = code - 81
+            }
+        }
+    }
+    g
+}
+
+/// Whether the column of `tile` has a bridge.
+priv fn Ground.has_bridge(g: Ground, tile: u64) -> bool { g.flags[LEVEL_TILES + tile % LEVEL_TILES] & BRIDGE != 0 }
+
+priv fn draw_ground(mut w: WorldMap, g: Ground, mx: i32, mz: i32, level: i32) {
+    w.overlay.p1(mx)
+    w.overlay.p1(mz)
+    w.underlay.p1(mx)
+    w.underlay.p1(mz)
+    for tile in 0..LEVEL_TILES {
+        let i = (level.to_u64() + if g.has_bridge(tile) { 1 } else { 0 }) * LEVEL_TILES + tile
+        if g.overlay[i] != -1 {
+            w.overlay.p1(g.overlay[i])
+            w.overlay.p1(g.shape[i])
+        } else {
+            w.overlay.p1(0)
+        }
+        w.underlay.p1(std.num.max(g.underlay[i], 0))
+    }
+}
+
+/// How the map draws a wall: 1 to 4 for its side (west, north, east, south), 9 to 12 for a corner,
+/// 17 to 20 for a decoration and 25 or 26 for a diagonal. Doors and other walls with a use are 4
+/// more, or 2 for diagonals. -1 is no wall.
+priv fn wall_code(shape: i32, angle: i32, active: bool) -> i32 {
+    match shape {
+        WALL_STRAIGHT => 1 + angle + if active { 4 } else { 0 }
+        WALL_L => 9 + angle + if active { 4 } else { 0 }
+        WALLDECOR_STRAIGHT => 17 + angle + if active { 4 } else { 0 }
+        WALL_DIAGONAL => 25 + angle % 2 + if active { 2 } else { 0 }
+        _ => -1
+    }
+}
+
+priv fn draw_locs(mut w: WorldMap, g: Ground, locs: rscache.Configs<rscache.LocType>, placed: Vec<u8>, mx: i32, mz: i32, level: i32, name: str) fails { PackError } {
+    let walls = Vec.filled(SQUARE_TILES, -1i32)
+    let scenes = Vec.filled(SQUARE_TILES, -1i32)
+    let functions = Vec.filled(SQUARE_TILES, -1i32)
+    let dat = rsio.Packet.of(placed)
+    let id = -1i32
+    let step = dat.gsmart_unsigned()
+    while step != 0 {
+        id += step
+        let .Some(loc) = locs.get(id) else { fail PackError { message: "$name.jm2 places loc $id, which does not exist" } }
+        let tile: i32 = 0
+        let tile_step = dat.gsmart_unsigned()
+        while tile_step != 0 {
+            tile += tile_step - 1
+            let info = dat.g1()
+            tile_step = dat.gsmart_unsigned()
+            let at = tile.to_u64()
+            if g.has_bridge(at) {
+                if at < LEVEL_TILES { continue }
+                at -= LEVEL_TILES
+            }
+            if loc.mapscene == HIDDEN_SCENE { continue }
+            if walls[at] == -1 { walls[at] = wall_code(info >> 2, info & 3, loc.active == 1) }
+            if loc.mapscene != -1 { scenes[at] = loc.mapscene }
+            if loc.mapfunction != -1 { functions[at] = loc.mapfunction }
+        }
+        step = dat.gsmart_unsigned()
+    }
+
+    w.loc.p1(mx)
+    w.loc.p1(mz)
+    for tile in 0..LEVEL_TILES {
+        let i = level.to_u64() * LEVEL_TILES + tile
+        if walls[i] != -1 { w.loc.p1(walls[i]) }
+        if scenes[i] != -1 { w.loc.p1(29 + scenes[i]) }
+        if functions[i] != -1 { w.loc.p1(160 + functions[i]) }
+        w.loc.p1(0)
+    }
+}
+
+/// Adds a square with a dot on each of `tiles` that is on `level`.
+priv fn draw_dots(mut out: rsio.Packet, tiles: Vec<i32>, mx: i32, mz: i32, level: i32) {
+    let dots = Vec.filled(LEVEL_TILES, false)
+    for tile in tiles { if tile >> 12 == level { dots[tile.to_u64() % LEVEL_TILES] = true } }
+    out.p1(mx)
+    out.p1(mz)
+    for dot in dots { out.pbool(dot) }
+}
+
+/// Adds the ground level of a square that `area` reaches into on any level.
+priv fn draw_area(mut out: rsio.Packet, area: Set<i32>, mx: i32, mz: i32) {
+    let tiles: Vec<i32> = []
+    let reached = false
+    for level in 0i32..4 {
+        for tile in 0i32..4096 {
+            if !area.contains(level << 28 | ((mx << 6) + (tile >> 6)) << 14 | ((mz << 6) + (tile & 63))) { continue }
+            reached = true
+            tiles.push(level << 12 | tile)
+        }
+    }
+    if reached { draw_dots(mut out, tiles, mx, mz, 0) }
+}
