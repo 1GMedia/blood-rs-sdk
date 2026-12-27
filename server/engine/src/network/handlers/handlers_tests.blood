@@ -67,7 +67,7 @@ priv fn new_client() -> Client { Client { socket: 1, reader: PacketReader.new(),
 
 /// Puts a player in the world whose client is shown the bag, with two items.
 priv fn World.invite(mut w: World, d: GameData, p: u64, name: str, at: Coord) {
-    let me = Player.new(d.cache, name, .Smart)
+    let me = Player.new(d.cache, name, MoveStrategy.of_players(d.config))
     me.mob.at = at
     me.mob.active = true
     me.slot = p.to_i32()
@@ -276,8 +276,14 @@ test "players set out for what they can see" {
     let _ = w.ground.place_loc(Loc.new(HALL, 1, 1, .Respawn, 1, 10, 0))
     let _ = w.ground.place_loc(Loc.new(Coord { level: 0, x: HALL.x + 53, z: HALL.z }, 1, 1, .Respawn, 1, 10, 0))
     let _ = w.ground.place_obj(Obj.new(HALL, .Respawn, 1, 1))
-    let .Some(npc) = d.cache.npcs.get(0) else { return }
-    let .Some(r) = w.add_npc(d, Npc.new(d.cache, HALL, npc, .Respawn), -1) else { return }
+    let .Some(npc) = d.cache.npcs.get(0) else {
+        assert false
+        return
+    }
+    let .Some(r) = w.add_npc(d, Npc.new(d.cache, HALL, npc, .Respawn), -1) else {
+        assert false
+        return
+    }
     let slot = w.npcs[r.slot].nid
     let used = item(0, 0, BAG)
 
@@ -520,7 +526,7 @@ test "commands need the staff level and the kind of world they are for" {
             let you = w.players[2]
             let bagged = if me.inv_index(0) is .Some(i) { me.invs[i].count(1) } else { 0 }
             let given = if you.inv_index(0) is .Some(i) { you.invs[i].count(1) } else { 0 }
-            let changed = me.vars != [0, 0] || you.vars != [0, 0] || bagged != 5 || given != 5 || me.mob.at != HALL || you.mob.at.x != 3300 || me.visibility != .Default || me.mob.strategy != .Smart || w.shutdown_tick != -1 || w.reload_wanted
+            let changed = me.vars != [0, 0] || you.vars != [0, 0] || bagged != 5 || given != 5 || me.mob.at != HALL || you.mob.at.x != 3300 || me.visibility != .Default || me.mob.strategy != .Naive || w.shutdown_tick != -1 || w.reload_wanted
             let allowed = level >= least && if production { live } else { other }
             assert "$command $production $level $changed" == "$command $production $level $allowed"
         } }
