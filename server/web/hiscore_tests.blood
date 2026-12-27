@@ -141,35 +141,33 @@ test "hiscores: ranks are kept for a while, then read again, and survive a datab
     }
 }
 
+/// Whether a ranking is waiting to be read again.
+priv fn HiscoreBoards.rereading(b: HiscoreBoards) -> bool { b.inner.with { s => Mutex.with(s.kept) { k => k.rankings.kept.any({ r => r.pending }) } } }
+
 test "hiscores: nobody waits while old ranks are read again" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, OnlinePlayers.None } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Test, OnlinePlayers.None } {
         let temp = std.r#test.TempDir.with_prefix("fresh")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = boards_with(temp.path(), """
             INSERT INTO account (id, username, password, staffmodlevel) VALUES (1, 'Alice', 'x', 0), (2, 'Bob', 'x', 0);
             INSERT INTO hiscore_large (profile, account_id, type, level, value, playtime) VALUES ('main', 1, 0, 100, 1, 200), ('main', 2, 0, 100, 1, 100);
         """)?
-        // Everything is too old at once.
-        let b = HiscoreBoards.open(path, HiscoreConfig { cache_ms: 0 })?
+        let b = HiscoreBoards.open(path, HiscoreConfig { cache_ms: 60_000 })?
         defer b.release()
-        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-        scope {
-            let reader = fork { b.refresh({ => stop.load(.SeqCst) }) }
-            defer {
-                stop.store(true, .SeqCst)
-                std.tasks.Task.join_ok(move reader)
-            }
-            assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
-            while !b.inner.with({ s => s.refreshing.load(.SeqCst) }) { std.time.sleep(std.time.millis(1)) }
-            change(path, "UPDATE hiscore_large SET level = 300 WHERE account_id = 1")?
-            assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
-            let tries: i32 = 0
-            while first_rank(page(b, "/hiscores/player/Alice")) != "1" {
-                tries += 1
-                assert tries < 2000
-                std.time.sleep(std.time.millis(5))
-            }
-        }
+        assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
+        change(path, "UPDATE hiscore_large SET level = 300 WHERE account_id = 1")?
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        // As if the thread that reads were busy.
+        b.inner.with { s => s.refreshing.store(true, .SeqCst) }
+        for _ in 0..3 { assert first_rank(page(b, "/hiscores/player/Alice")) == "2" }
+        assert b.rereading()
+        let rounds: i32 = 0
+        b.refresh({ =>
+            rounds += 1
+            rounds > 1
+        })
+        assert first_rank(page(b, "/hiscores/player/Alice")) == "1"
+        assert !b.rereading()
     }
 }
 

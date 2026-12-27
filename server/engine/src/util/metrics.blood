@@ -48,23 +48,24 @@ pub fn Metrics.new() -> Metrics {
     }
 }
 
-/// The metrics in the Prometheus text format.
-pub fn Metrics.text(m: Metrics) -> str {
+/// The metrics in the Prometheus text format, each marked with the number of the world.
+pub fn Metrics.text(m: Metrics, node_id: i32) -> str {
+    let world = "nodeId=\"$node_id\""
     let o = std.bytes.Bytes.new()
-    put_number(mut o, "active_players", "gauge", "Active player count.", m.players)
-    put_number(mut o, "active_npcs", "gauge", "Active NPC count.", m.npcs)
-    put_histogram(mut o, "cycle_ms", "Overall", m.cycle)
-    put_histogram(mut o, "cycle_world_ms", "World (not overall)", m.world)
-    put_histogram(mut o, "cycle_client_in_ms", "Client In", m.client_in)
-    put_histogram(mut o, "cycle_client_out_ms", "Client Out", m.client_out)
-    put_histogram(mut o, "cycle_npc_ms", "NPC", m.npc)
-    put_histogram(mut o, "cycle_player_ms", "Player", m.player)
-    put_histogram(mut o, "cycle_zone_ms", "Zone", m.zone)
-    put_histogram(mut o, "cycle_login_ms", "Login", m.login)
-    put_histogram(mut o, "cycle_logout_ms", "Logout", m.logout)
-    put_number(mut o, "cycle_bandwidth_in_bytes", "counter", "Total incoming bandwidth in bytes.", m.bytes_in)
-    put_number(mut o, "cycle_bandwidth_out_bytes", "counter", "Total outgoing bandwidth in bytes.", m.bytes_out)
-    put_number(mut o, "session_events_published", "counter", "Total number of session events published.", m.session_events)
+    put_number(mut o, world, "active_players", "gauge", "Active player count.", m.players)
+    put_number(mut o, world, "active_npcs", "gauge", "Active NPC count.", m.npcs)
+    put_histogram(mut o, world, "cycle_ms", "Overall", m.cycle)
+    put_histogram(mut o, world, "cycle_world_ms", "World (not overall)", m.world)
+    put_histogram(mut o, world, "cycle_client_in_ms", "Client In", m.client_in)
+    put_histogram(mut o, world, "cycle_client_out_ms", "Client Out", m.client_out)
+    put_histogram(mut o, world, "cycle_npc_ms", "NPC", m.npc)
+    put_histogram(mut o, world, "cycle_player_ms", "Player", m.player)
+    put_histogram(mut o, world, "cycle_zone_ms", "Zone", m.zone)
+    put_histogram(mut o, world, "cycle_login_ms", "Login", m.login)
+    put_histogram(mut o, world, "cycle_logout_ms", "Logout", m.logout)
+    put_number(mut o, world, "cycle_bandwidth_in_bytes", "counter", "Total incoming bandwidth in bytes.", m.bytes_in)
+    put_number(mut o, world, "cycle_bandwidth_out_bytes", "counter", "Total outgoing bandwidth in bytes.", m.bytes_out)
+    put_number(mut o, world, "session_events_published", "counter", "Total number of session events published.", m.session_events)
     std.text.from_utf8_lossy(o.view_of())
 }
 
@@ -73,14 +74,64 @@ priv fn put_head(mut o: std.bytes.Bytes, name: str, kind: str, help: str) {
     o.push_str("# HELP lostcity_$name $help\n# TYPE lostcity_$name $kind\n")
 }
 
-priv fn put_number(mut o: std.bytes.Bytes, name: str, kind: str, help: str, value: i64) {
+priv fn put_number(mut o: std.bytes.Bytes, world: str, name: str, kind: str, help: str, value: i64) {
     put_head(mut o, name, kind, help)
-    o.push_str("lostcity_$name $value\n")
+    o.push_str("lostcity_$name{$world} $value\n")
 }
 
-priv fn put_histogram(mut o: std.bytes.Bytes, name: str, what: str, h: Histogram) {
+priv fn put_histogram(mut o: std.bytes.Bytes, world: str, name: str, what: str, h: Histogram) {
     put_head(mut o, name, "histogram", "$what processing duration in milliseconds.")
-    for i in 0..h.limits.len() { o.push_str("lostcity_${name}_bucket{le=\"${h.limits[i]}\"} ${h.counts[i]}\n") }
-    o.push_str("lostcity_${name}_bucket{le=\"+Inf\"} ${h.count}\n")
-    o.push_str("lostcity_${name}_sum ${h.sum}\nlostcity_${name}_count ${h.count}\n")
+    for i in 0..h.limits.len() { o.push_str("lostcity_${name}_bucket{le=\"${h.limits[i]}\",$world} ${h.counts[i]}\n") }
+    o.push_str("lostcity_${name}_bucket{le=\"+Inf\",$world} ${h.count}\n")
+    o.push_str("lostcity_${name}_sum{$world} ${h.sum}\nlostcity_${name}_count{$world} ${h.count}\n")
 }
+
+/// What the system says about this process, in the same format. Empty where it does not say.
+pub fn process_metrics(node_id: i32) -> str needs { std.sys.Fs } {
+    let stat = read_proc("/proc/self/stat")
+    // The name of the program comes first, in brackets, and may hold anything.
+    let .Ok(end) = (try stat.rfind(")")) else { return "" }
+    let fields = std.text.trim(stat[end + 1..]).split(" ")
+    if fields.len() < 20 { return "" }
+    let user = decimal(fields[11])
+    let system = decimal(fields[12])
+    let booted = 0i64
+    for line in read_proc("/proc/stat").split("\n") { if line.starts_with("btime ") { booted = decimal(line[6..]) } }
+    let most_files = 0i64
+    for line in read_proc("/proc/self/limits").split("\n") {
+        if line.starts_with("Max open files") { most_files = decimal(std.text.trim(line["Max open files".len()..]).split(" ")[0]) }
+    }
+    let status = read_proc("/proc/self/status")
+    let out = ""
+    let rows = [
+        ("cpu_user_seconds_total", "counter", "Total user CPU time spent in seconds.", in_seconds(user)),
+        ("cpu_system_seconds_total", "counter", "Total system CPU time spent in seconds.", in_seconds(system)),
+        ("cpu_seconds_total", "counter", "Total user and system CPU time spent in seconds.", in_seconds(user + system)),
+        ("start_time_seconds", "gauge", "Start time of the process since unix epoch in seconds.", "${booted + decimal(fields[19]) / 100}"),
+        ("resident_memory_bytes", "gauge", "Resident memory size in bytes.", "${proc_bytes(status, "VmRSS")}"),
+        ("virtual_memory_bytes", "gauge", "Virtual memory size in bytes.", "${proc_bytes(status, "VmSize")}"),
+        ("heap_bytes", "gauge", "Process heap size in bytes.", "${proc_bytes(status, "VmData")}"),
+        ("open_fds", "gauge", "Number of open file descriptors.", "${open_files(proc_number(status, "FDSize"))}"),
+        ("max_fds", "gauge", "Maximum number of open file descriptors.", "$most_files"),
+    ]
+    for (name, kind, help, value) in rows {
+        out.push("\n# HELP process_$name $help\n# TYPE process_$name $kind\nprocess_$name{nodeId=\"$node_id\"} $value\n")
+    }
+    out
+}
+
+/// How many of the first `slots` file descriptors are open.
+priv fn open_files(slots: i64) -> i64 needs { std.sys.Fs } {
+    let count = 0i64
+    for fd in 0i64..slots { if (try std.sys.Fs.exists("/proc/self/fd/$fd")) is .Ok(true) { count += 1 } }
+    count
+}
+
+/// A whole number without a sign, or 0.
+priv fn decimal(text: str) -> i64 {
+    let n: Option<i64> = try std.json.decode(std.text.trim(text))
+    n ?? 0
+}
+
+/// Processor time as Linux counts it, in hundredths of a second.
+priv fn in_seconds(ticks: i64) -> str { "${ticks.to_f64() / 100.0}" }

@@ -128,6 +128,9 @@ priv fn find_namespace(text: str) -> Option<str> {
     .None
 }
 
+/// The packages from outside that `PARTS` name.
+priv const DIRECT: [str; 2] = ["http", "regex"]
+
 /// The repository's lock file without what only its other packages need.
 pub fn cut_lock(lock: str) -> str {
     let start = "    LockedDep {\n"
@@ -141,7 +144,7 @@ pub fn cut_lock(lock: str) -> str {
         blocks.push(lock[from..end].clone())
         from = end
     }
-    let needed: Vec<str> = ["http", "regex"]
+    let needed: Vec<str> = DIRECT.to_vec()
     let i: u64 = 0
     while i < needed.len() {
         for b in blocks {
@@ -151,7 +154,13 @@ pub fn cut_lock(lock: str) -> str {
         i += 1
     }
     let out = head
-    for b in blocks { if quoted_after(b, "name: ").any({ n => needed.contains(n) }) { out.push(b) } }
+    for b in blocks {
+        let names = quoted_after(b, "name: ")
+        if !names.any({ n => needed.contains(n) }) { continue }
+        if names.any({ n => DIRECT.any({ d => d == n }) }) { out.push(b); continue }
+        // Only a package that a member itself asks for has a tag to follow.
+        for line in b.split("\n") { if !line.trim().starts_with("ref: ") && !line.is_empty() { out.push("$line\n") } }
+    }
     out.push(lock[from..lock.len()])
     out
 }

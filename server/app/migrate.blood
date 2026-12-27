@@ -37,10 +37,9 @@ priv fn deploy(path: str) -> u8
 /// `deploy`, which decides. Opens the file read-only: a program replicating it may hold it open.
 priv fn pending(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let found: Option<Vec<str>> = try {
-        if !std.sys.Fs.exists(path)? { .None } else {
-            let db = bsqlite.Database.open(path)?
+        if !std.sys.Fs.exists(accounts.database_path(path)?)? { .None } else {
+            let db = accounts.open_db_to_read(path, 5000)?
             defer bsqlite.Database.close(move db)
-            db.set_busy_timeout(std.time.millis(5000))
             accounts.pending_migrations(accounts.migration_records(mut db)?, accounts.migrations())
         }
     } catch {
