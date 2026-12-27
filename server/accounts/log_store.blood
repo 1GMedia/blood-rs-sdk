@@ -108,6 +108,8 @@ pub linear struct LogStore {
     pub current: bsqlite.Database,
     pub dir: str,
     priv day: str,
+    /// The path of `main`.
+    priv database: str,
     /// For `main` alone.
     priv log: QueryLog,
 }
@@ -119,7 +121,7 @@ pub fn LogStore.open(database: str, dir: str, log: QueryLog = QueryLog {}) -> Lo
     errdefer bsqlite.Database.close(move main)
     let day = log_day(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
     let current = open_new_day(mut main, dir, day, log)?
-    LogStore { main, current, dir: dir.clone(), day, log }
+    LogStore { main, current, dir: dir.clone(), day, database: database.clone(), log }
 }
 
 /// Moves on to a new file when the UTC day has changed since the last call.
@@ -132,8 +134,14 @@ pub fn LogStore.roll(mut s: LogStore) needs { std.sys.Fs, std.sys.Clock, std.sys
     bsqlite.Database.close(move old)
 }
 
+/// Leaves both databases fit for the next message after one that failed.
+pub fn LogStore.recover(mut s: LogStore) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    account_db_at(log_file(s.dir, s.day)).recover(mut s.current)
+    account_db_at(s.database).recover(mut s.main)
+}
+
 pub fn LogStore.close(move s: LogStore) needs { std.sys.Fs } {
-    let LogStore { main, current, dir: _, day: _, log: _ } = move s
+    let LogStore { main, current, dir: _, day: _, database: _, log: _ } = move s
     bsqlite.Database.close(move current)
     bsqlite.Database.close(move main)
 }
@@ -172,11 +180,7 @@ priv fn open_new_day(mut main: bsqlite.Database, dir: str, day: str, log: QueryL
     }
     let db = open_account_db(path)?
     errdefer bsqlite.Database.close(move db)
-    let ran = try { create_day(mut db, floors)? }
-    if ran is .Err(e) {
-        db_rollback(mut db)
-        fail e
-    }
+    create_day(mut db, floors)?
     for name in floors.keys() {
         let floor = floors.get(name) ?? 0
         if floor <= 0 { continue }

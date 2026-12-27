@@ -50,17 +50,17 @@ pub fn ScoreAccount.is_ranked(a: ScoreAccount, now: std.time.Timestamp) -> bool 
 priv fn wall() -> std.time.Timestamp needs { std.sys.Clock } { std.time.Timestamp { ns: std.sys.Clock.wall().ns } }
 
 /// Updates every board, as one transaction. Does nothing for an account that is not ranked.
-pub fn update_hiscores(mut db: bsqlite.Database, log: QueryLog, game: GameData, account: ScoreAccount, player: SavedPlayer, profile: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+pub fn update_hiscores(mut db: bsqlite.Database, at: DbAt, log: QueryLog, game: GameData, account: ScoreAccount, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     if !account.is_ranked(wall()) { return }
-    let _ = db_run(mut db, "BEGIN IMMEDIATE", [])?
     try {
+        let _ = db_run(mut db, "BEGIN IMMEDIATE", [])?
         update_skills(mut db, log, account.id, player, profile)?
         update_extras_inside(mut db, log, game, account.id, player, profile)?
         let _ = db_run(mut db, "COMMIT", [])?
     } catch {
         e => {
-            db_rollback(mut db)
+            at.recover(mut db)
             fail e
         }
     }
@@ -68,16 +68,16 @@ pub fn update_hiscores(mut db: bsqlite.Database, log: QueryLog, game: GameData, 
 
 /// Updates the boards that also change while a player stays online: quest points, equipment, bank
 /// and iron men. Rows are written only when they change; all players online are saved in one burst.
-pub fn update_extras(mut db: bsqlite.Database, log: QueryLog, game: GameData, account: ScoreAccount, player: SavedPlayer, profile: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { bsqlite.Error } {
+pub fn update_extras(mut db: bsqlite.Database, at: DbAt, log: QueryLog, game: GameData, account: ScoreAccount, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     if !account.is_ranked(wall()) { return }
-    let _ = db_run(mut db, "BEGIN IMMEDIATE", [])?
     try {
+        let _ = db_run(mut db, "BEGIN IMMEDIATE", [])?
         update_extras_inside(mut db, log, game, account.id, player, profile)?
         let _ = db_run(mut db, "COMMIT", [])?
     } catch {
         e => {
-            db_rollback(mut db)
+            at.recover(mut db)
             fail e
         }
     }

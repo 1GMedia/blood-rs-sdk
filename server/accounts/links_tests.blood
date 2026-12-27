@@ -48,10 +48,13 @@ test "links: friend orders reach the server and its news come back" {
         defer std.sync.Channel.release(move news)
         let config = FriendLinkConfig { enabled: true, host: "127.0.0.1", port, node_id: 10, profile: "main" }
         scope {
-            let server = fork { try { run_friend_server(port, path, "main", QueryLog {})? } catch { _ => {} } }
+            let server = fork { try { run_friend_server(port, path, "main", QueryLog {})? } catch {
+                std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("friend server: $path: $kind")
+                e => std.sys.Stdio.eprintln("friend server: $e")
+            } }
             defer server.cancel()
-            std.time.sleep(std.time.millis(300))
-            let client = fork { try { run_friend_link(config, orders, news)? } catch { _ => {} } }
+            wait_for_server(port)?
+            let client = fork { try { run_friend_link(config, orders, news)? } catch { e => std.sys.Stdio.eprintln("friend link: $e") } }
             defer {
                 orders.close()
                 client.join_ok()
