@@ -1,0 +1,334 @@
+/// Records what a player's save says on the boards of the hiscores.
+namespace accounts
+
+/// The board of quest points in `hiscore`, whose other types are a skill's number plus one.
+pub const QUEST_POINTS_TYPE: i64 = 100
+/// Skill 19 was never made.
+priv const UNUSED_STAT: u64 = 19
+priv const LEAST_RANKED_LEVEL: i32 = 15
+/// Worn there: arrows and other ammunition, which the equipment board leaves out.
+priv const AMMO_SLOT: u64 = 13
+
+/// The game's configs that saves and boards need.
+pub struct GameData {
+    pub invs: rscache.Configs<rscache.InvType>
+    pub objs: rscache.Configs<rscache.ObjType>
+    pub varps: rscache.Configs<rscache.VarPlayerType>
+}
+
+/// Reads the packed configs in `dir`, normally `data/pack`.
+pub fn GameData.load(dir: str, members: bool) -> GameData needs { std.sys.Fs } fails { std.sys.IoError, rscache.CacheError } {
+    let jag = rscache.load_jag("$dir/client/config")?
+    let params: rscache.Configs<rscache.ParamType> = rscache.load_configs(dir)?
+    let objs: rscache.Configs<rscache.ObjType> = rscache.load_split_configs(dir, jag)?
+    rscache.finish_objs(mut objs, params, members)?
+    GameData { objs, invs: rscache.load_configs(dir)?, varps: rscache.load_split_configs(dir, jag)? }
+}
+
+/// Whether quest points reach the saves, and so the hiscores.
+pub fn GameData.keeps_quest_points(g: GameData) -> bool {
+    let qp = g.varps.by_name("qp") ?? return false
+    qp.scope == rscache.SCOPE_PERM
+}
+
+/// The account a save belongs to.
+pub struct ScoreAccount {
+    pub id: i64
+    pub staff_level: i64 = 0
+    pub banned_until: Option<std.time.Timestamp> = .None
+}
+
+/// Moderators and banned players are not ranked.
+pub fn ScoreAccount.is_ranked(a: ScoreAccount, now: std.time.Timestamp) -> bool {
+    if a.staff_level > 1 { return false }
+    match a.banned_until {
+        .Some(until) => until.ns < now.ns,
+        .None => true,
+    }
+}
+
+priv fn wall() -> std.time.Timestamp needs { std.sys.Clock } { std.time.Timestamp { ns: std.sys.Clock.wall().ns } }
+
+/// Updates every board, as one transaction. Does nothing for an account that is not ranked.
+pub fn update_hiscores(mut db: bsqlite.Database, game: GameData, account: ScoreAccount, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !account.is_ranked(wall()) { return }
+    let _ = db_run(mut db, "BEGIN IMMEDIATE", [])?
+    try {
+        update_skills(mut db, account.id, player, profile)?
+        update_extras_inside(mut db, game, account.id, player, profile)?
+        let _ = db_run(mut db, "COMMIT", [])?
+    } catch {
+        e => {
+            db_rollback(mut db)
+            fail e
+        }
+    }
+}
+
+/// Updates the boards that also change while a player stays online: quest points, equipment, bank
+/// and iron men. Rows are written only when they change; all players online are saved in one burst.
+pub fn update_extras(mut db: bsqlite.Database, game: GameData, account: ScoreAccount, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !account.is_ranked(wall()) { return }
+    let _ = db_run(mut db, "BEGIN IMMEDIATE", [])?
+    try {
+        update_extras_inside(mut db, game, account.id, player, profile)?
+        let _ = db_run(mut db, "COMMIT", [])?
+    } catch {
+        e => {
+            db_rollback(mut db)
+            fail e
+        }
+    }
+}
+
+priv fn update_extras_inside(mut db: bsqlite.Database, game: GameData, id: i64, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    update_quest_points(mut db, game, id, player, profile)?
+    update_outfit(mut db, game, id, player, profile)?
+    update_bank(mut db, game, id, player, profile)?
+    update_ironman(mut db, id, player, profile)?
+}
+
+/// When a level was reached: playtime in ticks and in milliseconds, and logins until then.
+@derive(Copy)
+priv struct Reached {
+    priv ticks: i64
+    priv ms: i64
+    priv relogs: i64
+}
+
+/// Logins that were made before saves counted them.
+priv fn earlier_relogs(mut db: bsqlite.Database, id: i64, profile: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut db, "SELECT relogs FROM account_relogs WHERE account_id = ? AND profile = ?", [.Int(id), sql_text(profile)])?
+    if rows.len() == 0 { 0 } else { cell_int(rows, 0, 0) }
+}
+
+/// Equal levels are ranked by who got there first, so a row keeps its stamp until the level changes:
+/// playing on must not push a player down. A stamp of zero ticks is missing, and the playtime at
+/// logout stands in; zero relogs beside a real stamp is a real count.
+priv fn stamp(player: SavedPlayer, ticks: i32, ms: i64, relogs: i32) -> Reached {
+    Reached {
+        ticks: if ticks != 0 { ticks.to_i64() } else { player.playtime.to_i64() }
+        ms: if ms != 0 { ms } else { player.playtime_ms }
+        relogs: if ticks != 0 { relogs.to_i64() } else { player.relogs.to_i64() }
+    }
+}
+
+priv fn update_skills(mut db: bsqlite.Database, id: i64, player: SavedPlayer, profile: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let earlier = earlier_relogs(mut db, id, profile)?
+    let xp: i64 = 0
+    let level: i64 = 0
+    let ticks: i32 = 0
+    let ms: i64 = 0
+    let relogs: i32 = 0
+    for i in 0..STATS {
+        if i == UNUSED_STAT { continue }
+        xp += player.xp[i].to_i64()
+        level += player.base_levels[i].to_i64()
+        ticks = std.num.max(ticks, player.level_playtime[i])
+        ms = std.num.max(ms, player.level_playtime_ms[i])
+        relogs = std.num.max(relogs, player.level_relogs[i])
+    }
+    // The total level was reached with the latest level of any skill.
+    put_score(mut db, "hiscore_large", id, profile, 0, level, xp, stamp(player, ticks, ms, relogs), earlier)?
+    for i in 0..STATS {
+        if i == UNUSED_STAT || player.base_levels[i] < LEAST_RANKED_LEVEL { continue }
+        let reached = stamp(player, player.level_playtime[i], player.level_playtime_ms[i], player.level_relogs[i])
+        put_score(mut db, "hiscore", id, profile, i.to_i64() + 1, player.base_levels[i].to_i64(), player.xp[i].to_i64(), reached, earlier)?
+    }
+}
+
+priv fn put_score(mut db: bsqlite.Database, table: str, id: i64, profile: str, kind: i64, level: i64, xp: i64, at: Reached, earlier: i64)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let who = "account_id = ? AND type = ? AND profile = ?"
+    let rows = db_query(mut db, "SELECT level, value FROM $table WHERE $who", [.Int(id), .Int(kind), sql_text(profile)])?
+    if rows.len() == 0 {
+        let _ = db_run(mut db, "INSERT INTO $table (account_id, profile, type, level, value, playtime, playtime_ms, relogs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [.Int(id), sql_text(profile), .Int(kind), .Int(level), .Int(xp), .Int(at.ticks), .Int(at.ms), .Int(at.relogs + earlier)])?
+        return
+    }
+    let (old_level, old_xp) = (cell_int(rows, 0, 0), cell_int(rows, 0, 1))
+    if old_level == level && old_xp == xp { return }
+    let now = sql_text(db_date(wall()))
+    let _ = if old_level == level {
+        db_run(mut db, "UPDATE $table SET value = ?, date = ? WHERE $who", [.Int(xp), now, .Int(id), .Int(kind), sql_text(profile)])?
+    } else {
+        db_run(mut db, "UPDATE $table SET level = ?, value = ?, playtime = ?, playtime_ms = ?, relogs = ?, date = ? WHERE $who",
+            [.Int(level), .Int(xp), .Int(at.ticks), .Int(at.ms), .Int(at.relogs + earlier), now, .Int(id), .Int(kind), sql_text(profile)])?
+    }
+}
+
+priv fn update_quest_points(mut db: bsqlite.Database, game: GameData, id: i64, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let points = player.var(game.varps.id_of("qp")).to_i64()
+    if points < 1 { return }
+    let at = Reached { ticks: player.playtime.to_i64(), ms: player.playtime_ms, relogs: player.relogs.to_i64() }
+    put_score(mut db, "hiscore", id, profile, QUEST_POINTS_TYPE, points, points, at, earlier_relogs(mut db, id, profile)?)?
+}
+
+priv fn update_ironman(mut db: bsqlite.Database, id: i64, player: SavedPlayer, profile: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let _ = db_run(mut db, "INSERT INTO account_ironman (account_id, profile, ironman, disqualified_reason, pvp_xp, shop_advantage_gp) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (profile, account_id) DO UPDATE SET ironman = ?3, disqualified_reason = ?4, pvp_xp = ?5, shop_advantage_gp = ?6, updated_at = ?7 WHERE ironman <> ?3 OR disqualified_reason <> ?4 OR pvp_xp <> ?5 OR shop_advantage_gp <> ?6", [
+        .Int(id), sql_text(profile), .Int(if player.ironman { 1 } else { 0 }), sql_text(player.iron_loss.name()),
+        .Int(player.pvp_xp.to_i64()), .Int(player.shop_advantage.to_i64()), sql_text(db_date(wall())),
+    ])?
+}
+
+priv fn slots_of(player: SavedPlayer, type_id: i32) -> Vec<Option<SavedObj>> {
+    for inv in player.invs { if inv.type_id == type_id { return inv.slots.clone() } }
+    []
+}
+
+/// Writes a board of items when its row changed. An empty list is stored only over an older row.
+priv fn put_items(mut db: bsqlite.Database, table: str, id: i64, profile: str, value: i64, items: str, appearance: Option<str>)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let look = if appearance is .Some(_) { "appearance" } else { "NULL" }
+    let rows = db_query(mut db, "SELECT value, items, $look FROM $table WHERE account_id = ? AND profile = ?", [.Int(id), sql_text(profile)])?
+    if rows.len() > 0 {
+        if cell_int(rows, 0, 0) == value && cell_text(rows, 0, 1) == items && cell_text_opt(rows, 0, 2) == appearance { return }
+        let _ = db_run(mut db, "UPDATE $table SET value = ?, items = ?, date = ? WHERE account_id = ? AND profile = ?",
+            [.Int(value), sql_text(items), sql_text(db_date(wall())), .Int(id), sql_text(profile)])?
+    } else {
+        if items == "[]" { return }
+        let _ = db_run(mut db, "INSERT INTO $table (account_id, profile, value, items) VALUES (?, ?, ?, ?)",
+            [.Int(id), sql_text(profile), .Int(value), sql_text(items)])?
+    }
+    if appearance is .Some(text) {
+        let _ = db_run(mut db, "UPDATE $table SET appearance = ? WHERE account_id = ? AND profile = ?", [sql_text(text), .Int(id), sql_text(profile)])?
+    }
+}
+
+priv fn obj_name(obj: rscache.ObjType) -> str {
+    let name = obj.name.clone() ?? ""
+    json_quote(if name.is_empty() { "obj_${obj.id}" } else { name })
+}
+
+/// The worth of what the player wears. A stack of throwing weapons counts as one item.
+priv fn update_outfit(mut db: bsqlite.Database, game: GameData, id: i64, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let worn = slots_of(player, game.invs.id_of("worn"))
+    let items: Vec<str> = []
+    let total: i64 = 0
+    for slot in 0..worn.len() {
+        if slot == AMMO_SLOT { continue }
+        let item = worn[slot] ?? continue
+        let obj = game.objs.get(item.id) ?? continue
+        items.push("{\"id\":${item.id},\"name\":${obj_name(obj)},\"value\":${obj.cost}}")
+        total += obj.cost.to_i64()
+    }
+    if items.is_empty() { return }
+    put_items(mut db, "hiscore_outfit", id, profile, total, "[${std.text.join(items, ",")}]", .Some(outfit_look(game, player)))?
+}
+
+/// The outfit as it is drawn on the player, for the pictures on the equipment board: twelve body
+/// slots, each 0 for nothing, 256 and up for an identity kit or 512 and up for a worn item. What an
+/// item covers is worked out here because the web pages do not load item configs.
+pub fn outfit_look(game: GameData, player: SavedPlayer) -> str {
+    let worn = slots_of(player, game.invs.id_of("worn"))
+    let hidden: Vec<i32> = []
+    for slot in worn {
+        let item = slot ?? continue
+        let obj = game.objs.get(item.id) ?? continue
+        hidden.push(obj.wearpos2)
+        hidden.push(obj.wearpos3)
+    }
+    let slots: Vec<str> = []
+    for i in 0u64..12 {
+        let item: Option<SavedObj> = if i < worn.len() { worn[i] } else { .None }
+        let value = if hidden.contains(i.to_i32()) { 0 } else if item is .Some(obj) { 512 + obj.id } else { kit_at(player, i) }
+        slots.push("$value")
+    }
+    let colors = std.text.join(["$c" for c in player.colors], ",")
+    "{\"gender\":${player.gender},\"colors\":[$colors],\"slots\":[${std.text.join(slots, ",")}]}"
+}
+
+/// What an uncovered body slot shows.
+priv fn kit_at(player: SavedPlayer, slot: u64) -> i32 {
+    let part: u64 = match slot {
+        8 => 0
+        11 => 1
+        4 => 2
+        6 => 3
+        9 => 4
+        7 => 5
+        10 => 6
+        _ => return 0
+    }
+    if player.body[part] == -1 { 0 } else { 256 + player.body[part] }
+}
+
+priv struct BankRow {
+    priv value: i64
+    priv text: str
+}
+
+priv fn update_bank(mut db: bsqlite.Database, game: GameData, id: i64, player: SavedPlayer, profile: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows: Vec<BankRow> = []
+    let total: i64 = 0
+    for slot in bank_of(game, player) {
+        let item = slot ?? continue
+        let obj = game.objs.get(item.id) ?? continue
+        let value = obj.cost.to_i64() * item.count.to_i64()
+        rows.push(BankRow { value, text: "{\"id\":${item.id},\"name\":${obj_name(obj)},\"value\":$value,\"count\":${item.count}}" })
+        total = total.saturating_add(value)
+    }
+    rows.sort_by { a, b => b.value.cmp(a.value) }
+    // An emptied bank must replace what was ranked before, or withdrawn items stay on the board.
+    put_items(mut db, "hiscore_bank", id, profile, total, "[${std.text.join([r.text.clone() for r in rows], ",")}]", .None)?
+}
+
+/// The bank as the player finds it on logging in: items that a trade or a duel held go back to the
+/// backpack while it has room, and then to the bank.
+pub fn bank_of(game: GameData, player: SavedPlayer) -> Vec<Option<SavedObj>> {
+    let bank_id = game.invs.id_of("bank")
+    let bank = sized(game, player, bank_id)
+    let pack_id = game.invs.id_of("inv")
+    let pack = sized(game, player, pack_id)
+    for item in player.recovery {
+        let obj = game.objs.get(item.id) ?? continue
+        let left = item.count - add_obj(mut pack, item.id, item.count, obj.stackable)
+        if left <= 0 { continue }
+        let plain = if obj.certtemplate != -1 { obj.certlink } else { item.id }
+        let _ = add_obj(mut bank, plain, left, true)
+    }
+    bank
+}
+
+priv fn sized(game: GameData, player: SavedPlayer, type_id: i32) -> Vec<Option<SavedObj>> {
+    let have = slots_of(player, type_id)
+    if !have.is_empty() { return have }
+    let kind = game.invs.get(type_id) ?? return []
+    [.None for _ in 0..kind.size]
+}
+
+/// Adds as many of an item as fit and says how many did.
+priv fn add_obj(mut slots: Vec<Option<SavedObj>>, id: i32, count: i32, stack: bool) -> i32 {
+    if count <= 0 { return 0 }
+    if stack {
+        for i in 0..slots.len() {
+            if slots[i] is .Some(have) && have.id == id {
+                let fits = std.num.min(count, i32.MAX - have.count)
+                slots[i] = .Some(SavedObj { id, count: have.count + fits })
+                return fits
+            }
+        }
+        for i in 0..slots.len() {
+            if slots[i] is .None {
+                slots[i] = .Some(SavedObj { id, count })
+                return count
+            }
+        }
+        return 0
+    }
+    let done: i32 = 0
+    for i in 0..slots.len() {
+        if done >= count { break }
+        if slots[i] is .None {
+            slots[i] = .Some(SavedObj { id, count: 1 })
+            done += 1
+        }
+    }
+    done
+}
