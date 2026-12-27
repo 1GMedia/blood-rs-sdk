@@ -1,0 +1,25 @@
+namespace rscache
+
+/// The checksums a client compares with its own archives before it logs in.
+pub struct CacheCrcs {
+    /// The body of the `/crc` reply: nine checksums and a check on them.
+    pub bytes: Vec<u8>
+    /// A checksum of the nine, which a login repeats.
+    pub sum: u32
+}
+
+priv const ARCHIVE_COUNT: u64 = 9
+
+@overflow(wrap)
+pub fn CacheCrcs.new(cache: rsio.FileStream) -> CacheCrcs {
+    let out = std.bytes.Bytes.new()
+    let check: u32 = 1234
+    for i in 0..ARCHIVE_COUNT {
+        let crc = if cache.read(0, i) is .Some(jag) { std.hash.crc32(jag) } else { 0 }
+        out.push_u32_be(crc)
+        check = (check << 1) + crc
+    }
+    let sum = std.hash.crc32(out)
+    out.push_u32_be(check)
+    CacheCrcs { bytes: std.bytes.Bytes.into_vec(move out), sum }
+}

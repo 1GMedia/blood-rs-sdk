@@ -1,0 +1,79 @@
+namespace rscache
+
+/// Chat characters, most common first. The first 13 pack into four bits and the rest into eight.
+priv const ALPHABET: [u8; 61] = [
+    ' ', 'e', 't', 'a', 'o', 'i', 'h', 'n', 's', 'r', 'd', 'l', 'u', 'm',
+    'w', 'c', 'y', 'f', 'g', 'p', 'b', 'v', 'k', 'x', 'j', 'q', 'z',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    ' ', '!', '?', '.', ',', ':', ';', '(', ')', '-',
+    '&', '*', '\\', '\'', '@', '#', '+', '=', 163, '$', '%', '"', '[', ']',
+]
+
+/// Every chat packet has a one-byte length, so packed text and the fields around it must stay
+/// under 256 bytes, however many characters the server allows.
+priv const MAX_PACKED_NIBBLES: u64 = 480
+
+/// Reads `length` bytes of packed chat, stopping after `max_chars` characters.
+pub fn unpack_words(mut p: rsio.Packet, length: u64, max_chars: u64) -> str {
+    let out: Vec<u8> = []
+    let carry: Option<u64> = .None
+    for _ in 0..length {
+        if out.len() >= max_chars { break }
+        let b = p.g1().to_u64()
+        for nibble in [b >> 4, b & 0xf] {
+            if carry is .Some(high) {
+                out.push(ALPHABET[(high << 4) + nibble - 195])
+                carry = .None
+            } else if nibble < 13 {
+                out.push(ALPHABET[nibble])
+            } else {
+                carry = .Some(nibble)
+            }
+        }
+    }
+    rscache.to_sentence_case(rsio.latin1_to_str(out))
+}
+
+/// Writes `text` packed. Characters outside the chat alphabet become spaces.
+pub fn pack_words(mut p: rsio.Packet, text: str, max_chars: u64) {
+    let nibbles: Vec<u64> = []
+    let count: u64 = 0
+    for c in text.chars() {
+        if count >= max_chars { break }
+        count += 1
+        let code = alphabet_index(c)
+        let size: u64 = if code < 13 { 1 } else { 2 }
+        if nibbles.len() + size > MAX_PACKED_NIBBLES { break }
+        if code < 13 {
+            nibbles.push(code)
+        } else {
+            nibbles.push((code + 195) >> 4)
+            nibbles.push((code + 195) & 0xf)
+        }
+    }
+    if nibbles.len() % 2 == 1 { nibbles.push(0) }
+    for i in 0..nibbles.len() / 2 { p.p1((nibbles[i * 2] << 4 | nibbles[i * 2 + 1]).to_i32()) }
+}
+
+priv fn alphabet_index(c: u32) -> u64 {
+    let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    for i in 0..ALPHABET.len() { if ALPHABET[i].to_u32() == low { return i } }
+    0
+}
+
+/// Lower case, with a capital at the start and after each `.` and `!`.
+pub fn to_sentence_case(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let start = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if start && c >= 'a' && c <= 'z' {
+            c -= 32
+            start = false
+        }
+        if c == '.' || c == '!' { start = true }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
