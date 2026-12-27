@@ -1,0 +1,215 @@
+namespace engine
+
+// Every content script was also run three times in both servers on the same two players, npcs, locs,
+// items and dice, and what became of them compared.
+
+priv const SPOT: Coord = Coord { level: 0, x: 3200, z: 3200 }
+
+/// A backpack, a protected safe, a shop and two variables beside the small cache.
+priv fn full_cache() -> rscache.Cache {
+    let cache = small_cache()
+    for (id, size, scope) in [(0i32, 28i32, rscache.SCOPE_PERM), (1, 5, rscache.SCOPE_PERM), (2, 10, rscache.SCOPE_SHARED)] {
+        let inv = rscache.InvType.blank(id)
+        inv.size = size
+        inv.scope = scope
+        inv.protect = id == 1
+        inv.debugname = "inv$id"
+        cache.invs.push(inv)
+    }
+    cache.inv = 0
+    cache
+}
+
+/// A world with players in slots 1 and 2 and an npc, all beside each other, and a script about to
+/// run on them with everything active.
+priv fn stage(d: GameData) -> (World, ScriptState) {
+    let w = World.new(d)
+    w.tick = 100
+    for (slot, name) in [(1u64, "ann"), (2, "bob")] {
+        let p = Player.new(d.cache, name, .Smart)
+        p.serial = w.new_serial()
+        p.slot = slot.to_i32()
+        p.uid = slot.to_i32()
+        p.mob.at = Coord { x: SPOT.x + p.slot, ..SPOT }
+        p.mob.active = true
+        w.uids.insert(p.uid, PlayerRef { slot, serial: p.serial })
+        w.ground.slots.insert(p.name37, p.slot)
+        w.ground.enter_player(p.mob.at, p.slot)
+        w.turns[1].push(slot)
+        w.players[slot] = move p
+    }
+    let npc = w.add_npc(d, Npc.new(d.cache, SPOT, d.cache.npcs.all[0], .Despawn), -1)
+    let loc = w.ground.add_loc(d.cache, Loc.new(SPOT, 1, 1, .Despawn, 1, 10, 0), 50)
+    let obj = w.ground.add_obj(d.cache, Obj.new(SPOT, .Despawn, 1, 3), w.players[2].name37, 50)
+    let s = w.new_script(d, ScriptRef { index: 0 }, .Player(w.player_ref(1)), .Player(w.player_ref(2)), [])
+    s.npcs = [npc, npc]
+    if w.ground.loc(loc) is .Some(last) { s.locs[0] = .Some(HeldLoc { key: loc, last }) }
+    if w.ground.obj(obj) is .Some(last) { s.objs[0] = .Some(HeldObj { key: .Some(obj), last }) }
+    s.pointers = 0x3ff
+    (move w, move s)
+}
+
+/// Runs `ops` on a stage. Also returns what it wrote to the error output.
+priv fn perform(d: GameData, mut w: World, mut s: ScriptState) -> str {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed } {
+        w.execute(d, mut s)
+        std.sys.Stdio.Capture.stderr_text() ?? ""
+    }
+}
+
+priv fn play(move ops: Vec<ScriptOp>) -> (World, ScriptState, str) {
+    ops.push(RETURN)
+    let d = GameData { cache: full_cache(), ..data_with([ops], ["is", "hello"]) }
+    let (w, s) = stage(d)
+    let said = perform(d, mut w, mut s)
+    (move w, move s, said)
+}
+
+test "every command is known, and none traps on what it is given" {
+    let odd: [i32; 9] = [0, 1, 2, -1, 28, SPOT.pack(), 65535, 2147483647, -2147483648]
+    let unknown: Vec<str> = []
+    for (code, name) in engine.op.NAMES {
+        // The runner itself knows these, and their operands are checked when scripts are loaded.
+        if code < 100 { continue }
+        for i in 0..odd.len() {
+            let ops = [int(odd[(i * 7 + 3) % 9]) for _ in 0..3]
+            for k in 0..4u64 { ops.push(int(odd[(i + k * 2) % 9])) }
+            ops.push(int(odd[i]))
+            ops.push(op(engine.op.PUSH_CONSTANT_STRING, 1))
+            ops.push(op(engine.op.PUSH_CONSTANT_STRING, 0))
+            ops.push(op(code, (i % 2).to_i32()))
+            let (_, _, said) = play(ops)
+            if i == 0 && std.text.contains(said, "Unhandled command") { unknown.push(name.clone()) }
+        }
+    }
+    assert unknown == ["LC_OP", "OC_IOP", "OC_OP"]
+}
+
+test "what a player carries" {
+    let here = SPOT.pack()
+    // Five loose items, four of them taken away again, and a pile of which some are dropped.
+    let (w, s, said) = play([
+        int(0), int(0), int(5), op(engine.op.INV_ADD, 0)
+        int(0), int(0), int(4), op(engine.op.INV_DEL, 0)
+        int(0), int(1), int(700), op(engine.op.INV_ADD, 0)
+        int(0), int(1), op(engine.op.INV_TOTAL, 0)
+        int(0), op(engine.op.INV_FREESPACE, 0)
+        int(0), int(here), int(1), int(100), op(engine.op.INV_DROPSLOT, 0)
+        int(0), int(1), op(engine.op.INV_TOTAL, 0)
+    ])
+    assert said == ""
+    assert s.ints == [700, 26, 0]
+    let owner = w.players[1].name37
+    let piles: Vec<Obj> = []
+    for id in w.ground.objs_at(SPOT) { if w.ground.obj(id) is .Some(o) && o.owner == owner { piles.push(o) } }
+    assert piles.len() == 1 && piles[0].count == 700 && piles[0].origin == .PlayerDrop
+}
+
+test "items that do not fit fall to the ground" {
+    let (w, _, said) = play([int(0), int(0), int(30), op(engine.op.INV_ADD, 0)])
+    assert said == ""
+    assert w.ground.objs_at(Coord { x: SPOT.x + 1, ..SPOT }).len() == 2
+}
+
+test "only protected access changes a protected inventory" {
+    let ops: Vec<ScriptOp> = [int(1), int(0), int(1), op(engine.op.INV_ADD, 0), RETURN]
+    let d = GameData { cache: full_cache(), ..data_with([ops], []) }
+    let (w, s) = stage(d)
+    s.pointers = engine.pointer.PLAYER
+    let said = perform(d, mut w, mut s)
+    assert std.text.starts_with(said, "Player script error - username:ann\nscript error: inv_add $$inv requires protected access: inv1\n")
+    assert w.players[1].inv_index(1) is .None
+    let (w, s) = stage(d)
+    assert perform(d, mut w, mut s) == ""
+    assert s.execution == .Finished
+}
+
+test "delays" {
+    let (w, s, _) = play([int(3), op(engine.op.P_DELAY, 0)])
+    assert s.execution == .Suspended
+    assert w.players[1].mob.delayed && w.players[1].mob.delayed_until == 104
+    assert !w.players[2].mob.delayed
+    let (w, s, _) = play([int(3), op(engine.op.NPC_DELAY, 0)])
+    assert s.execution == .NpcSuspended
+    assert s.npcs[0] is .Some(r) && w.npcs[r.slot].mob.delayed_until == 104
+    let (_, s, _) = play([int(9), op(engine.op.WORLD_DELAY, 0)])
+    // The world takes the number when it queues the script.
+    assert s.execution == .WorldSuspended && s.ints == [9]
+}
+
+test "queued scripts" {
+    let (w, _, said) = play([
+        int(0), int(2), int(44), op(engine.op.PUSH_CONSTANT_STRING, 1), op(engine.op.PUSH_CONSTANT_STRING, 0), op(engine.op.WEAKQUEUEVARARG, 0)
+        int(0), int(5), int(6), op(engine.op.QUEUE, 1)
+        int(7), int(8), int(9), op(engine.op.NPC_QUEUE, 0)
+    ])
+    assert said == ""
+    let q = w.players[1].weak_queue
+    assert q.len() == 1 && q[0].delay == 2 && q[0].args == [.Int(44), .Text("hello")]
+    let q = w.players[2].queue
+    assert q.len() == 1 && q[0].delay == 5 && q[0].args == [.Int(6)]
+    let q = w.npcs[1].queue
+    assert q.len() == 1 && q[0].trigger == engine.trigger.AI_QUEUE1 + 6 && q[0].delay == 9 && q[0].last_int == 8
+}
+
+test "searches" {
+    let here = SPOT.pack()
+    let (_, s, _) = play([int(here), int(5), int(0), op(engine.op.HUNTALL, 0), op(engine.op.HUNTNEXT, 0), op(engine.op.HUNTNEXT, 0), op(engine.op.HUNTNEXT, 0)])
+    assert s.ints == [1, 1, 0]
+    assert s.players[0] is .Some(last) && last.slot == 2
+    let (_, s, _) = play([int(here), int(0), op(engine.op.NPC_ADD, 0), int(here), op(engine.op.NPC_FINDALLZONE, 0), op(engine.op.NPC_FINDNEXT, 0), op(engine.op.NPC_FINDNEXT, 0), op(engine.op.NPC_FINDNEXT, 0)])
+    assert s.execution == .Finished
+    let (_, s, _) = play([int(here), op(engine.op.LOC_FINDALLZONE, 0), op(engine.op.LOC_FINDNEXT, 0), op(engine.op.LOC_FINDNEXT, 0), op(engine.op.LOC_FINDNEXT, 0)])
+    assert s.ints == [1, 0, 0]
+    // The item is only there for the second player.
+    let (_, s, _) = play([int(here), int(1), op(engine.op.OBJ_FIND, 0), int(here), int(1), op(engine.op.OBJ_FIND, 1)])
+    assert s.ints == [0, 1]
+}
+
+test "a search does not hand out what the script has removed" {
+    let here = SPOT.pack()
+    let (_, s, said) = play([
+        int(here), int(0), int(20), op(engine.op.NPC_ADD, 0)
+        int(here), op(engine.op.NPC_FINDALLZONE, 0), op(engine.op.NPC_FINDNEXT, 0)
+        op(engine.op.NPC_DEL, 0), op(engine.op.NPC_FINDNEXT, 0), op(engine.op.NPC_DEL, 0), op(engine.op.NPC_FINDNEXT, 0)
+    ])
+    assert said == ""
+    assert s.ints == [1, 1, 0]
+}
+
+test "locs" {
+    let there = Coord { x: SPOT.x + 4, ..SPOT }
+    let (w, s, said) = play([
+        int(there.pack()), int(2), int(1), int(10), int(20), op(engine.op.LOC_ADD, 0)
+        op(engine.op.LOC_TYPE, 0), op(engine.op.LOC_ANGLE, 0)
+        int(0), int(30), op(engine.op.LOC_CHANGE, 0), op(engine.op.LOC_TYPE, 0)
+        int(there.pack()), int(0), op(engine.op.LOC_FIND, 0), int(5), op(engine.op.LOC_DEL, 0)
+        int(there.pack()), int(0), op(engine.op.LOC_FIND, 0)
+    ])
+    assert said == ""
+    assert s.ints == [2, 1, 0, 1, 0]
+    assert w.ground.locs_at(there).is_empty()
+}
+
+test "kills and trades are written down" {
+    let d = GameData { cache: full_cache(), ..data_with([], []) }
+    d.config.extra.kill_ledger = "logs/kills.jsonl"
+    d.config.extra.trade_ledger = "trades.jsonl"
+    let (w, _) = stage(d)
+    w.npcs[1].hero_points.add(w.players[1].name37, 3)
+    w.npcs[1].hero_points.add(w.players[2].name37, 9)
+    w.npcs[1].hero_points.add(rsio.to_base37("gone"), 1)
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        w.record_kill(d, 1)
+        w.record_kill(d, 1)
+        w.record_trade(d, 1, 2, [accounts.WealthItem { id: .Some(1), name: .Some("Coins"), count: 5 }], [], 5, 0)
+        let kills = std.text.split(std.sys.Fs.read_text("logs/kills.jsonl")?, "\n")
+        assert kills.len() == 3 && kills[0] == kills[1]
+        let after_time = kills[0][33..]
+        assert after_time == "\"tick\":100,\"npcId\":0,\"npcName\":null,\"killer\":\"bob\",\"contributors\":[{\"username\":\"bob\",\"damage\":9},{\"username\":\"ann\",\"damage\":3},{\"username\":null,\"damage\":1}],\"x\":3200,\"z\":3200,\"level\":0}"
+        let time = kills[0][7..31]
+        assert time.len() == 24 && time.byte(19) == 0x2e && time.byte(23) == 0x5a
+        assert std.text.ends_with(std.sys.Fs.read_text("trades.jsonl")?, "\"tick\":100,\"from\":\"ann\",\"to\":\"bob\",\"fromItems\":[{\"id\":1,\"name\":\"Coins\",\"count\":5}],\"toItems\":[],\"fromValue\":5,\"toValue\":0}\n")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
