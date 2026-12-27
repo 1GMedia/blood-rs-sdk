@@ -13,9 +13,18 @@ priv fn public_file(config: Config, ask: Ask) -> Option<http.Response> needs { s
     if ask.path.starts_with("/client/") { candidates.push("${config.webclient_out}/standard/${ask.path[8..]}") }
     if ask.path.starts_with("/bot/") { candidates.push("${config.webclient_out}/bot/${ask.path[5..]}") }
     for path in candidates {
-        if read_file(path) is .Some(bytes) { return .Some(http.Response.bytes(200, bytes).with_content_type(site_mime(ask.path))) }
+        if read_file(path) is .Some(bytes) { return .Some(file_reply(path, bytes, site_mime(ask.path))) }
     }
     .None
+}
+
+/// A file as an answer. Those a browser would not show by itself carry the name to save them under.
+priv fn file_reply(path: str, move bytes: Vec<u8>, content_type: str) -> http.Response {
+    let r = http.Response.bytes(200, move bytes).with_content_type(content_type)
+    if content_type != "application/javascript" && content_type != "application/octet-stream" && content_type != "application/zip" { return r }
+    let tail = path[(path.rfind("/") ?? 0)..]
+    let name = tail.strip_prefix("/") ?? tail
+    (move r).with_header("Content-Disposition", "filename=\"$name\"")
 }
 
 /// Whether a path could name something outside the directory it is looked up in.
