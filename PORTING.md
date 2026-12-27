@@ -19,6 +19,7 @@ same commit that finishes the replacement.
 | `setup` | `server/setup` | engine `src/setup.ts`, `view/setup.ejs` |
 | `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
 | `sdk` | `sdk` | `sdk` |
+| `sdk.live` | `sdk/live` | the scripts in `sdk/test` that drive a live server |
 | `gateway` | `server/gateway` | `server/gateway` |
 | `rsmcp` | `mcp` | `mcp` |
 | `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
@@ -207,3 +208,32 @@ reference output. Print reference values from the original code and put them in 
     `bench/network-hotpaths.ts`, the parts on `ClientSocket` and on a player's zones are not ported.
 - `setup` offers no MySQL and so no multi-world preset. Its page is drawn by the server and needs no script.
   It refuses a form that another site sends, does not show MySQL's password, and keeps whole numbers only.
+- `sdk`:
+  - One type `sdk.Bot` replaces `BotSDK` and `BotActions`. Actions that see a task through return an
+    `Outcome` with the original's reasons. `Halt` ends a program when the connection is gone, the time is
+    over, or the script says so (`Halt.Stopped`).
+  - Name patterns are strings: regular expressions without regard to case. A target is always given, and
+    `""` means any where the original took none.
+  - `interact_loc`, `interact_npc` and `smith_at_anvil` take no option numbers or component ids. The
+    `send_` calls do.
+  - Waits return `false` or `.None` when their time is up, where the original threw an error. Without a
+    connection they fail at once if none can come back.
+  - The world map is read when a bot first looks for a way, from `RS_MAP_FILE` or
+    `sdk/collision-data.json` in this folder or one above it.
+  - `trade_if` and `serve_trades_until` take the rule for accepting as an argument. `Served.trades` replaces
+    the callback `onTrade`. A trade that opens with another player than the one asked for is turned down.
+  - Crafting finds what was made by comparing the inventory before and after, not by the item's name. An
+    unknown product of the anvil has the reason `unknown_product`, not `level_too_low`.
+  - `unequip_item` waits until the item is in the inventory, and `wait_for_idle` until the character stood
+    still for a whole tick. `navigate_dialog` names the choice it didn't find.
+  - A bot does one thing at a time, so the exchange has no reason `busy`. A connection that is lost in the
+    middle of an exchange command gives `is_unknown`.
+  - When the client refuses an action, its own reason is passed on.
+- `sdk.live` replaces the 52 scripts of `sdk/test` that drive a live server:
+  - One program plays scenes from a table. The characters run in the lite client, not in Puppeteer.
+  - `pathfinding` includes `long-distance-navigation`, and `sdk/real_map_tests.blood` replaces
+    `pathfinding-local`. The scenes `trade` and `grand-exchange` are new.
+  - Some scenes expect what this game does, not what the old scripts said. The Zanaris market is left out, as
+    its door opens to nobody without a diamond. An attack on a chicken from outside its coop may get there.
+    The mace has four styles. The haggle of a shop is not judged. The agility course is tried at its nets,
+    because clients don't list the log over the water.
