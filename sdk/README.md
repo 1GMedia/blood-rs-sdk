@@ -231,7 +231,7 @@ blood build lite.runner.main -o lite-runner
 RS_LIVE_SERVER=localhost:8888 RS_LITE_RUNNER=./lite-runner blood run sdk.live.main -- mining trade
 ```
 
-Without scene names it plays all of them, which takes about 20 minutes. `--list` shows the names and
+Without scene names it plays all of them, which takes about 15 minutes. `--list` shows the names and
 `--help` the other settings. A new scene is a line in `sdk/live/scenes.blood`: where the character starts,
 what it carries, and what it does.
 

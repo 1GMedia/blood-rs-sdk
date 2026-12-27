@@ -234,6 +234,6 @@ reference output. Print reference values from the original code and put them in 
   - `pathfinding` includes `long-distance-navigation`, and `sdk/real_map_tests.blood` replaces
     `pathfinding-local`. The scenes `trade` and `grand-exchange` are new.
   - Some scenes expect what this game does, not what the old scripts said. The Zanaris market is left out, as
-    its door opens to nobody without a diamond. An attack on a chicken from outside its coop may get there.
+    its door opens to nobody without a diamond. An attack out of the chicken coop may succeed.
     The mace has four styles. The haggle of a shop is not judged. The agility course is tried at its nets,
     because clients don't list the log over the water.
