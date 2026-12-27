@@ -1,0 +1,215 @@
+namespace mapview
+
+/// How a person looks: what covers each part of the body (256 and up are body parts, 512 and up
+/// objects), and the colours of hair, torso, legs, feet and skin.
+@derive(Copy)
+pub struct Look {
+    pub gender: i32 = 0
+    pub colours: [i32; 5] = [0; 5]
+    pub slots: [i32; 12] = [0; 12]
+}
+
+/// A new player's looks.
+pub const NEWCOMER: Look = Look { slots: [0, 0, 0, 0, 274, 0, 282, 292, 256, 289, 298, 266] }
+
+/// Why no `Viewer` can be made: an archive is damaged.
+pub struct BadCache {}
+
+/// The shape of scenery that stands in the middle of its square.
+priv const CENTREPIECE: i32 = 10
+/// The strength of the light on scenery, from (-50, -10, -50).
+priv const LIGHT: i32 = 71
+/// The largest side of a picture.
+priv const MAX_PICTURE: i32 = 4096
+
+/// Draws objects, people and scenery by themselves, from the files the client downloads.
+pub struct Viewer {
+    pub lib: client.Library
+    raster: client.Raster
+    stage: client.Stage
+    /// The model files nothing has needed yet, as the archive holds them.
+    packed: Vec<Option<Vec<u8>>> = []
+}
+
+/// Reads the client's `config`, `textures` and `versionlist` archives and `ondemand.zip`, whose
+/// entries are named `1.ID` for models and `2.ID` for animations.
+pub fn Viewer.new(config: [u8], textures: [u8], versionlist: [u8], ondemand: [u8]) -> Viewer fails { BadCache } {
+    let config_jag = open(config)?
+    let textures_jag = open(textures)?
+    let versions = open(versionlist)?.read("model_version") catch { _ => fail BadCache {} }
+    let count = versions.data.len() / 2
+    let archive = zip.Archive.from_bytes(ondemand) catch { _ => fail BadCache {} }
+
+    let raster = client.Raster.new(client.Canvas.new(1, 1))
+    raster.load_textures(textures_jag)
+    raster.set_brightness(0.8)
+    let random = client.JavaRandom.new(0)
+    let v = Viewer {
+        lib: client.Library { kinds: client.Kinds.read(config_jag, true, mut random), files: client.ModelFiles.new(count) }
+        raster: move raster
+        stage: client.Stage.new()
+    }
+    for _ in 0..count { v.packed.push(.None) }
+    for i in 0..archive.entries().len() {
+        let name = archive.entries()[i].path.clone()
+        if name.len() < 3 || name.byte(1) != 46 { continue }
+        let models = name.byte(0) == 49
+        if !models && name.byte(0) != 50 { continue }
+        let bytes = archive.bytes_at(i, zip.Options.default()) catch { _ => fail BadCache {} }
+        if !models {
+            if unpack(bytes) is .Some(frames) { v.lib.frames.add(frames) }
+        } else {
+            let id = (try std.num.parse_i64(name[2..])).ok() ?? -1
+            if id >= 0 && id.to_u64() < count { v.packed[id.to_u64()] = .Some(move bytes) }
+        }
+    }
+    v
+}
+
+priv fn open(bytes: [u8]) -> rsio.Jagfile fails { BadCache } { rsio.Jagfile.parse(bytes) catch { _ => fail BadCache {} } }
+
+/// A file without its compression and the version that follows it.
+priv fn unpack(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 2 { .None } else { rsio.gunzip(bytes[..bytes.len() - 2]) }
+}
+
+/// Unpacks the models something asked for. One the archive lacks becomes a model with nothing in it.
+/// Returns false when there was nothing new to unpack.
+priv fn Viewer.supply(mut v: Viewer) -> bool {
+    let supplied = false
+    for id in std.mem.take(mut v.lib.files.wanted) {
+        let at = id.to_u64()
+        if at >= v.packed.len() || v.lib.files.files[at].is_some() { continue }
+        let file: Vec<u8> = match move std.mem.replace(mut v.packed[at], .None) {
+            .Some(bytes) => unpack(bytes) ?? []
+            .None => []
+        }
+        v.lib.files.put(at, move file)
+        supplied = true
+    }
+    supplied
+}
+
+/// The 32 by 32 picture of `count` objects. `outline` is the colour of a line around it, 0 for a
+/// shadow, or -1 for neither.
+pub fn Viewer.icon(mut v: Viewer, id: i32, count: i32 = 1, outline: i32 = 0) -> Option<client.Pix32> {
+    if !v.lib.kinds.objs.has(id) { return .None }
+    loop {
+        match move v.lib.icon(mut v.raster, mut v.stage, id, count, outline) {
+            .Some(p) => { return .Some(move p) }
+            .None => { if !v.supply() { return .None } }
+        }
+    }
+}
+
+/// Pictures of single objects in rows of `columns`, `cell` pixels apart, on a canvas of `width` by
+/// `height`.
+pub fn Viewer.grid(mut v: Viewer, ids: [i32], columns: i32, cell: i32, width: i32, height: i32) -> client.Canvas {
+    let c = client.Canvas.new(width, height)
+    let across = std.num.max(columns, 1)
+    for i in 0..ids.len() {
+        let at = i.to_i32()
+        if v.icon(ids[i]) is .Some(p) { p.plot(mut c, at % across * cell, at / across * cell) }
+    }
+    c
+}
+
+/// A standing person from head to foot. `yaw` 0 faces the camera; a full turn is 2048.
+pub fn Viewer.person(mut v: Viewer, look: Look, width: i32 = 78, height: i32 = 130, yaw: i32 = 128) -> Option<client.Pix32> {
+    let m = v.body(look, -1, 0, true)?
+    let eye_z = std.num.max((m.height.to_f64() * 512.0 / (height.to_f64() * 0.92)).to_i32(), 1)
+    v.picture(m, width, height, yaw, 0, m.height / 2, eye_z, 0)
+}
+
+/// A person in a frame of animation `seq`, or standing for -1. Frames start over after the last.
+pub fn Viewer.pose(mut v: Viewer, seq: i32, frame: i32, look: Look = NEWCOMER, width: i32 = 128, height: i32 = 128, yaw: i32 = 128, background: i32 = 0) -> Option<client.Pix32> {
+    let at = 0i32
+    if seq >= 0 {
+        let count = v.frame_count(seq)
+        if count == 0 { return .None }
+        at = (frame % count + count) % count
+    }
+    let m = v.body(look, seq, at, false)?
+    let tall = m.height.to_f64() * 512.0 / (height.to_f64() * 0.85)
+    let wide = m.radius.to_f64() * 1024.0 / (width.to_f64() * 0.85)
+    let eye_z = std.num.max(std.f64.ceil(std.num.max(tall, wide)).to_i32(), 1)
+    v.picture(m, width, height, yaw, 0, m.height / 2, eye_z, background)
+}
+
+/// A piece of scenery in its first shape. `pitch` 0 is head on; 128 is much like the game.
+pub fn Viewer.scenery(mut v: Viewer, id: i32, width: i32 = 128, height: i32 = 128, yaw: i32 = 128, pitch: i32 = 128, background: i32 = 0) -> Option<client.Pix32> {
+    if !v.lib.kinds.locs.has(id) { return .None }
+    let m = v.scenery_model(id)?
+    let angle = pitch.to_f64() * std.f64.PI / 1024.0
+    let sin = std.f64.sin(angle)
+    let cos = std.f64.cos(angle)
+    // Far enough for both its height and its footprint.
+    let tall = (m.height.to_f64() * cos + 2.0 * m.radius.to_f64() * sin) * 512.0 / (height.to_f64() * 0.8)
+    let wide = m.radius.to_f64() * 1024.0 / (width.to_f64() * 0.8)
+    let far = std.num.max(std.f64.ceil(std.num.max(tall, wide)), 1.0)
+    let eye_y = (far * sin).to_i32() + m.height / 2
+    v.picture(m, width, height, yaw, pitch, eye_y, std.num.max((far * cos).to_i32(), 1), background)
+}
+
+/// The pixels of `on_black` as `0xAABBGGRR`, see-through where it is empty. Black parts of the thing
+/// itself look empty too; the same picture on white, `on_white`, tells them apart.
+pub fn see_through(on_black: client.Pix32, on_white: Option<client.Pix32> = .None) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(on_black.px.len())
+    for i in 0..on_black.px.len() {
+        let rgb = on_black.px[i].to_u32()
+        let empty = rgb == 0
+        if on_white is .Some(white) { empty = empty && i < white.px.len() && white.px[i] == client.WHITE }
+        out.push(if empty { 0 } else { 0xff00_0000 | (rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16 & 0xff) })
+    }
+    out
+}
+
+/// How many frames animation `seq` has, or 0 when there is no such animation.
+pub fn Viewer.frame_count(v: Viewer, seq: i32) -> i32 {
+    if v.lib.kinds.seqs.has(seq) { v.lib.kinds.seqs.at(seq).len() } else { 0 }
+}
+
+priv fn Viewer.body(mut v: Viewer, look: Look, seq: i32, frame: i32, still: bool) -> Option<client.Model> {
+    let p = client.Player { gender: look.gender & 1, appearance: look.slots, colours: look.colours, ready: true, low_memory: still }
+    p.body.anim = seq
+    p.body.frame = frame
+    p.set_look()
+    loop {
+        match move v.lib.player_model(v.raster, mut p) {
+            .Some(m) => { return .Some(move m) }
+            .None => { if !v.supply() { return .None } }
+        }
+    }
+}
+
+priv fn Viewer.scenery_model(mut v: Viewer, id: i32) -> Option<client.Model> {
+    let shapes = v.lib.kinds.locs.at(id).shapes.clone()
+    let shape = if shapes.is_empty() { CENTREPIECE } else { shapes[0] }
+    loop {
+        let found = v.lib.loc_model(v.raster, id, shape, 0, client.Corners { sw: 0, se: 0, ne: 0, nw: 0 }, -1)
+        if found is .Some(_) { break }
+        if !v.supply() { return .None }
+    }
+    let m = v.lib.loc_model(v.raster, id, shape, 0, client.Corners { sw: 0, se: 0, ne: 0, nw: 0 }, -1)?
+    let l: view client.LocType = v.lib.kinds.locs.at(id)
+    if l.sharelight {
+        // Its light waits for its neighbours, and here it has none.
+        let scale = ((l.contrast & 0xff) * 5 + 768) * LIGHT >> 8
+        m.finish_light((l.ambient & 0xff) + 64, scale, -50, -10, -50)
+    }
+    m.measure()
+    .Some(move m)
+}
+
+/// Draws the model with nothing around it.
+priv fn Viewer.picture(mut v: Viewer, m: client.Model, width: i32, height: i32, yaw: i32, pitch: i32, y: i32, z: i32, background: i32) -> Option<client.Pix32> {
+    if width < 1 || height < 1 || width > MAX_PICTURE || height > MAX_PICTURE { return .None }
+    let c = client.Canvas.new(width, height)
+    if background != 0 { c.rect(0, 0, width, height, background) }
+    v.raster.swap(mut c)
+    v.raster.centre()
+    v.raster.low_detail = false
+    m.draw(mut v.raster, mut v.stage, 0, yaw, 0, pitch, 0, y, z)
+    v.raster.swap(mut c)
+    .Some(client.Pix32.of_canvas(move c))
+}
