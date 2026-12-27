@@ -63,7 +63,7 @@ priv fn board_clause(f: BoardFilter, table: str) -> (str, Vec<bsqlite.OwnedVal>)
     let join = if f.ironman { " JOIN account_ironman ON account_ironman.account_id = account.id AND account_ironman.profile = $table.profile" } else { "" }
     let sql = "$join WHERE $table.profile = ? AND account.staffmodlevel <= 1"
     if f.ironman { sql.push(" AND account_ironman.ironman = 1") }
-    let values = [sql_text(f.profile)]
+    let values: Vec<bsqlite.OwnedVal> = [sql_text(f.profile)]
     if !f.hidden.is_empty() {
         sql.push(" AND lower(account.username) NOT IN (${std.text.join(["?" for _ in f.hidden], ", ")})")
         for name in f.hidden { values.push(sql_text(name)) }
@@ -89,7 +89,7 @@ pub fn board_player(mut db: bsqlite.Database, username: str, hidden: [str]) -> O
     let rows = db_query(mut db, "SELECT id, username FROM account WHERE username = ? AND staffmodlevel <= 1", [sql_text(username)])?
     if rows.len() == 0 { return .None }
     let name = cell_text(rows, 0, 1)
-    if hidden.contains(name.lower()) { return .None }
+    for h in hidden { if h == name.lower() { return .None } }
     .Some((cell_int(rows, 0, 0), name))
 }
 
