@@ -1,0 +1,263 @@
+/// The server's loop. One task reads what the client sends, the main thread owns the session, and a crew
+/// carries out the calls.
+namespace rsmcp
+
+pub fn main() -> u8 {
+    provide { sdk.Online, std.os.Libc, std.tasks.PoolTasks } { serve() }
+}
+
+/// How many calls can be carried out at once. More wait their turn.
+priv const CREW: u64 = 48
+
+/// What the crew works with.
+priv bundle Hosts = {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup
+}
+
+/// What reaches the main thread.
+priv enum Inbound {
+    Bytes(Vec<u8>)
+    /// The client is gone.
+    Quit
+    Answer { call: mcp.CallId, reply: mcp.Tool.Result }
+}
+
+priv enum Job {
+    /// Compiles the SDK, so that the first call doesn't have to.
+    WarmUp { id: u64 }
+    Run { id: u64, call: mcp.CallId, order: Order }
+    Market { call: mcp.CallId, raw: str }
+    Disconnect { id: u64, call: mcp.CallId, name: str }
+}
+
+/// What every task shares.
+priv struct Office { desk: Desk, shop: Workshop }
+
+priv fn serve() -> u8
+    needs { Hosts, sdk.Link, std.sys.Env, std.tasks.Tasks, std.sys.Signals, std.os.Libc } {
+    let found: Option<str> = match sdk.repository() { .Some(r) => try std.sys.Fs.resolve(r), .None => .None }
+    let root = found ?? {
+        std.sys.Stdio.eprintln("[MCP Server] Fatal error: this folder is not in the repository")
+        return 1
+    }
+    let shop = Workshop.open(root) catch { Trouble { message, .. } => {
+        std.sys.Stdio.eprintln("[MCP Server] Fatal error: $message")
+        return 1
+    } }
+    let session = open_session() catch { mcp.Error { message, .. } => {
+        std.sys.Stdio.eprintln("[MCP Server] Fatal error: $message")
+        shop.close()
+        return 1
+    } }
+    // Before any thread starts, so that all of them leave the signals to the watcher.
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch { err => {
+        std.sys.Stdio.eprintln("[MCP Server] Fatal error: cannot listen for signals: $err")
+        shop.close()
+        return 1
+    } }
+    let office = Office { desk: Desk.new(), shop }
+    let inbox: std.sync.Channel<Inbound> = std.sync.Channel.unbounded<Inbound>()
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
+    std.sys.Stdio.eprintln("[MCP Server] RS-Agent MCP server runs on stdio. Bots connect with their execute_code calls.")
+    scope {
+        let reader = fork { read_client(inbox) }
+        let crew = fork { std.tasks.run_workers(CREW, { _ => staff(office, inbox, jobs) }) }
+        let _ = jobs.send(.WarmUp { id: office.desk.begin("") })
+        answer_client(office, inbox, jobs, watcher, mut session)
+        office.desk.stop_all("The server is stopping")
+        jobs.close()
+        // The programs end in a moment. Then nothing is left but tasks that wait for input.
+        for _ in 0..200 {
+            if office.desk.is_idle() { break }
+            sdk.Link.sleep(10)
+        }
+        office.shop.close()
+        std.os.exit(0)
+        let _ = std.tasks.Task.join(move reader)
+        let _ = std.tasks.Task.join(move crew)
+    }
+    let Office { desk, shop: _ } = move office
+    desk.release()
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move jobs)
+    let _ = try watcher.close()
+    0
+}
+
+priv fn open_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config.new("rs-agent-bot", "2.1.0")
+    config.instructions = .Some(INSTRUCTIONS.trim_end().clone())
+    mcp.Session.new(config, make_catalog()?)?
+}
+
+priv fn read_client(inbox: std.sync.Channel<Inbound>) needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        bytes.clear()
+        let got: Option<u64> = try std.sys.Stdio.read_in(mut bytes)
+        if (got ?? 0) == 0 { break }
+        if inbox.send(.Bytes(bytes.view_of().to_vec())) is .Err(_) { return }
+    }
+    let _ = inbox.send(.Quit)
+}
+
+/// Which run a call started, to stop it when the client cancels the call.
+priv struct OpenCall { call: mcp.CallId, run: u64 }
+
+/// How often an idle server looks for a signal.
+priv const SIGNAL_LOOK_NS: u64 = 100_000_000
+
+/// Feeds the session until the client leaves or a signal comes.
+priv fn answer_client(office: Office, inbox: std.sync.Channel<Inbound>, jobs: std.sync.Channel<Job>, signals: std.sys.SignalWatcher, mut session: mcp.Session)
+    needs { sdk.Link, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+    let framer = mcp.LineFramer.new(session.max_message_bytes()) catch { _ => return }
+    let line = std.bytes.Bytes.new()
+    let open: Vec<OpenCall> = []
+    loop {
+        let item = match inbox.recv_timeout(SIGNAL_LOOK_NS) {
+            .Ok(item) => item,
+            .Err(.Timeout) => {
+                let asked: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(signals)
+                if (asked ?? .None) is .Some(_) { return }
+                continue
+            }
+            .Err(.Closed) => return,
+        }
+        match move item {
+            .Quit => return,
+            .Answer { call, reply } => {
+                open.retain({ o => o.call != call })
+                let _ = session.reply_tool(call, reply)
+            }
+            .Bytes(chunk) => {
+                let from: u64 = 0
+                loop {
+                    match framer.feed(chunk[from..chunk.len()], mut line) {
+                        .NeedMore => break,
+                        .TooLong(used) => { session.reject_oversized(); from += used }
+                        .Line(used) => {
+                            from += used
+                            match session.feed(line.view_of()) {
+                                .Some(event) => handle(office, jobs, event, mut session, mut open),
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for message in session.take_outbound() {
+            let frame = message.bytes.view_of().to_vec()
+            frame.push('\n')
+            let sent: Option<()> = try std.sys.Stdio.write_out_no_sigpipe(frame.view_of())
+            if sent is .None { return }
+        }
+    }
+}
+
+priv fn handle(office: Office, jobs: std.sync.Channel<Job>, event: mcp.Event, mut session: mcp.Session, mut open: Vec<OpenCall>) needs { std.sys.Fs } {
+    match event {
+        .CallTool { call } => {
+            let job = match start_call(office, call) {
+                .Ok(job) => job,
+                .Err(reply) => { let _ = session.reply_tool(call.id, reply); return }
+            }
+            match job { .Run { id, .. } | .Disconnect { id, .. } => open.push(OpenCall { call: call.id, run: id }), _ => () }
+            let _ = jobs.send(job)
+        }
+        .Cancelled { call, reason, .. } => {
+            let gone = call ?? return
+            for o in open { if o.call == gone { office.desk.stop(o.run, reason ?? "Cancelled by client") } }
+        }
+        .ReadResource { request } => {
+            let file = if request.uri == API_GUIDE { "sdk/API.md" } else if request.uri == MARKET_GUIDE { "sdk/MARKET.md" } else { "" }
+            let text: Option<str> = if file.is_empty() { .None } else { try std.sys.Fs.read_text("${office.shop.root}/$file") }
+            let _ = match text {
+                .Some(t) => session.reply_resource_contents(request.id, [.Text { uri: request.uri.clone(), mime_type: .Some("text/plain"), text: t }]),
+                .None => session.reply_error(request.id, mcp.resource_not_found(request.uri)),
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Turns a call into a job, or answers it at once.
+priv fn start_call(office: Office, call: mcp.Tool.Call) -> Result<Job, mcp.Tool.Result> {
+    match call.name {
+        "execute_code" => match try read_order(call.arguments_raw) {
+            .Ok(order) => .Ok(.Run { id: office.desk.begin(order.bot), call: call.id, order }),
+            .Err(Trouble { kind, message }) => .Err(tool_result(refuse(kind, message))),
+        },
+        "get_market" => .Ok(.Market { call: call.id, raw: call.arguments_raw.clone() }),
+        "disconnect_bot" => {
+            let args: Option<std.json.Value> = try std.json.decode<std.json.Value>(call.arguments_raw)
+            let name = text_member(args ?? .Null, "name") ?? ""
+            if name.is_empty() { return .Err(mcp.Tool.Result.error("Error: Bot name is required")) }
+            .Ok(.Disconnect { id: office.desk.begin(name), call: call.id, name })
+        }
+        "list_bots" => .Err(mcp.Tool.Result.text(list_text(office.desk.bots()))),
+        _ => .Err(mcp.Tool.Result.error("Error: Unknown tool: ${call.name}")),
+    }
+}
+
+@derive(std.Json)
+priv struct BotList { bots: Vec<KnownBot>, count: u64 }
+
+priv fn list_text(bots: Vec<KnownBot>) -> str { std.json.encode_pretty(BotList { count: bots.len(), bots: bots.clone() }) }
+
+/// The answer in both forms: text to read and JSON for programs.
+pub fn tool_result(a: RunAnswer) -> mcp.Tool.Result {
+    let structured: Option<mcp.JsonObject> = try mcp.JsonObject.from_typed(a.result)
+    mcp.Tool.Result { content: [.Text(a.text.clone())], structured, status: if a.result.ok { .Ok } else { .Error } }
+}
+
+/// Code that nobody runs. It uses what most programs use, so the compiler has that ready.
+priv const COMMON_CODE: str = """
+    log(bot.skip_tutorial()?)
+    log(bot.walk_to(0, 0)?)
+    log(bot.chop_tree("^tree$$")?)
+    log(bot.talk_to("^bob$$")?)
+    log(bot.attack("^goblin$$")?)
+    log(bot.open_bank()?)
+    output(bot.state.inventory)
+    """
+
+/// One of the crew. It has its own link, because tasks can't share one.
+priv fn staff(office: Office, inbox: std.sync.Channel<Inbound>, jobs: std.sync.Channel<Job>) needs { Hosts } { provide { sdk.Link.Web } { work(office, inbox, jobs) } }
+
+/// Carries out jobs until there are none to come.
+priv fn work(office: Office, inbox: std.sync.Channel<Inbound>, jobs: std.sync.Channel<Job>) needs { sdk.Link, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    loop {
+        let next: Option<Job> = try jobs.recv()
+        let job = next ?? return
+        match move job {
+            .WarmUp { id } => {
+                warm_up(office.desk, office.shop, id)
+                office.desk.finish(id)
+            }
+            .Run { id, call, order } => {
+                let answer = execute(office.desk, office.shop, id, order)
+                office.desk.finish(id)
+                let _ = inbox.send(.Answer { call, reply: tool_result(answer) })
+            }
+            .Market { call, raw } => {
+                let reply = match try read_market(raw) {
+                    .Ok(json) => mcp.Tool.Result.text(json),
+                    .Err(Trouble { message, .. }) => mcp.Tool.Result.error("Error: $message"),
+                }
+                let _ = inbox.send(.Answer { call, reply })
+            }
+            .Disconnect { id, call, name } => {
+                // The run that has the bot was told to stop when this call came.
+                while office.desk.must_wait(id) && office.desk.stop_reason(id) is .None { sdk.Link.sleep(10) }
+                let reply = if office.desk.forget(name) { mcp.Tool.Result.text(std.json.encode_pretty(Said { message: "Disconnected bot \"$name\"" })) }
+                    else { mcp.Tool.Result.error("Error: Bot \"$name\" is not connected") }
+                office.desk.finish(id)
+                let _ = inbox.send(.Answer { call, reply })
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Said { message: str }
