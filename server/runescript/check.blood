@@ -1,0 +1,755 @@
+namespace runescript
+
+/// Deeper chains of constants than this are refused.
+const MAX_CONSTANTS: u64 = 400
+
+/// Finds the types and symbols of every script of a file.
+priv fn check_file(mut c: Compiler, scripts: Span) {
+    for i in 0..scripts.len {
+        let n = node(c.tree, item(c.tree, scripts, i))
+        c.trigger = n.number.to_u32()
+        c.returns = n.ty
+        c.locals.clear()
+        for p in 0..n.kids.len {
+            let local = node(c.tree, item(c.tree, n.kids, p)).symbol
+            let _ = declare_local(mut c, local)
+        }
+        let body = node(c.tree, n.c).kids
+        for s in 0..body.len {
+            let id = item(c.tree, body, s)
+            let kind = node(c.tree, id).kind
+            if kind == .Declare || kind == .DeclareArray { check_declaration(mut c, id, true) } else { check(mut c, id) }
+        }
+    }
+}
+
+@inline
+priv fn set_type(mut c: Compiler, id: u32, ty: u32) { c.tree.nodes[id.to_u64()].ty = ty }
+
+@inline
+priv fn set_hint(mut c: Compiler, id: u32, hint: u32) { c.tree.nodes[id.to_u64()].hint = hint }
+
+@inline
+priv fn set_symbol(mut c: Compiler, id: u32, symbol: u32) { c.tree.nodes[id.to_u64()].symbol = symbol }
+
+@inline
+priv fn found_type(c: Compiler, id: u32) -> u32 { node(c.tree, id).ty }
+
+/// The type found for a node, where an unknown one counts as an error already reported.
+priv fn safe_type(c: Compiler, id: u32) -> u32 {
+    let ty = found_type(c, id)
+    if ty == NO_TYPE { ERROR } else { ty }
+}
+
+/// Checks a node with `hint` as the type that is asked for.
+priv fn check_as(mut c: Compiler, id: u32, hint: u32) {
+    set_hint(mut c, id, hint)
+    check(mut c, id)
+}
+
+priv fn check(mut c: Compiler, id: u32) {
+    let n = node(c.tree, id)
+    match n.kind {
+        .Block => check_scope(mut c, n.kids)
+        .Return => check_return(mut c, id, n)
+        .If => {
+            check_condition(mut c, n.a)
+            check(mut c, n.b)
+            if n.c != 0 { check(mut c, n.c) }
+        }
+        .While => {
+            check_condition(mut c, n.a)
+            check(mut c, n.b)
+        }
+        .Switch => check_switch(mut c, id, n)
+        .Declare | .DeclareArray => check_declaration(mut c, id, false)
+        .Assign => check_assignment(mut c, id, n)
+        .Expression => {
+            check(mut c, n.a)
+            let ty = found_type(c, n.a)
+            if ty != NO_TYPE && ty != ERROR && !has_side_effects(c, n.a) { report(mut c, id, .Warning, "Value is discarded.") }
+        }
+        .Paren => {
+            check_as(mut c, n.a, n.hint)
+            set_type(mut c, id, found_type(c, n.a))
+        }
+        .Condition => {
+            let valid = check_comparison(mut c, n)
+            set_type(mut c, id, if valid { BOOLEAN } else { ERROR })
+        }
+        .Arithmetic => check_arithmetic(mut c, id, n)
+        .Calc => check_calc(mut c, id, n)
+        .Command => check_command(mut c, id, n)
+        .Proc => {
+            if c.features.procs {
+                check_call(mut c, id, n, PROC)
+            } else {
+                error(mut c, id, "Trigger 'proc' is disabled.")
+                set_type(mut c, id, ERROR)
+            }
+        }
+        .Jump => check_jump(mut c, id, n)
+        .Local => check_local(mut c, id, n)
+        .Game => check_game(mut c, id, n)
+        .Constant => check_constant(mut c, id, n)
+        .Integer => check_integer(mut c, id, n)
+        .Coord => set_type(mut c, id, COORD)
+        .Boolean => {
+            if c.features.booleans {
+                set_type(mut c, id, BOOLEAN)
+            } else {
+                error(mut c, id, "Boolean usage is disabled.")
+                set_type(mut c, id, ERROR)
+            }
+        }
+        .Character => set_type(mut c, id, CHAR)
+        .Null => {
+            if n.hint != NO_TYPE {
+                set_type(mut c, id, n.hint)
+            } else {
+                set_type(mut c, id, ERROR)
+                error(mut c, id, "Cannot infer type of 'null' from context.")
+            }
+        }
+        .String => {
+            if n.hint == NO_TYPE || fits(c.types, n.hint, STRING) || is_literal_type(n.hint) {
+                set_type(mut c, id, STRING)
+            } else {
+                let found = resolve(mut c, id, n.text, n.hint, false)
+                set_symbol(mut c, id, found)
+            }
+        }
+        .Joined => {
+            for i in 0..n.kids.len {
+                let part = node(c.tree, item(c.tree, n.kids, i))
+                if part.kind != .Embedded { continue }
+                check_as(mut c, part.a, STRING)
+                let ty = safe_type(c, part.a)
+                expect_type(mut c, part.a, STRING, ty)
+            }
+            set_type(mut c, id, STRING)
+        }
+        .Identifier => check_identifier(mut c, id, n)
+        _ => {}
+    }
+}
+
+/// Checks statements that see their own variables.
+priv fn check_scope(mut c: Compiler, statements: Span) {
+    let outer = c.locals.len()
+    for i in 0..statements.len { check(mut c, item(c.tree, statements, i)) }
+    c.locals.truncate(outer)
+}
+
+priv fn check_return(mut c: Compiler, id: u32, n: Node) {
+    let wanted = values_of(c.types, c.returns)
+    let given = check_list(mut c, n.kids, wanted)
+    let a = tuple_of(mut c.types, mut c.names, wanted)
+    let b = tuple_of(mut c.types, mut c.names, given)
+    expect_type(mut c, id, a, b)
+}
+
+/// Checks a list of expressions against the types they should have and returns the types they do
+/// have. An expression with several values moves on by as many types.
+priv fn check_list(mut c: Compiler, list: Span, wanted: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    for i in 0..list.len {
+        let id = item(c.tree, list, i)
+        check_as(mut c, id, if at < wanted.len() { wanted[at] } else { NO_TYPE })
+        out.push(safe_type(c, id))
+        at += member_count(c.types, found_type(c, id)).to_u64()
+    }
+    out
+}
+
+/// Whether values of type `actual` fit where `wanted` is asked for, value by value.
+priv fn matches_type(c: Compiler, wanted: u32, actual: u32) -> bool {
+    if wanted == ERROR { return true }
+    let count = member_count(c.types, wanted)
+    if count != member_count(c.types, actual) { return false }
+    for i in 0..count {
+        if !fits(c.types, member(c.types, wanted, i), member(c.types, actual, i)) { return false }
+    }
+    true
+}
+
+/// Reports a value of a type that does not fit.
+priv fn expect_type(mut c: Compiler, at: u32, wanted: u32, actual: u32) {
+    if matches_type(c, wanted, actual) { return }
+    let given = if actual == UNIT { "<unit>" } else { show(c, actual) }
+    error(mut c, at, "Type mismatch: '$given' was given but '${show(c, wanted)}' was expected.")
+}
+
+priv fn check_condition(mut c: Compiler, id: u32) {
+    set_hint(mut c, id, BOOLEAN)
+    let wrong = find_non_condition(c, id)
+    if wrong != 0 {
+        error(mut c, wrong, "Conditions are only allowed to be binary expressions.")
+        return
+    }
+    check(mut c, id)
+    let ty = safe_type(c, id)
+    expect_type(mut c, id, BOOLEAN, ty)
+}
+
+/// The first part of a condition that compares nothing, or 0.
+priv fn find_non_condition(c: Compiler, id: u32) -> u32 {
+    let n = node(c.tree, id)
+    match n.kind {
+        .Condition => {
+            let op = name_text(c.names, node(c.tree, n.b).text)
+            if op != "|" && op != "&" { return 0 }
+            let left = find_non_condition(c, n.a)
+            if left != 0 { left } else { find_non_condition(c, n.c) }
+        }
+        .Paren => find_non_condition(c, n.a)
+        _ => id
+    }
+}
+
+priv fn check_switch(mut c: Compiler, id: u32, n: Node) {
+    let word = text_of(c, node(c.tree, n.a).text)
+    let name: view str = if word.starts_with("switch_") { word[7..] } else { word }
+    let ty = find_type(c.types, intern(mut c.names, name))
+    if ty == NO_TYPE {
+        error(mut c, n.a, "'$name' is not a valid type.")
+        ty = ERROR
+    } else if !type_of(c.types, ty).in_switch {
+        error(mut c, n.a, "'${show(c, ty)}' is not allowed within a switch statement.")
+    }
+    check_as(mut c, n.b, ty)
+    let actual = safe_type(c, n.b)
+    expect_type(mut c, n.b, ty, actual)
+    let default: u32 = 0
+    for i in 0..n.kids.len {
+        let case = item(c.tree, n.kids, i)
+        let keys = node(c.tree, case).kids
+        if keys.len == 0 {
+            if default == 0 { default = case } else { error(mut c, case, "Duplicate default label.") }
+        }
+        for k in 0..keys.len {
+            let key = item(c.tree, keys, k)
+            check_as(mut c, key, ty)
+            if !is_constant(c, key) {
+                error(mut c, key, "Switch case value is not a constant expression.")
+                continue
+            }
+            let actual = safe_type(c, key)
+            expect_type(mut c, key, ty, actual)
+        }
+        check_scope(mut c, node(c.tree, case).more)
+    }
+    c.tree.nodes[id.to_u64()].c = default
+}
+
+/// Whether the value of an expression is known without running it.
+priv fn is_constant(c: Compiler, id: u32) -> bool {
+    let n = node(c.tree, id)
+    match n.kind {
+        .Constant | .String | .Integer | .Coord | .Boolean | .Character | .Null => true
+        .Identifier => {
+            if n.symbol == 0 { return true }
+            let kind = symbol(c, n.symbol).kind
+            kind == .Config || kind == .Constant
+        }
+        _ => false
+    }
+}
+
+priv fn check_declaration(mut c: Compiler, id: u32, top: bool) {
+    let n = node(c.tree, id)
+    if !c.features.procs {
+        error(mut c, id, "Local variables are disabled.")
+        return
+    }
+    if c.features.top_level_def_only && !top {
+        error(mut c, id, "Local variables may only be declared at the top level of a script.")
+        return
+    }
+    let is_array = n.kind == .DeclareArray
+    let word = text_of(c, node(c.tree, n.a).text)
+    let type_name: view str = if word.starts_with("def_") { word[4..] } else { word }
+    let type_id = intern(mut c.names, type_name)
+    let ty = find_type(c.types, type_id)
+    if is_disabled_type(c, type_id) {
+        error(mut c, n.a, "Type '$type_name' is disabled.")
+        ty = ERROR
+    } else if ty == NO_TYPE {
+        error(mut c, n.a, "'$type_name' is not a valid type.")
+    } else if !type_of(c.types, ty).in_declaration {
+        error(mut c, n.a, "'${show(c, ty)}' is not allowed to be declared as a type.")
+    } else if is_array && !type_of(c.types, ty).in_array {
+        error(mut c, n.a, "'${show(c, ty)}' is not allowed to be used as an array.")
+    }
+    if ty == NO_TYPE { ty = ERROR } else if is_array { ty = wrapped(mut c.types, mut c.names, .Array, ty) }
+    let name = node(c.tree, n.b).text
+    let local = add_symbol(mut c, Symbol { kind: .Local, name, ty })
+    if is_array {
+        // The size cannot use the array, and is checked before the name is taken.
+        check_value(mut c, n.c, INT)
+        if !declare_local(mut c, local) { error(mut c, n.b, "'$$${text_of(c, name)}' is already defined.") }
+    } else {
+        if !declare_local(mut c, local) { error(mut c, n.b, "'$$${text_of(c, name)}' is already defined.") }
+        if n.c != 0 { check_value(mut c, n.c, ty) }
+    }
+    set_symbol(mut c, id, local)
+}
+
+/// Checks an expression that has to be of type `ty`.
+priv fn check_value(mut c: Compiler, id: u32, ty: u32) {
+    check_as(mut c, id, ty)
+    let actual = safe_type(c, id)
+    expect_type(mut c, id, ty, actual)
+}
+
+priv fn check_assignment(mut c: Compiler, id: u32, n: Node) {
+    for i in 0..n.kids.len { check(mut c, item(c.tree, n.kids, i)) }
+    let wanted: Vec<u32> = []
+    let array: u32 = 0
+    for i in 0..n.kids.len {
+        let v = item(c.tree, n.kids, i)
+        wanted.push(safe_type(c, v))
+        let variable = node(c.tree, v)
+        if array == 0 && variable.kind == .Local && variable.b != 0 { array = v }
+    }
+    let given = check_list(mut c, n.more, wanted)
+    let a = tuple_of(mut c.types, mut c.names, wanted)
+    let b = tuple_of(mut c.types, mut c.names, given)
+    expect_type(mut c, id, a, b)
+    if n.kids.len > 1 && array != 0 { error(mut c, array, "Arrays are not allowed in multi-assignment statements.") }
+}
+
+priv fn is_condition(c: Compiler, id: u32) -> bool {
+    let n = node(c.tree, id)
+    if n.kind == .Paren { is_condition(c, n.a) } else { n.kind == .Condition }
+}
+
+priv fn is_number_type(c: Compiler, ty: u32) -> bool { matches_type(c, INT, ty) || matches_type(c, LONG, ty) }
+
+/// Checks both sides of a condition and says whether they can be compared.
+priv fn check_comparison(mut c: Compiler, n: Node) -> bool {
+    let op = text_of(c, node(c.tree, n.b).text)
+    let logical = op == "&" || op == "|"
+    if (op == "&" && !c.features.logical_and) || ((op == "<=" || op == ">=") && !c.features.relational_equals) {
+        error(mut c, n.b, "Operator '$op' is disabled.")
+        return false
+    }
+    if !logical && (is_condition(c, n.a) || is_condition(c, n.c)) {
+        error(mut c, n.b, "Condition is not valid.")
+        return false
+    }
+    check_pair(mut c, n.a, n.c)
+    let a = found_type(c, n.a)
+    let b = found_type(c, n.c)
+    if a != NO_TYPE && b != NO_TYPE {
+        let left_many = type_of(c.types, a).kind == .Tuple
+        let right_many = type_of(c.types, b).kind == .Tuple
+        if left_many { error(mut c, n.a, "Left side of binary expressions can only have one type but has '${show(c, a)}'.") }
+        if right_many { error(mut c, n.c, "Right side of binary expressions can only have one type but has '${show(c, b)}'.") }
+        if left_many || right_many { return false }
+        let allowed = if logical {
+            matches_type(c, BOOLEAN, a) && matches_type(c, BOOLEAN, b)
+        } else {
+            op == "=" || op == "!" || (is_number_type(c, a) && is_number_type(c, b))
+        }
+        if a != UNIT && b != UNIT && allowed && matches_type(c, a, b) && !(a == STRING && b == STRING) { return true }
+    }
+    error(mut c, n.b, "Operator '$op' cannot be applied to '${show(c, a)}', '${show(c, b)}'.")
+    false
+}
+
+/// Checks two sides that should have one type, the one that shows its type first.
+priv fn check_pair(mut c: Compiler, left: u32, right: u32) {
+    let left_first = has_own_type(c, left) || !has_own_type(c, right)
+    let first = if left_first { left } else { right }
+    let second = if left_first { right } else { left }
+    check(mut c, first)
+    let ty = found_type(c, first)
+    check_as(mut c, second, ty)
+}
+
+/// Whether an expression has the same type wherever it stands.
+priv fn has_own_type(c: Compiler, id: u32) -> bool {
+    let n = node(c.tree, id)
+    match n.kind {
+        .Command | .Proc | .Condition | .Game | .Local | .Joined | .String | .Character | .Coord => true
+        .Arithmetic => has_own_type(c, n.a) || has_own_type(c, n.c)
+        .Paren => has_own_type(c, n.a)
+        _ => false
+    }
+}
+
+priv fn check_arithmetic(mut c: Compiler, id: u32, n: Node) {
+    if n.hint != NO_TYPE {
+        check_as(mut c, n.a, n.hint)
+        check_as(mut c, n.c, n.hint)
+    } else {
+        check_pair(mut c, n.a, n.c)
+    }
+    let a = found_type(c, n.a)
+    let b = found_type(c, n.c)
+    if a != NO_TYPE && b != NO_TYPE && is_number_type(c, a) && is_number_type(c, b) && matches_type(c, a, b) {
+        set_type(mut c, id, a)
+        return
+    }
+    let op = text_of(c, node(c.tree, n.b).text)
+    error(mut c, n.b, "Operator '$op' cannot be applied to '${show(c, a)}', '${show(c, b)}'.")
+    set_type(mut c, id, ERROR)
+}
+
+priv fn check_calc(mut c: Compiler, id: u32, n: Node) {
+    if !c.features.calc {
+        error(mut c, id, "calc(...) usage is disabled.")
+        set_type(mut c, id, ERROR)
+        return
+    }
+    check_as(mut c, n.a, n.hint)
+    let ty = found_type(c, n.a)
+    if ty != NO_TYPE && is_number_type(c, ty) {
+        set_type(mut c, id, ty)
+        return
+    }
+    error(mut c, n.a, "Type mismatch: '${show(c, ty)}' was given but 'int' or 'long' was expected.")
+    set_type(mut c, id, ERROR)
+}
+
+/// Whether a command needs a feature that is off.
+priv fn is_disabled_command(c: Compiler, name: str) -> bool {
+    let f = c.features
+    if !f.enums && name == "enum" { return true }
+    if !f.structs && name == "struct_param" { return true }
+    !f.dbtables && (name == "db_find" || name == "db_find_refine" || name == "db_find_with_count" || name == "db_find_refine_with_count"
+        || name == "db_getfield")
+}
+
+/// Checks a command that has rules of its own, or says that it has none.
+priv fn check_special(mut c: Compiler, id: u32, name: u32) -> bool {
+    let text = text_of(c, name)
+    if is_disabled_command(c, text) {
+        error(mut c, id, "Command '$text' is disabled.")
+        set_type(mut c, id, ERROR)
+        return true
+    }
+    let .Some(i) = c.handlers.index_of_opt(name) else { return false }
+    let handler = c.handlers.values_view()[i]
+    check_handled(mut c, id, handler)
+    if found_type(c, id) == NO_TYPE {
+        error(mut c, id, "Internal compiler error: Custom command handler did not assign return type.")
+    }
+    if node(c.tree, id).symbol == 0 {
+        let found = find_script(c, COMMAND, name)
+        if found == 0 { error(mut c, id, "Internal compiler error: Custom command handler did not assign symbol.") }
+        set_symbol(mut c, id, found)
+    }
+    true
+}
+
+priv fn check_command(mut c: Compiler, id: u32, n: Node) {
+    let name = script_name(mut c, n)
+    if check_special(mut c, id, name) { return }
+    check_call(mut c, id, n, COMMAND)
+}
+
+priv fn check_jump(mut c: Compiler, id: u32, n: Node) {
+    if c.evaluating.len() > 0 {
+        error(mut c, id, "Unable to jump to labels from within a constant.")
+    } else if c.trigger == PROC {
+        error(mut c, id, "Unable to jump to labels from within a proc.")
+    } else {
+        check_call(mut c, id, n, LABEL)
+    }
+}
+
+/// How calls to scripts of a trigger are written in messages, and what they call.
+priv fn call_words(trigger: u32) -> (str, str) {
+    match trigger {
+        PROC => ("~", "a proc")
+        LABEL => ("@", "a label")
+        _ => ("", "a command")
+    }
+}
+
+priv fn check_call(mut c: Compiler, id: u32, n: Node, trigger: u32) {
+    let name = node(c.tree, n.a).text
+    let (sign, target) = call_words(trigger)
+    let found = find_script(c, trigger, name)
+    let params = ERROR
+    if found == 0 {
+        set_type(mut c, id, ERROR)
+        error(mut c, id, "'$sign${text_of(c, name)}' cannot be resolved to $target.")
+    } else {
+        set_symbol(mut c, id, found)
+        set_type(mut c, id, symbol(c, found).returns)
+        params = symbol(c, found).params
+    }
+    let wanted: Vec<u32> = []
+    for i in 0..member_count(c.types, params) { wanted.push(member(c.types, params, i)) }
+    let given = check_list(mut c, n.kids, wanted)
+    let actual = tuple_of(mut c.types, mut c.names, given)
+    if params == UNIT && actual != UNIT {
+        error(mut c, id, "'$sign${text_of(c, name)}' is expected to have no arguments but has '${show(c, actual)}'.")
+        return
+    }
+    expect_type(mut c, id, params, actual)
+}
+
+priv fn check_local(mut c: Compiler, id: u32, n: Node) {
+    set_type(mut c, id, ERROR)
+    if !c.features.procs {
+        error(mut c, id, "Local variables are disabled.")
+        return
+    }
+    let name = node(c.tree, n.a).text
+    let found = find_local(c, name)
+    if found == 0 {
+        error(mut c, id, "'$$${text_of(c, name)}' cannot be resolved to a local variable.")
+        return
+    }
+    let ty = symbol(c, found).ty
+    let is_array = type_of(c.types, ty).kind == .Array
+    if !is_array && n.b != 0 {
+        error(mut c, id, "Access of indexed value of non-array type variable '$$${text_of(c, name)}'.")
+        return
+    }
+    if is_array && n.b == 0 {
+        error(mut c, id, "'$$${text_of(c, name)}' is a reference to an array variable without specifying the index.")
+        return
+    }
+    if is_array {
+        check(mut c, n.b)
+        let index = safe_type(c, n.b)
+        expect_type(mut c, n.b, INT, index)
+    }
+    set_symbol(mut c, id, found)
+    set_type(mut c, id, if is_array { type_of(c.types, ty).inner } else { ty })
+}
+
+priv fn is_variable(kind: TypeKind) -> bool { kind == .Varp || kind == .Varbit || kind == .Varn || kind == .Vars }
+
+priv fn check_game(mut c: Compiler, id: u32, n: Node) {
+    let name = node(c.tree, n.a).text
+    let m = matches(mut c, name)
+    loop {
+        let found = next_match(c.table, mut m)
+        if found == 0 { break }
+        let s = symbol(c, found)
+        if s.kind != .Config || !is_variable(type_of(c.types, s.ty).kind) { continue }
+        set_symbol(mut c, id, found)
+        set_type(mut c, id, type_of(c.types, s.ty).inner)
+        return
+    }
+    set_type(mut c, id, ERROR)
+    error(mut c, id, "'%${text_of(c, name)}' cannot be resolved to a game variable.")
+}
+
+priv fn check_constant(mut c: Compiler, id: u32, n: Node) {
+    set_type(mut c, id, ERROR)
+    if n.hint == ERROR { return }
+    let name = node(c.tree, n.a).text
+    if n.hint == NO_TYPE {
+        error(mut c, id, "Unable to infer type for '^${text_of(c, name)}'.")
+        return
+    }
+    let found = find_constant(c, name)
+    if found == 0 {
+        error(mut c, id, "'^${text_of(c, name)}' cannot be resolved to a constant.")
+        return
+    }
+    if c.evaluating.contains(found) {
+        let chain: str = ""
+        for s in c.evaluating {
+            chain.push("^")
+            chain.push(name_text(c.names, symbol(c, s).name))
+            chain.push(" -> ")
+        }
+        error(mut c, id, "Cyclic constant references are not permitted: $chain^${text_of(c, name)}.")
+        return
+    }
+    if c.evaluating.len() >= MAX_CONSTANTS {
+        error(mut c, id, "Constants refer to each other too deeply.")
+        return
+    }
+    c.evaluating.push(found)
+    evaluate(mut c, id, n, symbol(c, found).value)
+    c.evaluating.truncate(c.evaluating.len() - 1)
+}
+
+/// Gives a constant's text the type that is asked for.
+priv fn evaluate(mut c: Compiler, id: u32, n: Node, value: u32) {
+    let inner = if n.hint == STRING || n.hint == GRAPHIC {
+        add_node(mut c.tree, Node { kind: .String, line: n.line - 1, col: n.col - 1, text: value })
+    } else {
+        parse_constant(mut c, value, n.line - 1, n.col - 1)
+    }
+    if inner == 0 {
+        error(mut c, id, "Unable to parse constant value of '${text_of(c, value)}' into type '${show(c, n.hint)}'.")
+        return
+    }
+    check_as(mut c, inner, n.hint)
+    if !is_constant(c, inner) {
+        error(mut c, id, "Constant value of '${text_of(c, value)}' evaluated to a non-constant expression.")
+        return
+    }
+    c.tree.nodes[id.to_u64()].b = inner
+    set_type(mut c, id, found_type(c, inner))
+}
+
+/// Parses a constant's text as one expression, or returns 0. Characters that start no token are
+/// passed over.
+priv fn parse_constant(mut c: Compiler, value: u32, line_offset: i32, col_offset: i32) -> u32 {
+    let src = text_of(c, value)
+    let tokens = lex(src, false).tokens
+    let p = Parser { src, tokens, line_offset, col_offset }
+    parse_single(mut p, mut c.tree, mut c.names) catch { Unparsable {} => {
+        c.tree.open.clear()
+        0
+    } }
+}
+
+/// Types whose values are written as literals, never as names.
+priv fn is_literal_type(ty: u32) -> bool {
+    ty == INT || ty == BOOLEAN || ty == COORD || ty == STRING || ty == CHAR || ty == LONG
+}
+
+priv fn check_integer(mut c: Compiler, id: u32, n: Node) {
+    if n.hint == STRING {
+        set_type(mut c, id, STRING)
+        return
+    }
+    if n.hint == BOOLEAN && n.value == 10 {
+        let digits = name_text(c.names, n.text)
+        if digits == "0" || digits == "1" {
+            c.tree.nodes[id.to_u64()].number = if digits == "1" { 1 } else { 0 }
+            set_type(mut c, id, BOOLEAN)
+            return
+        }
+    }
+    if n.hint != NO_TYPE && n.hint != ERROR && n.hint != UNIT && !is_literal_type(n.hint) {
+        let found = resolve(mut c, id, n.text, n.hint, false)
+        set_symbol(mut c, id, found)
+        return
+    }
+    let ty = if n.hint == LONG { LONG } else { INT }
+    let .Some(v) = parse_number(name_text(c.names, n.text), n.value, ty == LONG) else {
+        error(mut c, id, "Integer value is out of range for type '${show(c, ty)}'.")
+        set_type(mut c, id, ERROR)
+        return
+    }
+    c.tree.nodes[id.to_u64()].number = v
+    set_type(mut c, id, ty)
+}
+
+/// The value of an integer literal. Decimal ones are signed; the others give the bits.
+priv fn parse_number(digits: str, radix: i32, long: bool) -> Option<i64> {
+    let b: [u8] = digits
+    let i: u64 = 0
+    let negative = b.len() > 0 && b[0] == '-'
+    if negative { i = 1 }
+    let max: u64 = if radix == 10 {
+        (if long { 0x7FFF_FFFF_FFFF_FFFF } else { 0x7FFF_FFFF }) + (if negative { 1 } else { 0 })
+    } else if long {
+        0xFFFF_FFFF_FFFF_FFFF
+    } else {
+        0xFFFF_FFFF
+    }
+    let r = radix.to_u64()
+    let v: u64 = 0
+    while i < b.len() {
+        let d = digit_value(b[i])
+        if d >= r || v > (max - d) / r { return .None }
+        v = v * r + d
+        i += 1
+    }
+    let bits = if negative { 0u64.wrapping_sub(v) } else { v }
+    .Some(if long { bits.to_i64() } else { bits.to_i32().to_i64() })
+}
+
+/// The value of a digit up to `f`, or 99.
+priv fn digit_value(b: u8) -> u64 {
+    if is_digit(b) { return (b - '0').to_u64() }
+    let lower = b | 0x20
+    if lower >= 'a' && lower <= 'f' { (lower - 'a').to_u64() + 10 } else { 99 }
+}
+
+priv fn check_identifier(mut c: Compiler, id: u32, n: Node) {
+    if check_special(mut c, id, n.text) { return }
+    let found = resolve(mut c, id, n.text, n.hint, true)
+    if found == 0 { return }
+    let s = symbol(c, found)
+    if s.kind == .Script && s.trigger == COMMAND && s.params != UNIT {
+        error(mut c, id, "Type mismatch: '<unit>' was given but '${show(c, s.params)}' was expected.")
+    }
+    set_symbol(mut c, id, found)
+}
+
+/// The type of a symbol when it is named in an expression, or 0 when it cannot be.
+priv fn type_of_symbol(mut c: Compiler, id: u32) -> u32 {
+    let s = symbol(c, id)
+    match s.kind {
+        .Script => {
+            if s.trigger == COMMAND { return s.returns }
+            script_type(mut c.types, s.trigger, c.triggers[s.trigger.to_u64()].name, s.params, s.returns)
+        }
+        .Local => if type_of(c.types, s.ty).kind == .Array { s.ty } else { NO_TYPE }
+        .Config => s.ty
+        .Constant => NO_TYPE
+    }
+}
+
+/// Finds the symbol an expression names, the first that has the type asked for if there is one,
+/// and gives the expression that symbol's type. `to_text` lets a name stand for itself as a string.
+priv fn resolve(mut c: Compiler, id: u32, name: u32, hint: u32, to_text: bool) -> u32 {
+    let found: u32 = 0
+    let ty = NO_TYPE
+    let m = matches(mut c, name)
+    loop {
+        let s = next_match(c.table, mut m)
+        if s == 0 { break }
+        let t = type_of_symbol(mut c, s)
+        if t == NO_TYPE || (hint == NO_TYPE && type_of(c.types, t).kind == .Script) { continue }
+        let right = hint == NO_TYPE || fits(c.types, hint, t)
+        if right || found == 0 {
+            found = s
+            ty = t
+        }
+        if right { break }
+    }
+    let is_command = found != 0 && symbol(c, found).kind == .Script && symbol(c, found).trigger == COMMAND
+    if to_text && hint == STRING && !is_command {
+        set_type(mut c, id, STRING)
+        return 0
+    }
+    if found == 0 {
+        set_type(mut c, id, ERROR)
+        error(mut c, id, "'${text_of(c, name)}' could not be resolved to a symbol.")
+        return 0
+    }
+    set_type(mut c, id, ty)
+    found
+}
+
+/// Whether running an expression does something besides giving a value.
+priv fn has_side_effects(c: Compiler, id: u32) -> bool {
+    if id == 0 { return false }
+    let n = node(c.tree, id)
+    match n.kind {
+        .Command => n.ty == NO_TYPE || n.ty == ERROR || n.ty == UNIT
+        .Proc | .Jump => true
+        .Identifier => {
+            let s = symbol(c, n.symbol)
+            n.symbol != 0 && s.kind == .Script && s.trigger == COMMAND && (n.ty == ERROR || n.ty == UNIT)
+        }
+        .Local | .Constant => has_side_effects(c, n.b)
+        .Paren | .Calc => has_side_effects(c, n.a)
+        .Arithmetic | .Condition => has_side_effects(c, n.a) || has_side_effects(c, n.c)
+        .Joined => {
+            for i in 0..n.kids.len {
+                let part = node(c.tree, item(c.tree, n.kids, i))
+                if part.kind == .Embedded && has_side_effects(c, part.a) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}

@@ -1,0 +1,341 @@
+namespace runescript
+
+// Expected code and messages come from the TypeScript compiler this package replaced.
+
+const TEST_CONFIG: str = r#"{"symbols":{"command":{"map":{"100":"mes","101":"p_delay","102":"npc_say","103":"finduid","104":"npc_param","105":"enum","106":"queue*","107":"db_find","108":"tostring","109":"map_clock","110":"settimer"},"require":{"100":"active_player","101":"p_active_player","102":"active_npc","104":"active_npc"},"require2":{"100":"active_player2","102":"active_npc2"},"set":{"103":"active_player,p_active_player","107":"find_db"},"conditional":{"103":true}},
+"constant":{"map":{"max":"^two","two":"2","sum":"calc(1 + 2)","loop":"^loop","junk":"1 2","greeting":"hello there"}},
+"runescript":{"map":{"0":"[proc,main]","1":"[proc,other]","2":"[label,done]","3":"[timer,tick]","4":"[queue,later]","5":"[debugproc,cheat]","6":"[opnpc1,hans]","7":"[opnpc1,_guards]","8":"[opnpc1,_]","9":"[mapzone,0_50_51]","10":"[zone,1_50_51_8_16]","11":"[ai_timer,hans]","12":"[if_button,overlay:close]","13":"[if_button,shop:close]","14":"[softtimer,soft]"}},
+"npc":{"map":{"0":"hans","1":"Town Guard"}},
+"obj":{"map":{"5":"coins"}},
+"category":{"map":{"7":"guards"}},
+"component":{"map":{"70":"overlay:close","71":"shop:close"}},
+"overlayinterface":{"map":{"3":"overlay"}},
+"stat":{"map":{"0":"attack"}},
+"enum":{"map":{"9":"names"}},
+"param":{"map":{"3":"level","4":"title"},"vartype":{"3":"int","4":"string"}},
+"varp":{"map":{"20":"score","21":"free"},"vartype":{"20":"int","21":"int"},"protect":{"20":true,"21":false}},
+"varbit":{"map":{"30":"bit"},"vartype":{"30":"int"}},
+"varn":{"map":{"40":"mood"},"vartype":{"40":"npc"}},
+"vars":{"map":{"50":"world"},"vartype":{"50":"string"}},
+"dbtable":{"map":{"1":"shops"}},
+"dbrow":{"map":{"2":"bakery"}},
+"dbcolumn":{"map":{"4096":"shops:name"},"vartype":{"4096":"string"}}}}"#
+
+const TEST_COMMANDS: str = r#"[command,mes](string $text)
+[command,p_delay](int $ticks)
+[command,npc_say](string $text)
+[command,finduid](int $uid)(boolean)
+[command,.mes](string $text)
+[command,npc_param](param $param)
+[command,enum]()
+[command,queue*](queue $queue, int $delay)
+[command,db_find](dbcolumn $column, any $value)
+[command,tostring](int $value)(string)
+[command,map_clock]()(int)
+[command,settimer](timer $timer, int $interval)
+"#
+
+/// Compiles one file that starts with the commands above.
+priv fn compile_text(text: str) -> Compiled fails { CompileError, std.json.Bad } {
+    let (symbols, options) = parse_config(TEST_CONFIG)?
+    compile_sources([Source { path: "test.rs2", text: "$TEST_COMMANDS$text" }], symbols, options)?
+}
+
+/// What compiling reports: the errors, or the warnings when there are none.
+priv fn log_of(text: str) -> str fails { std.json.Bad } {
+    let done = compile_text(text) catch {
+        CompileError { log } => return log
+        _ => ?
+    }
+    done.log
+}
+
+/// The bytes of a script after its name and path, as hex.
+priv fn code_of(compiled: Compiled, name: str) -> str {
+    let prefix: [u8] = "$name\0test.rs2\0"
+    for s in compiled.scripts {
+        if s.bytes.len() > prefix.len() && s.bytes[0..prefix.len()] == prefix {
+            return std.enc.hex_str(s.bytes[prefix.len()..])
+        }
+    }
+    "none"
+}
+
+test "compiles arithmetic and locals" {
+    let scripts = compile_text(r#"[proc,main](int $a, string $s, int $b)(int)
+def_int $c = calc(($a + $b) * 2 - $a / 3 % 4);
+def_int $d;
+def_string $t;
+def_npc $n;
+$c, $t = calc($c & 7 | 8), $s;
+$d = 0xFFFFFFFF;
+return(0b101);"#)?
+    assert code_of(scripts, "[proc,main]") == "ffffffff000007000000000000000e0000000d0000000f0000000f00000010000000110000001100000012000000120000001a000000130000001c0000001400210000000000210000000111f80000000000000211fa0000210000000000000000000311fb0000000000000412030011f9000022000000020000000000000022000000030003000024000000010000ffffffff0022000000040021000000020000000000071206000000000000081207000023000000000024000000010022000000020000ffffffff002200000003000000000005001500000000000000001500000000200005000200020001000001"
+}
+
+test "compiles conditions" {
+    let scripts = compile_text(r#"[proc,main](int $a, npc $n)
+if ($a = 1 | $a > 5 & ($a <= 9 | $n ! hans)) { $a = 0; } else if ($a >= 3) $a = 1; else { $a = 2; }
+while ($a < 10) { $a = calc($a + 1); }
+if ($n = null) return;"#)?
+    assert code_of(scripts, "[proc,main]") == "ffffffff000003000000000000000e0000001e0000000f000000270000001000210000000000000000000100080000000d000600000000002100000000000000000005000a0000000100060000000b002100000000000000000009001f0000000500060000000000210000000100000000000000070000000100060000000300000000000000220000000000060000000b00210000000000000000000300200000000100060000000300000000000100220000000000060000000300000000000200220000000000060000000000060000000000210000000000000000000a00090000000100060000000500210000000000000000000111f8000022000000000006fffffff70021000000010000ffffffff0008000000010006000000020015000006000000000015000000002e0002000000020000000001"
+}
+
+test "compiles switches" {
+    let scripts = compile_text(r#"[proc,main](int $a, npc $n)(int)
+switch_int ($a) { case 1, ^max : return(1); case default : $a = 2; case -5 : switch_npc ($n) { case hans, null : ; case Town_Guard : $a = 3; } }
+switch_int ($a) { }
+return(4);"#)?
+    assert code_of(scripts, "[proc,main]") == "ffffffff000003000000000000000e000000110000000f000000140000001000210000000000180000000000060000000300000000000100150000060000000b00000000000200220000000000060000000800210000000100180000000100060000000400060000000300000000000300220000000000060000000000060000000000210000000000180000000200060000000000000000000400150000000000000000150000000018000200000002000003000300000001000000010000000200000001fffffffb0000000700030000000000000001ffffffff00000001000000010000000200000037"
+}
+
+test "compiles arrays" {
+    let scripts = compile_text(r#"[proc,main](intarray $in, int $x)
+def_stat $list(5);
+def_int $more($x);
+$list(calc($x + 1)) = attack;
+$more(0) = $in(1);"#)?
+    assert code_of(scripts, "[proc,main]") == "ffffffff000004000000000000000e000000020000000f00000004000000100000000900000011000000000005002c00010053002100000001002c0002006900210000000100000000000111f800000000000000002e00000001000000000000000000000001002d00000000002e000000020015000000000e0002000000020000000001"
+}
+
+test "compiles strings" {
+    let scripts = compile_text(r#"[proc,main](string $s)(string, string)
+def_string $a = "";
+$a = "a\"b\\<tostring(5)>\<x> <col=ff0000>red</col>";
+$a = "<$s>";
+$a = "é€";
+return(^greeting, 5);"#)?
+    assert code_of(scripts, "[proc,main]") == "ffffffff000005000000000000000e000000020000000f0000000b000000100000000d00000011000000100000001200030000240000000100036122625c00000000000005006c0000033c783e200000033c636f6c3d6666303030303e0000037265640000033c2f636f6c3e000025000000060024000000010023000000000024000000010003e9ac00002400000001000368656c6c6f2074686572650000033500001500000300000300001500000000150000000200000001000001"
+}
+
+test "compiles game variables" {
+    let scripts = compile_text(r#"[timer,tick]
+%score = calc(%free + %bit);
+%bit = 1;
+%world = "x";
+%free = ^two;
+[proc,other]
+.%free = .%score;"#)?
+    assert code_of(scripts, "[proc,other]") == "ffffffff0000010000000000000013000100010014000200010015001500000000030000000000000000000001"
+    assert code_of(scripts, "[timer,tick]") == "ffffffff000004000000000000000e000000040000000f0000000600000010000000080000001100010000001500190000001e11f800000200000014000000000001001b0000001e00037800000c000000320000000000020002000000150015000000000b0000000000000000000001"
+}
+
+test "compiles calls" {
+    let scripts = compile_text(r#"[timer,tick]
+~other(1, "x");
+mes("a");
+queue*(later, 5)(hans, "x", 0_50_50_1_2);
+settimer(tick, 5);
+@done;
+[proc,other](int $a, string $b)(int, string) return($a, $b);
+[proc,main] .mes("b");
+[label,done] return;
+[queue,later](npc $n, string $s, coord $c)"#)?
+    assert code_of(scripts, "[proc,main]") == "ffffffff000001000000000000001400036200006401001500000000030000000000000000000001"
+    assert code_of(scripts, "[proc,other]") == "ffffffff0000010000000000000013002100000000002300000000001500000000000000000300001500000000060001000100010001000001"
+    assert code_of(scripts, "[label,done]") == "ffffffff0000010000000000000015001500001500000000020000000000000000000001"
+    assert code_of(scripts, "[timer,tick]") == "ffffffff000005000000000000000e000000050000000f00000007000000100000000e000000110000001200000012000000000001000378000028000000010026000027000003610000640000000000000400000000000500000000000000037800000003204c8200036e736300006a00000000000003000000000005000300006e00002900000002001500000000140000000000000000000001"
+    assert code_of(scripts, "[queue,later]") == "ffffffff000000001500000000010002000100020001000001"
+}
+
+test "compiles commands with their own rules" {
+    let scripts = compile_text(r#"[timer,tick]
+def_string $s = enum(int, string, names, 5);
+db_find(shops:name, "bakery");
+[ai_timer,hans]
+def_int $l = npc_param(level);
+npc_say(npc_param(title));"#)?
+    assert code_of(scripts, "[timer,tick]") == "ffffffff000002000000000000000e000000060000000f000000000069000000000073000000000009000000000005006900002400000000000000001000000362616b65727900000000000002006b000015000000000b0000000100000000000001"
+    assert code_of(scripts, "[ai_timer,hans]") == "0000028b00000200000000000000110000000300000012000000000003006800002200000000000000000004006800006600001500000000070001000000000000000001"
+}
+
+test "compiles conditional pointers" {
+    let scripts = compile_text(r#"[softtimer,soft]
+if (finduid(5) = true) { p_delay(1); }
+if (finduid(5) = false) { return; }
+p_delay(2);"#)?
+    assert code_of(scripts, "[softtimer,soft]") == "ffffffff000003000000000000000e000000080000000f0000000f00000010000000000005006700000000000001000800000001000600000003000000000001006500000600000000000000000005006700000000000000000800000001000600000002001500000600000000000000000002006500001500000000120000000000000000000001"
+}
+
+test "compiles a debugproc's parameters" {
+    let scripts = compile_text(r#"[debugproc,cheat](int $a, string $s, npc $n)
+mes($s);"#)?
+    assert code_of(scripts, "[debugproc,cheat]") == "ffffffff0369736e0001000000000000000e002300000000006400001500000000030002000100020001000001"
+}
+
+test "compiles subjects" {
+    let scripts = compile_text(r#"[opnpc1,hans] mes("a");
+[opnpc1,_guards]
+[opnpc1,_]
+[mapzone,0_50_51]
+[zone,1_50_51_8_16]
+[if_button,shop:close] p_delay(0);
+[ai_timer,hans]"#)?
+    assert code_of(scripts, "[opnpc1,hans]") == "0000020a000001000000000000000d00036100006400001500000000030000000000000000000001"
+    assert code_of(scripts, "[opnpc1,_guards]") == "00001d0a000000001500000000010000000000000000000001"
+    assert code_of(scripts, "[opnpc1,_]") == "0000000a000000001500000000010000000000000000000001"
+    assert code_of(scripts, "[mapzone,0_50_51]") == "803302a1000000001500000000010000000000000000000001"
+    assert code_of(scripts, "[zone,1_50_51_8_16]") == "883342a3000000001500000000010000000000000000000001"
+    assert code_of(scripts, "[ai_timer,hans]") == "0000028b000000001500000000010000000000000000000001"
+    assert code_of(scripts, "[if_button,shop:close]") == "00011e930000010000000000000012000000000000006500001500000000030000000000000000000001"
+}
+
+test "reports types" {
+    assert log_of(r#"[proc,main](int $a)(int)
+def_string $s = $a;
+def_foo $f;
+$b = 1;
+if ($a) { }
+nosuch;
+return("x");"#)? == r#"test.rs2:14:17: ERROR: Type mismatch: 'int' was given but 'string' was expected.
+    > def_string $s = $a;
+    >                 ^
+test.rs2:15:1: ERROR: 'foo' is not a valid type.
+    > def_foo $f;
+    > ^
+test.rs2:16:1: ERROR: '$b' cannot be resolved to a local variable.
+    > $b = 1;
+    > ^
+test.rs2:17:5: ERROR: Conditions are only allowed to be binary expressions.
+    > if ($a) { }
+    >     ^
+test.rs2:18:1: ERROR: 'nosuch' could not be resolved to a symbol.
+    > nosuch;
+    > ^
+test.rs2:19:1: ERROR: Type mismatch: 'string' was given but 'int' was expected.
+    > return("x");
+    > ^
+"#
+}
+
+test "reports headers" {
+    assert log_of(r#"[proc,main]
+[proc,main]
+[nosuch,x]
+[opnpc1,nobody]
+[mapzone,1_2_3]
+[login,_](int $a)"#)? == r#"test.rs2:14:1: ERROR: [proc,main] is already defined.
+    > [proc,main]
+    > ^
+test.rs2:15:2: ERROR: 'nosuch' is not a valid trigger type.
+    > [nosuch,x]
+    >  ^
+test.rs2:16:9: ERROR: 'nobody' could not be resolved to a symbol.
+    > [opnpc1,nobody]
+    >         ^
+test.rs2:17:10: ERROR: Mapzone affect all level, just specify '0'.
+    > [mapzone,1_2_3]
+    >          ^
+test.rs2:18:11: ERROR: The trigger type 'login' is not allowed to have parameters defined.
+    > [login,_](int $a)
+    >           ^
+"#
+}
+
+test "reports arguments" {
+    assert log_of(r#"[proc,main](npc $n)
+~main;
+~main(5);
+mes(1);
+~nosuch(1);
+@done;
+queue*(later, 5)(1);
+[queue,later](string $s)"#)? == r#"test.rs2:14:1: ERROR: Type mismatch: '<unit>' was given but 'npc' was expected.
+    > ~main;
+    > ^
+test.rs2:15:7: ERROR: '5' could not be resolved to a symbol.
+    > ~main(5);
+    >       ^
+test.rs2:17:1: ERROR: '~nosuch' cannot be resolved to a proc.
+    > ~nosuch(1);
+    > ^
+test.rs2:18:1: ERROR: Unable to jump to labels from within a proc.
+    > @done;
+    > ^
+test.rs2:19:1: ERROR: Type mismatch: 'int' was given but 'string' was expected.
+    > queue*(later, 5)(1);
+    > ^
+"#
+}
+
+test "reports constants" {
+    assert log_of(r#"[proc,main]
+def_int $a = ^loop;
+$a = ^junk;
+$a = ^nosuch;
+^two;
+def_string $s = ^two;
+switch_int ($a) { case ^sum : ; case $a : ; }"#)? == r#"test.rs2:14:14: ERROR: Cyclic constant references are not permitted: ^loop -> ^loop.
+    > def_int $a = ^loop;
+    >              ^
+test.rs2:15:6: ERROR: Unable to parse constant value of '1 2' into type 'int'.
+    > $a = ^junk;
+    >      ^
+test.rs2:16:6: ERROR: '^nosuch' cannot be resolved to a constant.
+    > $a = ^nosuch;
+    >      ^
+test.rs2:17:1: ERROR: Unable to infer type for '^two'.
+    > ^two;
+    > ^
+test.rs2:19:24: ERROR: Constant value of 'calc(1 + 2)' evaluated to a non-constant expression.
+    > switch_int ($a) { case ^sum : ; case $a : ; }
+    >                        ^
+test.rs2:19:38: ERROR: Switch case value is not a constant expression.
+    > switch_int ($a) { case ^sum : ; case $a : ; }
+    >                                      ^
+"#
+}
+
+test "reports discarded values" {
+    assert log_of(r#"[proc,main]
+def_int $a = 1;
+$a;
+"text";
+map_clock;"#)? == r#"test.rs2:15:1: WARNING: Value is discarded.
+    > $a;
+    > ^
+test.rs2:16:1: WARNING: Value is discarded.
+    > "text";
+    > ^
+test.rs2:17:1: WARNING: Value is discarded.
+    > map_clock;
+    > ^
+"#
+}
+
+test "reports operators" {
+    assert log_of(r#"[proc,main](int $a, string $s, npc $n)
+if ($s = $s) { }
+if ($n > $n) { }
+$a = calc($s + 1);
+if (($a = 1) = 2) { }
+$a = 99999999999;"#)? == r#"test.rs2:14:8: ERROR: Operator '=' cannot be applied to 'string', 'string'.
+    > if ($s = $s) { }
+    >        ^
+test.rs2:15:8: ERROR: Operator '>' cannot be applied to 'npc', 'npc'.
+    > if ($n > $n) { }
+    >        ^
+test.rs2:16:14: ERROR: Operator '+' cannot be applied to 'string', 'int'.
+    > $a = calc($s + 1);
+    >              ^
+test.rs2:17:14: ERROR: Condition is not valid.
+    > if (($a = 1) = 2) { }
+    >              ^
+test.rs2:18:6: ERROR: Integer value is out of range for type 'int'.
+    > $a = 99999999999;
+    >      ^
+"#
+}
+
+test "reports uninitialized pointers" {
+    assert log_of(r#"[softtimer,soft]
+~other;
+[proc,other]
+p_delay(1);"#)? == r#"test.rs2:14:1: ERROR: Attempt to access uninitialized pointer [ 'p_active_player' ].
+    > ~other;
+    > ^
+test.rs2:16:1: HINT: [ 'p_active_player' ] required here.
+    > p_delay(1);
+    > ^
+"#
+}
