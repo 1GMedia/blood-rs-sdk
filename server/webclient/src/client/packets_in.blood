@@ -29,16 +29,21 @@ pub fn Client.read_packet(mut c: Client) -> bool needs { webhost.Browser } {
     c.ptype = -1
     if c.note_missing(op) { return true }
     if op == IN_LOGOUT {
+        webhost.warn("[LOGOUT DEBUG] Received ServerProt.LOGOUT packet from server")
         c.logout()
         return false
     }
     let known = try { c.take_window(op) || c.take_component(op) || c.take_social(op) || c.take_state(op) || c.take_world(op)? } catch { e => {
-        webhost.warn("T2 - $op,${c.psize} - ${c.ptypes[1]},${c.ptypes[2]} - ${bad_text(e)}")
+        let (x, z) = c.own_square()
+        let bytes = ["$b" for b in c.in.data.view_of()[..std.num.min(c.in.data.len(), 50)]]
+        webhost.warn("T2 - $op,${c.psize} - ${c.ptypes[1]},${c.ptypes[2]} - ${c.psize},${x + c.base_x},${z + c.base_z} - ${std.text.join(bytes, ",")}")
+        webhost.warn("[LOGOUT DEBUG] T2 packet exception - ${bad_text(e)}, logging out")
         c.logout()
         return true
     } }
     if !known {
         webhost.warn("T1 - $op,${c.psize} - ${c.ptypes[1]},${c.ptypes[2]}")
+        webhost.warn("[LOGOUT DEBUG] T1 packet parse error - unknown packet type, logging out")
         c.logout()
     }
     true
@@ -251,7 +256,7 @@ priv fn Client.own_head(c: Client) -> Option<i32> {
 }
 
 /// Handles a packet about chat, friends or requests.
-priv fn Client.take_social(mut c: Client, op: i32) -> bool {
+pub fn Client.take_social(mut c: Client, op: i32) -> bool {
     match op {
         IN_MESSAGE_GAME => c.take_message(c.in.gjstr())
         IN_UPDATE_IGNORELIST => c.ignores = [c.in.g8() for _ in 0..c.psize / 8]

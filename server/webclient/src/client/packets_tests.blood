@@ -18,3 +18,21 @@ test "no bytes about players or npcs can stop the client" {
         }
     }
 }
+
+test "public chat adds a line, unless its sender is ignored" {
+    assert IN_SIZES[IN_MESSAGE_PUBLIC.to_u64()] == -1
+    let c = Client.new(Setup {}, 7)
+    for (from, lines) in [("someone else", 1u64), ("pest", 1), ("someone else", 2)] {
+        if from == "pest" { c.ignores.push(rsio.to_base37("pest")) }
+        let p = rsio.Packet.new()
+        p.p8(rsio.to_base37(from))
+        rscache.pack_words(mut p, "hello you", 80)
+        c.psize = p.pos.to_i32()
+        c.in = rsio.Packet.from_vec(p.written().to_vec())
+        assert c.take_social(IN_MESSAGE_PUBLIC)
+        assert c.lines.len() == lines
+    }
+    assert c.lines[0].kind == LINE_PUBLIC
+    assert c.lines[0].sender == "Someone Else"
+    assert c.lines[0].text == "Hello you"
+}
