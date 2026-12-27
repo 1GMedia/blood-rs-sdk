@@ -141,6 +141,38 @@ test "hiscores: ranks are kept for a while, then read again, and survive a datab
     }
 }
 
+test "hiscores: nobody waits while old ranks are read again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, OnlinePlayers.None } {
+        let temp = std.r#test.TempDir.with_prefix("fresh")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = boards_with(temp.path(), """
+            INSERT INTO account (id, username, password, staffmodlevel) VALUES (1, 'Alice', 'x', 0), (2, 'Bob', 'x', 0);
+            INSERT INTO hiscore_large (profile, account_id, type, level, value, playtime) VALUES ('main', 1, 0, 100, 1, 200), ('main', 2, 0, 100, 1, 100);
+        """)?
+        // Everything is too old at once.
+        let b = HiscoreBoards.open(path, HiscoreConfig { cache_ms: 0 })?
+        defer b.release()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let reader = fork { b.refresh({ => stop.load(.SeqCst) }) }
+            defer {
+                stop.store(true, .SeqCst)
+                std.tasks.Task.join_ok(move reader)
+            }
+            assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
+            while !b.inner.with({ s => s.refreshing.load(.SeqCst) }) { std.time.sleep(std.time.millis(1)) }
+            change(path, "UPDATE hiscore_large SET level = 300 WHERE account_id = 1")?
+            assert first_rank(page(b, "/hiscores/player/Alice")) == "2"
+            let tries: i32 = 0
+            while first_rank(page(b, "/hiscores/player/Alice")) != "1" {
+                tries += 1
+                assert tries < 2000
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+    }
+}
+
 priv layer OneOnline: OnlinePlayers {
     fn ironman(safe_name: str) -> Option<LiveIronman> {
         if safe_name != "live_one" { return .None }

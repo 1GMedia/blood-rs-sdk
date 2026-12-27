@@ -24,13 +24,13 @@ pub struct Standings {
     places: std.Map<str, u64>
 }
 
-priv fn standings(rows: [accounts.RankedRow]) -> Standings {
+priv fn standings(move rows: Vec<accounts.RankedRow>) -> Standings {
     let places: std.Map<str, u64> = std.Map.new()
     for i in 0..rows.len() {
         let name = rows[i].username.lower()
         if !places.contains(name) { places.insert(name, i) }
     }
-    Standings { rows: rows.to_vec(), places }
+    Standings { rows: move rows, places }
 }
 
 /// Part of a ranking, with the place and row of the player that was asked for.
@@ -52,7 +52,7 @@ priv fn part_of(all: Standings, first: u64, count: u64, player: str) -> BoardPar
 pub struct Kept<T> {
     key: str
     at: i64
-    /// Whether a request is reading it anew. Until that is done the others get the old one.
+    /// Whether it is being read anew. Until that is done everybody gets the old one.
     pending: bool = false
     value: T
 }
@@ -64,15 +64,18 @@ pub struct Shelf<T> {
     ttl: i64
 }
 
-/// Whether somebody has to read the value under `key`: there is none, or it is old and nobody else
-/// has started to. In that case the caller has now.
-priv fn Shelf.wants<T>(mut s: Shelf<T>, key: str, now: i64) -> bool {
+@derive(Copy, Eq)
+priv enum Age { Good, Old, Missing }
+
+/// Whether the value under `key` has to be read. Only one caller hears that it is old.
+priv fn Shelf.age<T>(mut s: Shelf<T>, key: str, now: i64) -> Age {
     for i in 0..s.kept.len() {
         if s.kept[i].key != key { continue }
-        if s.kept[i].pending || now - s.kept[i].at < s.ttl { return false }
+        if s.kept[i].pending || now - s.kept[i].at < s.ttl { return .Good }
         s.kept[i].pending = true
+        return .Old
     }
-    true
+    .Missing
 }
 
 /// Whether the value has been read since `now`.
@@ -91,8 +94,12 @@ priv fn Shelf.put<T>(mut s: Shelf<T>, key: str, at: i64, move value: T) {
     s.kept.push(Kept { key: key.clone(), at, value: move value })
 }
 
-/// Keeps the old value for half a minute more after it could not be read anew.
-priv fn Shelf.put_off<T>(mut s: Shelf<T>, key: str, now: i64) {
+/// Keeps what was read, or the old value for half a minute more when it could not be.
+priv fn Shelf.settle<T>(mut s: Shelf<T>, key: str, now: i64, move value: Option<T>) {
+    if move value is .Some(v) {
+        s.put(key, now, move v)
+        return
+    }
     for i in 0..s.kept.len() {
         if s.kept[i].key != key { continue }
         s.kept[i].pending = false
@@ -112,10 +119,36 @@ pub struct KeptBoards {
     banks: Shelf<Vec<Bank>>
 }
 
+/// Which of the kept figures.
+pub struct Figures {
+    ask: BoardAsk
+    kind: FigureKind
+}
+
+pub enum FigureKind {
+    /// A ranking, by its category.
+    Ranking(i64)
+    /// The best runite miners of so many days.
+    Miners(i64)
+    Banks
+}
+
+priv fn Figures.key(f: Figures) -> str {
+    match f.kind {
+        .Ranking(n) | .Miners(n) => "$n:${f.ask.key()}"
+        .Banks => f.ask.key()
+    }
+}
+
 pub struct BoardState {
     pub config: HiscoreConfig
     pub db: Mutex<bsqlite.Database>
+    /// For [[HiscoreBoards.refresh]], so that reading a whole board holds up no request.
+    priv spare: Mutex<bsqlite.Database>
     priv kept: Mutex<KeptBoards>
+    /// What became too old.
+    priv old: std.sync.Channel<Figures>
+    priv refreshing: std.sync.Atomic<bool>
 }
 
 /// The account database opened for the hiscore pages, for every thread to use. Provide
@@ -126,14 +159,39 @@ pub fn HiscoreBoards.open(path: str, config: HiscoreConfig) -> HiscoreBoards nee
     let ttl = config.cache_ms
     let kept = KeptBoards { rankings: Shelf { max: 200, ttl }, runite: Shelf { max: 200, ttl }, banks: Shelf { max: 1, ttl } }
     let db = accounts.open_account_db(path)?
-    HiscoreBoards { inner: std.sync.Shared.new(BoardState { config: config.clone(), db: Mutex.new(move db), kept: Mutex.new(kept) }) }
+    let spare = accounts.open_account_db(path) catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    HiscoreBoards {
+        inner: std.sync.Shared.new(BoardState {
+            config: config.clone(), db: Mutex.new(move db), spare: Mutex.new(move spare), kept: Mutex.new(kept)
+            old: std.sync.Channel.unbounded(), refreshing: std.sync.Atomic.new(false)
+        })
+    }
 }
+
+/// Reads what became too old, until `stopped`. While this runs requests get the old figures at once.
+/// Without it the request that finds them too old reads them.
+pub fn HiscoreBoards.refresh(b: HiscoreBoards, stopped: () -> bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    b.inner.with { s =>
+        s.refreshing.store(true, .SeqCst)
+        while !stopped() { if s.old.recv_timeout(REFRESH_WAIT_NS) is .Ok(f) { s.read(s.spare, f) } }
+        s.refreshing.store(false, .SeqCst)
+        // Nobody else would read what was asked for in between.
+        while s.old.try_recv() is .Ok(f) { s.read(s.spare, f) }
+    }
+}
+
+priv const REFRESH_WAIT_NS: u64 = 250_000_000
 
 pub fn HiscoreBoards.release(move b: HiscoreBoards) needs { std.sys.Fs } {
     let HiscoreBoards { inner } = move b
     inner.release_with { move state =>
-        let BoardState { db, kept, .. } = move state
+        let BoardState { db, spare, kept, old, .. } = move state
         let _ = Mutex.into_inner(move kept)
+        std.sync.Channel.release(move old)
+        bsqlite.Database.close(Mutex.into_inner(move spare))
         bsqlite.Database.close(Mutex.into_inner(move db))
     }
 }
@@ -168,60 +226,75 @@ pub fn BoardState.filter(s: BoardState, a: BoardAsk) -> accounts.BoardFilter {
 }
 
 /// Up to `count` rows of a board from `first` on, counted from 0, and the row of `player`, a name in
-/// lower case. Of several requests for a board that is too old, one reads it again and the others
-/// get it as it was. None when it could never be read.
+/// lower case. None when it could never be read.
 pub fn BoardState.board(s: BoardState, a: BoardAsk, category: i64, first: u64, count: u64, player: str) -> Option<BoardPart>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let (key, now) = ("$category:${a.key()}", now_ms())
-    if Mutex.with(s.kept, { mut k => k.rankings.wants(key, now) }) { s.read_ranking(a, category, key, now) }
+    let f = Figures { ask: a.clone(), kind: .Ranking(category) }
+    s.provide_for(f, { mut k, key, now => k.rankings.age(key, now) })
     Mutex.with(s.kept) { k =>
-        let .Some(all) = k.rankings.get(key) else { return .None }
+        let .Some(all) = k.rankings.get(f.key()) else { return .None }
         .Some(part_of(all, first, count, player))
-    }
-}
-
-priv fn BoardState.read_ranking(s: BoardState, a: BoardAsk, category: i64, key: str, now: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let filter = s.filter(a)
-    Mutex.with(s.db) { mut db =>
-        // While this one waited another may have read what was missing.
-        if Mutex.with(s.kept, { k => k.rankings.has_new(key, now) }) { return }
-        let found = told(try accounts.ranked_board(mut db, filter, category))
-        Mutex.with(s.kept) { mut k =>
-            if found is .Some(rows) { k.rankings.put(key, now, standings(rows)) } else { k.rankings.put_off(key, now) }
-        }
     }
 }
 
 /// The ten best runite miners of the last `days` days, or of all time for 0.
 pub fn BoardState.miners(s: BoardState, a: BoardAsk, days: i64) -> Option<Vec<accounts.RuniteRow>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let (key, now) = ("$days:${a.key()}", now_ms())
-    if Mutex.with(s.kept, { mut k => k.runite.wants(key, now) }) {
-        let filter = s.filter(a)
-        let since: Option<std.time.Timestamp> = if days == 0 { .None } else { .Some(std.time.Timestamp { ns: (now - days * DAY_MS) * 1_000_000 }) }
-        let found = told(Mutex.with(s.db) { mut db => try accounts.runite_board(mut db, filter, since, 10) })
-        Mutex.with(s.kept) { mut k =>
-            if found is .Some(rows) { k.runite.put(key, now, rows.clone()) } else { k.runite.put_off(key, now) }
-        }
-    }
+    let f = Figures { ask: a.clone(), kind: .Miners(days) }
+    s.provide_for(f, { mut k, key, now => k.runite.age(key, now) })
     Mutex.with(s.kept) { k =>
-        let .Some(rows) = k.runite.get(key) else { return .None }
+        let .Some(rows) = k.runite.get(f.key()) else { return .None }
         .Some(rows.to_owned())
     }
 }
 
 pub fn BoardState.search_banks(s: BoardState, a: BoardAsk, text: str) -> Option<Vec<Bank>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let (key, now) = (a.key(), now_ms())
-    if Mutex.with(s.kept, { mut k => k.banks.wants(key, now) }) {
-        let filter = s.filter(a)
-        let found = told(Mutex.with(s.db) { mut db => try accounts.bank_board(mut db, filter, -1) })
-        let banks: Option<Vec<Bank>> = if found is .Some(rows) { .Some(stored_banks(rows)) } else { .None }
-        Mutex.with(s.kept) { mut k =>
-            if banks is .Some(all) { k.banks.put(key, now, all.clone()) } else { k.banks.put_off(key, now) }
-        }
-    }
+    let f = Figures { ask: a.clone(), kind: .Banks }
+    s.provide_for(f, { mut k, key, now => k.banks.age(key, now) })
     Mutex.with(s.kept) { k =>
-        let .Some(banks) = k.banks.get(key) else { return .None }
+        let .Some(banks) = k.banks.get(f.key()) else { return .None }
         .Some(matching_banks(banks[..], text))
+    }
+}
+
+/// Sees to it that `f` is there if it can be read, and that it is read anew when it is old.
+priv fn BoardState.provide_for(s: BoardState, f: Figures, age: (mut KeptBoards, str, i64) -> Age) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (key, now) = (f.key(), now_ms())
+    let found = Mutex.with(s.kept, { mut k => age(mut k, key, now) })
+    if found == .Good { return }
+    if found == .Old && s.refreshing.load(.SeqCst) {
+        let _ = s.old.send(f.clone())
+        return
+    }
+    s.read(s.db, f)
+}
+
+priv fn BoardState.read(s: BoardState, through: Mutex<bsqlite.Database>, f: Figures) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (key, asked) = (f.key(), now_ms())
+    let filter = s.filter(f.ask)
+    Mutex.with(through) { mut db =>
+        // While this one waited another may have read the same.
+        let there = Mutex.with(s.kept) { k =>
+            match f.kind { .Ranking(_) => k.rankings.has_new(key, asked), .Miners(_) => k.runite.has_new(key, asked), .Banks => k.banks.has_new(key, asked) }
+        }
+        if there { return }
+        let now = now_ms()
+        match f.kind {
+            .Ranking(category) => {
+                let found = told(try accounts.ranked_board(mut db, filter, category))
+                let all: Option<Standings> = if found is .Some(rows) { .Some(standings(move rows)) } else { .None }
+                Mutex.with(s.kept) { mut k => k.rankings.settle(key, now, move all) }
+            }
+            .Miners(days) => {
+                let since: Option<std.time.Timestamp> = if days == 0 { .None } else { .Some(std.time.Timestamp { ns: (now - days * DAY_MS) * 1_000_000 }) }
+                let found = told(try accounts.runite_board(mut db, filter, since, 10))
+                Mutex.with(s.kept) { mut k => k.runite.settle(key, now, move found) }
+            }
+            .Banks => {
+                let found = told(try accounts.bank_board(mut db, filter, -1))
+                let banks: Option<Vec<Bank>> = if found is .Some(rows) { .Some(stored_banks(rows)) } else { .None }
+                Mutex.with(s.kept) { mut k => k.banks.settle(key, now, move banks) }
+            }
+        }
     }
 }
 

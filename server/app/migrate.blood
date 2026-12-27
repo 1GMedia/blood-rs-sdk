@@ -1,4 +1,4 @@
-namespace accounts.migrate
+namespace app.migrate
 
 priv const USAGE: str = "usage: migrate deploy | pending | reset --force   [--database db.sqlite]\n"
 
@@ -64,7 +64,22 @@ priv fn pending(path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
 
 /// `migrate deploy` applies pending migrations, `migrate pending` exits 0 when there are none, and
 /// `migrate reset --force` deletes the database and builds it again.
-pub fn main() -> u8
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("migrate: $path: $kind")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("migrate: $e")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { bsqlite.Error, std.sys.IoError } {
     let path = "db.sqlite"
