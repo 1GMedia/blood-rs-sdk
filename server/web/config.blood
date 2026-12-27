@@ -1,0 +1,67 @@
+namespace web
+
+/// What the web server needs to know from the world's configuration. The engine fills it in; the
+/// settings only this package reads come from the environment through `Config.with_env`.
+///
+/// Paths are relative to the engine's working directory, `server/engine`.
+pub struct Config {
+    pub port: u16 = 8888
+    pub management_port: u16 = 8898
+    pub revision: i32 = 289
+    pub node_id: i32 = 10
+    pub node_port: i32 = 43594
+    pub members: bool = true
+    pub debug: bool = true
+    /// Whether the grand exchange is open. It hides the market link, its page and its API.
+    pub ge_enabled: bool = true
+    pub max_message_length: i32 = 400
+    pub profanity_filter: bool = true
+    /// The token the bot page stores as the `per_deployment_token` cookie. Empty leaves it out.
+    pub deployment_token: str = ""
+    /// Serves the client's on-demand files over its game WebSocket.
+    pub ws_ondemand: bool = true
+    pub feed: FeedConfig = FeedConfig {}
+    pub logger_host: str = "localhost"
+    pub logger_port: u16 = 43501
+
+    /// Believe `X-Real-IP`, because a reverse proxy of ours sets it.
+    pub trust_proxy: bool = false
+    /// The gateway's HTTP side, for the status and chat endpoints.
+    pub gateway_url: str = "http://localhost:7780"
+    /// The gateway's WebSocket port on this machine, for `/gateway`.
+    pub agent_port: u16 = 7780
+    pub slow_ms: u64 = 100
+    pub bug_reports_file: str = "data/bug-reports.jsonl"
+    pub sprite_cache_max: u64 = 5000
+
+    pub public_dir: str = "public"
+    pub view_dir: str = "view"
+    pub pack_dir: str = "data/pack"
+    pub screenshots_dir: str = "screenshots"
+    pub webclient_out: str = "../webclient/out"
+}
+
+/// Who may watch the world over `/worldfeed`.
+pub struct FeedConfig {
+    pub enabled: bool = false
+    /// Required as `?token=` when it is not empty.
+    pub token: str = ""
+    pub max_clients: u64 = 128
+}
+
+/// `c` with the settings that only the web server reads: `TRUST_PROXY`, `GATEWAY_URL`, `AGENT_PORT`,
+/// `WEB_SLOW_MS`, `BUG_REPORTS_FILE` and `SPRITE_CACHE_MAX`.
+pub fn Config.with_env(move c: Config) -> Config needs { std.sys.Env } {
+    let trust = env_text("TRUST_PROXY")
+    c.trust_proxy = trust == "true" || trust == "1"
+    let gateway = env_text("GATEWAY_URL")
+    if !gateway.is_empty() { c.gateway_url = gateway }
+    if parse_int(env_text("AGENT_PORT")) is .Some(n) && n > 0 && n < 65536 { c.agent_port = n.to_u16() }
+    if parse_int(env_text("WEB_SLOW_MS")) is .Some(n) && n >= 0 { c.slow_ms = n.to_u64() }
+    let reports = env_text("BUG_REPORTS_FILE")
+    if !reports.is_empty() { c.bug_reports_file = reports }
+    if parse_int(env_text("SPRITE_CACHE_MAX")) is .Some(n) && n > 0 { c.sprite_cache_max = n.to_u64() }
+    c
+}
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }

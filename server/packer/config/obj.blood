@@ -1,0 +1,184 @@
+namespace packer
+
+/// Where an item is worn, in the order the engine numbers the slots.
+priv const WEAR_SLOTS: [str; 14] = [
+    "hat", "back", "front", "righthand", "torso", "lefthand", "arms", "legs", "head", "hands", "feet",
+    "jaw", "ring", "quiver",
+]
+
+priv fn parse_obj_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "name" | "desc" | "op1" | "op2" | "op3" | "op4" | "op5" | "iop1" | "iop2" | "iop3" | "iop4" | "iop5" => parse_text(value)
+        "2dzoom" | "2dxan" | "2dyan" | "2dxof" | "2dyof" | "2dzan" | "cost" | "respawnrate" | "team" => parse_number(value)
+        "resizex" | "resizey" | "resizez" | "ambient" | "contrast" => parse_number(value)
+        "stackable" | "members" | "tradeable" => parse_flag(value)
+        "model" | "manwear2" | "womanwear2" | "manwear3" | "womanwear3" | "manhead" | "womanhead" | "manhead2" | "womanhead2" => parse_id(b.ids.model, value)
+        "code10" => parse_id(b.ids.seq, value)
+        "wearpos" | "wearpos2" | "wearpos3" => parse_choice(value, WEAR_SLOTS)
+        "manwear" | "womanwear" => parse_pair(b.ids.model, value)
+        "weight" => parse_weight(value)
+        "dummyitem" => match value {
+            // Only shown in animations, and only kept in dummy inventories.
+            "graphic_only" => .Value(.Number(1))
+            "inv_only" => .Value(.Number(2))
+            _ => .BadValue
+        }
+        "category" => parse_id(b.ids.category, value)
+        "param" => parse_param(b, value)
+        "certlink" | "certtemplate" => parse_id(b.ids.obj, value)
+        _ if key.starts_with("recol") => parse_leading(value)
+        _ if key.starts_with("count") => match parse_pair(b.ids.obj, value) {
+            .Value(.Numbers(pair)) => if pair[1] < 1 || pair[1] > 65535 { .BadValue } else { .Value(.Numbers(pair.clone())) }
+            _ => .BadValue
+        }
+        _ => .BadKey
+    }
+}
+
+/// Reads `name,number`.
+priv fn parse_pair(ids: Ids, value: str) -> Parsed {
+    let parts = value.split(",")
+    let .Some(id) = ids.find(parts[0]) else { return .BadValue }
+    if parts.len() < 2 { return .BadValue }
+    let .Some(n) = leading_number(parts[1]) else { return .BadValue }
+    .Value(.Numbers([id.to_i64(), n]))
+}
+
+/// Reads a weight in kilograms, ounces, pounds or grams as whole grams.
+priv fn parse_weight(value: str) -> Parsed {
+    let units: [(str, f64); 4] = [("kg", 1000.0), ("oz", 28.3495), ("lb", 453.592), ("g", 1.0)]
+    for unit in units {
+        let .Some(at) = (try value.find(unit.0)).ok() else { continue }
+        let .Some(amount) = (try std.num.parse_f64(value[..at].trim_view())).ok() else { return .BadValue }
+        let grams = amount * unit.1
+        if grams < -32768.0 || grams > 32767.0 { return .BadValue }
+        return .Value(.Number(grams.to_i64()))
+    }
+    .BadValue
+}
+
+pub fn Property.pair(p: Property) -> (i32, i32) {
+    if p.value is .Numbers(n) && n.len() > 1 { (n[0].to_i32(), n[1].to_i32()) } else { (0, 0) }
+}
+
+/// A bank note: `cert_` plus the name of the obj it stands for.
+priv fn cert_properties(b: Build, name: str) -> Vec<Property> fails { PackError } {
+    let .Some(obj) = b.ids.obj.find(name["cert_".len()..]) else { fail PackError.in_record(name, "Cert does not link to anything based on its name.") }
+    [
+        Property { key: "certlink", value: .Number(obj.to_i64()) }
+        Property { key: "certtemplate", value: .Number(b.ids.obj.id_of("template_for_cert").to_i64()) }
+    ]
+}
+
+/// The name an obj without one shows: `bronze_axe` becomes `Bronze axe`.
+priv fn spoken_name(name: str) -> str {
+    let out = name.replace("_", " ")
+    if name.starts_with("_") { out = "_${out[1..]}" }
+    // Config names are ASCII. Anything else stays as it is.
+    if out.is_empty() || !out.is_char_boundary(1) { return out }
+    "${std.text.upper(out[..1])}${out[1..]}"
+}
+
+priv fn pack_obj(mut b: Build, mut out: Halves, name: str, props: [Property]) fails { PackError } {
+    let recolour = Recolour {}
+    let title: Option<str> = .None
+    let models: Vec<i32> = []
+    let worn: Vec<i32> = []
+    let members = false
+    for p in props {
+        match p.key {
+            "name" => title = .Some(p.text())
+            "param" => ()
+            "model" => {
+                out.client.op2(1, p.number())
+                models.push(p.number())
+            }
+            "desc" => out.client.op_str(3, p.text())
+            "2dzoom" => out.client.op2(4, p.number())
+            "2dxan" => out.client.op2(5, p.number())
+            "2dyan" => out.client.op2(6, p.number())
+            "2dxof" => out.client.op2(7, p.number())
+            "2dyof" => out.client.op2(8, p.number())
+            "code10" => out.client.op2(10, p.number())
+            "stackable" => out.client.op(11, p.is(true))
+            "cost" => out.client.op4(12, p.number())
+            "wearpos" => out.server.op1(13, p.number())
+            "wearpos2" => out.server.op1(14, p.number())
+            "tradeable" => out.server.op(15, p.is(false))
+            "members" => if p.is(true) {
+                out.client.op(16)
+                members = true
+            }
+            "manwear" | "womanwear" => {
+                let (model, offset) = p.pair()
+                out.client.op2(if p.key == "manwear" { 23 } else { 25 }, model)
+                out.client.dat.p1(offset)
+                worn.push(model)
+            }
+            "manwear2" | "womanwear2" | "manwear3" | "womanwear3" => {
+                out.client.op2(match p.key {
+                    "manwear2" => 24
+                    "womanwear2" => 26
+                    "manwear3" => 78
+                    _ => 79
+                }, p.number())
+                worn.push(p.number())
+            }
+            "wearpos3" => out.server.op1(27, p.number())
+            "op1" => out.client.op_str(30, p.text())
+            "op2" => out.client.op_str(31, p.text())
+            "op3" => out.client.op_str(32, p.text())
+            "op4" => out.client.op_str(33, p.text())
+            "op5" => out.client.op_str(34, p.text())
+            "iop1" => out.client.op_str(35, p.text())
+            "iop2" => out.client.op_str(36, p.text())
+            "iop3" => out.client.op_str(37, p.text())
+            "iop4" => out.client.op_str(38, p.text())
+            "iop5" => out.client.op_str(39, p.text())
+            "weight" => out.server.op2(75, p.number())
+            "manhead" | "womanhead" | "manhead2" | "womanhead2" => {
+                out.client.op2(match p.key {
+                    "manhead" => 90
+                    "womanhead" => 91
+                    "manhead2" => 92
+                    _ => 93
+                }, p.number())
+                b.flag_model(p.number(), packer.model_use.PLAYER)
+            }
+            "category" => out.server.op2(94, p.number())
+            "2dzan" => out.client.op2(95, p.number())
+            "dummyitem" => out.server.op1(96, p.number())
+            "certlink" => out.client.op2(97, p.number())
+            "certtemplate" => out.client.op2(98, p.number())
+            "resizex" => out.client.op2(110, p.number())
+            "resizey" => out.client.op2(111, p.number())
+            "resizez" => out.client.op2(112, p.number())
+            "ambient" => out.client.op1(113, p.number())
+            "contrast" => out.client.op1(114, p.number())
+            "team" => out.client.op1(115, p.number())
+            "respawnrate" => out.server.op2(201, p.number())
+            _ if p.key.starts_with("count") => {
+                let number = leading_number(p.key["count".len()..]) ?? 0
+                if number < 1 || number > 10 { fail PackError.in_record(name, "${p.key} is not numbered from 1 to 10") }
+                let (obj, count) = p.pair()
+                out.client.op2(99 + number.to_i32(), obj)
+                out.client.dat.p2(count)
+            }
+            _ => recolour.add(name, p)?
+        }
+    }
+    let (in_scene, in_hand): (i32, i32) = if members {
+        (packer.model_use.OBJ_MEMBERS, packer.model_use.WORN_MEMBERS)
+    } else {
+        (packer.model_use.OBJ_FREE, packer.model_use.WORN_FREE)
+    }
+    for model in models { b.flag_model(model, in_scene) }
+    for model in worn { b.flag_model(model, in_hand) }
+
+    // The server looks an obj's note up from the obj itself.
+    if b.ids.obj.find("cert_$name") is .Some(cert) { out.server.op2(97, cert) }
+    recolour.pack(mut out.client, true)
+    if title.is_none() && !models.is_empty() { title = .Some(spoken_name(name)) }
+    if title is .Some(text) { out.client.op_str(2, text) }
+    out.server.params(props)
+}

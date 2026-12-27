@@ -1,0 +1,118 @@
+namespace lite
+
+/// How an attack style trains.
+@derive(Copy)
+priv enum Stance {
+    Accurate
+    Aggressive
+    Controlled
+    Defensive
+    RangedAccurate
+    Rapid
+    Longrange
+}
+
+/// The attack styles of a combat tab, in the order of the variable that says which one is on. The
+/// server picks the tab by the kind of weapon, so never guess them from the weapon's name: daggers
+/// and scimitars are both swords.
+priv fn tab_styles(tab: i32) -> Vec<(str, Stance, str)> {
+    match tab {
+        // Unarmed.
+        5855 => [("Punch", .Accurate, "Crush"), ("Kick", .Aggressive, "Crush"), ("Block", .Defensive, "Crush")]
+        // Daggers and swords.
+        2276 => [("Stab", .Accurate, "Stab"), ("Lunge", .Aggressive, "Stab"), ("Slash", .Aggressive, "Slash"), ("Block", .Defensive, "Stab")]
+        // Scimitars.
+        2423 => [("Chop", .Accurate, "Slash"), ("Slash", .Aggressive, "Slash"), ("Lunge", .Controlled, "Stab"), ("Block", .Defensive, "Slash")]
+        // Two-handed swords.
+        4705 => [("Chop", .Accurate, "Slash"), ("Slash", .Aggressive, "Slash"), ("Smash", .Aggressive, "Crush"), ("Block", .Defensive, "Slash")]
+        // Axes.
+        1698 => [("Chop", .Accurate, "Slash"), ("Hack", .Aggressive, "Slash"), ("Smash", .Aggressive, "Crush"), ("Block", .Defensive, "Slash")]
+        // Maces and hammers.
+        425 => [("Pound", .Accurate, "Crush"), ("Pummel", .Aggressive, "Crush"), ("Block", .Defensive, "Crush")]
+        // Pickaxes.
+        5570 => [("Spike", .Accurate, "Stab"), ("Impale", .Aggressive, "Stab"), ("Smash", .Aggressive, "Crush"), ("Block", .Defensive, "Stab")]
+        // Scythes.
+        776 => [("Reap", .Accurate, "Slash"), ("Chop", .Aggressive, "Stab"), ("Jab", .Aggressive, "Crush"), ("Block", .Defensive, "Slash")]
+        // Spears.
+        4679 => [("Lunge", .Controlled, "Stab"), ("Swipe", .Controlled, "Slash"), ("Pound", .Controlled, "Crush"), ("Block", .Defensive, "Stab")]
+        // Spiked maces.
+        3796 => [("Pound", .Accurate, "Crush"), ("Pummel", .Aggressive, "Crush"), ("Spike", .Controlled, "Stab"), ("Block", .Defensive, "Crush")]
+        // Claws.
+        7762 => [("Chop", .Accurate, "Slash"), ("Slash", .Aggressive, "Slash"), ("Lunge", .Controlled, "Stab"), ("Block", .Defensive, "Slash")]
+        // Halberds.
+        8460 => [("Jab", .Controlled, "Stab"), ("Swipe", .Aggressive, "Slash"), ("Fend", .Defensive, "Stab")]
+        // Whips.
+        12290 => [("Flick", .Accurate, "Slash"), ("Lash", .Controlled, "Slash"), ("Deflect", .Defensive, "Slash")]
+        // Staffs.
+        328 => [("Jab", .Accurate, "Crush"), ("Pound", .Aggressive, "Crush"), ("Focus", .Defensive, "Crush")]
+        // Bows.
+        1764 => [("Accurate", .RangedAccurate, "Ranged"), ("Rapid", .Rapid, "Ranged"), ("Longrange", .Longrange, "Ranged")]
+        // Crossbows.
+        1749 => [("Accurate", .RangedAccurate, "Ranged"), ("Rapid", .Rapid, "Ranged"), ("Longrange", .Longrange, "Ranged")]
+        // Thrown weapons and javelins.
+        4446 => [("Accurate", .RangedAccurate, "Ranged"), ("Rapid", .Rapid, "Ranged"), ("Longrange", .Longrange, "Ranged")]
+        _ => []
+    }
+}
+
+priv fn Stance.label(s: Stance) -> str {
+    match s {
+        .Accurate | .RangedAccurate => "Accurate"
+        .Aggressive => "Aggressive"
+        .Controlled => "Controlled"
+        .Defensive => "Defensive"
+        .Rapid => "Rapid"
+        .Longrange => "Longrange"
+    }
+}
+
+/// The skills it trains besides Hitpoints.
+priv fn Stance.trains(s: Stance) -> Vec<str> {
+    match s {
+        .Accurate => ["Attack"]
+        .Aggressive => ["Strength"]
+        .Controlled => ["Attack", "Strength", "Defence"]
+        .Defensive => ["Defence"]
+        .RangedAccurate | .Rapid => ["Ranged"]
+        .Longrange => ["Ranged", "Defence"]
+    }
+}
+
+/// The styles a tab has buttons for, whatever they do.
+priv fn tab_buttons(game: Game, tab: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    walk(
+        game
+        tab
+        3
+        { com, depth =>
+            if depth > 0 && com.button_type == rscache.com_button.SELECT && !com.script_operand.is_empty() && !out.contains(com.script_operand[0]) { out.push(com.script_operand[0]) }
+            true
+        }
+    )
+    out.sort()
+    out
+}
+
+pub fn Client.collect_style(c: Client, game: Game) -> sdk.CombatStyleState {
+    let tab = c.side_tabs[0]
+    let known = tab_styles(tab)
+    let styles: Vec<sdk.CombatStyleOption> = []
+    for i in 0..known.len() {
+        let (name, stance, damage) = known[i]
+        styles.push(sdk.CombatStyleOption { index: i.to_i32(), name: name.clone(), kind: stance.label(), trains_skills: stance.trains(), damage_type: damage.clone() })
+    }
+    if known.is_empty() {
+        for index in tab_buttons(game, tab) { styles.push(sdk.CombatStyleOption { index, name: "Style $index", kind: "Unknown", trains_skills: [], damage_type: "Unknown" }) }
+    }
+    let current = std.num.max(var_at(c.vars, VAR_ATTACK_STYLE), 0)
+    if !styles.is_empty() { current = std.num.min(current, styles.len().to_i32() - 1) }
+    let weapon = c.ui.slot(EQUIPMENT, WEAPON_SLOT).item
+    sdk.CombatStyleState {
+        current_style: current
+        weapon_name: if weapon > 0 { game.item_name(weapon - 1) } else { "Unarmed" }
+        styles
+        tab_interface_id: tab
+        known: !known.is_empty()
+    }
+}

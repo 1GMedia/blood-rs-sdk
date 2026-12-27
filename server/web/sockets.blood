@@ -1,0 +1,367 @@
+namespace web
+
+/// The live connections as the game world sees them. The hub does the reading and writing on its
+/// own thread, so none of these wait on the network. Safe to use from every thread.
+///
+/// A connection is known by its id from `Opened` until `Closed`. Asking about any other id is
+/// harmless and does nothing.
+pub shareable service Sockets {
+    /// The next thing that happened to a game connection, oldest first.
+    fn game_event() -> Option<SocketEvent>;
+    /// The next thing that happened to a viewer of the world feed.
+    fn feed_event() -> Option<SocketEvent>;
+    /// Waits until there may be an event, for `ms` at most.
+    fn wait(ms: u64);
+
+    /// How many received bytes of a game connection have not been read.
+    fn available(id: u64) -> u64;
+    /// Takes exactly `count` received bytes, or none while there are fewer.
+    fn read(id: u64, count: u64) -> Option<Vec<u8>>;
+    /// Sends bytes to a game client. How they are cut into messages carries no meaning.
+    fn send(id: u64, bytes: [u8]);
+    /// Holds back what is sent from here on, so that each client gets it in one message. For the
+    /// phase of a tick that writes many small packets to everyone.
+    fn begin_batch();
+    fn end_batch();
+    /// Closes a game connection a second after what was sent has gone out.
+    fn close(id: u64);
+    /// Drops a connection at once.
+    fn terminate(id: u64);
+    /// Gives a game connection that asked for the on-demand file service over to it, with the bytes
+    /// that have not been read.
+    fn to_ondemand(id: u64);
+
+    /// Sends a text message to a viewer of the world feed.
+    fn send_text(id: u64, text: str);
+    /// How many bytes wait for a slow connection to take them.
+    fn buffered(id: u64) -> u64;
+    /// The state of all queues, for the memory report.
+    fn pressure() -> Pressure;
+
+    /// Keeps the terms of an upgrade until its connection arrives, and returns their number.
+    fn expect(terms: Terms) -> u64;
+    /// Hands over a connection that was upgraded, with the address at its other end and what it sent
+    /// since. False when it has no terms any more, or there are too many viewers, and the caller
+    /// must close it.
+    fn join(flight: u64, fd: i32, peer: str, early: [u8]) -> bool;
+    /// How many viewers the world feed has.
+    fn viewers() -> u64;
+    /// The hub's side: takes in what the network brought, and hands out what is to be done.
+    fn trade(mut turn: Turn);
+    /// Tells the board how to wake the hub, or that there is none any more.
+    fn attach(move waker: Option<std.sys.Waker>);
+    /// Ends the hub, which drops every connection.
+    fn stop();
+}
+
+pub enum SocketEvent {
+    /// A connection, and the address it comes from.
+    Opened { id: u64, address: str }
+    /// A game connection received bytes.
+    Data { id: u64 }
+    /// A viewer sent a message.
+    Message { id: u64, text: str }
+    Closed { id: u64 }
+}
+
+@derive(Copy, std.Eq)
+pub enum SocketKind { Game, Feed, Gateway }
+
+/// What was agreed with a client before its connection became a WebSocket.
+pub struct Terms {
+    pub kind: SocketKind = .Game
+    /// The address our reverse proxy vouches for, if any. It counts for more than the one the
+    /// connection comes from.
+    pub address: str = ""
+    pub deflate: bool = false
+    /// Whether this is a plain TCP connection of the game rather than a WebSocket.
+    pub raw: bool = false
+    /// The query for the gateway, which tells it where the client is.
+    pub label: str = ""
+    /// How many viewers there may be.
+    pub max_viewers: u64 = 0
+}
+
+/// The queues towards slow clients.
+@derive(Copy)
+pub struct Pressure {
+    pub connections: u64 = 0
+    pub buffered_bytes: u64 = 0
+    pub peak_buffered_bytes: u64 = 0
+    pub closed_for_pressure: u64 = 0
+}
+
+pub struct Joined {
+    pub id: u64
+    pub fd: i32
+    pub early: Vec<u8>
+    pub terms: Terms
+}
+
+pub enum Order {
+    Bytes(Vec<u8>)
+    Text(str)
+    Close
+    Drop
+    /// Requests for the file service.
+    Files(Vec<u8>)
+}
+
+/// What the hub and the board pass each other in one go.
+pub struct Turn {
+    /// From the hub: bytes and messages received, connections gone and queue lengths.
+    pub received: Vec<(u64, Vec<u8>)> = []
+    pub messages: Vec<(u64, str)> = []
+    pub gone: Vec<u64> = []
+    pub queues: Vec<(u64, u64)> = []
+    pub pressure: Pressure = Pressure {}
+    /// From the board.
+    pub joined: Vec<Joined> = []
+    pub orders: Vec<(u64, Order)> = []
+    pub stopping: bool = false
+}
+
+/// How many received bytes a game connection may leave unread.
+priv const MAX_UNREAD: u64 = 65535
+/// How many upgrades may be on their way at once.
+priv const MAX_EXPECTED: u64 = 4096
+
+/// A connection on the board.
+priv struct Line {
+    kind: SocketKind
+    unread: Vec<u8> = []
+    /// Sent since the last trade.
+    pending: Vec<u8> = []
+    queued: u64 = 0
+    /// Whether the world let go of it, so that anything more it sends ends it.
+    released: bool = false
+    /// Whether the file service has it.
+    files: bool = false
+}
+
+priv struct Board {
+    waker: Option<std.sys.Waker> = .None
+    lines: std.Map<u64, Line> = std.Map.new()
+    /// The lines with pending bytes.
+    ready: Vec<u64> = []
+    expected: std.Map<u64, Terms> = std.Map.new()
+    flights: std.VecDeque<u64> = std.VecDeque.new()
+    joined: Vec<Joined> = []
+    orders: Vec<(u64, Order)> = []
+    game: std.VecDeque<SocketEvent> = std.VecDeque.new()
+    feed: std.VecDeque<SocketEvent> = std.VecDeque.new()
+    next: u64 = 0
+    viewers: u64 = 0
+    batching: bool = false
+    stopping: bool = false
+    pressure: Pressure = Pressure {}
+}
+
+/// What the layer below keeps. Make one, provide `Sockets.On` it, and release it at the end.
+pub struct Switchboard { priv inner: std.sync.Shared<SwitchboardState> }
+
+priv struct SwitchboardState {
+    board: Mutex<Board>
+    bell: std.sync.Semaphore
+}
+
+pub fn Switchboard.new() -> Switchboard {
+    Switchboard { inner: std.sync.Shared.new(SwitchboardState { board: Mutex.new(Board {}), bell: std.sync.Semaphore.new(0) }) }
+}
+
+pub fn Switchboard.release(move x: Switchboard) {
+    let Switchboard { inner } = move x
+    inner.release_with { move state =>
+        let SwitchboardState { board, bell: _ } = move state
+        let Board { waker, .. } = Mutex.into_inner(move board)
+        if move waker is .Some(w) { w.release() }
+    }
+}
+
+priv fn with_board<R: ?Discard>(x: Switchboard, body: (mut Board) -> R) -> R { x.inner.with { s => Mutex.with(s.board, body) } }
+
+priv fn ring_bell(x: Switchboard) { x.inner.with { s => s.bell.release(1) } }
+
+pub layer Sockets.On(x: Switchboard): Sockets {
+    fn game_event() -> Option<SocketEvent> { with_board(x) { mut b => b.game.pop_front() } }
+    fn feed_event() -> Option<SocketEvent> { with_board(x) { mut b => b.feed.pop_front() } }
+    fn wait(ms: u64) {
+        x.inner.with { s =>
+            if s.bell.acquire_timeout(1, std.time.millis(ms.to_i64())) { while s.bell.try_acquire_one() {} }
+        }
+    }
+
+    fn available(id: u64) -> u64 {
+        with_board(x) { b => if b.lines.get_view(id) is .Some(l) { l.unread.len() } else { 0 } }
+    }
+    fn read(id: u64, count: u64) -> Option<Vec<u8>> {
+        with_board(x) { mut b =>
+            let out: Option<Vec<u8>> = .None
+            let _ = b.lines.modify(id) { mut l =>
+                if l.unread.len() < count { return }
+                out = .Some(l.unread[..count].to_vec())
+                l.unread = l.unread[count..].to_vec()
+            }
+            out
+        }
+    }
+    fn send(id: u64, bytes: [u8]) {
+        with_board(x) { mut b =>
+            let first = false
+            let _ = b.lines.modify(id) { mut l =>
+                first = l.pending.is_empty()
+                l.pending.push_bytes(bytes)
+            }
+            if first && !bytes.is_empty() { b.ready.push(id) }
+            if !b.batching { ring(b) }
+        }
+    }
+    fn begin_batch() { with_board(x) { mut b => b.batching = true } }
+    fn end_batch() {
+        with_board(x) { mut b =>
+            b.batching = false
+            ring(b)
+        }
+    }
+    fn close(id: u64) {
+        with_board(x) { mut b =>
+            let _ = b.lines.modify(id) { mut l => l.released = true }
+            give_order(mut b, id, .Close)
+        }
+    }
+    fn terminate(id: u64) { with_board(x) { mut b => give_order(mut b, id, .Drop) } }
+    fn to_ondemand(id: u64) {
+        with_board(x) { mut b =>
+            let left: Vec<u8> = []
+            let _ = b.lines.modify(id) { mut l =>
+                l.files = true
+                left = std.mem.replace(mut l.unread, [])
+            }
+            give_order(mut b, id, .Files(left))
+        }
+    }
+    fn send_text(id: u64, text: str) { with_board(x) { mut b => give_order(mut b, id, .Text(text.clone())) } }
+    fn buffered(id: u64) -> u64 {
+        with_board(x) { b => if b.lines.get_view(id) is .Some(l) { l.queued + l.pending.len() } else { 0 } }
+    }
+    fn pressure() -> Pressure { with_board(x) { b => b.pressure } }
+
+    fn expect(terms: Terms) -> u64 {
+        with_board(x) { mut b =>
+            b.next += 1
+            let flight = b.next
+            b.expected.insert(flight, terms.clone())
+            b.flights.push_back(flight)
+            // The oldest are for clients that left before their upgrade was sent.
+            if b.flights.len() > MAX_EXPECTED && b.flights.pop_front() is .Some(old) { let _ = b.expected.remove(old) }
+            flight
+        }
+    }
+    fn join(flight: u64, fd: i32, peer: str, early: [u8]) -> bool {
+        let known = with_board(x) { mut b =>
+            let .Some(terms) = b.expected.lookup(flight) else { return false }
+            let _ = b.expected.remove(flight)
+            if b.stopping { return false }
+            if terms.kind == .Feed {
+                if b.viewers >= terms.max_viewers { return false }
+                b.viewers += 1
+            }
+            if terms.kind != .Gateway {
+                b.lines.insert(flight, Line { kind: terms.kind })
+                put_event(mut b, terms.kind, .Opened { id: flight, address: if terms.address.is_empty() { peer.clone() } else { terms.address.clone() } })
+            }
+            b.joined.push(Joined { id: flight, fd, early: early.to_vec(), terms })
+            ring(b)
+            true
+        }
+        if known { ring_bell(x) }
+        known
+    }
+    fn viewers() -> u64 { with_board(x) { b => b.viewers } }
+    fn trade(mut turn: Turn) {
+        let news = with_board(x) { mut b => settle(mut b, mut turn) }
+        if news { ring_bell(x) }
+    }
+    fn attach(move waker: Option<std.sys.Waker>) {
+        let old = waker
+        with_board(x) { mut b => std.mem.swap(mut b.waker, mut old) }
+        if move old is .Some(w) { w.release() }
+    }
+    fn stop() {
+        with_board(x) { mut b =>
+            b.stopping = true
+            ring(b)
+        }
+        ring_bell(x)
+    }
+}
+
+priv fn ring(b: Board) { if b.waker is .Some(w) { w.wake() } }
+
+priv fn put_event(mut b: Board, kind: SocketKind, move event: SocketEvent) {
+    if kind == .Feed { b.feed.push_back(event) } else { b.game.push_back(event) }
+}
+
+/// Adds an order after everything sent before it.
+priv fn give_order(mut b: Board, id: u64, move order: Order) {
+    if !b.lines.contains(id) { return }
+    release_pending(mut b, id)
+    b.orders.push((id, order))
+    ring(b)
+}
+
+priv fn release_pending(mut b: Board, id: u64) {
+    let bytes: Vec<u8> = []
+    let _ = b.lines.modify(id) { mut l => bytes = std.mem.replace(mut l.pending, []) }
+    if !bytes.is_empty() { b.orders.push((id, .Bytes(bytes))) }
+}
+
+/// One trade. True when the world has something new to look at.
+priv fn settle(mut b: Board, mut turn: Turn) -> bool {
+    let news = false
+    for (id, bytes) in turn.received {
+        let drop = false
+        let arrived = false
+        let asked = false
+        let _ = b.lines.modify(id) { mut l =>
+            // A client may not write to a connection the world is done with, nor write so much that
+            // the world cannot keep up.
+            asked = l.files
+            drop = !asked && (l.released || l.unread.len() + bytes.len() > MAX_UNREAD)
+            if !drop && !asked {
+                l.unread.push_bytes(bytes)
+                arrived = true
+            }
+        }
+        if asked { b.orders.push((id, .Files(bytes.clone()))) }
+        if drop { b.orders.push((id, .Drop)) }
+        if arrived {
+            b.game.push_back(.Data { id })
+            news = true
+        }
+    }
+    for (id, text) in turn.messages {
+        b.feed.push_back(.Message { id, text: text.clone() })
+        news = true
+    }
+    for (id, queued) in turn.queues { let _ = b.lines.modify(id) { mut l => l.queued = queued } }
+    for id in turn.gone {
+        let .Some(line) = b.lines.remove(id) else { continue }
+        if line.kind == .Feed { b.viewers -= 1 }
+        put_event(mut b, line.kind, .Closed { id })
+        news = true
+    }
+    b.pressure = turn.pressure
+    if !b.batching {
+        let ready = std.mem.replace(mut b.ready, [])
+        for id in ready { release_pending(mut b, id) }
+    }
+    turn.received.clear()
+    turn.messages.clear()
+    turn.gone.clear()
+    turn.queues.clear()
+    turn.joined = std.mem.replace(mut b.joined, [])
+    turn.orders = std.mem.replace(mut b.orders, [])
+    turn.stopping = b.stopping
+    news
+}

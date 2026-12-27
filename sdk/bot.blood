@@ -1,0 +1,474 @@
+namespace sdk
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnectionState {
+    Disconnected
+    Connecting
+    Connected
+    /// Lost, and trying again.
+    Reconnecting
+}
+
+/// Why a bot can't go on. An action that merely didn't work returns an `Outcome` or `ActionResult`.
+@derive(std.Eq, std.Show)
+pub enum Halt {
+    /// There is no connection to the gateway and none is coming back.
+    NotConnected { why: str }
+    /// The time that `Bot.limit_time` or the script runner allowed is over.
+    OutOfTime
+}
+
+/// One RuneScape character under control of this program.
+///
+/// `state` is the newest state. It changes only during a call that waits, so it stays the same
+/// between two such calls. Any call that takes `mut` may wait.
+pub struct Bot {
+    pub config: Config
+    /// The newest state, or an empty one if `has_state` is false.
+    pub state: WorldState = WorldState {}
+    pub has_state: bool = false
+    /// When the gateway received `state`, in milliseconds since 1970.
+    pub state_received_at: i64 = 0
+    /// The longest chat message the server accepts.
+    pub max_message_length: u64 = 80
+    pub connection: ConnectionState = .Disconnected
+    /// How often reconnecting was tried since the connection was lost.
+    pub reconnect_attempt: u32 = 0
+    /// The chat since `connect`.
+    pub chat: ChatHistory
+    /// Doors that didn't open lately, which paths avoid.
+    pub shut_doors: Vec<ShutDoor> = []
+    priv chat_read: u64 = 0
+    priv authenticated: bool = false
+    priv may_reconnect: bool = true
+    priv reconnect_at: u64 = 0
+    priv handshake_end: u64 = 0
+    priv last_error: str = ""
+    priv next_id: u64 = 0
+    /// The request being waited for, and its answer.
+    priv asked: str = ""
+    priv answer: Option<Answer> = .None
+    /// When everything has to stop, as `Link.now`.
+    priv time_limit: Option<u64> = .None
+}
+
+/// A door that paths avoid until `until`, a `Link.now`.
+@derive(std.Eq, Copy)
+pub struct ShutDoor {
+    pub level: i32
+    pub x: i32
+    pub z: i32
+    pub until: u64
+}
+
+priv enum Answer {
+    Result(ActionResult)
+    Screenshot(str)
+    Failed { why: str }
+}
+
+/// What one step of reading brought.
+@derive(std.Eq, Copy)
+priv enum Step {
+    NewState
+    Other
+    Quiet
+}
+
+/// A bot that isn't connected yet.
+pub fn Bot.new(config: Config) -> Bot { Bot { config: config.clone(), chat: ChatHistory.new() } }
+
+/// A bot for the character in `config`, connected.
+pub fn connect(config: Config) -> Bot needs { Link } fails { Halt } {
+    let b = Bot.new(config)
+    b.connect()?
+    b
+}
+
+/// Connects to the gateway and waits for the game, as `config` says.
+///
+/// It succeeds once the gateway accepted the login, even if the game isn't ready by then.
+pub fn Bot.connect(mut b: Bot) needs { Link } fails { Halt } {
+    if b.is_connected() { return }
+    b.check_time()?
+    b.may_reconnect = true
+    b.connection = .Connecting
+    if b.should_launch() {
+        Link.log("[Bot] Opening the game in a browser...")
+        b.launch_browser()
+        if !b.wait_for_client(b.config.launch_timeout)? {
+            Link.log("[Bot] The game did not load within ${b.config.launch_timeout}ms")
+        }
+    }
+    b.dial(Link.now() + b.config.connect_timeout)
+    while b.connection is .Connecting { b.step(b.handshake_end)? }
+    if !(b.connection is .Connected) {
+        b.may_reconnect = false
+        Link.close()
+        b.connection = .Disconnected
+        fail .NotConnected { why: b.last_error.clone() }
+    }
+    if b.config.ready_timeout > 0 && !b.wait_for_ready(b.config.ready_timeout)? {
+        Link.log("[Bot] Connected, but the game isn't ready. Its state may still come.")
+    }
+}
+
+/// Opens the socket and sends the login. The answer arrives through `step`.
+priv fn Bot.dial(mut b: Bot, end: u64) needs { Link } {
+    b.handshake_end = end
+    b.authenticated = false
+    let url = choose_gateway(b.config.gateway())
+    let login = SdkMessage {
+        kind: "sdk_connect",
+        username: b.config.username.clone(),
+        password: .Some(b.config.password.clone()),
+        client_id: .Some(b.new_id("sdk")),
+        mode: .Some(b.config.mode),
+    }
+    try {
+        // Reading stops while the socket opens, so a dead address must not hold up a wait for long.
+        Link.open(url, std.num.min(end.saturating_sub(Link.now()), 10_000))?
+        Link.send(std.json.encode(login))?
+    } catch {
+        LinkError { why } => b.lost("$why (${redact_credentials(url)})"),
+    }
+}
+
+/// The direct address of a public gateway if it answers, or else `url`. `GATEWAY_DIRECT=false`
+/// turns this off.
+priv fn choose_gateway(url: str) -> str needs { Link } {
+    let direct = direct_gateway(url) ?? return url.clone()
+    if Link.env("GATEWAY_DIRECT") == .Some("false") { return url.clone() }
+    let probe = "https${direct[3..direct.len()]}/"
+    match try Link.get(probe, 3_000) {
+        .Ok(page) if page.status >= 200 && page.status < 300 => direct,
+        _ => url.clone(),
+    }
+}
+
+/// Notes that the connection is gone and plans the next attempt.
+priv fn Bot.lost(mut b: Bot, why: str) needs { Link } {
+    Link.close()
+    b.authenticated = false
+    if b.last_error.is_empty() || b.may_reconnect { b.last_error = why.clone() }
+    if !b.asked.is_empty() && b.answer is .None { b.answer = .Some(.Failed { why: "Connection closed" }) }
+    if b.connection is .Connecting && b.reconnect_attempt == 0 {
+        // The first connection. `connect` reports it instead of trying again.
+        b.connection = .Disconnected
+        return
+    }
+    let tries_left = match b.config.reconnect_retries {
+        .Some(most) => b.reconnect_attempt < most,
+        .None => true,
+    }
+    if !b.config.auto_reconnect || !b.may_reconnect || !tries_left {
+        b.connection = .Disconnected
+        Link.log("[Bot] Disconnected: $why")
+        return
+    }
+    b.connection = .Reconnecting
+    b.reconnect_attempt = b.reconnect_attempt.saturating_add(1)
+    let doublings = std.num.min(b.reconnect_attempt - 1, 20)
+    let delay = std.num.min(b.config.reconnect_base_delay.saturating_mul(1u64 << doublings), b.config.reconnect_max_delay)
+    b.reconnect_at = Link.now() + delay
+    Link.log("[Bot] Connection lost: $why. Trying again in ${delay}ms (attempt ${b.reconnect_attempt})")
+}
+
+/// Ends the connection. The character stays in the game.
+pub fn Bot.disconnect(mut b: Bot) needs { Link } {
+    b.may_reconnect = false
+    b.authenticated = false
+    b.reconnect_attempt = 0
+    b.connection = .Disconnected
+    Link.close()
+}
+
+/// Whether the gateway accepted this bot. If there is still no state, no game client is logged in.
+pub fn Bot.is_connected(b: Bot) -> bool { b.connection is .Connected && b.authenticated }
+
+/// How old the state is, in milliseconds.
+pub fn Bot.state_age(b: Bot) -> i64 needs { Link } {
+    if b.state_received_at == 0 { 0 } else { Link.unix_ms().saturating_sub(b.state_received_at) }
+}
+
+// --- Time limits ---
+
+/// Lets this bot run for at most `ms` from now, or less if an earlier limit is closer. Returns the
+/// limit it replaced, for `restore_limit`. When it is over, every wait fails with `.OutOfTime`.
+pub fn Bot.limit_time(mut b: Bot, ms: u64) -> Option<u64> needs { Link } {
+    let old = b.time_limit
+    let end = Link.now().saturating_add(ms)
+    b.time_limit = .Some(std.num.min(end, old ?? end))
+    old
+}
+
+/// Undoes `limit_time`.
+pub fn Bot.restore_limit(mut b: Bot, old: Option<u64>) { b.time_limit = old }
+
+pub fn Bot.check_time(b: Bot) needs { Link } fails { Halt } {
+    match b.time_limit {
+        .Some(end) => { if Link.now() >= end { fail .OutOfTime } }
+        .None => (),
+    }
+}
+
+// --- Reading ---
+
+/// Reads one message, or waits until `end` for it. Keeps the connection going meanwhile.
+priv fn Bot.step(mut b: Bot, end: u64) -> Step needs { Link } fails { Halt } {
+    b.check_time()?
+    let until = std.num.min(end, b.time_limit ?? end)
+    if b.connection is .Disconnected { fail .NotConnected { why: b.last_error.clone() } }
+    if b.connection is .Reconnecting && !Link.is_open() {
+        let now = Link.now()
+        if now < b.reconnect_at {
+            Link.sleep(std.num.min(b.reconnect_at, until).saturating_sub(now))
+            return .Quiet
+        }
+        b.dial(now + b.config.connect_timeout)
+        return .Other
+    }
+    let waiting = !b.authenticated
+    match Link.receive(if waiting { std.num.min(until, b.handshake_end) } else { until }) {
+        .Text(text) => b.take(text),
+        .Closed { why } => { b.lost(why); .Other }
+        .Quiet => {
+            if waiting && Link.now() >= b.handshake_end {
+                b.lost("the gateway didn't answer within ${b.config.connect_timeout}ms")
+            }
+            .Quiet
+        }
+    }
+}
+
+/// Handles one message. Anything malformed is ignored.
+priv fn Bot.take(mut b: Bot, text: str) -> Step needs { Link } {
+    let m = try { std.json.decode<SyncToSdkMessage>(text)? } catch { std.json.Bad { .. } => return .Other }
+    match m.max_message_length {
+        .Some(n) if n > 0 => { b.max_message_length = n.to_u64() }
+        _ => (),
+    }
+    match m.kind {
+        "sdk_connected" => {
+            if !b.authenticated {
+                b.authenticated = true
+                b.connection = .Connected
+                b.reconnect_attempt = 0
+                b.last_error = ""
+            }
+        }
+        "sdk_state" => return b.take_state(m),
+        "sdk_action_result" => {
+            if !b.asked.is_empty() && m.action_id == .Some(b.asked.clone()) {
+                b.answer = .Some(try { Answer.Result(std.json.decode<ActionResult>(m.result)?) } catch {
+                    std.json.Bad { .. } => .Failed { why: "No result in action response" },
+                })
+            }
+        }
+        "sdk_screenshot_response" => {
+            // The gateway sends every session each picture, so an id of another session isn't ours.
+            let ours = b.asked.starts_with("ss-") && (m.screenshot_id ?? b.asked.clone()) == b.asked
+            match m.data_url {
+                .Some(picture) if ours => { b.answer = .Some(.Screenshot(picture)) }
+                _ => (),
+            }
+        }
+        "sdk_error" => b.take_error(m),
+        _ => (),
+    }
+    .Other
+}
+
+priv fn Bot.take_error(mut b: Bot, m: SyncToSdkMessage) needs { Link } {
+    let why = m.error.clone() ?? "Unknown error"
+    if why.contains("another controller connected") {
+        Link.log("[Bot] Another controller took this bot over")
+        b.may_reconnect = false
+        b.last_error = why.clone()
+    }
+    if !b.asked.is_empty() && (m.action_id == .Some(b.asked.clone()) || m.screenshot_id == .Some(b.asked.clone())) {
+        b.answer = .Some(.Failed { why })
+    } else if !b.authenticated {
+        // A refused login won't be accepted the next time either.
+        b.may_reconnect = false
+        b.lost(why)
+    }
+}
+
+priv fn Bot.take_state(mut b: Bot, m: SyncToSdkMessage) -> Step needs { Link } {
+    if !has_json(m.state) { return .Other }
+    let state = try { std.json.decode<WorldState>(m.state)? } catch { std.json.Bad { .. } => return .Other }
+    if !b.config.show_chat { state.game_messages.retain({ g => !is_player_chat(g.kind) }) }
+    let _ = b.chat.record(state.game_messages)
+    b.state = state
+    b.has_state = true
+    b.state_received_at = m.state_received_at ?? Link.unix_ms()
+    .NewState
+}
+
+// --- Waiting ---
+
+/// Waits until `ready` holds for the state, which it checks at once and then for every new one.
+/// False if `timeout_ms` passed first.
+pub fn Bot.wait_until(mut b: Bot, timeout_ms: u64, ready: (WorldState) -> bool) -> bool needs { Link } fails { Halt } {
+    if b.has_state && ready(b.state) { return true }
+    b.wait_for_change(timeout_ms, ready)?
+}
+
+/// Like `wait_until`, but only a state that arrives from now on counts.
+pub fn Bot.wait_for_change(mut b: Bot, timeout_ms: u64, ready: (WorldState) -> bool) -> bool needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    loop {
+        if b.step(end)? is .NewState && ready(b.state) { return true }
+        if Link.now() >= end { b.check_time()?; return false }
+    }
+}
+
+/// Waits for the next state. False if none comes within five seconds.
+pub fn Bot.wait_for_update(mut b: Bot) -> bool needs { Link } fails { Halt } { b.wait_for_change(5_000, { _ => true })? }
+
+/// Waits for `ticks` game ticks. False if the game stopped sending states.
+pub fn Bot.wait_ticks(mut b: Bot, ticks: i32 = 1) -> bool needs { Link } fails { Halt } {
+    if ticks <= 0 { return true }
+    let target = b.state.tick.saturating_add(ticks)
+    b.wait_for_change(ticks.to_u64() * 1_000 + 5_000, { s => s.tick >= target })?
+}
+
+/// Waits for `ms` milliseconds, taking in states meanwhile.
+pub fn Bot.pause(mut b: Bot, ms: u64) needs { Link } fails { Halt } {
+    let _ = b.wait_for_change(ms, { _ => false })?
+}
+
+/// Waits until the character is in the game with something around it.
+pub fn Bot.wait_for_ready(mut b: Bot, timeout_ms: u64 = 15_000) -> bool needs { Link } fails { Halt } {
+    b.wait_until(timeout_ms, { s =>
+        let placed = match s.player {
+            .Some(p) => p.world_x != 0 && p.world_z != 0,
+            .None => false,
+        }
+        s.in_game && placed && !(s.nearby_npcs.is_empty() && s.nearby_locs.is_empty() && s.ground_items.is_empty())
+    })?
+}
+
+/// Waits for a lost connection to come back. False if it didn't in time.
+pub fn Bot.wait_for_connection(mut b: Bot, timeout_ms: u64 = 60_000) -> bool needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    while !b.is_connected() {
+        if Link.now() >= end { return false }
+        let _ = b.step(end)?
+    }
+    true
+}
+
+// --- Asking ---
+
+priv fn Bot.new_id(mut b: Bot, prefix: str) -> str needs { Link } {
+    b.next_id += 1
+    "$prefix-${Link.unix_ms()}-${Link.now() % 100_000}-${b.next_id}"
+}
+
+/// Sends `text`, whose id is `id`, and waits for the answer. `.None` if none came in time.
+priv fn Bot.ask(mut b: Bot, id: str, text: str, timeout_ms: u64) -> Option<Answer> needs { Link } fails { Halt } {
+    b.asked = id.clone()
+    b.answer = .None
+    let end = Link.now().saturating_add(timeout_ms)
+    try { Link.send(text)? } catch { LinkError { why } => b.lost(why) }
+    while b.answer is .None && Link.now() < end {
+        try { b.step(end)? } catch { err => { b.asked = ""; fail err } }
+    }
+    b.asked = ""
+    std.mem.replace(mut b.answer, .None)
+}
+
+/// Sends one action and waits for the game client to carry it out.
+///
+/// A dropped action comes back as a failed result, so a script can try again. It fails only without
+/// a connection.
+pub fn Bot.send_action(mut b: Bot, action: Action) -> ActionResult needs { Link } fails { Halt } {
+    b.check_time()?
+    if !b.is_connected() && !b.wait_for_connection()? { fail .NotConnected { why: b.last_error.clone() } }
+    let id = b.new_id("act")
+    let timeout = b.config.action_timeout
+    let m = SdkMessage {
+        kind: "sdk_action",
+        username: b.config.username.clone(),
+        action_id: .Some(id.clone()),
+        action: std.json.encode(action),
+        action_timeout_ms: .Some(timeout.to_i64()),
+    }
+    match move b.ask(id, std.json.encode(m), timeout)? {
+        .Some(.Result(r)) => r,
+        .Some(.Failed { why }) => {
+            let reason = if why == "Connection closed" { "disconnected" } else { "error" }
+            ActionResult { success: false, message: why, reason: .Some(reason), phase: .Some(.Dispatch) }
+        }
+        .Some(.Screenshot(_)) | .None => {
+            b.check_time()?
+            ActionResult { success: false, message: "Action timed out", reason: .Some("timeout"), phase: .Some(.Dispatch) }
+        }
+    }
+}
+
+/// A picture of the game as a `data:image/png;base64,` address. `.None` if the client can't make one
+/// or took too long.
+pub fn Bot.screenshot(mut b: Bot, timeout_ms: u64 = 10_000) -> Option<str> needs { Link } fails { Halt } {
+    if !b.is_connected() && !b.wait_for_connection()? { fail .NotConnected { why: b.last_error.clone() } }
+    let id = b.new_id("ss")
+    let m = SdkMessage {
+        kind: "sdk_screenshot_request",
+        username: b.config.username.clone(),
+        screenshot_id: .Some(id.clone()),
+    }
+    match move b.ask(id, std.json.encode(m), timeout_ms)? {
+        .Some(.Screenshot(picture)) => .Some(picture),
+        _ => .None,
+    }
+}
+
+// --- The game client ---
+
+/// Asks the gateway whether the bot is online and who controls it. Reads as offline if the gateway
+/// doesn't answer.
+pub fn Bot.status(b: Bot) -> BotStatus needs { Link } {
+    let page = try { Link.get(b.config.status_url(), 10_000)? } catch { LinkError { .. } => return BotStatus {} }
+    if page.status != 200 { return BotStatus {} }
+    try { std.json.decode<BotStatus>(page.body)? } catch { std.json.Bad { .. } => BotStatus {} }
+}
+
+priv fn Bot.should_launch(b: Bot) -> bool needs { Link } {
+    match b.config.launch_browser {
+        .Never => false,
+        .IfMissing => b.status().status is .Dead,
+        .Auto => !(b.status().status is .Active),
+    }
+}
+
+/// Opens the game page in the person's web browser.
+pub fn Bot.launch_browser(b: Bot) needs { Link } {
+    if !Link.browse(b.config.client_url()) {
+        Link.log("[Bot] Could not open a browser. Log ${b.config.username} in by hand with the password in its bot.env.")
+    }
+}
+
+/// Waits until a game client is online with the character in the game.
+pub fn Bot.wait_for_client(b: Bot, timeout_ms: u64) -> bool needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    while Link.now() < end {
+        b.check_time()?
+        let status = b.status()
+        if !(status.status is .Dead) && status.in_game { return true }
+        Link.sleep(500)
+    }
+    false
+}
+
+// --- Chat ---
+
+/// Player chat since the last call, oldest first. The first call returns all of it.
+pub fn Bot.new_chat(mut b: Bot, include_self: bool = false) -> Vec<GameMessage> {
+    let from = b.chat_read
+    b.chat_read = b.chat.seen()
+    let fresh = b.chat.since(from)
+    fresh.retain({ m => is_player_chat(m.kind) && (include_self || !m.from_self) })
+    fresh
+}

@@ -1,0 +1,108 @@
+/// The stored form of one player's track: consecutive samples with the same session and address,
+/// each as the difference from the one before, then raw deflate. Idle players cost a few bytes a
+/// sample.
+namespace accounts
+
+priv const SEGMENT_VERSION: u8 = 1
+
+/// The largest inflated segment accepted; the biggest batch the compactor writes is far below it.
+priv const SEGMENT_MAX_BYTES: u64 = 16_777_216
+
+@derive(Copy, Eq, Show)
+pub struct TelemetrySample {
+    /// Seconds since 1970.
+    pub epoch: i64,
+    pub x: i64,
+    pub z: i64,
+    pub level: i64,
+    pub xp: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SegmentError {
+    Empty,
+    /// The first sample holds a negative number, or time runs backwards.
+    OutOfRange,
+    Truncated,
+    UnknownVersion { version: u8 },
+}
+
+priv fn push_varint(mut out: Vec<u8>, value: i64) fails { SegmentError } {
+    if value < 0 { fail SegmentError.OutOfRange }
+    let left = value.to_u64()
+    while left > 0x7f {
+        out.push((left & 0x7f).to_u8() | 0x80)
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+priv fn push_zigzag(mut out: Vec<u8>, value: i64) fails { SegmentError } {
+    push_varint(mut out, if value < 0 { -value * 2 - 1 } else { value * 2 })?
+}
+
+priv fn read_varint(data: [u8], mut at: u64) -> i64 fails { SegmentError } {
+    let value: u64 = 0
+    let shift: u32 = 0
+    while at < data.len() {
+        let b = data[at]
+        at += 1
+        if shift > 56 { fail SegmentError.OutOfRange }
+        value = value | ((b & 0x7f).to_u64() << shift)
+        if b & 0x80 == 0 { return value.to_i64() }
+        shift += 7
+    }
+    fail SegmentError.Truncated
+}
+
+@overflow(wrap)
+priv fn read_change(data: [u8], mut at: u64, from: i64) -> i64 fails { SegmentError } {
+    let raw = read_varint(data, mut at)?
+    from + (if raw % 2 == 0 { raw / 2 } else { -(raw / 2) - 1 })
+}
+
+pub fn encode_segment(samples: [TelemetrySample]) -> Vec<u8> fails { SegmentError } {
+    if samples.len() == 0 { fail SegmentError.Empty }
+    let out: Vec<u8> = [SEGMENT_VERSION]
+    push_varint(mut out, samples.len().to_i64())?
+    let last = samples[0]
+    for v in [last.epoch, last.x, last.z, last.level, last.xp] { push_varint(mut out, v)? }
+    for i in 1..samples.len() {
+        let s = samples[i]
+        push_varint(mut out, s.epoch - last.epoch)?
+        push_zigzag(mut out, s.x - last.x)?
+        push_zigzag(mut out, s.z - last.z)?
+        push_zigzag(mut out, s.level - last.level)?
+        push_zigzag(mut out, s.xp - last.xp)?
+        last = s
+    }
+    std.compress.deflate.deflate(out)
+}
+
+pub fn decode_segment(data: [u8]) -> Vec<TelemetrySample> fails { SegmentError } {
+    let raw = try { std.compress.deflate.inflate_raw(data, SEGMENT_MAX_BYTES)? } catch { _ => fail SegmentError.Truncated }
+    if raw.len() == 0 { fail SegmentError.Truncated }
+    if raw[0] != SEGMENT_VERSION { fail SegmentError.UnknownVersion { version: raw[0] } }
+    let at: u64 = 1
+    let count = read_varint(raw, mut at)?
+    let s = TelemetrySample {
+        epoch: read_varint(raw, mut at)?,
+        x: read_varint(raw, mut at)?,
+        z: read_varint(raw, mut at)?,
+        level: read_varint(raw, mut at)?,
+        xp: read_varint(raw, mut at)?,
+    }
+    let out: Vec<TelemetrySample> = [s]
+    for _ in 1i64..count {
+        let step = read_varint(raw, mut at)?
+        s = TelemetrySample {
+            epoch: s.epoch.wrapping_add(step),
+            x: read_change(raw, mut at, s.x)?,
+            z: read_change(raw, mut at, s.z)?,
+            level: read_change(raw, mut at, s.level)?,
+            xp: read_change(raw, mut at, s.xp)?,
+        }
+        out.push(s)
+    }
+    out
+}

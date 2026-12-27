@@ -1,0 +1,82 @@
+namespace packer
+
+/// The ids of one kind of asset, as `<src>/pack/<kind>.pack` lists them (`12=door_closed`).
+pub struct Ids {
+    pub kind: str
+    /// Names by id, in the order they were added.
+    pub names: Map<i32, str> = Map.new()
+    /// The last id each name was given, even one that has since gone to another name.
+    priv ids: Map<str, i32> = Map.new()
+    /// One more than the highest id.
+    pub max: i32 = 0
+}
+
+/// Far above any real id. It bounds how large a damaged file can make the output.
+pub const MAX_ID: i32 = 1_000_000
+
+pub fn Ids.new(kind: str) -> Ids { Ids { kind: kind.clone() } }
+
+pub fn Ids.path(ids: Ids, src: str) -> str { "$src/pack/${ids.kind}.pack" }
+
+/// How many ids are taken.
+pub fn Ids.count(ids: Ids) -> i32 { ids.names.len().to_i32() }
+
+/// The name of `id`, or an empty string.
+pub fn Ids.name_of(ids: Ids, id: i32) -> str { ids.names.get_cloned(id) ?? "" }
+
+/// The id of `name`, or -1.
+pub fn Ids.id_of(ids: Ids, name: str) -> i32 { ids.ids.get_cloned_str(name) ?? -1 }
+
+/// The id of `name`, or `.None`.
+pub fn Ids.find(ids: Ids, name: str) -> Option<i32> { ids.ids.get_cloned_str(name) }
+
+pub fn Ids.has(ids: Ids, name: str) -> bool {
+    let .Some(id) = ids.find(name) else { return false }
+    if ids.names.get_view(id) is .Some(current) { current == name } else { false }
+}
+
+pub fn Ids.set(mut ids: Ids, id: i32, name: str) {
+    ids.names.insert(id, name.clone())
+    ids.ids.insert(name.clone(), id)
+    ids.max = std.num.max(ids.max, id + 1)
+}
+
+/// Gives every name without an id the next free one.
+pub fn Ids.add_missing(mut ids: Ids, names: Vec<str>) {
+    for name in names { if !ids.has(name) { ids.set(ids.max, name) } }
+}
+
+/// Reads the ids already given out. A missing file has none. Lines that don't start with an id are skipped.
+pub fn Ids.load(kind: str, src: str) -> Ids needs { std.sys.Fs } fails { PackError } {
+    let ids = Ids.new(kind)
+    let path = ids.path(src)
+    if exists(path)? { ids.parse(path, read_text(path)?)? }
+    ids
+}
+
+pub fn Ids.parse(mut ids: Ids, path: str, text: str) fails { PackError } {
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        let digits = line.skip_bytes(0) { b => std.text.is_ascii_digit(b) }
+        if digits == 0 || digits == line.len() || line.byte(digits) != '=' { continue }
+        let parts = line.split("=")
+        if parts[1].is_empty() { fail PackError { message: "Pack file has an empty name $path:$number" } }
+        let id = std.num.parse_i32(parts[0]) ?? MAX_ID
+        if id >= MAX_ID { fail PackError { message: "Pack file has an ID that is too large $path:$number" } }
+        ids.set(id, parts[1])
+    }
+}
+
+/// The file form: one line per id, lowest first.
+pub fn Ids.format(ids: Ids) -> str {
+    let order = ids.names.keys_view().to_vec()
+    order.sort()
+    let out = ""
+    for id in order { out.push("$id=${ids.name_of(id)}\n") }
+    if out.is_empty() { "\n" } else { out }
+}
+
+pub fn Ids.save(ids: Ids, src: str) needs { std.sys.Fs } fails { PackError } {
+    write_if_changed(ids.path(src), ids.format())?
+}

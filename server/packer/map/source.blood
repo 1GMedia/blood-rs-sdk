@@ -1,0 +1,223 @@
+namespace packer
+
+/// Tiles in one level of a map square.
+pub const LEVEL_TILES: u64 = 64 * 64
+pub const SQUARE_TILES: u64 = 4 * LEVEL_TILES
+
+/// What the ground of one tile looks like. -1 stands for not given.
+@derive(Copy, Eq)
+pub struct Tile {
+    pub height: i32 = 0
+    pub overlay: i32 = -1
+    pub shape: i32 = -1
+    pub rotation: i32 = -1
+    pub flags: i32 = -1
+    pub underlay: i32 = -1
+}
+
+@derive(Copy)
+pub struct MapLoc {
+    pub id: i32
+    /// Level, x and z, see [[packer.MapSquare]].
+    pub tile: i32
+    pub shape: i32
+    pub angle: i32
+}
+
+/// A map square as its `.jm2` file gives it. Tiles are numbered `level << 12 | x << 6 | z`.
+pub struct MapSquare {
+    pub land: Vec<Tile>
+    pub locs: Vec<MapLoc> = []
+    /// Npc ids by tile, in the order the file names the tiles.
+    pub npcs: Map<i32, Vec<i32>> = Map.new()
+    /// Obj ids and counts by tile, likewise.
+    pub objs: Map<i32, Vec<(i32, i32)>> = Map.new()
+}
+
+@derive(Copy, Eq)
+priv enum Section { Unknown, Land, Locs, Npcs, Objs }
+
+/// Reads numbers and marks off one line.
+@derive(Copy)
+priv struct LineReader {
+    at: u64
+    end: u64
+    /// Whether anything read so far was not there.
+    bad: bool = false
+}
+
+priv fn LineReader.number(mut r: LineReader, text: [u8]) -> i32 {
+    let minus = r.at < r.end && text[r.at] == '-'
+    if minus { r.at += 1 }
+    let from = r.at
+    let n: i32 = 0
+    while r.at < r.end && std.text.is_ascii_digit(text[r.at]) {
+        if n < 100_000_000 { n = n * 10 + (text[r.at] - '0').to_i32() } else { r.bad = true }
+        r.at += 1
+    }
+    if r.at == from { r.bad = true }
+    if minus { -n } else { n }
+}
+
+/// Steps over `c`, if it comes next.
+priv fn LineReader.take(mut r: LineReader, text: [u8], c: u8) -> bool {
+    if r.at >= r.end || text[r.at] != c { return false }
+    r.at += 1
+    true
+}
+
+priv fn LineReader.expect(mut r: LineReader, text: [u8], c: u8) { if !r.take(text, c) { r.bad = true } }
+
+pub fn MapSquare.parse(path: str, text: [u8]) -> MapSquare fails { PackError } {
+    let m = MapSquare { land: Vec.filled(SQUARE_TILES, Tile {}) }
+    let section = Section.Unknown
+    let number: u64 = 0
+    let next: u64 = 0
+    while next < text.len() {
+        let start = next
+        let end = start
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        next = end + 1
+        number += 1
+        if end > start && text[end - 1] == '\r' { end -= 1 }
+        if end == start { continue }
+        if text[start] == '=' {
+            section = match text[start..end].to_str() ?? "" {
+                "==== MAP ====" => .Land
+                "==== LOC ====" => .Locs
+                "==== NPC ====" => .Npcs
+                "==== OBJ ====" => .Objs
+                other => fail PackError.at_line(path, number, "Unknown section: $other")
+            }
+            continue
+        }
+
+        let r = LineReader { at: start, end }
+        let level = r.number(text)
+        r.expect(text, ' ')
+        let x = r.number(text)
+        r.expect(text, ' ')
+        let z = r.number(text)
+        r.expect(text, ':')
+        r.expect(text, ' ')
+        if r.bad || level < 0 || level > 3 || x < 0 || x > 63 || z < 0 || z > 63 {
+            fail PackError.at_line(path, number, "Not a tile, which is written as \"level x z: ...\": ${text[start..end].to_str() ?? ""}")
+        }
+        let tile = level << 12 | x << 6 | z
+        match section {
+            .Land => m.land[tile.to_u64()] = r.ground(text)
+            .Locs => {
+                let id = r.number(text)
+                let shape = if r.take(text, ' ') { r.number(text) } else { CENTREPIECE }
+                let angle = if r.take(text, ' ') { r.number(text) } else { 0 }
+                if id < 0 || shape < 0 || shape > 22 || angle < 0 || angle > 3 { r.bad = true }
+                m.locs.push(MapLoc { id, tile, shape, angle })
+            }
+            .Npcs => {
+                m.npcs.push_entry(tile, r.number(text))
+            }
+            .Objs => {
+                let id = r.number(text)
+                r.expect(text, ' ')
+                let count = r.number(text)
+                m.objs.push_entry(tile, (id, count))
+            }
+            .Unknown => fail PackError.at_line(path, number, "This line is in no section")
+        }
+        if r.bad || r.at != r.end { fail PackError.at_line(path, number, "Bad map line: ${text[start..end].to_str() ?? ""}") }
+    }
+    m
+}
+
+/// Reads `h<height> o<overlay>;<shape>;<rotation> f<flags> u<underlay>`, each of which can be missing.
+priv fn LineReader.ground(mut r: LineReader, text: [u8]) -> Tile {
+    let t = Tile {}
+    while r.at < r.end {
+        let kind = text[r.at]
+        r.at += 1
+        let n = r.number(text)
+        match kind {
+            'h' => t.height = n
+            'o' => {
+                t.overlay = n
+                if r.take(text, ';') { t.shape = r.number(text) }
+                if r.take(text, ';') { t.rotation = r.number(text) }
+            }
+            'f' => t.flags = n
+            'u' => t.underlay = n
+            _ => r.bad = true
+        }
+        if r.bad || !r.take(text, ' ') { break }
+    }
+    t
+}
+
+/// The ground as the client reads it, one run of opcodes per tile.
+pub fn MapSquare.encode_land(m: MapSquare) -> rsio.Packet {
+    let out = rsio.Packet.new()
+    for t in m.land {
+        if t.overlay != -1 {
+            out.p1(2 + if t.shape == -1 { 0 } else { t.shape << 2 } + if t.rotation == -1 { 0 } else { t.rotation })
+            out.p1(t.overlay)
+        }
+        if t.flags != -1 { out.p1(t.flags + 49) }
+        if t.underlay != -1 { out.p1(t.underlay + 81) }
+        // A tile without a height gets one from noise, which 0 asks for.
+        if t.height != 0 {
+            out.p1(1)
+            out.p1(t.height)
+        } else {
+            out.p1(0)
+        }
+    }
+    out
+}
+
+/// The locs by id and then by tile, each as the step from the one before.
+pub fn MapSquare.encode_locs(m: MapSquare) -> rsio.Packet {
+    let locs = m.locs.clone()
+    locs.sort_by { a, b => a.id.cmp(b.id).then(a.tile.cmp(b.tile)) }
+    let out = rsio.Packet.new()
+    let last_id = -1i32
+    let i: u64 = 0
+    while i < locs.len() {
+        let id = locs[i].id
+        out.psmart_unsigned(id - last_id)
+        last_id = id
+        let last_tile: i32 = 0
+        while i < locs.len() && locs[i].id == id {
+            out.psmart_unsigned(locs[i].tile - last_tile + 1)
+            last_tile = locs[i].tile
+            out.p1(locs[i].shape << 2 | locs[i].angle)
+            i += 1
+        }
+        out.psmart_unsigned(0)
+    }
+    out.psmart_unsigned(0)
+    out
+}
+
+pub fn MapSquare.encode_npcs(m: MapSquare) -> rsio.Packet {
+    let out = rsio.Packet.new()
+    for tile in m.npcs.keys_view() {
+        let ids = m.npcs.get_view(tile) ?? continue
+        out.p2(tile)
+        out.p1(ids.len().to_i32())
+        for id in ids.view_of() { out.p2(id) }
+    }
+    out
+}
+
+pub fn MapSquare.encode_objs(m: MapSquare) -> rsio.Packet {
+    let out = rsio.Packet.new()
+    for tile in m.objs.keys_view() {
+        let objs = m.objs.get_view(tile) ?? continue
+        out.p2(tile)
+        out.p1(objs.len().to_i32())
+        for (id, count) in objs.view_of() {
+            out.p2(id)
+            out.p1(count)
+        }
+    }
+    out
+}

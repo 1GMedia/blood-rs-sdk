@@ -1,0 +1,535 @@
+namespace runescript
+
+/// What an instruction does. Its operand is given beside it.
+@derive(Copy, Eq)
+priv enum Op {
+    /// The value's bits.
+    PushInt
+    /// A name.
+    PushText
+    PushLong
+    /// A symbol, for these and up to `DefineArray`.
+    PushSymbol
+    PushLocal
+    PopLocal
+    PushVar
+    PushVar2
+    PopVar
+    PopVar2
+    DefineArray
+    /// An index into `Code.switches`.
+    Switch
+    /// An index into `Code.labels`, for all branches.
+    Branch
+    BranchNot
+    BranchEquals
+    BranchLess
+    BranchGreater
+    BranchLessEquals
+    BranchGreaterEquals
+    /// How many strings to join.
+    Join
+    DiscardInt
+    DiscardText
+    DiscardLong
+    /// A symbol, for these three.
+    Gosub
+    Jump
+    Command
+    Return
+    Add
+    Sub
+    Multiply
+    Divide
+    Modulo
+    Or
+    And
+}
+
+/// The line of an instruction that no source text stands for.
+const NO_LINE: i32 = -2147483648
+
+@derive(Copy)
+priv struct Instruction {
+    op: Op
+    operand: u32 = 0
+    line: i32 = NO_LINE
+    col: i32 = 0
+    /// It works on `long` values.
+    long: bool = false
+}
+
+priv struct Case {
+    label: u32
+    keys: Vec<i32>
+}
+
+/// A compiled script.
+priv struct Code {
+    symbol: u32
+    trigger: u32
+    subject: u32
+    file: u32
+    line: i32
+    col: i32
+    params: Vec<u32> = []
+    code: Vec<Instruction> = []
+    /// Where each run of instructions without a jump target inside it begins.
+    blocks: Vec<u32> = []
+    labels: Vec<u32> = []
+    switches: Vec<Vec<Case>> = []
+    arrays: u32 = 0
+    int_locals: u32 = 0
+    text_locals: u32 = 0
+    long_locals: u32 = 0
+    int_params: u32 = 0
+    text_params: u32 = 0
+}
+
+/// Compiles every script of a file that is not a command declaration.
+priv fn generate_file(mut c: Compiler, scripts: Span) {
+    for i in 0..scripts.len {
+        let id = item(c.tree, scripts, i)
+        let n = node(c.tree, id)
+        if n.symbol == 0 || n.number.to_u32() == COMMAND { continue }
+        let s = Code { symbol: n.symbol, trigger: n.number.to_u32(), subject: n.hint, file: c.file, line: n.line, col: n.col }
+        for p in 0..n.kids.len {
+            let local = node(c.tree, item(c.tree, n.kids, p)).symbol
+            add_local(mut c, mut s, local, true)
+            s.params.push(local)
+        }
+        s.int_params = s.int_locals
+        s.text_params = s.text_locals
+        s.blocks.push(0)
+        generate_all(mut c, mut s, node(c.tree, n.c).kids)
+        for ty in values_of(c.types, n.ty) {
+            match type_of(c.types, ty).base {
+                .Text => emit(mut s, .PushText, 0)
+                .Long => emit(mut s, .PushLong, 0)
+                _ => emit_int(mut s, if ty == INT { 0 } else { -1 })
+            }
+        }
+        emit(mut s, .Return, 0)
+        c.scripts.push(move s)
+        c.symbols[n.symbol.to_u64()].script = c.scripts.len().to_u32()
+    }
+}
+
+/// Gives a local variable its slot. Arrays are counted apart, but one that is a parameter arrives
+/// as an int and takes up a slot among those too.
+priv fn add_local(mut c: Compiler, mut s: Code, local: u32, parameter: bool) {
+    let ty = type_of(c.types, symbol(c, local).ty)
+    let at = local.to_u64()
+    if ty.kind == .Array {
+        c.symbols[at].slot = s.arrays
+        s.arrays += 1
+        if parameter { s.int_locals += 1 }
+        return
+    }
+    match ty.base {
+        .Text => {
+            c.symbols[at].slot = s.text_locals
+            s.text_locals += 1
+        }
+        .Long => {
+            c.symbols[at].slot = s.long_locals
+            s.long_locals += 1
+        }
+        _ => {
+            c.symbols[at].slot = s.int_locals
+            s.int_locals += 1
+        }
+    }
+}
+
+priv fn emit(mut s: Code, op: Op, operand: u32) { s.code.push(Instruction { op, operand }) }
+
+priv fn emit_int(mut s: Code, value: i32) { emit(mut s, .PushInt, value.to_u32()) }
+
+/// Emits an instruction that stands for a node.
+priv fn emit_at(mut s: Code, op: Op, operand: u32, n: Node) {
+    s.code.push(Instruction { op, operand, line: n.line, col: n.col })
+}
+
+/// A label whose place is not known yet.
+priv fn new_label(mut s: Code) -> u32 {
+    s.labels.push(0)
+    (s.labels.len() - 1).to_u32()
+}
+
+priv fn place_label(mut s: Code, label: u32) {
+    let at = s.code.len().to_u32()
+    s.labels[label.to_u64()] = at
+    s.blocks.push(at)
+}
+
+priv fn generate_all(mut c: Compiler, mut s: Code, list: Span) {
+    for i in 0..list.len { generate(mut c, mut s, item(c.tree, list, i)) }
+}
+
+/// The type of the values an expression's type is computed with.
+priv fn base_of(c: Compiler, id: u32) -> Base { type_of(c.types, found_type(c, id)).base }
+
+priv fn generate(mut c: Compiler, mut s: Code, id: u32) {
+    let n = node(c.tree, id)
+    match n.kind {
+        .Block => generate_all(mut c, mut s, n.kids)
+        .Return => {
+            generate_all(mut c, mut s, n.kids)
+            emit_at(mut s, .Return, 0, n)
+        }
+        .If => {
+            let yes = new_label(mut s)
+            let no = new_label(mut s)
+            generate_condition(mut c, mut s, n.a, yes, no)
+            place_label(mut s, yes)
+            generate(mut c, mut s, n.b)
+            if n.c == 0 {
+                emit(mut s, .Branch, no)
+                place_label(mut s, no)
+                return
+            }
+            let end = new_label(mut s)
+            emit(mut s, .Branch, end)
+            place_label(mut s, no)
+            generate(mut c, mut s, n.c)
+            emit(mut s, .Branch, end)
+            place_label(mut s, end)
+        }
+        .While => {
+            let start = new_label(mut s)
+            let body = new_label(mut s)
+            let end = new_label(mut s)
+            place_label(mut s, start)
+            generate_condition(mut c, mut s, n.a, body, end)
+            place_label(mut s, body)
+            generate(mut c, mut s, n.b)
+            emit(mut s, .Branch, start)
+            place_label(mut s, end)
+        }
+        .Switch => generate_switch(mut c, mut s, n)
+        .Declare => {
+            add_local(mut c, mut s, n.symbol, false)
+            let ty = type_of(c.types, symbol(c, n.symbol).ty)
+            if n.c != 0 {
+                generate(mut c, mut s, n.c)
+            } else if ty.base == .Text {
+                emit(mut s, .PushText, 0)
+            } else {
+                emit_int(mut s, ty.initial)
+            }
+            emit_at(mut s, .PopLocal, n.symbol, n)
+        }
+        .DeclareArray => {
+            add_local(mut c, mut s, n.symbol, false)
+            generate(mut c, mut s, n.c)
+            emit_at(mut s, .DefineArray, n.symbol, n)
+        }
+        .Assign => {
+            let first = node(c.tree, item(c.tree, n.kids, 0))
+            if first.kind == .Local && first.b != 0 { generate(mut c, mut s, first.b) }
+            generate_all(mut c, mut s, n.more)
+            let i = n.kids.len
+            while i > 0 {
+                i -= 1
+                let v = node(c.tree, item(c.tree, n.kids, i))
+                let op: Op = if v.kind == .Local { .PopLocal } else if v.value != 0 { .PopVar2 } else { .PopVar }
+                emit_at(mut s, op, v.symbol, v)
+            }
+        }
+        .Expression => {
+            generate(mut c, mut s, n.a)
+            for ty in values_of(c.types, found_type(c, n.a)) {
+                let op: Op = match type_of(c.types, ty).base {
+                    .Text => .DiscardText
+                    .Long => .DiscardLong
+                    _ => .DiscardInt
+                }
+                emit(mut s, op, 0)
+            }
+        }
+        .Paren | .Calc | .Embedded => generate(mut c, mut s, n.a)
+        .Arithmetic => {
+            generate(mut c, mut s, n.a)
+            generate(mut c, mut s, n.c)
+            let op: Op = match name_text(c.names, node(c.tree, n.b).text) {
+                "+" => .Add
+                "-" => .Sub
+                "*" => .Multiply
+                "/" => .Divide
+                "%" => .Modulo
+                "&" => .And
+                _ => .Or
+            }
+            s.code.push(Instruction { op, long: base_of(c, n.a) == .Long })
+        }
+        .Command => {
+            if generate_special(mut c, mut s, id, script_name(mut c, n)) { return }
+            generate_all(mut c, mut s, n.kids)
+            emit_at(mut s, .Command, n.symbol, n)
+        }
+        .Proc => {
+            generate_all(mut c, mut s, n.kids)
+            emit_at(mut s, .Gosub, n.symbol, n)
+        }
+        .Jump => {
+            generate_all(mut c, mut s, n.kids)
+            emit_at(mut s, .Jump, n.symbol, n)
+        }
+        .Local => {
+            if n.b != 0 { generate(mut c, mut s, n.b) }
+            emit_at(mut s, .PushLocal, n.symbol, n)
+        }
+        .Game => emit_at(mut s, if n.value != 0 { .PushVar2 } else { .PushVar }, n.symbol, n)
+        .Constant => generate(mut c, mut s, n.b)
+        .Integer => {
+            if n.symbol != 0 {
+                emit_at(mut s, .PushSymbol, n.symbol, n)
+            } else if n.ty == STRING {
+                emit_at(mut s, .PushText, n.text, n)
+            } else if n.ty == LONG {
+                emit_at(mut s, .PushLong, 0, n)
+            } else {
+                emit_at(mut s, .PushInt, n.number.to_u32(), n)
+            }
+        }
+        .Coord | .Boolean | .Character => emit_at(mut s, .PushInt, n.value.to_u32(), n)
+        .Null => match type_of(c.types, n.ty).base {
+            .Text => {
+                let text = intern(mut c.names, "null")
+                emit(mut s, .PushText, text)
+            }
+            .Long => emit(mut s, .PushLong, 0)
+            _ => emit_at(mut s, .PushInt, 0xFFFF_FFFF, n)
+        }
+        .String | .Text => {
+            if n.symbol != 0 { emit_at(mut s, .PushSymbol, n.symbol, n) } else { emit_at(mut s, .PushText, n.text, n) }
+        }
+        .Joined => {
+            generate_all(mut c, mut s, n.kids)
+            if n.kids.len > 1 { emit_at(mut s, .Join, n.kids.len, n) }
+        }
+        .Identifier => {
+            if n.symbol == 0 {
+                emit_at(mut s, .PushText, n.text, n)
+                return
+            }
+            let target = symbol(c, n.symbol)
+            if target.kind != .Script || target.trigger != COMMAND {
+                emit_at(mut s, .PushSymbol, n.symbol, n)
+            } else if !generate_special(mut c, mut s, id, n.text) {
+                emit_at(mut s, .Command, n.symbol, n)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Jumps to `yes` or `no`.
+priv fn generate_condition(mut c: Compiler, mut s: Code, id: u32, yes: u32, no: u32) {
+    let n = node(c.tree, id)
+    if n.kind == .Paren {
+        generate_condition(mut c, mut s, n.a, yes, no)
+        return
+    }
+    let op: Op = match name_text(c.names, node(c.tree, n.b).text) {
+        "=" => .BranchEquals
+        "!" => .BranchNot
+        "<" => .BranchLess
+        ">" => .BranchGreater
+        "<=" => .BranchLessEquals
+        ">=" => .BranchGreaterEquals
+        "|" => .Or
+        _ => .And
+    }
+    if op == .Or || op == .And {
+        let next = new_label(mut s)
+        generate_condition(mut c, mut s, n.a, if op == .Or { yes } else { next }, if op == .Or { next } else { no })
+        place_label(mut s, next)
+        generate_condition(mut c, mut s, n.c, yes, no)
+        return
+    }
+    generate(mut c, mut s, n.a)
+    generate(mut c, mut s, n.c)
+    s.code.push(Instruction { op, operand: yes, long: base_of(c, n.a) == .Long })
+    emit(mut s, .Branch, no)
+}
+
+priv fn generate_switch(mut c: Compiler, mut s: Code, n: Node) {
+    let table = s.switches.len()
+    s.switches.push([])
+    let default: u32 = if n.c != 0 { new_label(mut s) } else { 0 }
+    let end = new_label(mut s)
+    generate(mut c, mut s, n.b)
+    emit_at(mut s, .Switch, table.to_u32(), n)
+    if n.kids.len == 0 || node(c.tree, item(c.tree, n.kids, 0)).kids.len > 0 {
+        emit(mut s, .Branch, if n.c != 0 { default } else { end })
+    }
+    for i in 0..n.kids.len {
+        let case = node(c.tree, item(c.tree, n.kids, i))
+        let label = if case.kids.len == 0 { default } else { new_label(mut s) }
+        let keys: Vec<i32> = []
+        for k in 0..case.kids.len {
+            let key = item(c.tree, case.kids, k)
+            let .Some(value) = key_value(mut c, key) else { continue }
+            keys.push(value)
+        }
+        s.switches[table].push(Case { label, keys })
+        place_label(mut s, label)
+        generate_all(mut c, mut s, case.more)
+        emit(mut s, .Branch, end)
+    }
+    place_label(mut s, end)
+}
+
+/// The number that stands for a switch key.
+priv fn key_value(mut c: Compiler, id: u32) -> Option<i32> {
+    let n = node(c.tree, id)
+    if n.kind == .Constant { return key_value(mut c, n.b) }
+    if n.symbol != 0 { return .Some(symbol(c, n.symbol).id) }
+    match n.kind {
+        .Integer => .Some(n.number.to_i32())
+        .Coord | .Boolean => .Some(n.value)
+        .Null => .Some(-1)
+        _ => {
+            error(mut c, id, "This value cannot be used as a switch case.")
+            .None
+        }
+    }
+}
+
+/// Compiles a command that has a handler, or says that it has none.
+priv fn generate_special(mut c: Compiler, mut s: Code, id: u32, name: u32) -> bool {
+    let .Some(i) = c.handlers.index_of_opt(name) else { return false }
+    let handler = c.handlers.values_view()[i]
+    let n = node(c.tree, id)
+    let args = arguments(c, id)
+    match handler {
+        .Dump => {
+            generate_dump(mut c, mut s, args)
+            return true
+        }
+        .ScriptName => {
+            let text = "[${text_of(c, c.triggers[s.trigger.to_u64()].name)}, ${text_of(c, symbol(c, s.symbol).name)}]"
+            emit(mut s, .PushText, intern(mut c.names, text))
+            return true
+        }
+        _ => {}
+    }
+    generate_all(mut c, mut s, args)
+    match handler {
+        .Find { .. } => {
+            let column = type_of(c.types, found_type(c, item(c.tree, args, 0)))
+            emit_int(mut s, match type_of(c.types, column.inner).base {
+                .Text => 2
+                .Long => 1
+                _ => 0
+            })
+        }
+        .Queue { extra: true, .. } => {
+            generate_all(mut c, mut s, n.more)
+            let codes = type_codes(mut c, n.more, 0)
+            emit(mut s, .PushText, codes)
+        }
+        .Timer { .. } => {
+            let codes = type_codes(mut c, args, 2)
+            emit(mut s, .PushText, codes)
+        }
+        _ => {}
+    }
+    emit_at(mut s, .Command, n.symbol, n)
+    true
+}
+
+/// The characters of the types of a list of arguments, from one of them on, as a name.
+priv fn type_codes(mut c: Compiler, args: Span, from: u32) -> u32 {
+    let codes: str = ""
+    for i in from..std.num.max(from, args.len) {
+        let at = item(c.tree, args, i)
+        let ty = found_type(c, at)
+        let code = type_of(c.types, ty).code
+        if code == FORBIDDEN_CODE {
+            error(mut c, at, "Type '${show(c, ty)}' has no character representation.")
+        } else if code != NO_CODE {
+            codes.push_scalar(code.to_u32())
+        }
+    }
+    intern(mut c.names, codes)
+}
+
+/// Builds `name=value, name=value` out of each argument's source text and value.
+priv fn generate_dump(mut c: Compiler, mut s: Code, args: Span) {
+    let parts: u32 = 0
+    for i in 0..args.len {
+        let at = item(c.tree, args, i)
+        if !can_describe(c, at) { error(mut c, at, "Unable to dump this kind of expression.") }
+        let text = describe(c, at)
+        emit(mut s, .PushText, intern(mut c.names, "$text="))
+        parts += 1
+        generate(mut c, mut s, at)
+        let convert = intern(mut c.names, if found_type(c, at) == STRING { "escape" } else { "toString" })
+        let command = find_script(c, COMMAND, convert)
+        if command != 0 { emit(mut s, .Command, command) }
+        if i + 1 < args.len {
+            emit(mut s, .PushText, intern(mut c.names, ", "))
+            parts += 1
+        }
+    }
+    emit(mut s, .Join, parts)
+}
+
+/// Whether `describe` has a form for an expression and all that is in it.
+priv fn can_describe(c: Compiler, id: u32) -> bool {
+    let n = node(c.tree, id)
+    match n.kind {
+        .Paren | .Proc | .Jump => false
+        .Calc => can_describe(c, n.a)
+        .Arithmetic | .Condition => can_describe(c, n.a) && can_describe(c, n.c)
+        .Command | .Joined => {
+            for i in 0..n.kids.len {
+                let part = item(c.tree, n.kids, i)
+                let inner = if node(c.tree, part).kind == .Embedded { node(c.tree, part).a } else { part }
+                if !can_describe(c, inner) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// How `dump` writes an expression. Existing scripts were built with parts of an expression shown
+/// as `undefined`, and their bytecode has to stay the same.
+priv fn describe(c: Compiler, id: u32) -> str {
+    let n = node(c.tree, id)
+    let text = text_of(c, n.text)
+    match n.kind {
+        .Arithmetic | .Condition => "undefined ${text_of(c, node(c.tree, n.b).text)} undefined"
+        .Calc => "calcundefined"
+        .Command => if n.kids.len > 0 { "~undefined()" } else { "~undefined" }
+        .Local => "$$undefined"
+        .Game => "%undefined"
+        .Constant => "^undefined"
+        .Integer => match n.value {
+            16 => "0x$text"
+            2 => "0b$text"
+            _ => text
+        }
+        .Coord => "${n.value}"
+        .Boolean => if n.value != 0 { "true" } else { "false" }
+        .Character => {
+            let out: str = "'"
+            out.push_scalar(n.value.to_u32())
+            out.push("'")
+            out
+        }
+        .Null => "null"
+        .String => "\"$text\""
+        .Joined => {
+            let out: str = "\""
+            for _ in 0..n.kids.len { out.push("undefined") }
+            out.push("\"")
+            out
+        }
+        _ => text
+    }
+}

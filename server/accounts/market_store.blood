@@ -1,0 +1,580 @@
+/// The grand exchange's ledger: every offer, trade and enrolled player save, in one SQLite file.
+///
+/// Items and coins only move inside a write transaction that also stores the player's new save, so a
+/// crash at any point leaves both sides either before the move or after it. `synchronous=FULL` puts
+/// each commit on disk before the player sees it.
+namespace accounts
+
+pub const MAX_GP: i64 = 2_147_483_647
+pub const OFFER_SLOTS: i64 = 12
+pub const MARKET_DAY_MS: i64 = 86_400_000
+
+priv const MARKET_SCHEMA: str = """
+    PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS accounts(owner TEXT PRIMARY KEY, save BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS offers(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, slot INTEGER NOT NULL,
+        item INTEGER NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')),
+        quantity INTEGER NOT NULL, price INTEGER NOT NULL, remaining INTEGER NOT NULL,
+        filled INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'open', items INTEGER NOT NULL DEFAULT 0,
+        coins INTEGER NOT NULL DEFAULT 0, gross INTEGER NOT NULL DEFAULT 0,
+        tax INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
+        CHECK(remaining>=0 AND items>=0 AND coins>=0));
+    CREATE UNIQUE INDEX IF NOT EXISTS occupied_slot ON offers(owner,slot) WHERE slot>=0;
+    CREATE INDEX IF NOT EXISTS book ON offers(item,side,state,price,id);
+    CREATE TABLE IF NOT EXISTS trades(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, item INTEGER NOT NULL, buy_offer INTEGER NOT NULL,
+        sell_offer INTEGER NOT NULL, quantity INTEGER NOT NULL, price INTEGER NOT NULL,
+        gross INTEGER NOT NULL, tax INTEGER NOT NULL, time INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS trade_history ON trades(item,time,id);
+    """
+
+priv const OFFER_COLUMNS: str = "id,owner,slot,item,side,quantity,price,remaining,filled,state,items,coins,gross,tax,created"
+
+@derive(Copy, Eq, Show)
+pub enum Side { Buy, Sell }
+
+pub fn Side.text(s: Side) -> str { if s is .Buy { "buy" } else { "sell" } }
+
+@derive(Copy, Eq, Show)
+pub enum OfferState { Open, Completed, Cancelled }
+
+pub fn OfferState.text(s: OfferState) -> str {
+    match s {
+        .Open => "open",
+        .Completed => "completed",
+        .Cancelled => "cancelled",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Offer {
+    pub id: i64,
+    pub owner: str,
+    /// Which of the owner's offer slots it fills; -1 once everything was collected.
+    pub slot: i64,
+    pub item: i64,
+    pub side: Side,
+    pub quantity: i64,
+    pub price: i64,
+    pub remaining: i64,
+    pub filled: i64,
+    pub state: OfferState,
+    /// Items and coins waiting to be collected.
+    pub items: i64,
+    pub coins: i64,
+    pub gross: i64,
+    pub tax: i64,
+    pub created: i64,
+}
+
+@derive(Eq, Show)
+pub enum MarketError {
+    /// The request breaks a rule; the text is for the player.
+    Refused { why: str },
+    Store(bsqlite.Error),
+}
+
+/// One player's save file, kept by safe username.
+@derive(Eq, Show)
+pub struct PlayerSave {
+    pub owner: str,
+    pub bytes: Vec<u8>,
+}
+
+/// A player's inventory and save, as the ledger needs them.
+pub trait MarketAccount {
+    fn owner(a: Self) -> str
+    /// Removes exactly `quantity` from the inventory, or refuses and removes nothing.
+    fn take(mut a: Self, item: i64, quantity: i64) fails { MarketError }
+    /// Adds up to `quantity` and returns how many fitted.
+    fn give(mut a: Self, item: i64, quantity: i64) -> i64
+    /// This player's save and that of everyone else in the world, or a refusal. The ledger stores
+    /// them all with the transfer: an ordinary trade since the last checkpoint could otherwise
+    /// survive a crash on one side only.
+    fn saves(mut a: Self) -> Vec<PlayerSave> fails { MarketError }
+    /// Puts the inventory back as it was before the transfer that just failed.
+    fn rollback(mut a: Self)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Collected {
+    pub items: i64,
+    pub coins: i64,
+}
+
+/// One offer to collect from. `item` is what to hand over in place of the offer's own item, such as
+/// its noted form.
+@derive(Copy)
+pub struct Claim {
+    pub id: i64,
+    pub item: Option<i64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct MarketQuote {
+    pub item: i64,
+    pub bid: Option<i64>,
+    pub ask: Option<i64>,
+    pub buy_quantity: i64,
+    pub buy_value: i64,
+    pub sell_quantity: i64,
+    pub sell_value: i64,
+    pub last_sell_at: Option<i64>,
+    pub volume: i64,
+    pub gross: i64,
+    pub tax: i64,
+    pub trades: i64,
+    pub last_price: Option<i64>,
+    pub last_trade_at: Option<i64>,
+}
+
+/// Average price per unit traded.
+pub fn MarketQuote.vwap(q: MarketQuote) -> Option<f64> {
+    if q.volume == 0 { .None } else { .Some(q.gross.to_f64() / q.volume.to_f64()) }
+}
+
+@derive(Eq, Show)
+pub struct MarketOverview {
+    pub quote: MarketQuote,
+    /// The last price before the period began.
+    pub reference_price: Option<i64>,
+}
+
+pub fn MarketOverview.change(o: MarketOverview) -> Option<i64> {
+    .Some(o.quote.last_price? - o.reference_price?)
+}
+
+pub fn MarketOverview.change_percent(o: MarketOverview) -> Option<f64> {
+    let before = o.reference_price?
+    if before == 0 { return .None }
+    .Some(o.change()?.to_f64() / before.to_f64() * 100.0)
+}
+
+/// The last price times what is on sale. Only that supply is known, so this is not the worth of
+/// every unit in the game.
+pub fn MarketOverview.market_cap(o: MarketOverview) -> Option<f64> {
+    .Some(o.quote.last_price?.to_f64() * o.quote.sell_quantity.to_f64())
+}
+
+@derive(Copy, Eq, Show)
+pub struct MarketCandle {
+    pub time: i64,
+    pub volume: i64,
+    pub gross: i64,
+    pub tax: i64,
+    pub low: i64,
+    pub high: i64,
+    pub vwap: f64,
+    pub trades: i64,
+}
+
+pub linear struct MarketStore {
+    pub db: bsqlite.Database,
+}
+
+/// Checks that a number from a player is one the exchange can hold.
+pub fn market_positive(value: i64, label: str) -> i64 fails { MarketError } {
+    if value < 1 || value > MAX_GP {
+        fail MarketError.Refused { why: "$label must be a whole number from 1 to $MAX_GP." }
+    }
+    value
+}
+
+priv fn refuse(why: str) -> MarketError { MarketError.Refused { why: why.clone() } }
+
+pub fn MarketStore.open(path: str) -> MarketStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if path != ":memory:" {
+        try { std.sys.Fs.make_dir_all(std.path.parent(path))? } catch { _ => fail bsqlite.Error.Io }
+    }
+    let db = open_db(path, 5000)?
+    errdefer bsqlite.Database.close(move db)
+    db_script(mut db, MARKET_SCHEMA)?
+    MarketStore { db }
+}
+
+pub fn MarketStore.close(move s: MarketStore) needs { std.sys.Fs } {
+    let MarketStore { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+priv fn market_query(mut s: MarketStore, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet
+    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    try { db_query(mut s.db, sql, params)? } catch { e => fail MarketError.Store(e) }
+}
+
+priv fn market_run(mut s: MarketStore, sql: str, params: [bsqlite.OwnedVal]) -> i64
+    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    try { db_run(mut s.db, sql, params)? } catch { e => fail MarketError.Store(e) }
+}
+
+priv fn offer_of(rows: bsqlite.RowSet, i: u64) -> Offer {
+    let state = cell_text(rows, i, 9)
+    Offer {
+        id: cell_int(rows, i, 0),
+        owner: cell_text(rows, i, 1),
+        slot: cell_int(rows, i, 2),
+        item: cell_int(rows, i, 3),
+        side: if cell_text(rows, i, 4) == "buy" { .Buy } else { .Sell },
+        quantity: cell_int(rows, i, 5),
+        price: cell_int(rows, i, 6),
+        remaining: cell_int(rows, i, 7),
+        filled: cell_int(rows, i, 8),
+        state: if state == "open" { .Open } else if state == "completed" { .Completed } else { .Cancelled },
+        items: cell_int(rows, i, 10),
+        coins: cell_int(rows, i, 11),
+        gross: cell_int(rows, i, 12),
+        tax: cell_int(rows, i, 13),
+        created: cell_int(rows, i, 14),
+    }
+}
+
+/// The offers in `owner`'s slots, in slot order.
+pub fn MarketStore.offers(mut s: MarketStore, owner: str) -> Vec<Offer> needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let rows = market_query(mut s, "SELECT $OFFER_COLUMNS FROM offers WHERE owner=? AND slot>=0 ORDER BY slot", [sql_text(owner)])?
+    let out: Vec<Offer> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(offer_of(rows, i)) }
+    out
+}
+
+priv fn owned_offer(mut s: MarketStore, owner: str, id: i64) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let rows = market_query(mut s, "SELECT $OFFER_COLUMNS FROM offers WHERE owner=? AND id=? AND slot>=0", [sql_text(owner), .Int(id)])?
+    if rows.is_empty() { fail refuse("Offer not found.") }
+    offer_of(rows, 0)
+}
+
+priv fn update_offer(mut s: MarketStore, o: Offer) needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let _ = market_run(mut s, "UPDATE offers SET remaining=?,state=?,items=?,coins=?,gross=?,tax=?,slot=?,filled=? WHERE id=?",
+        [.Int(o.remaining), sql_text(o.state.text()), .Int(o.items), .Int(o.coins), .Int(o.gross), .Int(o.tax), .Int(o.slot), .Int(o.filled), .Int(o.id)])?
+}
+
+/// Stores `save` as `owner`'s latest. Only owners who have used the exchange are kept, unless
+/// `enroll` adds this one. A save equal to the stored one writes nothing.
+pub fn MarketStore.checkpoint(mut s: MarketStore, owner: str, save: [u8], enroll: bool) needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    if enroll {
+        let _ = market_run(mut s, "INSERT INTO accounts VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET save=excluded.save WHERE accounts.save != excluded.save",
+            [sql_text(owner), .blob(save)])?
+    } else {
+        let _ = market_run(mut s, "UPDATE accounts SET save=? WHERE owner=? AND save != ?", [.blob(save), sql_text(owner), .blob(save)])?
+    }
+}
+
+/// `owner`'s latest save. It is newer than the save file whenever it exists.
+pub fn MarketStore.saved(mut s: MarketStore, owner: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let rows = market_query(mut s, "SELECT save FROM accounts WHERE owner=?", [sql_text(owner)])?
+    cell_blob(rows, 0, 0)
+}
+
+/// Stores every save in one transaction, enrolling owners the ledger has not seen.
+pub fn MarketStore.checkpoint_all(mut s: MarketStore, saves: [PlayerSave]) needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let ran = try {
+        let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
+        for save in saves { s.checkpoint(save.owner, save.bytes, true)? }
+        let _ = market_run(mut s, "COMMIT", [])?
+    }
+    if ran is .Err(e) {
+        db_rollback(mut s.db)
+        fail e
+    }
+}
+
+/// How many units trade between `buy` and `sell` at `price`. Bounds what the whole sell offer earns,
+/// collected or not, to a full stack of coins.
+priv fn match_count(buy: Offer, sell: Offer, price: i64) -> i64 {
+    std.num.min(std.num.min(buy.remaining, sell.remaining), (MAX_GP - sell.gross) / price)
+}
+
+priv fn trade(mut s: MarketStore, mut incoming: Offer, mut resting: Offer) needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let price = resting.price
+    let buying = incoming.side is .Buy
+    let count = if buying { match_count(incoming, resting, price) } else { match_count(resting, incoming, price) }
+    if count == 0 { return }
+    let gross = count * price
+    let earned = if buying { resting.gross } else { incoming.gross }
+    let taxed = if buying { resting.tax } else { incoming.tax }
+    // Rounding the offer's running total, not each trade, so splitting an offer up avoids no tax.
+    let tax = (earned + gross) / 20 - taxed
+    settle(mut incoming, count, price, gross, tax)
+    settle(mut resting, count, price, gross, tax)
+    update_offer(mut s, resting)?
+    let (buy_id, sell_id) = if buying { (incoming.id, resting.id) } else { (resting.id, incoming.id) }
+    let _ = market_run(mut s, "INSERT INTO trades(item,buy_offer,sell_offer,quantity,price,gross,tax,time) VALUES(?,?,?,?,?,?,?,?)",
+        [.Int(incoming.item), .Int(buy_id), .Int(sell_id), .Int(count), .Int(price), .Int(gross), .Int(tax), .Int(now_ms())])?
+}
+
+priv fn settle(mut o: Offer, count: i64, price: i64, gross: i64, tax: i64) {
+    o.remaining -= count
+    o.filled += count
+    o.gross += gross
+    match o.side {
+        .Buy => {
+            o.items += count
+            o.coins += count * (o.price - price)
+        }
+        .Sell => {
+            o.coins += gross - tax
+            o.tax += tax
+        }
+    }
+    if o.remaining == 0 { o.state = .Completed }
+}
+
+priv fn free_slot(taken: Vec<Offer>, wanted: Option<i64>) -> i64 fails { MarketError } {
+    if wanted is .Some(slot) {
+        if slot < 0 || slot >= OFFER_SLOTS || taken.any({ o => o.slot == slot }) { fail refuse("That offer slot is already in use.") }
+        return slot
+    }
+    for slot in 0i64..OFFER_SLOTS {
+        if !taken.any({ o => o.slot == slot }) { return slot }
+    }
+    fail refuse("All of your offer slots are full. Collect a finished offer first.")
+}
+
+/// Takes the goods for a new offer, trades it against the book (best price first, then oldest) and
+/// returns it as it then stands. `coins` is the coin item's id.
+pub fn MarketStore.place<A: MarketAccount>(
+    mut s: MarketStore,
+    mut account: A,
+    item: i64,
+    side: Side,
+    quantity: i64,
+    price: i64,
+    coins: i64,
+    slot: Option<i64>,
+) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let _ = market_positive(item, "Item")?
+    let _ = market_positive(quantity, "Quantity")?
+    let _ = market_positive(price, "Price")?
+    // Sells too: a better price must not earn more than one stack of coins holds.
+    if quantity * price > MAX_GP { fail refuse("The total price of an offer cannot be more than 2,147,483,647 gp.") }
+    let ran = try {
+        let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
+        let offer = post_offer(mut s, mut account, item, side, quantity, price, coins, slot)?
+        for save in account.saves()? { s.checkpoint(save.owner, save.bytes, true)? }
+        let _ = market_run(mut s, "COMMIT", [])?
+        offer
+    }
+    match move ran {
+        .Ok(offer) => move offer,
+        .Err(e) => {
+            db_rollback(mut s.db)
+            account.rollback()
+            fail e
+        }
+    }
+}
+
+priv fn post_offer<A: MarketAccount>(
+    mut s: MarketStore,
+    mut account: A,
+    item: i64,
+    side: Side,
+    quantity: i64,
+    price: i64,
+    coins: i64,
+    slot: Option<i64>,
+) -> Offer needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let owner = account.owner()
+    let at = free_slot(s.offers(owner)?, slot)?
+    match side {
+        .Buy => account.take(coins, quantity * price)?,
+        .Sell => account.take(item, quantity)?,
+    }
+    let _ = market_run(mut s, "INSERT INTO offers(owner,slot,item,side,quantity,price,remaining,created) VALUES(?,?,?,?,?,?,?,?)",
+        [sql_text(owner), .Int(at), .Int(item), sql_text(side.text()), .Int(quantity), .Int(price), .Int(quantity), .Int(now_ms())])?
+    let id = s.db.last_insert_rowid()
+    let incoming = owned_offer(mut s, owner, id)?
+    let (reach, order) = if side is .Buy { ("<=", "ASC") } else { (">=", "DESC") }
+    let rows = market_query(mut s, "SELECT $OFFER_COLUMNS FROM offers WHERE item=? AND side!=? AND owner!=? AND state='open' AND price $reach ? ORDER BY price $order,id ASC",
+        [.Int(item), sql_text(side.text()), sql_text(owner), .Int(price)])?
+    for i in 0..rows.len() {
+        if incoming.remaining == 0 { break }
+        let resting = offer_of(rows, i)
+        trade(mut s, mut incoming, mut resting)?
+    }
+    update_offer(mut s, incoming)?
+    incoming
+}
+
+/// Withdraws an open offer. What it still held waits in the slot to be collected.
+pub fn MarketStore.cancel(mut s: MarketStore, owner: str, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let ran = try {
+        let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
+        let o = owned_offer(mut s, owner, id)?
+        if o.state is .Open {
+            match o.side {
+                .Buy => o.coins += o.remaining * o.price,
+                .Sell => o.items += o.remaining,
+            }
+            o.remaining = 0
+            o.state = .Cancelled
+            update_offer(mut s, o)?
+        }
+        let _ = market_run(mut s, "COMMIT", [])?
+    }
+    if ran is .Err(e) {
+        db_rollback(mut s.db)
+        fail e
+    }
+}
+
+/// Hands over what fits of every claimed offer in one transaction with one save, and frees the slots
+/// of finished offers that are now empty. What doesn't fit stays.
+pub fn MarketStore.collect<A: MarketAccount>(mut s: MarketStore, mut account: A, claims: [Claim], coins: i64) -> Collected
+    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let owner = account.owner()
+    let offers: Vec<Offer> = []
+    for c in claims {
+        if offers.any({ o => o.id == c.id }) { fail refuse("Duplicate collection offer.") }
+        offers.push(owned_offer(mut s, owner, c.id)?)
+    }
+    let total = Collected { items: 0, coins: 0 }
+    if !offers.any({ o => o.items != 0 || o.coins != 0 || !(o.state is .Open) }) { return total }
+    let ran = try {
+        let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
+        total = hand_over(mut s, mut account, offers, claims, coins)?
+        if total.items > 0 || total.coins > 0 {
+            for save in account.saves()? { s.checkpoint(save.owner, save.bytes, true)? }
+        }
+        let _ = market_run(mut s, "COMMIT", [])?
+    }
+    if ran is .Err(e) {
+        db_rollback(mut s.db)
+        account.rollback()
+        fail e
+    }
+    total
+}
+
+priv fn hand_over<A: MarketAccount>(mut s: MarketStore, mut account: A, offers: [Offer], claims: [Claim], coins: i64) -> Collected
+    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let total = Collected { items: 0, coins: 0 }
+    for i in 0..offers.len() {
+        let o = offers[i].clone()
+        let items = if o.items != 0 { account.give(claims[i].item ?? o.item, o.items) } else { 0 }
+        let paid = if o.coins != 0 { account.give(coins, o.coins) } else { 0 }
+        if items < 0 || items > o.items || paid < 0 || paid > o.coins { fail refuse("Invalid inventory transfer.") }
+        o.items -= items
+        o.coins -= paid
+        if !(o.state is .Open) && o.items == 0 && o.coins == 0 { o.slot = -1 }
+        if items != 0 || paid != 0 || o.slot == -1 { update_offer(mut s, o)? }
+        total.items += items
+        total.coins += paid
+    }
+    total
+}
+
+/// `item`'s open offers now and its trades since `since`.
+pub fn MarketStore.quote(mut s: MarketStore, item: i64, since: i64) -> MarketQuote needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let book = market_query(mut s, """
+        SELECT MAX(CASE WHEN side='buy' THEN price END), MIN(CASE WHEN side='sell' THEN price END),
+            COALESCE(SUM(CASE WHEN side='buy' THEN remaining ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN side='buy' THEN remaining * price ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN side='sell' THEN remaining ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN side='sell' THEN remaining * price ELSE 0 END),0),
+            MAX(CASE WHEN side='sell' AND remaining>0 THEN created END)
+        FROM offers WHERE item=? AND state='open'
+        """, [.Int(item)])?
+    let stats = market_query(mut s, "SELECT COALESCE(SUM(quantity),0), COALESCE(SUM(gross),0), COALESCE(SUM(tax),0), COUNT(*) FROM trades WHERE item=? AND time>=?", [.Int(item), .Int(since)])?
+    let last = market_query(mut s, "SELECT price,time FROM trades WHERE item=? ORDER BY time DESC,id DESC LIMIT 1", [.Int(item)])?
+    MarketQuote {
+        item,
+        bid: cell_int_opt(book, 0, 0),
+        ask: cell_int_opt(book, 0, 1),
+        buy_quantity: cell_int(book, 0, 2),
+        buy_value: cell_int(book, 0, 3),
+        sell_quantity: cell_int(book, 0, 4),
+        sell_value: cell_int(book, 0, 5),
+        last_sell_at: cell_int_opt(book, 0, 6),
+        volume: cell_int(stats, 0, 0),
+        gross: cell_int(stats, 0, 1),
+        tax: cell_int(stats, 0, 2),
+        trades: cell_int(stats, 0, 3),
+        last_price: cell_int_opt(last, 0, 0),
+        last_trade_at: cell_int_opt(last, 0, 1),
+    }
+}
+
+/// `item`'s trades from `from` up to `to`, summed over steps of `interval` milliseconds.
+pub fn MarketStore.history(mut s: MarketStore, item: i64, from: i64, to: i64, interval: i64) -> Vec<MarketCandle>
+    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let rows = market_query(mut s, """
+        SELECT CAST(time / ? AS INTEGER) * ? time,
+            SUM(quantity),SUM(gross),SUM(tax),MIN(price),MAX(price),COUNT(*)
+        FROM trades WHERE item=? AND time>=? AND time<? GROUP BY 1 ORDER BY 1
+        """, [.Int(interval), .Int(interval), .Int(item), .Int(from), .Int(to)])?
+    let out: Vec<MarketCandle> = []
+    for i in 0..rows.len() {
+        let volume = cell_int(rows, i, 1)
+        let gross = cell_int(rows, i, 2)
+        out.push(MarketCandle {
+            time: cell_int(rows, i, 0),
+            volume,
+            gross,
+            tax: cell_int(rows, i, 3),
+            low: cell_int(rows, i, 4),
+            high: cell_int(rows, i, 5),
+            vwap: gross.to_f64() / volume.to_f64(),
+            trades: cell_int(rows, i, 6),
+        })
+    }
+    out
+}
+
+/// Every item that was ever traded or is on offer. Names no player.
+pub fn MarketStore.overview(mut s: MarketStore, since: i64, now: i64) -> Vec<MarketOverview>
+    needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
+    let rows = market_query(mut s, """
+        WITH activity AS (SELECT DISTINCT item FROM trades UNION SELECT DISTINCT item FROM offers WHERE state='open'),
+        book AS (SELECT item,
+            MAX(CASE WHEN side='buy' THEN price END) bid, MIN(CASE WHEN side='sell' THEN price END) ask,
+            SUM(CASE WHEN side='buy' THEN remaining ELSE 0 END) buyQuantity,
+            SUM(CASE WHEN side='buy' THEN remaining * price ELSE 0 END) buyValue,
+            SUM(CASE WHEN side='sell' THEN remaining ELSE 0 END) sellQuantity,
+            SUM(CASE WHEN side='sell' THEN remaining * price ELSE 0 END) sellValue,
+            MAX(CASE WHEN side='sell' AND remaining>0 THEN created END) lastSellAt
+            FROM offers WHERE state='open' GROUP BY item),
+        period AS (SELECT item,SUM(quantity) volume,SUM(gross) gross,SUM(tax) tax,COUNT(*) trades
+            FROM trades WHERE time>=? AND time<? GROUP BY item)
+        SELECT a.item,b.bid,b.ask,COALESCE(b.buyQuantity,0),COALESCE(b.buyValue,0),COALESCE(b.sellQuantity,0),
+            COALESCE(b.sellValue,0),b.lastSellAt,
+            COALESCE(p.volume,0),COALESCE(p.gross,0),COALESCE(p.tax,0),COALESCE(p.trades,0),
+            (SELECT price FROM trades WHERE item=a.item AND time<? ORDER BY time DESC,id DESC LIMIT 1),
+            (SELECT time FROM trades WHERE item=a.item AND time<? ORDER BY time DESC,id DESC LIMIT 1),
+            (SELECT price FROM trades WHERE item=a.item AND time<? ORDER BY time DESC,id DESC LIMIT 1)
+        FROM activity a LEFT JOIN book b ON b.item=a.item LEFT JOIN period p ON p.item=a.item
+        """, [.Int(since), .Int(now), .Int(now), .Int(now), .Int(since)])?
+    let out: Vec<MarketOverview> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(MarketOverview {
+            quote: MarketQuote {
+                item: cell_int(rows, i, 0),
+                bid: cell_int_opt(rows, i, 1),
+                ask: cell_int_opt(rows, i, 2),
+                buy_quantity: cell_int(rows, i, 3),
+                buy_value: cell_int(rows, i, 4),
+                sell_quantity: cell_int(rows, i, 5),
+                sell_value: cell_int(rows, i, 6),
+                last_sell_at: cell_int_opt(rows, i, 7),
+                volume: cell_int(rows, i, 8),
+                gross: cell_int(rows, i, 9),
+                tax: cell_int(rows, i, 10),
+                trades: cell_int(rows, i, 11),
+                last_price: cell_int_opt(rows, i, 12),
+                last_trade_at: cell_int_opt(rows, i, 13),
+            },
+            reference_price: cell_int_opt(rows, i, 14),
+        })
+    }
+    out
+}
+
+/// Where the ledger is: `GE_DATABASE`, or `data/market.sqlite`.
+pub fn market_database_path() -> str needs { std.sys.Env } { std.sys.Env.var("GE_DATABASE") ?? "data/market.sqlite" }
+
+/// Whether this world must keep checkpointing saves into the ledger at `path`. With the exchange
+/// switched off that is still so once anyone has used it: their newest save may be there.
+pub fn market_store_wanted(path: str, enabled: bool) -> bool needs { std.sys.Fs } {
+    enabled || (std.sys.Fs.exists(path) ?? true)
+}

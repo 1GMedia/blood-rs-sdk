@@ -1,0 +1,31 @@
+namespace packer
+
+/// A 15-bit RGB colour as the 16-bit hue, saturation and lightness the client's models use.
+pub fn hsl_of_rgb15(rgb: i32) -> i32 {
+    rgb_to_hsl(((rgb >> 10) & 31).to_f64() / 31.0, ((rgb >> 5) & 31).to_f64() / 31.0, (rgb & 31).to_f64() / 31.0)
+}
+
+priv fn rgb_to_hsl(red: f64, green: f64, blue: f64) -> i32 {
+    let low = if green < red { green } else { red }
+    if blue < low { low = blue }
+    let high = if green > red { green } else { red }
+    if blue > high { high = blue }
+    let (h, s): (f64, f64) = (0.0, 0.0)
+    let l = (low + high) / 2.0
+    if low != high {
+        s = if l < 0.5 { (high - low) / (high + low) } else { (high - low) / (2.0 - high - low) }
+        h = if red == high {
+            (green - blue) / (high - low)
+        } else if green == high {
+            (blue - red) / (high - low) + 2.0
+        } else {
+            (red - green) / (high - low) + 4.0
+        }
+    }
+    let hue = (h / 6.0 * 256.0).to_i32()
+    let saturation = std.num.clamp((s * 256.0).to_i32(), 0, 255)
+    let lightness = std.num.clamp((l * 256.0).to_i32(), 0, 255)
+    // Light colours keep fewer steps of saturation, as they all look alike.
+    let coarse = if lightness > 243 { 4 } else if lightness > 217 { 3 } else if lightness > 192 { 2 } else if lightness > 179 { 1 } else { 0 }
+    (((hue & 255) >> 2) << 10) + (((saturation >> coarse) >> 5) << 7) + (lightness >> 1)
+}

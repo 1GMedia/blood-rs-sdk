@@ -1,0 +1,154 @@
+namespace packer
+
+priv fn parse_inv_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "size" => parse_range(value, 0, 65535)
+        "stackall" | "restock" | "allstock" | "protect" | "runweight" | "dummyinv" => parse_flag(value)
+        "scope" => parse_choice(value, ["temp", "perm", "shared"])
+        _ if key.starts_with("stock") => parse_stock(b, value)
+        _ => .BadKey
+    }
+}
+
+/// Reads `obj,count` or `obj,count,respawn_ticks`.
+priv fn parse_stock(b: Build, text: str) -> Parsed {
+    let parts = text.split(",")
+    let .Some(obj) = b.ids.obj.find(parts[0]) else { return .BadValue }
+    if parts.len() < 2 { return .BadValue }
+    let .Some(count) = leading_number(parts[1]) else { return .BadValue }
+    if parts.len() == 2 { return .Value(.Numbers([obj.to_i64(), count, 0])) }
+    let .Some(rate) = leading_number(parts[2]) else { return .BadValue }
+    .Value(.Numbers([obj.to_i64(), count, rate]))
+}
+
+priv fn pack_inv(mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let size: i64 = 0
+    for p in props { if p.key == "size" { size = p.number().to_i64() } }
+    let stock: Vec<Option<Vec<i64>>> = []
+    for p in props {
+        match p.key {
+            "scope" => out.op1(1, p.number())
+            "size" => out.op2(2, p.number())
+            "stackall" => out.op(3, p.is(true))
+            "restock" => out.op(5, p.is(true))
+            "allstock" => out.op(6, p.is(true))
+            "protect" => out.op(7, p.is(false))
+            "runweight" => out.op(8, p.is(true))
+            "dummyinv" => out.op(9, p.is(true))
+            _ => {
+                let number = leading_number(p.key["stock".len()..]) ?? 0
+                if number < 1 { fail PackError.in_record(name, "${p.key} is not numbered from 1") }
+                if number > size { fail PackError.in_record(name, "stock$number is larger than size=$size") }
+                let i = (number - 1).to_u64()
+                if stock.len() <= i {
+                    stock.reserve(i + 1 - stock.len())
+                    while stock.len() <= i { stock.push(.None) }
+                }
+                if stock[i].is_some() { fail PackError.in_record(name, "Duplicate stock$number lines, one will overwrite the other.") }
+                if p.value is .Numbers(entry) { stock[i] = .Some(entry.clone()) }
+            }
+        }
+    }
+    if stock.is_empty() { return }
+    out.op1(4, stock.len().to_i32())
+    for slot in stock {
+        let entry = slot.clone() ?? [-1, 0, 0]
+        out.dat.p2(entry[0].to_i32())
+        out.dat.p2(entry[1].to_i32())
+        out.dat.p4(entry[2].to_i32())
+    }
+}
+
+priv fn parse_mesanim_line(b: Build, key: str, value: str) -> Parsed {
+    if key.starts_with("len") { parse_id(b.ids.seq, value) } else { .BadKey }
+}
+
+priv fn pack_mesanim(mut out: Records, props: [Property]) {
+    for p in props {
+        if (try std.num.parse_i32(p.key["len".len()..])).ok() is .Some(lines) { out.op2(std.num.max(lines, 1), p.number()) }
+    }
+}
+
+/// Variable types whose values still mean the same after a restart.
+priv const SAVED_TYPES: [str; 5] = ["int", "coord", "boolean", "obj", "namedobj"]
+
+priv const SCOPE_PERM: i32 = 1
+
+priv fn parse_varp_line(key: str, value: str) -> Parsed {
+    match key {
+        "clientcode" => parse_number(value)
+        "protect" | "transmit" => parse_flag(value)
+        "scope" => parse_choice(value, ["temp", "perm"])
+        "type" => parse_type(value)
+        _ => .BadKey
+    }
+}
+
+priv fn pack_varp(mut out: Halves, name: str, props: [Property]) fails { PackError } {
+    let scope: i32 = 0
+    let var_type = rscache.var_type.INT
+    for p in props {
+        match p.key {
+            "scope" => {
+                scope = p.number()
+                out.server.op1(1, scope)
+            }
+            "type" => {
+                var_type = p.number()
+                out.server.op1(2, var_type)
+            }
+            "protect" => out.server.op(4, p.is(false))
+            "clientcode" => out.client.op2(5, p.number())
+            _ => out.server.op(6, p.is(true))
+        }
+    }
+    let type_name = rscache.var_type.name(var_type)
+    if scope == SCOPE_PERM && position(SAVED_TYPES, type_name).is_none() {
+        fail PackError.in_record(name, "scope=perm varps cannot be type=$type_name")
+    }
+}
+
+priv fn parse_varbit_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "startbit" | "endbit" => parse_number(value)
+        "basevar" => parse_id(b.ids.varp, value)
+        _ => .BadKey
+    }
+}
+
+priv fn pack_varbit(mut out: Records, props: [Property]) {
+    let (basevar, startbit, endbit): (i32, i32, i32) = (0, 0, 0)
+    for p in props {
+        match p.key {
+            "basevar" => basevar = p.number()
+            "startbit" => startbit = p.number()
+            _ => endbit = p.number()
+        }
+    }
+    out.op2(1, basevar)
+    out.dat.p1(startbit)
+    out.dat.p1(endbit)
+}
+
+priv fn parse_flo_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "colour" => parse_number(value)
+        "overlay" | "occlude" => parse_flag(value)
+        "texture" => parse_id(b.ids.texture, value)
+        _ => .BadKey
+    }
+}
+
+priv fn pack_flo(mut out: Records, props: [Property]) {
+    for p in props {
+        match p.key {
+            "colour" => {
+                out.dat.p1(1)
+                out.dat.p3(p.number())
+            }
+            "texture" => out.op1(2, p.number())
+            "overlay" => out.op(3, p.is(true))
+            _ => out.op(5, p.is(false))
+        }
+    }
+}

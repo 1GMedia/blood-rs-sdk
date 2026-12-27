@@ -1,0 +1,136 @@
+namespace packer
+
+/// A picture or font sheet as 24-bit RGB, row by row.
+pub struct Picture {
+    pub w: u64
+    pub h: u64
+    pub rgb: Vec<u32>
+}
+
+/// The colour that stands for see-through.
+pub const MAGENTA: u32 = 0xff00ff
+
+/// The client reads a colour as one byte, and 0 is see-through.
+pub const MAX_COLOURS: u64 = 255
+
+pub fn Picture.load(path: str) -> Picture needs { std.sys.Fs } fails { PackError } {
+    if !exists(path)? { fail PackError { message: "Missing image: $path" } }
+    let bytes = read_bytes(path)?
+    let png = image.png_decode(bytes, image.Caps {}, .Libpng) catch { e => fail PackError { message: "$path is not a PNG file that can be read: $e" } }
+    let count = png.w.to_u64() * png.h.to_u64()
+    let rgb = Vec.with_capacity<u32>(count)
+    for i in 0..count { rgb.push(png.pixels[i * 4].to_u32() << 16 | png.pixels[i * 4 + 1].to_u32() << 8 | png.pixels[i * 4 + 2].to_u32()) }
+    Picture { w: png.w.to_u64(), h: png.h.to_u64(), rgb }
+}
+
+/// The part `w` by `h` from `(x, y)`, which must lie inside the picture.
+pub fn Picture.crop(p: Picture, x: u64, y: u64, w: u64, h: u64) -> Picture {
+    let rgb = Vec.with_capacity<u32>(w * h)
+    for row in y..y + h { for col in x..x + w { rgb.push(p.rgb[row * p.w + col]) } }
+    Picture { w, h, rgb }
+}
+
+/// Colours by number, in the order the picture first shows them. Magenta is always number 0.
+pub struct Palette {
+    pub colours: Vec<u32> = [MAGENTA]
+    priv numbers: Map<u32, u64> = Map.new()
+}
+
+pub fn Picture.palette(p: Picture, path: str) -> Palette fails { PackError } {
+    let out = Palette {}
+    out.numbers.insert(MAGENTA, 0)
+    let last = MAGENTA
+    for c in p.rgb {
+        if c == last { continue }
+        last = c
+        if out.numbers.contains(c) { continue }
+        out.numbers.insert(c, out.colours.len())
+        out.colours.push(c)
+    }
+    if out.colours.len() > MAX_COLOURS {
+        fail PackError { message: "$path has ${out.colours.len() - 1} colours, and the client can show ${MAX_COLOURS - 1} per image. Reduce them in an image editor." }
+    }
+    out
+}
+
+/// Adds a picture's size, colours and tiles to `index`, and gives its pixels as the client's
+/// `.dat`: the place of its entry in `index`, then a colour number per pixel. `meta` is the text of
+/// the picture's `.opt` file, `<w>x<h>`, when it is a sheet of tiles.
+pub fn encode_picture(mut index: rsio.Packet, p: Picture, palette: Palette, path: str, meta: Option<str>) -> rsio.Packet fails { PackError } {
+    let (tile_w, tile_h) = (p.w, p.h)
+    if meta is .Some(text) {
+        let size = text.lines()
+        let parts = if size.is_empty() { [] } else { size[0].trim().split("x") }
+        let w = if parts.len() == 2 { std.num.parse_u64(parts[0].trim()) ?? 0 } else { 0 }
+        let h = if parts.len() == 2 { std.num.parse_u64(parts[1].trim()) ?? 0 } else { 0 }
+        if w == 0 || h == 0 || p.w % w != 0 || p.h % h != 0 { fail PackError { message: "Invalid image metadata: $path is ${p.w}x${p.h}, and its .opt file says ${if size.is_empty() { "nothing" } else { size[0] }}" } }
+        tile_w = w
+        tile_h = h
+    }
+    let data = rsio.Packet.new()
+    data.p2(index.pos.to_i32())
+    index.p2(tile_w.to_i32())
+    index.p2(tile_h.to_i32())
+    index.p1(palette.colours.len().to_i32())
+    for c in palette.colours.view_of()[1..] { index.p3(c.to_i32()) }
+    for row in 0..p.h / tile_h {
+        for col in 0..p.w / tile_w {
+            if tile_w == p.w && tile_h == p.h { encode_tile(mut index, mut data, p, palette) }
+            else { encode_tile(mut index, mut data, p.crop(col * tile_w, row * tile_h, tile_w, tile_h), palette) }
+        }
+    }
+    data
+}
+
+@derive(Copy)
+priv struct Bounds {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+/// The smallest part that holds every visible pixel, or the whole of an empty picture.
+priv fn visible_part(p: Picture) -> Bounds {
+    let (left, top, right, bottom): (u64, u64, u64, u64) = (p.w, p.h, 0, 0)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if p.rgb[y * p.w + x] == MAGENTA { continue }
+            left = std.num.min(left, x)
+            top = std.num.min(top, y)
+            right = std.num.max(right, x + 1)
+            bottom = std.num.max(bottom, y + 1)
+        }
+    }
+    if right == 0 { Bounds { x: 0, y: 0, w: p.w, h: p.h } } else { Bounds { x: left, y: top, w: right - left, h: bottom - top } }
+}
+
+/// Whether the colour changes less often going down the columns than along the rows. Those pictures
+/// are stored by column, which compresses better.
+priv fn prefers_columns(p: Picture, part: Bounds) -> bool {
+    let (rows, columns): (u64, u64) = (0, 0)
+    let (last_row, last_column) = (MAGENTA, MAGENTA)
+    for i in 0..part.w * part.h {
+        let row = p.rgb[(part.y + i / part.w) * p.w + part.x + i % part.w]
+        let column = p.rgb[(part.y + i % part.h) * p.w + part.x + i / part.h]
+        if i > 0 && row != last_row { rows += 1 }
+        if i > 0 && column != last_column { columns += 1 }
+        last_row = row
+        last_column = column
+    }
+    columns < rows
+}
+
+priv fn encode_tile(mut index: rsio.Packet, mut data: rsio.Packet, p: Picture, palette: Palette) {
+    let part = visible_part(p)
+    let by_column = prefers_columns(p, part)
+    index.p1(part.x.to_i32())
+    index.p1(part.y.to_i32())
+    index.p2(part.w.to_i32())
+    index.p2(part.h.to_i32())
+    index.pbool(by_column)
+    for i in 0..part.w * part.h {
+        let (x, y) = if by_column { (i / part.h, i % part.h) } else { (i % part.w, i / part.w) }
+        data.p1((palette.numbers.get_cloned(p.rgb[(part.y + y) * p.w + part.x + x]) ?? 0).to_i32())
+    }
+}

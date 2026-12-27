@@ -1,0 +1,415 @@
+/// Byte accounting behind `GET /traffic`: which bots, modes and source hosts the gateway's
+/// bandwidth goes to.
+///
+/// Sizes are JSON payload bytes, before WebSocket framing and compression. Counters only grow; a
+/// snapshot every 10 seconds gives rolling windows without keeping state for each caller.
+namespace gateway
+
+@derive(Copy, Eq, Hash)
+pub enum TrafficKind {
+    /// State frames and action results from game clients.
+    BotIn
+    /// Actions and status to game clients.
+    BotOut
+    SdkIn
+    SdkOut
+    HttpOut
+    /// Frames on sockets that are neither a bot nor an SDK program yet.
+    PendingIn
+    /// State bytes that weren't sent, because the frame repeated the last one.
+    DedupSkipped
+    /// Bytes sent for a second or later frame in one tick, which merging per tick would save.
+    SametickOut
+}
+
+pub fn TrafficKind.label(k: TrafficKind) -> str {
+    match k {
+        .BotIn => "bot_in"
+        .BotOut => "bot_out"
+        .SdkIn => "sdk_in"
+        .SdkOut => "sdk_out"
+        .HttpOut => "http_out"
+        .PendingIn => "pending_in"
+        .DedupSkipped => "dedup_skipped"
+        .SametickOut => "sametick_out"
+    }
+}
+
+/// Where a connection comes from.
+@derive(Eq, Hash)
+pub struct Label {
+    /// The edge that took the connection, `direct` if none.
+    pub edge: str = "direct"
+    /// The client's address as the reverse proxy saw it, or empty.
+    pub ip: str = ""
+    /// `relay` for the game server's `/gateway` proxy, `direct` for the public listener.
+    pub via: str = "relay"
+}
+
+@derive(Eq, Hash)
+priv struct TrafficKey {
+    kind: TrafficKind
+    bot: str
+    mode: str
+    label: Label
+}
+
+@derive(Copy, Eq)
+priv struct Count {
+    bytes: u64 = 0
+    frames: u64 = 0
+}
+
+priv struct Snapshot {
+    /// Unix milliseconds.
+    at: i64
+    counts: Map<TrafficKey, Count>
+}
+
+/// Ten minutes of history.
+priv const MAX_SNAPSHOTS: u64 = 61
+
+pub struct TrafficMeter {
+    priv counts: Map<TrafficKey, Count>
+    /// Never empty.
+    priv snapshots: Vec<Snapshot>
+    priv started_at: i64
+}
+
+pub fn TrafficMeter.new(now: i64) -> TrafficMeter {
+    TrafficMeter { counts: Map.new(), snapshots: [Snapshot { at: now, counts: Map.new() }], started_at: now }
+}
+
+pub fn TrafficMeter.record(mut m: TrafficMeter, kind: TrafficKind, bot: str, mode: str, label: Label, bytes: u64) {
+    let i = m.counts.ensure(TrafficKey { kind, bot: bot.clone(), mode: mode.clone(), label: label.clone() }, Count {})
+    m.counts.with_value_mut(i, { mut c => c.bytes += bytes; c.frames += 1 })
+}
+
+/// Remembers the counters. Call it every 10 seconds.
+///
+/// Forgets what was silent for the whole history, so that a flood of names or addresses goes away.
+pub fn TrafficMeter.snapshot(mut m: TrafficMeter, now: i64) {
+    m.snapshots.push(Snapshot { at: now, counts: m.counts.clone() })
+    if m.snapshots.len() <= MAX_SNAPSHOTS { return }
+    let oldest = m.snapshots.remove(0) ?? return
+    for (key, count) in move oldest.counts.into_entries() {
+        if m.counts.get_cloned(key) != .Some(count) { continue }
+        let _ = m.counts.remove(key) ?? count
+        for s in mut m.snapshots { let _ = s.counts.remove(key) ?? count }
+    }
+}
+
+/// The name a swarm of accounts shares: lower case, without the digits and separators at its end.
+pub fn group_of(bot: str) -> str {
+    let name = std.text.lower(bot)
+    let end = name.len()
+    while end > 0 && (std.text.is_ascii_digit(name.byte(end - 1)) || name.byte(end - 1) == '_' || name.byte(end - 1) == '-') { end -= 1 }
+    if end == 0 { name } else { name[..end].clone() }
+}
+
+/// An SDK program that is connected now.
+pub struct LiveSdk {
+    pub bot: str
+    pub mode: str
+}
+
+/// The money and data rates of a row.
+@derive(Copy, std.Json)
+pub struct Rates {
+    @std.Json(rename: "inMBps")
+    pub in_mbps: f64
+    @std.Json(rename: "outMBps")
+    pub out_mbps: f64
+    @std.Json(rename: "avgOutFrameKB")
+    pub frame_kb: f64
+    @std.Json(rename: "estUsdPerMonth")
+    pub usd_per_month: f64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GroupRow {
+    pub group: str
+    pub bots: u64
+    pub subs: Map<str, u64>
+    @std.Json(flatten: true)
+    pub rates: Rates
+    pub publish_hz_per_bot: f64
+    @std.Json(rename: "sdkOutMBpsByMode")
+    pub sdk_out_by_mode: Map<str, f64>
+}
+
+@derive(std.Json)
+pub struct EdgeRow {
+    pub edge: str
+    @std.Json(flatten: true)
+    pub rates: Rates
+}
+
+@derive(std.Json)
+pub struct PathRow {
+    pub via: str
+    pub groups: Vec<str>
+    @std.Json(flatten: true)
+    pub rates: Rates
+}
+
+@derive(std.Json)
+pub struct SourceRow {
+    pub ip: str
+    pub groups: Vec<str>
+    @std.Json(flatten: true)
+    pub rates: Rates
+}
+
+@derive(std.Json)
+pub struct BotRow {
+    pub bot: str
+    @std.Json(flatten: true)
+    pub rates: Rates
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TrafficReport {
+    pub window_sec: f64
+    pub uptime_sec: f64
+    pub note: str
+    pub totals: Map<str, f64>
+    pub groups: Vec<GroupRow>
+    pub edges: Vec<EdgeRow>
+    pub paths: Vec<PathRow>
+    pub sources: Vec<SourceRow>
+    pub top_bots: Vec<BotRow>
+}
+
+/// Rough list prices (North America and Europe), for the monthly cost only.
+priv const EGRESS_USD_PER_GB: f64 = 0.02
+priv const CROSS_REGION_USD_PER_GB: f64 = 0.006
+priv const MACHINE_REGION: str = "iad"
+priv const SECONDS_PER_MONTH: f64 = 2592000.0
+
+priv const UNREGISTERED: str = "(unregistered sockets)"
+
+/// How many rows the source and bot tables keep.
+priv const MAX_ROWS: u64 = 25
+
+priv struct Tally {
+    in_bytes: u64 = 0
+    out_bytes: u64 = 0
+    out_frames: u64 = 0
+    state_frames_in: u64 = 0
+    /// Bytes in either direction that crossed an edge outside the machine's region.
+    hop_bytes: u64 = 0
+    by_mode: Map<str, u64> = Map.new()
+    groups: Set<str> = Set.new()
+}
+
+priv fn Tally.add(mut t: Tally, key: TrafficKey, delta: Count) {
+    match key.kind {
+        .BotOut | .SdkOut | .HttpOut => {
+            t.out_bytes += delta.bytes
+            t.out_frames += delta.frames
+        }
+        _ => {
+            t.in_bytes += delta.bytes
+            if key.kind == .BotIn { t.state_frames_in += delta.frames }
+        }
+    }
+    if key.label.edge != MACHINE_REGION { t.hop_bytes += delta.bytes }
+    if key.kind == .SdkOut { add_to(mut t.by_mode, key.mode, delta.bytes) }
+    if !key.bot.is_empty() { let _ = t.groups.insert(group_of(key.bot)) }
+}
+
+priv fn Tally.merge(mut t: Tally, other: Tally) {
+    t.in_bytes += other.in_bytes
+    t.out_bytes += other.out_bytes
+    t.out_frames += other.out_frames
+    t.state_frames_in += other.state_frames_in
+    t.hop_bytes += other.hop_bytes
+    other.by_mode.for_each { mode, n => add_to(mut t.by_mode, mode, n) }
+}
+
+priv fn add_to(mut counts: Map<str, u64>, key: str, n: u64) {
+    let i = counts.ensure(key.clone(), 0)
+    counts.with_value_mut(i, { mut total => total += n })
+}
+
+priv fn tally_in(mut tallies: Map<str, Tally>, name: str, key: TrafficKey, delta: Count) {
+    let i = tallies.ensure(name.clone(), Tally {})
+    tallies.with_value_mut(i, { mut t => t.add(key, delta) })
+}
+
+/// `x` rounded to `places` decimals.
+priv fn rounded(x: f64, places: u64) -> f64 { std.num.parse_f64(std.text.fmt_f64_fixed(x, places)) ?? 0.0 }
+
+priv fn mbps(bytes: u64, seconds: f64) -> f64 { rounded(bytes.to_f64() / seconds / 1000000.0, 3) }
+
+priv fn Tally.rates(t: Tally, seconds: f64) -> Rates {
+    let out = t.out_bytes.to_f64()
+    let usd = (out * EGRESS_USD_PER_GB + t.hop_bytes.to_f64() * CROSS_REGION_USD_PER_GB) / 1000000000.0 / seconds * SECONDS_PER_MONTH
+    Rates {
+        in_mbps: mbps(t.in_bytes, seconds)
+        out_mbps: mbps(t.out_bytes, seconds)
+        frame_kb: if t.out_frames == 0 { 0.0 } else { rounded(out / t.out_frames.to_f64() / 1000.0, 1) }
+        usd_per_month: rounded(usd, 0)
+    }
+}
+
+priv fn Tally.mode_rates(t: Tally, seconds: f64) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    t.by_mode.for_each { mode, n => out.insert(mode.clone(), mbps(n, seconds)) }
+    out
+}
+
+/// Sorts the most expensive first.
+priv fn by_cost(a: Rates, b: Rates) -> Ordering {
+    b.usd_per_month.cmp(a.usd_per_month).then(b.out_mbps.cmp(a.out_mbps))
+}
+
+/// Traffic over the last `window` seconds, or since the start if that is shorter.
+pub fn TrafficMeter.report(m: TrafficMeter, now: i64, window: u64, bots: Vec<str>, sdks: Vec<LiveSdk>) -> TrafficReport {
+    // The newest snapshot that is old enough, so the window is never shorter than asked.
+    let base = m.snapshots.len() - 1
+    while base > 0 && m.snapshots[base].at > now - window.to_i64() * 1000 { base -= 1 }
+    let seconds = std.num.max(1.0, (now - m.snapshots[base].at).to_f64() / 1000.0)
+
+    let totals: Map<str, u64> = Map.new()
+    let by_group: Map<str, Tally> = Map.new()
+    let by_edge: Map<str, Tally> = Map.new()
+    let by_ip: Map<str, Tally> = Map.new()
+    let by_bot: Map<str, Tally> = Map.new()
+    let by_via: Map<str, Tally> = Map.new()
+    m.counts.for_each { key, count =>
+        let old = m.snapshots[base].counts.get_cloned(key) ?? Count {}
+        let delta = Count { bytes: count.bytes - old.bytes, frames: count.frames - old.frames }
+        if delta.bytes > 0 {
+            add_to(mut totals, key.kind.label(), delta.bytes)
+            if !(key.kind is .DedupSkipped | .SametickOut) {
+                tally_in(mut by_group, if key.bot.is_empty() { UNREGISTERED } else { group_of(key.bot) }, key, delta)
+                tally_in(mut by_edge, key.label.edge, key, delta)
+                tally_in(mut by_ip, if key.label.ip.is_empty() { "(unknown)" } else { key.label.ip }, key, delta)
+                tally_in(mut by_via, key.label.via, key, delta)
+                if !key.bot.is_empty() { tally_in(mut by_bot, key.bot, key, delta) }
+            }
+        }
+    }
+
+    let live_bots: Map<str, u64> = Map.new()
+    for bot in bots { add_to(mut live_bots, group_of(bot), 1) }
+    let live_subs: Map<str, Map<str, u64>> = Map.new()
+    for sdk in sdks {
+        let i = live_subs.ensure(group_of(sdk.bot), Map.new())
+        live_subs.with_value_mut(i, { mut counts => add_to(mut counts, sdk.mode, 1) })
+    }
+
+    // Accounts without a swarm are single players. They share one row so they don't bury the rest.
+    let groups: Vec<GroupRow> = []
+    let singles = Tally {}
+    let single_count: u64 = 0
+    for (group, tally) in move by_group.into_entries() {
+        let count = live_bots.get_cloned(group) ?? 0
+        if count <= 1 && group != UNREGISTERED {
+            singles.merge(tally)
+            single_count += 1
+            continue
+        }
+        let subs = live_subs.take_or(group, Map.new())
+        groups.push(group_row(group, count, subs, tally, seconds))
+    }
+    if single_count > 0 { groups.push(group_row("(single accounts: $single_count)", single_count, Map.new(), singles, seconds)) }
+    groups.sort_by { a, b => by_cost(a.rates, b.rates) }
+
+    let edges: Vec<EdgeRow> = []
+    for (edge, t) in move by_edge.into_entries() { edges.push(EdgeRow { edge, rates: t.rates(seconds) }) }
+    edges.sort_by { a, b => by_cost(a.rates, b.rates) }
+    let paths: Vec<PathRow> = []
+    for (via, t) in move by_via.into_entries() { paths.push(PathRow { via, groups: first_names(t.groups, 12), rates: t.rates(seconds) }) }
+    paths.sort_by { a, b => by_cost(a.rates, b.rates) }
+    let sources: Vec<SourceRow> = []
+    for (ip, t) in move by_ip.into_entries() { sources.push(SourceRow { ip, groups: first_names(t.groups, 8), rates: t.rates(seconds) }) }
+    sources.sort_by { a, b => by_cost(a.rates, b.rates) }
+    sources.truncate(MAX_ROWS)
+    let top_bots: Vec<BotRow> = []
+    for (bot, t) in move by_bot.into_entries() { top_bots.push(BotRow { bot, rates: t.rates(seconds) }) }
+    top_bots.sort_by { a, b => by_cost(a.rates, b.rates) }
+    top_bots.truncate(MAX_ROWS)
+
+    let total_rates: Map<str, f64> = Map.new()
+    totals.for_each { kind, n => total_rates.insert(kind.clone(), mbps(n, seconds)) }
+    TrafficReport {
+        window_sec: rounded(seconds, 0)
+        uptime_sec: rounded((now - m.started_at).to_f64() / 1000.0, 0)
+        note: "JSON payload bytes before WebSocket framing/compression; $$ uses NA list prices (egress $$0.02/GB + cross-region $$0.006/GB for non-iad edges)"
+        totals: total_rates
+        groups
+        edges
+        paths
+        sources
+        top_bots
+    }
+}
+
+priv fn group_row(move group: str, bots: u64, move subs: Map<str, u64>, t: Tally, seconds: f64) -> GroupRow {
+    GroupRow {
+        group
+        bots
+        subs
+        rates: t.rates(seconds)
+        publish_hz_per_bot: if bots == 0 { 0.0 } else { rounded(t.state_frames_in.to_f64() / seconds / bots.to_f64(), 2) }
+        sdk_out_by_mode: t.mode_rates(seconds)
+    }
+}
+
+priv fn first_names(names: Set<str>, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    names.for_each { name => if out.len() < limit { out.push(name.clone()) } }
+    out
+}
+
+priv fn left(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+/// The in, out and cost columns.
+priv fn rate_columns(r: Rates) -> str {
+    "${right(number(r.in_mbps), 9)}${right(number(r.out_mbps), 10)}${right(number(r.usd_per_month), 7)}"
+}
+
+/// `4` rather than `4.0`.
+priv fn number(x: f64) -> str {
+    let text = std.json.encode(x)
+    text.strip_suffix(".0") ?? text
+}
+
+/// `report` as fixed-width text, to read in a terminal.
+pub fn TrafficReport.text(r: TrafficReport) -> str {
+    let columns = "  in MB/s  out MB/s   $$/mo"
+    let totals: Vec<str> = []
+    r.totals.for_each { kind, n => totals.push("$kind=${number(n)}") }
+    let out = "window ${number(r.window_sec)}s (uptime ${number(r.uptime_sec)}s) — ${r.note}\ntotals MB/s: ${std.text.join(totals, "  ")}\n\n"
+    out.push("${left("group", 28)} bots ${left("subs", 22)} pub Hz  in MB/s  out MB/s  frame KB   $$/mo  sdk out by mode\n")
+    for g in r.groups {
+        let subs: Vec<str> = []
+        g.subs.for_each { mode, n => subs.push("$mode:$n") }
+        let modes: Vec<str> = []
+        g.sdk_out_by_mode.for_each { mode, n => modes.push("$mode=${number(n)}") }
+        out.push("${left(g.group, 28)}${right("${g.bots}", 5)} ${left(std.text.join(subs, " "), 22)}${right(number(g.publish_hz_per_bot), 7)}")
+        out.push("${right(number(g.rates.in_mbps), 9)}${right(number(g.rates.out_mbps), 10)}${right(number(g.rates.frame_kb), 10)}${right(number(g.rates.usd_per_month), 7)}  ${std.text.join(modes, " ")}\n")
+    }
+    out.push("\n${left("edge", 10)}$columns\n")
+    for e in r.edges { out.push("${left(e.edge, 10)}${rate_columns(e.rates)}\n") }
+    out.push("\n${left("path", 10)}$columns  groups (out MB/s is pre-compression)\n")
+    for p in r.paths { out.push("${left(p.via, 10)}${rate_columns(p.rates)}  ${std.text.join(p.groups, ",")}\n") }
+    out.push("\n${left("source ip", 40)}$columns  groups\n")
+    for s in r.sources { out.push("${left(s.ip, 40)}${rate_columns(s.rates)}  ${std.text.join(s.groups, ",")}\n") }
+    out
+}

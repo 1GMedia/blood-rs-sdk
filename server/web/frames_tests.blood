@@ -1,0 +1,132 @@
+namespace web
+
+/// A client's frame, masked.
+priv fn client_frame(first: u8, payload: [u8]) -> Vec<u8> {
+    let out = http.ws_encode_frame(true, 2, payload, .Some([9, 8, 7, 6])).view_of().to_vec()
+    out[0] = first
+    out
+}
+
+/// `n` equal bytes.
+priv fn many(n: u64, byte: u8) -> Vec<u8> { std.Vec.filled(n, byte) }
+
+priv fn text_of(m: WsMessage) -> str { match m { .Text(t) => t.clone(), _ => "" } }
+
+priv fn round_trip(input: [u8]) -> bool { inflate_message(deflate_message(input)) is .Some(back) && back == input.to_vec() }
+
+test "compressed messages come back the same" {
+    let mixed: Vec<u8> = []
+    let seed: u32 = 1
+    for i in 0..70_000 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        mixed.push(if (i / 1000) % 2 == 0 { (seed >> 24).to_u8() } else { (i % 7).to_u8() })
+    }
+    assert round_trip(mixed)
+    assert round_trip([])
+    assert round_trip([7])
+    assert round_trip([7, 7])
+    assert round_trip(many(100_000, 65))
+    let json = ""
+    for i in 0..3000 { json.push("{\"name\":\"bot$i\",\"x\":${3200 + i % 50},\"z\":${i * 7 % 6400}},") }
+    assert round_trip(json)
+    assert deflate_message(json).len() * 4 < json.len()
+}
+
+test "a code never gets too long, however uneven the uses" {
+    let uses: Vec<u32> = [1, 1]
+    for i in 2..40 { uses.push(uses[i - 1] + uses[i - 2]) }
+    for limit in [15u8, 7] {
+        let room: u64 = 0
+        for n in code_lengths(uses, limit) {
+            assert n > 0 && n <= limit
+            room += 1 << (limit - n).to_u64()
+        }
+        assert room == 1 << limit.to_u64()
+    }
+}
+
+test "a final block from the client is read too" {
+    let final = std.compress.deflate.deflate(std.bytes.of_str("hello hello hello"))
+    final.push(0)
+    assert inflate_message(final) == .Some(std.bytes.of_str("hello hello hello"))
+}
+
+test "frames are read however they are cut" {
+    let wire: Vec<u8> = client_frame(0x81, "hi")
+    wire.push_bytes(client_frame(0x01, "one "))
+    wire.push_bytes(client_frame(0x89, "p"))
+    wire.push_bytes(client_frame(0x80, "two"))
+    wire.push_bytes(client_frame(0xc1, deflate_message("packed packed packed")))
+    wire.push_bytes(client_frame(0x82, many(70_000, 3)))
+    wire.push_bytes(client_frame(0x88, [0x0f, 0xa0, 'x']))
+    for step in [1u64, 2, 7, 100_000] {
+        let p = WsPeer { deflate: true }
+        let got: Vec<WsMessage> = []
+        let at: u64 = 0
+        while at < wire.len() {
+            let end = std.num.min(at + step, wire.len())
+            // Byte by byte through the large frame would only repeat itself slowly.
+            if at > 60 && step < 100 { end = std.num.min(at + 9000, wire.len()) }
+            assert p.receive(wire[at..end], mut got)
+            at = end
+        }
+        assert got.len() == 6
+        assert text_of(got[0]) == "hi"
+        assert got[1] is .Ping(_)
+        assert text_of(got[2]) == "one two"
+        assert text_of(got[3]) == "packed packed packed"
+        assert got[4] is .Binary(b) && b.len() == 70_000
+        assert got[5] is .Close { code, reason } && code == 4000 && reason == "x"
+    }
+}
+
+test "frames that break the protocol end the connection" {
+    let bad: Vec<Vec<u8>> = [
+        [0x81, 0x01, 'a'],
+        client_frame(0xa1, "a"),
+        client_frame(0xc1, "a"),
+        client_frame(0x80, "a"),
+        client_frame(0x83, "a"),
+        client_frame(0x09, "a"),
+        client_frame(0x81, [0xff]),
+        client_frame(0x88, [3]),
+        client_frame(0x88, [0x03, 0xed]),
+        [0x82, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0],
+    ]
+    for b in bad {
+        let p = WsPeer {}
+        let got: Vec<WsMessage> = []
+        assert !p.receive(b, mut got)
+        assert got.is_empty()
+    }
+}
+
+test "a small message that unpacks to a huge one is refused" {
+    let p = WsPeer { deflate: true }
+    let got: Vec<WsMessage> = []
+    let bomb = deflate_message(many(MAX_MESSAGE + 1, 0))
+    assert bomb.len() < 100_000
+    assert !p.receive(client_frame(0xc2, bomb), mut got)
+}
+
+test "only peers that asked get compressed messages, and only when it helps" {
+    let long = "abc ".repeat(100)
+    let cases: [(bool, str, u8); 3] = [(true, long.clone(), 0xc1), (false, long.clone(), 0x81), (true, "short", 0x81)]
+    for (deflate, text, first) in cases {
+        let out = std.bytes.Bytes.new()
+        WsPeer { deflate }.put_message(mut out, true, text, true)
+        assert out.view_of()[0] == first
+    }
+    let out = std.bytes.Bytes.new()
+    WsPeer { deflate: true }.put_message(mut out, false, long, false)
+    assert out.view_of()[0] == 0x82
+}
+
+test "compression is agreed on terms we can keep" {
+    assert offers_deflate("permessage-deflate; client_max_window_bits")
+    assert offers_deflate("x-other, permessage-deflate;server_no_context_takeover ; client_max_window_bits=10")
+    assert offers_deflate("permessage-deflate; server_max_window_bits=10, permessage-deflate")
+    assert !offers_deflate("permessage-deflate; server_max_window_bits=10")
+    assert !offers_deflate("permessage-deflate; unknown")
+    assert !offers_deflate("")
+}

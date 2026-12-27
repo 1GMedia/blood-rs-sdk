@@ -1,0 +1,123 @@
+namespace web
+
+/// A world with a few players and one door.
+priv layer FakeWorld: World {
+    fn player_count() -> u64 { 7 }
+    fn positions_json() -> str { "[{\"name\":\"zezima\"}]" }
+    fn cache_crcs() -> Vec<u8> { [1, 2, 3, 4] }
+    fn tick_stats_json() -> str { "{\"tick\":5}" }
+    fn outdated_client(name: str) -> Option<OutdatedClient> { if name == "old_bot" { .Some(OutdatedClient { revision: 254, at: 9 }) } else { .None } }
+    fn metrics() -> str { "lostcity_active_players 7\n" }
+    fn memory_json(_history: bool) -> str { "{}" }
+    fn zone_flags(x: i32, z: i32, level: i32, mut flags: Vec<i32>) -> bool {
+        if x != 3200 || z != 3264 || level != 0 { return false }
+        flags = std.Vec.filled(64, 0)
+        flags[9] = 0x100 | 0x20000
+        flags[10] = 0x20000
+        true
+    }
+    fn door_loc(id: i32) -> Option<DoorLoc> { if id == 40 { .Some(DoorLoc { blockwalk: true, blockrange: false, width: 1, length: 1, opens: true }) } else { .None } }
+}
+
+priv fn post(path: str, body: str) -> Ask { Ask { method: .Post, path: path.clone(), body: std.bytes.of_str(body) } }
+
+test "a template fills in values, escapes text and honours conditions" {
+    let fields: [(str, Field)] = [("n", .Number(3)), ("on", .Flag(true)), ("off", .Flag(false)), ("t", .Text("<b>"))]
+    assert fill_template("a<%= n %>b<%= t %>", fields) == "a3b&lt;b&gt;"
+    assert fill_template("<% if (on) { %>yes<% } %><% if (off) { %>no<%= n %><% } %>.", fields) == "yes."
+    assert fill_template("x<%= missing %><% } %>y<%", fields) == "xy"
+}
+
+test "routes are counted by their first two parts, without bot names" {
+    assert route_key("/", "") == "/"
+    assert route_key("/status/bob", "") == "/status/:bot"
+    assert route_key("/api/market/items/5", "days=7&limit=1&a=2&z=1") == "/api/market/*?a&days&limit"
+    let s = RouteStats.new(0)
+    s.record("/a", 5, 10)
+    s.record("/a", 9, 20)
+    assert s.json(30).encode() == "{\"current\":{\"start\":0,\"end\":30,\"routes\":{\"/a\":{\"count\":2,\"totalMs\":14,\"maxMs\":9}}},\"last\":null}"
+    s.record("/b", 1, 60_000)
+    assert s.json(60_001).encode().contains("\"last\":{\"start\":0,\"end\":60000,\"routes\":{\"/a\"")
+}
+
+test "bug reports are kept as lines, with a version, a limit and nothing to read back" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+        let c = Config { bug_reports_file: "/data/bugs.jsonl" }
+        assert (bug_report(c, post("/bug-report", "  it broke  ")) ?? http.Response.empty(0)).status == 201
+        let long = "x".repeat(8001)
+        assert (bug_report(c, post("/bug-report/", "{\"text\":\"$long\",\"sdkVersion\":\"abc\"}")) ?? http.Response.empty(0)).status == 201
+        let lines = std.sys.Fs.read_text("/data/bugs.jsonl")?.trim().lines()
+        assert lines.len() == 2
+        let first = std.json.Value.parse(lines[0])?
+        assert first.get("text")?.as_str() == .Some("it broke")
+        assert first.get("sdkVersion")?.is_null()
+        let second = std.json.Value.parse(lines[1])?
+        assert second.get("sdkVersion")?.as_str() == .Some("abc")
+        assert (second.get("text")?.as_str() ?? "").ends_with("x\n…[truncated]")
+        assert (bug_report(c, post("/bug-report", " ")) ?? http.Response.empty(0)).status == 400
+        assert (bug_report(c, post("/bug-report", "y".repeat(65537))) ?? http.Response.empty(0)).status == 413
+        assert (bug_report(c, Ask { path: "/bug-report" }) ?? http.Response.empty(0)).status == 405
+    }
+}
+
+test "a report after a cut off line starts a line of its own" {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/bugs.jsonl", std.bytes.of_str("{\"id\":\"cut"))?
+        append_line("/data/bugs.jsonl", "{}")?
+        append_line("/data/bugs.jsonl", "[]")?
+        assert std.sys.Fs.read_text("/data/bugs.jsonl")? == "{\"id\":\"cut\n{}\n[]\n"
+    }
+}
+
+test "sprite addresses have one spelling and refuse nonsense" {
+    let look = Appearance { gender: 1, colors: [1, 2, 3, 4, 300], slots: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70000] }
+    let url = player_sprite_url(look, 40, 999)
+    assert url == "/sprite/player/40x256/1/1.2.3.4.255/0.0.0.0.0.0.0.0.0.0.0.65535.png"
+    let .Some((key, _)) = parse_sprite("/sprite/player/040x256/1/001.2.3.4.255/0.0.0.0.0.0.0.0.0.0.0.65535.png") else { assert false; return }
+    assert key == url
+    let .Some((item, _)) = parse_sprite("/sprite/item/00995-1.png") else { assert false; return }
+    assert item == "/sprite/item/995.png"
+    for bad in ["/sprite/item/x.png", "/sprite/item/1.gif", "/sprite/item/1-0.png", "/sprite/item/1-9999999999.png", "/sprite/player/0x9/0/1.2.3.4.5/0.0.0.0.0.0.0.0.0.0.0.0.png", "/sprite/player/9x9/0/1.2.3.4.256/0.0.0.0.0.0.0.0.0.0.0.0.png", "/sprite/player/9x9/2/1.2.3.4.5/0.png"] {
+        assert parse_sprite(bad).is_none()
+    }
+}
+
+test "sprites are drawn once, a missing one is remembered, and a failure is tried again" {
+    let c = SpriteCache.new(2)
+    let drawn: u64 = 0
+    for _ in 0..2 { assert c.get("a", { => drawn += 1; .Done(Sprite { width: 1, height: 1, pixels: [0xff0000] }) }).is_some() }
+    for _ in 0..2 { assert c.get("b", { => drawn += 1; .Nothing }).is_none() }
+    for _ in 0..2 { assert c.get("c", { => drawn += 1; .Failed("no") }).is_none() }
+    assert drawn == 4
+    let _ = c.get("a", { => .Nothing })
+    let _ = c.get("d", { => .Nothing })
+    assert c.len() == 2
+    assert c.get("a", { => .Nothing }).is_some()
+}
+
+test "the collision export lists tiles, zones and doors" {
+    provide { std.sys.Fs = std.sys.MemFs(), FakeWorld, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/pack/server/maps")?
+        std.sys.Fs.write("/pack/server/maps/m50_51", [0])?
+        std.sys.Fs.write("/pack/server/maps/l50_51", loc_file(40, (5 << 6) | 9, 3))?
+        let json = export_collision(Config { pack_dir: "/pack" }) ?? ""
+        assert json == "{\"tiles\":[[0,3201,3265,256]],\"zones\":[[0,3200,3264]],\"doors\":[[0,3205,3273,0,3,0]]}"
+    }
+}
+
+test "files outside the public directory stay out of reach" {
+    provide { std.sys.Fs = std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/site/public/img")?
+        std.sys.Fs.make_dir_all("/site/out/bot")?
+        std.sys.Fs.write("/site/secret.png", [1])?
+        std.sys.Fs.write("/site/public/img/a.png", [2])?
+        std.sys.Fs.write("/site/out/bot/client.js", [3])?
+        let c = Config { public_dir: "/site/public", webclient_out: "/site/out" }
+        let found = public_file(c, Ask { path: "/img/a.png" }) ?? http.Response.empty(0)
+        assert found.status == 200 && found.content_type == "image/png"
+        assert (public_file(c, Ask { path: "/bot/client.js" }) ?? http.Response.empty(0)).content_type == "application/javascript"
+        assert public_file(c, Ask { path: "/../secret.png" }).is_none()
+        assert public_file(c, Ask { path: "/img" }).is_none()
+    }
+}

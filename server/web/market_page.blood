@@ -1,0 +1,345 @@
+namespace web
+
+/// The market as a page without scripts: the lists and their tabs, or one item with its charts.
+/// Every control is a link or the search form, and the page asks for itself again every 30 seconds.
+priv fn market_page(ask: Ask) -> http.Response needs { Site, Market, std.sys.Clock } {
+    let view = MarketView.read(ask.query)
+    let now = now_ms()
+    let (title, body) = if view.item is .Some(id) { item_view(view, id, now) } else { ("Grand Exchange · Market overview", list_view(view, now)) }
+    fresh_page("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"refresh\" content=\"30\">\n<title>${escape_html(title)}</title>\n<meta name=\"description\" content=\"Grand Exchange prices, market rankings and trade history.\">\n<link rel=\"stylesheet\" href=\"/market.css\">\n</head>\n<body>\n<div class=\"world\">\n<header class=\"topbar\"><h1><a class=\"brand\" href=\"/market\"><img src=\"/sprite/item/995-10000.png\" alt=\"\">Grand Exchange</a></h1><div class=\"toplinks\"><a href=\"/hiscores\">Hiscores</a><a href=\"/\">Game ↗</a></div></header>\n<main>\n$body\n</main>\n</div>\n</body>\n</html>\n")
+}
+
+/// Which page of the market to show, as its address says.
+priv struct MarketView {
+    sort: str
+    days: i64
+    query: str
+    offset: i64
+    item: Option<i64>
+    range: i64
+}
+
+priv const PAGE_ITEMS: i64 = 12
+
+priv fn MarketView.read(query: str) -> MarketView {
+    let sort = match query_text(query, "sort") {
+        // Lists there used to be, for old links.
+        "rises" | "falls" => "buyValue"
+        "marketCap" => "value"
+        s => if list_title(s).is_some() { s } else { "recent" }
+    }
+    let offset = std.num.clamp(parse_int(query_text(query, "offset")) ?? 0, 0, 100_000)
+    let item = digits(query_text(query, "item"), 10) ?? 0
+    MarketView {
+        sort
+        days: period_or(query_text(query, "days"), 7)
+        query: utf16_prefix(query_text(query, "q"), 80)
+        offset: offset / PAGE_ITEMS * PAGE_ITEMS
+        item: if item > 0 { .Some(item) } else { .None }
+        range: period_or(query_text(query, "range"), 30)
+    }
+}
+
+priv fn period_or(text: str, fallback: i64) -> i64 {
+    match text {
+        "1" => 1
+        "7" => 7
+        "30" => 30
+        "90" => 90
+        _ => fallback
+    }
+}
+
+priv fn list_title(sort: str) -> Option<str> {
+    match sort {
+        "recent" => .Some("Recent trades")
+        "buyValue" => .Some("Buy orders")
+        "sellRecent" => .Some("Sell orders")
+        "value" => .Some("Trade value")
+        "price" => .Some("Biggest items")
+        "volume" => .Some("Most traded")
+        "name" => .Some("All items")
+        _ => .None
+    }
+}
+
+/// The address of a view, escaped for an attribute.
+priv fn MarketView.href(v: MarketView) -> str {
+    let out = "/market?sort=${v.sort}&amp;days=${v.days}"
+    if !v.query.is_empty() { out.push("&amp;q=${encode_query(v.query)}") }
+    if v.offset > 0 { out.push("&amp;offset=${v.offset}") }
+    if v.item is .Some(id) { out.push("&amp;item=$id&amp;range=${v.range}") }
+    out
+}
+
+priv fn encode_query(text: str) -> str {
+    let out = ""
+    let bytes: [u8] = text
+    for b in bytes {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '*'
+        if plain { out.push(std.text.from_utf8_lossy([b])) }
+        else if b == ' ' { out.push("+") }
+        else { out.push("%${std.enc.hex_str_in([b], .Upper)}") }
+    }
+    out
+}
+
+priv fn tab(v: MarketView, sort: str, class: str, label: str) -> str {
+    let active = v.sort == sort
+    let to = MarketView { sort: sort.clone(), offset: 0, item: .None, ..v.clone() }
+    "<a href=\"${to.href()}\" class=\"$class${if active { " active" } else { "" }}\"${if active { " aria-current=\"page\"" } else { "" }}>$label</a>"
+}
+
+priv const PERIODS: [(i64, str); 4] = [(1, "24H"), (7, "7D"), (30, "30D"), (90, "90D")]
+
+priv fn period_links(selected: i64, link: (i64) -> str) -> str {
+    let out = "<div class=\"filters\"><nav class=\"periods\" aria-label=\"Time period\">"
+    for (days, label) in PERIODS {
+        out.push("<a href=\"${link(days)}\"${if days == selected { " class=\"active\" aria-current=\"true\"" } else { "" }}>$label</a>")
+    }
+    out.push("</nav></div>")
+    out
+}
+
+priv fn window_label(days: i64) -> str { if days == 1 { "24h" } else { "${days}d" } }
+
+priv fn sprite_box(id: i64, name: str) -> str {
+    "<span class=\"spritebox\"><img src=\"/sprite/item/$id.png\" alt=\"${escape_html(name)}\" loading=\"lazy\"></span>"
+}
+
+priv fn list_view(asked: MarketView, now: i64) -> str needs { Site, Market } {
+    let v = asked.clone()
+    let ranking = (try rank_market(v.query, v.sort, v.days)).ok()
+    let total: i64 = if ranking is .Some(r) { r.items.len().to_i64() } else { 0 }
+    if v.offset >= total && v.offset > 0 { v.offset = std.num.max(0, (total - 1) / PAGE_ITEMS * PAGE_ITEMS) }
+    let buys = v.sort == "buyValue"
+    let sells = v.sort == "sellRecent"
+    let orders = buys || sells
+    let window = window_label(v.days)
+    let gold = if ranking is .Some(r) { short(.Some(r.gross.to_f64())) } else { "—" }
+    let units = if ranking is .Some(r) { short(.Some(r.volume.to_f64())) } else { "—" }
+
+    let out = "<section id=\"home\"><div class=\"layout\"><section class=\"parchment\" aria-label=\"Market rankings\">\n<div class=\"panel-heading\"><div><h2>${list_title(v.sort) ?? ""}</h2></div>"
+    out.push("<form class=\"searchbox\" action=\"/market\" role=\"search\"><svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"6.5\"/><path d=\"m15 15 5 5\"/></svg>")
+    out.push("<input type=\"hidden\" name=\"sort\" value=\"${v.sort}\"><input type=\"hidden\" name=\"days\" value=\"${v.days}\"><input name=\"q\" type=\"search\" maxlength=\"80\" placeholder=\"Search\" aria-label=\"Search items\" autocomplete=\"off\" value=\"${escape_html(v.query)}\"></form></div>\n")
+    out.push("<nav class=\"tabs\" id=\"sort-tabs\" aria-label=\"Market views\">")
+    out.push(tab(v, "recent", "", "Recent trades"))
+    out.push(tab(v, "buyValue", "", "Buy orders"))
+    out.push(tab(v, "sellRecent", "", "Sell orders"))
+    out.push(tab(v, "value", "metric-tab", "<img src=\"/sprite/item/995-10000.png\" alt=\"\"><span><span class=\"tab-label\">Trade value · $window</span><strong>$gold</strong> <span class=\"tab-unit\">gp</span></span>"))
+    out.push(tab(v, "price", "", "Biggest items"))
+    out.push(tab(v, "volume", "metric-tab", "<img src=\"/sprite/item/1511.png\" alt=\"\"><span><span class=\"tab-label\">Most traded · $window</span><strong>$units</strong></span>"))
+    out.push("</nav>\n")
+    if !orders { out.push(period_links(v.days, { days => MarketView { days, offset: 0, ..v.clone() }.href() })) }
+
+    let price = if buys { "Bid · gp" } else if sells { "Ask · gp" } else { "Price · gp" }
+    let middle = if buys { "Buy qty" } else if sells { "Sell qty" } else { "Change" }
+    let metric = if buys { "Buy value · gp" } else if sells { "Sell value · gp" } else if v.sort == "value" { "Trade value · gp" } else { "Volume" }
+    let when = if sells { "Last listed" } else { "Last traded" }
+    out.push("<div class=\"tablewrap\"><table><thead><tr><th scope=\"col\">Item</th><th scope=\"col\">$price</th><th scope=\"col\">$middle</th><th scope=\"col\">$metric</th><th scope=\"col\">$when</th></tr></thead><tbody id=\"items\">")
+    match ranking {
+        .None => out.push("<tr><td colspan=\"5\" class=\"empty\">Unavailable</td></tr>")
+        .Some(r) => {
+            let end = std.num.min(v.offset + PAGE_ITEMS, total)
+            for i in v.offset.to_u64()..end.to_u64() { out.push(list_row(v, r.items[i], now)) }
+            if total == 0 { out.push("<tr><td colspan=\"5\" class=\"empty\">No results</td></tr>") }
+        }
+    }
+    let shown = if total == 0 { "0 items" } else { "${v.offset + 1}–${std.num.min(v.offset + PAGE_ITEMS, total)} of ${grouped(.Some(total.to_f64()))} items" }
+    out.push("</tbody></table></div>\n<div class=\"pager\"><span>$shown</span><div>")
+    out.push(page_link(MarketView { offset: std.num.max(0, v.offset - PAGE_ITEMS), ..v.clone() }, v.offset > 0, "Previous page", "← Prev"))
+    out.push(" ")
+    out.push(page_link(MarketView { offset: v.offset + PAGE_ITEMS, ..v.clone() }, v.offset + PAGE_ITEMS < total, "Next page", "Next →"))
+    out.push("</div></div>")
+    if ranking.is_none() { out.push("<p class=\"status\" role=\"status\">Market temporarily unavailable</p>") }
+    out.push("</section></div></section>")
+    out
+}
+
+priv fn page_link(to: MarketView, works: bool, name: str, label: str) -> str {
+    if works { "<a href=\"${to.href()}\" aria-label=\"$name\">$label</a>" } else { "<span class=\"off\" aria-hidden=\"true\">$label</span>" }
+}
+
+priv fn list_row(v: MarketView, l: Listing, now: i64) -> str {
+    let r = l.row
+    let buys = v.sort == "buyValue"
+    let sells = v.sort == "sellRecent"
+    let price = if buys { r.bid } else if sells { r.ask } else { r.last_price }
+    let metric = if buys { r.buy_value } else if sells { r.sell_value } else if v.sort == "value" { r.gross } else { r.volume }
+    let time = if sells { r.last_sell_at } else { r.last_trade_at }
+    let middle = if buys || sells {
+        let n: Option<f64> = .Some((if buys { r.buy_quantity } else { r.sell_quantity }).to_f64())
+        "<td title=\"${grouped(n)}\">${short(n)}</td>"
+    } else { "<td class=\"change ${tone(r.change_percent())}\">${change_text(r.change_percent())}</td>" }
+    let link = MarketView { item: .Some(l.item.id), range: v.days, ..v.clone() }
+    let at = if time is .Some(t) { utc_minute(t) } else { "No completed trades" }
+    "<tr><td><a class=\"itemlink\" href=\"${link.href()}\">${sprite_box(l.item.id, "")}<span>${escape_html(l.item.name)}</span></a></td><td title=\"${grouped(real(price))} gp\">${short(real(price))}</td>$middle<td title=\"${grouped(.Some(metric.to_f64()))}\">${short(.Some(metric.to_f64()))}</td><td class=\"recent\" title=\"$at\">${ago(time, now)}</td></tr>"
+}
+
+priv fn item_view(v: MarketView, id: i64, now: i64) -> (str, str) needs { Site, Market } {
+    let back = MarketView { item: .None, ..v.clone() }
+    let bar = "<section id=\"item-view\" aria-label=\"Item price history\"><div class=\"detailbar\"><a class=\"back\" href=\"${back.href()}\">← Market</a></div>"
+    let title = "Grand Exchange · Market overview"
+    let .Some(item) = Market.item(id) else { return (title, item_trouble(bar, "Tradeable item not found")) }
+    let from = now - v.range * DAY_MS
+    let interval = if v.range <= 7 { HOUR_MS } else { DAY_MS }
+    let .Ok(row) = (try item_row(id, v.range, now)) else { return (title, item_trouble(bar, "Market temporarily unavailable")) }
+    let .Some(candles) = Market.history(id, from, now, interval) else { return (title, item_trouble(bar, "Market temporarily unavailable")) }
+
+    let window = window_label(v.range)
+    let last = if row.last_trade_at is .Some(t) { utc_minute(t) } else { "No trades" }
+    let out = bar.clone()
+    out.push("<div class=\"layout\"><section class=\"parchment\"><div class=\"detail-head\"><div>${sprite_box(id, item.name)}</div><div><h2>${escape_html(item.name)}</h2><p>#$id · $last</p></div></div>")
+    out.push("<div class=\"detailstats\"><div><small>Last price</small><strong>${short(real(row.last_price))} gp</strong></div>")
+    out.push("<div><small>Change · $window</small><strong class=\"${tone(row.change_percent())}\">${change_text(row.change_percent())}</strong></div>")
+    out.push("<div><small>Volume · $window</small><strong>${short(.Some(row.volume.to_f64()))}</strong></div>")
+    out.push("<div><small>Trade value · $window</small><strong>${short(.Some(row.gross.to_f64()))} gp</strong></div></div>")
+    out.push(period_links(v.range, { days => MarketView { range: days, ..v.clone() }.href() }))
+    let legend = if interval == HOUR_MS { "Hourly" } else { "Daily" }
+    out.push("<div class=\"chartpanel\"><div class=\"chart-title\"><h3>Price</h3><span class=\"legend\">$legend VWAP · gp</span></div>${price_chart(candles, from, now, v.range)}</div>")
+    out.push("<div class=\"chartpanel\"><div class=\"chart-title\"><h3>Volume</h3><span class=\"legend\">Units</span></div>${volume_chart(candles, from, now, interval, v.range)}</div>")
+    out.push("<h3 class=\"table-caption\">History</h3><div class=\"tablewrap\"><table><thead><tr><th>Date · UTC</th><th>Average · gp</th><th>Low · gp</th><th>High · gp</th><th>Volume</th></tr></thead><tbody>")
+    for i in 0..std.num.min(candles.len(), 8) {
+        let c = candles[candles.len() - 1 - i]
+        let at = iso_time(c.time)
+        let date = if interval == HOUR_MS { "${at[..10]} ${at[11..16]}" } else { at[..10] }
+        out.push("<tr><td>$date</td><td>${grouped(.Some(c.vwap))}</td><td>${grouped(.Some(c.low.to_f64()))}</td><td>${grouped(.Some(c.high.to_f64()))}</td><td>${grouped(.Some(c.volume.to_f64()))}</td></tr>")
+    }
+    if candles.is_empty() { out.push("<tr><td colspan=\"5\" class=\"empty\">No trades</td></tr>") }
+    out.push("</tbody></table></div></section><aside class=\"sidebar\"><section class=\"asidecard\"><h3>Quotes</h3>")
+    out.push(quote_row("Bid", "${grouped(real(row.bid))} gp"))
+    out.push(quote_row("Ask", "${grouped(real(row.ask))} gp"))
+    out.push("<hr class=\"aside-divider\">")
+    out.push(quote_row("Buy qty", grouped(.Some(row.buy_quantity.to_f64()))))
+    out.push(quote_row("Buy value", "${short(.Some(row.buy_value.to_f64()))} gp"))
+    out.push(quote_row("Sell qty", grouped(.Some(row.sell_quantity.to_f64()))))
+    out.push("</section></aside></div></section>")
+    ("${item.name} · Grand Exchange", out)
+}
+
+priv fn item_trouble(bar: str, why: str) -> str {
+    "$bar<div class=\"layout\"><section class=\"parchment\"><p class=\"status\" role=\"status\">$why</p></section></div></section>"
+}
+
+priv fn quote_row(label: str, value: str) -> str { "<div class=\"quote-row\"><span>$label</span><strong>$value</strong></div>" }
+
+priv const CHART_LEFT: f64 = 54.0
+priv const CHART_RIGHT: f64 = 706.0
+
+/// Where a time goes across a chart.
+priv fn chart_x(time: i64, from: i64, to: i64) -> f64 {
+    CHART_LEFT + (CHART_RIGHT - CHART_LEFT) * (std.num.max(from, time) - from).to_f64() / (to - from).to_f64()
+}
+
+priv fn chart_grid(steps: i64, top: f64, height: f64, label: (f64) -> f64) -> str {
+    let out = ""
+    for i in 0..steps + 1 {
+        let part = i.to_f64() / steps.to_f64()
+        let y = top + height * part
+        out.push("<line x1=\"54\" y1=\"$y\" x2=\"706\" y2=\"$y\" class=\"grid\"/><text x=\"44\" y=\"${y + 3.0}\" text-anchor=\"end\">${short(.Some(label(part)))}</text>")
+    }
+    out
+}
+
+priv fn chart_times(from: i64, to: i64, days: i64, baseline: i64) -> str {
+    let out = ""
+    for i in 0..5 {
+        let at = iso_time(from + (to - from) * i.to_i64() / 4)
+        let label = if days == 1 { at[11..16] } else { at[5..10] }
+        let anchor = if i == 0 { "start" } else if i == 4 { "end" } else { "middle" }
+        out.push("<text x=\"${CHART_LEFT + (CHART_RIGHT - CHART_LEFT) * i.to_f64() / 4.0}\" y=\"$baseline\" text-anchor=\"$anchor\">$label</text>")
+    }
+    out
+}
+
+priv fn candle_label(c: Candle) -> str { "${utc_minute(c.time)} · VWAP ${grouped(.Some(c.vwap))} gp · VOL ${grouped(.Some(c.volume.to_f64()))}" }
+
+priv fn price_chart(candles: [Candle], from: i64, to: i64, days: i64) -> str {
+    if candles.is_empty() { return "<div class=\"chart-empty\">No trades</div>" }
+    let min = candles[0].vwap
+    let max = candles[0].vwap
+    for c in candles {
+        min = min.min(c.vwap)
+        max = max.max(c.vwap)
+    }
+    let pad = ((max - min) * 0.15).max(max * 0.015).max(1.0)
+    let low = (min - pad).max(0.0)
+    let high = max + pad
+    let points = ""
+    let dots = ""
+    let radius = if candles.len() > 100 { "2" } else { "3.5" }
+    for c in candles {
+        let x = chart_x(c.time, from, to)
+        let y = 250.0 - 225.0 * (c.vwap - low) / (high - low)
+        points.push("$x,$y ")
+        dots.push("<circle cx=\"$x\" cy=\"$y\" r=\"$radius\" fill=\"#527996\"><title>${candle_label(c)}</title></circle>")
+    }
+    let last = candles[candles.len() - 1]
+    let grid = chart_grid(4, 25.0, 225.0, { part => high - (high - low) * part })
+    "<svg class=\"chart\" viewBox=\"0 0 720 290\" role=\"img\" aria-label=\"Average trade price over time\">$grid${chart_times(from, to, days, 276)}<polygon points=\"${chart_x(candles[0].time, from, to)},250 $points${chart_x(last.time, from, to)},250\" fill=\"#718c9d\" opacity=\".10\"/><polyline points=\"${points.trim()}\" fill=\"none\" stroke=\"#527996\" stroke-width=\"2\" stroke-linejoin=\"round\"/>$dots</svg><p class=\"chart-readout\">${candle_label(last)}</p>"
+}
+
+priv fn volume_chart(candles: [Candle], from: i64, to: i64, interval: i64, days: i64) -> str {
+    if candles.is_empty() { return "<div class=\"chart-empty\">No trades</div>" }
+    let most: i64 = 1
+    for c in candles { most = std.num.max(most, c.volume) }
+    let width = ((CHART_RIGHT - CHART_LEFT) * interval.to_f64() / (to - from).to_f64() * 0.7).min(25.0).max(1.0)
+    let bars = ""
+    for c in candles {
+        let x = (chart_x(c.time, from, to) - width / 2.0).max(CHART_LEFT).min(CHART_RIGHT - width)
+        let height = c.volume.to_f64() / most.to_f64() * 110.0
+        bars.push("<rect x=\"$x\" y=\"${130.0 - height}\" width=\"$width\" height=\"$height\" fill=\"#688aa1\" opacity=\".8\"><title>${candle_label(c)}</title></rect>")
+    }
+    let grid = chart_grid(2, 20.0, 110.0, { part => most.to_f64() * (1.0 - part) })
+    "<svg class=\"chart\" viewBox=\"0 0 720 170\" role=\"img\" aria-label=\"Item trade volume over time\">$grid${chart_times(from, to, days, 155)}$bars</svg>"
+}
+
+priv fn real(n: Option<i64>) -> Option<f64> { if n is .Some(v) { .Some(v.to_f64()) } else { .None } }
+
+priv fn change_text(percent: Option<f64>) -> str {
+    let .Some(p) = percent else { return "—" }
+    let mark = if p > 0.0 { "↗ +" } else if p < 0.0 { "↘ −" } else { "" }
+    "$mark${grouped(.Some(p.abs()))}%"
+}
+
+priv fn tone(percent: Option<f64>) -> str {
+    let p = percent ?? 0.0
+    if p > 0.0 { "up" } else if p < 0.0 { "down" } else { "quiet" }
+}
+
+priv fn ago(time: Option<i64>, now: i64) -> str {
+    let .Some(t) = time else { return "Never" }
+    let seconds = std.num.max(0, now - t) / 1000
+    if seconds < 60 { "Just now" } else { time_ago(t, now) }
+}
+
+priv fn utc_minute(ms: i64) -> str {
+    let at = iso_time(ms)
+    "${at[..10]} ${at[11..16]} UTC"
+}
+
+/// A number with thousands separated and at most one decimal, or a dash.
+priv fn grouped(n: Option<f64>) -> str {
+    let .Some(v) = n else { return "—" }
+    let tenths = (v.abs() * 10.0).round().to_i64()
+    let whole_part = "${tenths / 10}"
+    let out = if v < 0.0 && tenths > 0 { "-" } else { "" }
+    let len = whole_part.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(whole_part[i..i + 1])
+    }
+    if tenths % 10 != 0 { out.push(".${tenths % 10}") }
+    out
+}
+
+/// A number short enough for a table: `999`, `1.2K`, `45M`.
+priv fn short(n: Option<f64>) -> str {
+    let .Some(v) = n else { return "—" }
+    let scaled = v
+    for unit in ["", "K", "M", "B"] {
+        if (scaled.abs() * 10.0).round() < 10_000.0 { return "${grouped(.Some(scaled))}$unit" }
+        scaled = scaled / 1000.0
+    }
+    "${grouped(.Some(scaled))}T"
+}

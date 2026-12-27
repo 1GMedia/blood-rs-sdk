@@ -1,0 +1,152 @@
+namespace runescript
+
+/// One kind of symbol. Every map is keyed by id, except that constants are keyed by name.
+@derive(std.Json)
+priv struct TableConfig {
+    map: Map<str, str>
+    vartype: Map<str, str> = Map.new()
+    protect: Map<str, bool> = Map.new()
+    require: Map<str, str> = Map.new()
+    require2: Map<str, str> = Map.new()
+    set: Map<str, str> = Map.new()
+    set2: Map<str, str> = Map.new()
+    corrupt: Map<str, str> = Map.new()
+    corrupt2: Map<str, str> = Map.new()
+    conditional: Map<str, bool> = Map.new()
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct FeaturesConfig {
+    booleans: bool = true
+    enums: bool = true
+    structs: bool = true
+    dbtables: bool = true
+    procs: bool = true
+    queue_typed: bool = true
+    top_level_def_only: bool = false
+    calc: bool = true
+    logical_and: bool = true
+    relational_equals: bool = true
+    macros: bool = true
+    pointer_inversion: bool = true
+}
+
+@derive(std.Json)
+priv struct OutputConfig { output: str }
+
+@derive(std.Json)
+priv struct WriterConfig {
+    jag: Option<OutputConfig>
+    js5: Option<OutputConfig>
+}
+
+/// A compilation written as JSON: the symbols of each kind, and the options that differ from the
+/// defaults.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Config {
+    symbols: Map<str, TableConfig>
+    source_paths: Option<Vec<str>>
+    exclude_paths: Option<Vec<str>>
+    check_pointers: bool = true
+    features: Option<FeaturesConfig>
+    writer: Option<WriterConfig>
+}
+
+/// Reads the symbols and options that a JSON text describes. `symbols` needs at least `command`
+/// and `runescript`.
+pub fn parse_config(json: str) -> (Symbols, Options) fails { CompileError, std.json.Bad } {
+    let config = std.json.decode<Config>(json)?
+    let symbols = Symbols {}
+    if !config.symbols.contains_str("command") || !config.symbols.contains_str("runescript") {
+        fail CompileError { log: "Core symbols missing from compiler. Please provide command and runescript symbols.\n" }
+    }
+    let kinds = config.symbols.keys_view()
+    let tables = config.symbols.values_view()
+    for i in 0..kinds.len() {
+        match kinds[i] {
+            "command" => symbols.commands = read_commands(tables[i])?
+            "constant" => {
+                let names = tables[i].map.keys_view()
+                let values = tables[i].map.values_view()
+                for n in 0..names.len() { symbols.constants.push(ConstantSymbol { name: names[n].clone(), value: values[n].clone() }) }
+            }
+            "runescript" => symbols.scripts = read_configs(tables[i])?
+            _ => {
+                let list = read_configs(tables[i])?
+                symbols.configs.insert(kinds[i].clone(), list)
+            }
+        }
+    }
+    let options = Options { check_pointers: config.check_pointers }
+    if config.source_paths is .Some(paths) { options.source_paths = paths.clone() }
+    if config.exclude_paths is .Some(paths) { options.exclude_paths = paths.clone() }
+    if config.features is .Some(f) {
+        options.features = Features {
+            booleans: f.booleans
+            enums: f.enums
+            structs: f.structs
+            dbtables: f.dbtables
+            procs: f.procs
+            queue_typed: f.queue_typed
+            top_level_def_only: f.top_level_def_only
+            calc: f.calc
+            logical_and: f.logical_and
+            relational_equals: f.relational_equals
+            macros: f.macros
+            pointer_inversion: f.pointer_inversion
+        }
+    }
+    if config.writer is .Some(w) {
+        if w.jag is .Some(jag) {
+            options.output = .Jag { dir: jag.output.clone() }
+        } else if w.js5 is .Some(js5) {
+            options.output = .Js5 { path: js5.output.clone() }
+        }
+    }
+    (symbols, options)
+}
+
+priv fn parse_id(key: str) -> i32 fails { CompileError } {
+    let id = std.num.parse_i64(key) ?? 0x7FFF_FFFF_FFFF
+    if id < -2147483648 || id > 2147483647 { fail CompileError { log: "Invalid symbol id: '$key'.\n" } }
+    id.to_i32()
+}
+
+priv fn text_at(m: Map<str, str>, key: str) -> str { m.get_cloned_str(key) ?? "" }
+
+priv fn read_commands(t: TableConfig) -> Vec<CommandSymbol> fails { CompileError } {
+    let out: Vec<CommandSymbol> = []
+    let keys = t.map.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        out.push(CommandSymbol {
+            id: parse_id(key)?
+            name: t.map.values_view()[i].clone()
+            require: text_at(t.require, key)
+            require2: text_at(t.require2, key)
+            set: text_at(t.set, key)
+            set2: text_at(t.set2, key)
+            corrupt: text_at(t.corrupt, key)
+            corrupt2: text_at(t.corrupt2, key)
+            conditional: t.conditional.get_cloned_str(key) ?? false
+        })
+    }
+    out
+}
+
+priv fn read_configs(t: TableConfig) -> Vec<ConfigSymbol> fails { CompileError } {
+    let out: Vec<ConfigSymbol> = []
+    let keys = t.map.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        out.push(ConfigSymbol {
+            id: parse_id(key)?
+            name: t.map.values_view()[i].clone()
+            vartype: text_at(t.vartype, key)
+            protect: t.protect.get_cloned_str(key) ?? false
+        })
+    }
+    out
+}

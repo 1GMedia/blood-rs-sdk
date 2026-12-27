@@ -78,3 +78,31 @@ reference output. Print reference values from the original code and put them in 
 - `engine` reports the memory of the process as a whole. There is no JavaScript heap to report, and
   threads are not listed as workers.
 - `engine` gives each socket's unread bytes and backpressure to `web`, which owns the connections.
+- `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
+  the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
+- The engine's sound render tool used an older synthesiser that cannot read the current effects. The
+  `rsaudio` program uses the client's, so its WAV files hold what players hear.
+- Music plays two seconds ahead of the clock. The original rendered a whole song within seconds and kept
+  it. The samples are the same, apart from how much of a song's last notes ring into the next one.
+- The synthesiser stops at 512 notes sounding at once. The original grew without limit.
+- MIDI tracks merge in time order. The original could lose a track whose first message came late; no
+  shipped song depends on that.
+- `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and
+  `prisma/multiworld` files have no replacement.
+- `accounts.migrate.main` replaces Prisma for `deploy`, `reset` and the pending check. The migrations
+  are embedded in the program. A schema change is a new entry in `migrations.blood`; nothing derives
+  one from a schema file as `prisma migrate dev` did. Both programs accept a database the other made.
+- `wiki` sorts names like `localeCompare` for ASCII only, which covers every name in the game. The
+  programs run from the repository's root and take an optional output directory.
+- `gateway` counts traffic in UTF-8 bytes. The original counted UTF-16 units.
+- `gateway` refuses more: unmasked WebSocket frames, text that isn't UTF-8, fields of the wrong type,
+  a first message above 1 MiB and request bodies above 1 MiB. It answers a badly encoded path with 400
+  instead of 500, and removes control characters from its log lines.
+- `gateway` keeps no compression window between messages on the public port, so an idle connection costs
+  no memory. Messages compress a little less.
+- `gateway` records the address of IPv4 clients only.
+- `gateway` memory samples have no JavaScript heap, thread or worker fields.
+- `gateway` needs an `http://` address in `ENGINE_MANAGEMENT_URL`. It waits for the name server when it
+  looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
+- `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always
+  has `fromSelf`.
