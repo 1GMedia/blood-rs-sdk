@@ -39,6 +39,18 @@ test "a message has no final block, which some clients take for the end of the c
     }
 }
 
+test "a client that reads all messages as one stream, as Node does, gets every one" {
+    let texts: Vec<str> = ["{\"tick\":1,\"name\":\"bob\"}".repeat(20), "", "{\"tick\":2,\"name\":\"bob\"}".repeat(20)]
+    let stream: Vec<u8> = []
+    for text in texts {
+        stream.push_bytes(pack(std.bytes.of_str(text)))
+        stream.push_bytes([0, 0, 0xff, 0xff])
+    }
+    stream.push_bytes([1, 0, 0, 0xff, 0xff])
+    let read: Option<Vec<u8>> = try std.compress.deflate.inflate_raw(stream, 10_000)
+    assert read == .Some(std.bytes.of_str(std.text.join(texts, "")))
+}
+
 test "a code never gets too long, however uneven the uses" {
     let uses: Vec<u32> = [1, 1]
     for i in 2..40 { uses.push(uses[i - 1] + uses[i - 2]) }
