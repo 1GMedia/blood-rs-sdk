@@ -9,6 +9,7 @@ same commit that finishes the replacement.
 | Package | Folder | Replaces |
 |---|---|---|
 | `rsio` | `server/io` | `server/engine/src/io`, `server/webclient/src/io`, bzip2-wasm, node-forge |
+| `rslog` | `server/log` | engine `src/util/Logger.ts` |
 | `routefinder` | `server/routefinder` | `server/vendor/rsmod-pathfinder`, engine `src/engine/routefinder` |
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
@@ -122,6 +123,15 @@ reference output. Print reference values from the original code and put them in 
   stand-in, the real one runs. These parts of the originals mean nothing in Blood: buffers that share
   bytes with what is read from them, guard bytes around them, removing from a list while something walks
   it, and a memory log that starts its worker again.
+- The servers log the original's lines, in its format and to its streams, with these differences:
+  - `[web] listening on` names both ports. The original's `[web-transport] listening on` named the first.
+  - The logger makes the day's file, and says so, when it starts, not when the first event comes.
+  - Errors are in Blood's words, without a JavaScript stack.
+  - The line of `NODE_DEBUG_PROFILE` for a tick leaves out the heap, which Blood does not measure.
+  - A map that names an unknown npc, object or loc is reported and the world starts without it. The
+    original ended on an unknown npc or loc.
+  - A picture is drawn on the thread that asks for it, so none times out. A failure names the picture's
+    address instead of a number.
 - `engine` refuses a login whose save cannot be read, and tells the login server that the player is out again.
   The same goes for a player whose first login ended before the answer came.
 - `engine` ends when a tick fails, after it saved everyone it could. The original logged some faults and went on
