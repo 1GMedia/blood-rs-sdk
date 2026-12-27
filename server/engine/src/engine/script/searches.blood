@@ -23,8 +23,9 @@ pub struct Search {
     priv west: i32
     priv south: i32
     priv north: i32
-    /// What is left of the zone before, the next last.
-    priv here: Vec<Target> = []
+    /// What it comes to next in the zone before, and the place that had in the zone's list.
+    priv next: Target = .None
+    priv place: u64 = 0
 }
 
 /// A search of the zone of a tile.
@@ -103,8 +104,21 @@ priv fn World.matches(w: World, cache: rscache.Cache, s: Search, t: Target, ther
 /// Whether npcs of a type have an option, the first of which is 1.
 priv fn has_npc_op(cache: rscache.Cache, npc: i32, op: i32) -> bool {
     let .Some(kind) = cache.npcs.get(npc) else { return false }
-    if op < 1 || op.to_u64() > kind.op.len() { return false }
-    if kind.op[(op - 1).to_u64()] is .Some(text) { !text.is_empty() } else { false }
+    is_offered(kind.op, op)
+}
+
+/// How many players, npcs, locs or items a zone lists.
+priv fn Zone.crowd(z: Zone, quarry: Quarry) -> u64 {
+    match quarry { .Player => z.players.len(), .Npc => z.npcs.len(), .Loc => z.locs.len(), .Obj => z.objs.len() }
+}
+
+priv fn World.member(w: World, z: Zone, quarry: Quarry, place: u64) -> Target {
+    match quarry {
+        .Player => .Player(w.player_ref(z.players[place].to_u64()))
+        .Npc => .Npc(w.npc_ref(z.npcs[place].to_u64()))
+        .Loc => .Loc(z.locs[place])
+        .Obj => .Obj(z.objs[place])
+    }
 }
 
 /// Takes the next zone to look through. False when there is none.
@@ -116,38 +130,52 @@ priv fn World.enter_next_zone(w: World, mut s: Search, quarry: Quarry) -> bool {
         s.z = s.north
         s.x -= 1
     }
-    if zone is .Some(z) {
-        s.here = match quarry {
-            .Player => [.Player(w.player_ref(p.to_u64())) for p in z.players]
-            .Npc => [.Npc(w.npc_ref(n.to_u64())) for n in z.npcs]
-            .Loc => [.Loc(l) for l in z.locs]
-            .Obj => [.Obj(o) for o in z.objs]
-        }
-    }
+    if zone is .Some(z) { w.aim(mut s, z, quarry, z.crowd(quarry)) }
     true
 }
 
-/// Whether what is next in its zone has not left it since. True when there is nothing.
-priv fn World.is_next_listed(w: World, s: Search) -> bool { s.here.is_empty() || w.listed_at(s.here[s.here.len() - 1]).is_some() }
+/// Makes what a zone lists before `place` the next to come to.
+priv fn World.aim(w: World, mut s: Search, z: Zone, quarry: Quarry, place: u64) {
+    s.next = if place == 0 { .None } else { w.member(z, quarry, place - 1) }
+    s.place = place.saturating_sub(1)
+}
+
+/// Goes on from `t`, at `there`, to the one before it. It may have moved in its list, or to another,
+/// since the search came to know of it.
+priv fn World.step(w: World, mut s: Search, quarry: Quarry, t: Target, there: Coord) {
+    let was = s.place
+    s.next = .None
+    let .Some(z) = w.ground.zone(zone_index(there)) else { return }
+    let crowd = z.crowd(quarry)
+    if was < crowd && w.member(z, quarry, was) == t {
+        w.aim(mut s, z, quarry, was)
+        return
+    }
+    for i in 0..crowd {
+        if w.member(z, quarry, i) == t {
+            w.aim(mut s, z, quarry, i)
+            return
+        }
+    }
+}
 
 /// What the search finds next.
 pub fn World.find_next(w: World, cache: rscache.Cache, mut s: Search, quarry: Quarry) -> Option<Target> fails { ScriptFault } {
-    // The game goes from each to the next in the zone's own list, and is lost when that one is gone.
-    if !w.is_next_listed(s) { s.here.clear() }
     loop {
-        let .Some(t) = (try s.here.pop()).ok() else {
+        let t = s.next
+        // The game follows the zone's own list, and gives the zone up when what comes next is gone.
+        let .Some(there) = w.listed_at(t) else {
+            s.next = .None
             if !w.enter_next_zone(mut s, quarry) { return .None }
             continue
         }
-        let .Some(there) = w.listed_at(t) else { continue }
+        w.step(mut s, quarry, t, there)
         if !w.can_be_found(t) { continue }
         if w.tick > s.tick {
             let name = if s.attackable || quarry == .Player { "Hunt" } else if quarry == .Npc { "Npc" } else if quarry == .Loc { "Loc" } else { "Obj" }
             fail ScriptFault { why: "[${name}Iterator] tried to use an old iterator. Create a new iterator instead." }
         }
-        if !w.matches(cache, s, t, there) { continue }
-        while !w.is_next_listed(s) { let _ = (try s.here.pop()).ok() }
-        return .Some(t)
+        if w.matches(cache, s, t, there) { return .Some(t) }
     }
 }
 
