@@ -13,6 +13,7 @@ same commit that finishes the replacement.
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), `src/engine/market`, hiscores |
+| `app` | `server/app` | the programs: engine `src/app.ts`, `login.ts`, `friend.ts`, `logger.ts`, `hiscores.ts` |
 | `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
 | `engine` | `server/engine` | the rest of engine `src` |
 | `packer` | `server/packer` | engine `tools` |

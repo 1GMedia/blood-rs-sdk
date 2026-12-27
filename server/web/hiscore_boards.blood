@@ -1,0 +1,237 @@
+/// The figures the hiscore pages show, kept for a while so that a page rarely waits for a ranking.
+namespace web
+
+pub struct HiscoreConfig {
+    /// Names in lower case that no board shows.
+    pub hidden: Vec<str> = []
+    /// How long a tick is. Every time is shown at today's pace, whenever it was set.
+    pub tick_ms: i64 = 400
+    /// The profile that is meant when nobody says which.
+    pub profile: str = "main"
+    /// How old a ranking may be.
+    pub cache_ms: i64 = 300_000
+}
+
+/// `c` with the setting only these pages read, `HISCORES_CACHE_MS`.
+pub fn HiscoreConfig.with_env(move c: HiscoreConfig) -> HiscoreConfig needs { std.sys.Env } {
+    if parse_int(env_text("HISCORES_CACHE_MS")) is .Some(ms) { c.cache_ms = ms }
+    c
+}
+
+/// A ranking and where in it each name is, by lower-case name.
+pub struct Standings {
+    rows: Vec<accounts.RankedRow>
+    places: std.Map<str, u64>
+}
+
+priv fn standings(rows: [accounts.RankedRow]) -> Standings {
+    let places: std.Map<str, u64> = std.Map.new()
+    for i in 0..rows.len() {
+        let name = rows[i].username.lower()
+        if !places.contains(name) { places.insert(name, i) }
+    }
+    Standings { rows: rows.to_vec(), places }
+}
+
+/// Part of a ranking, with the place and row of the player that was asked for.
+pub struct BoardPart {
+    pub rows: Vec<accounts.RankedRow>
+    pub total: u64
+    pub player: Option<(u64, accounts.RankedRow)>
+}
+
+priv fn part_of(all: Standings, first: u64, count: u64, player: str) -> BoardPart {
+    let rows: Vec<accounts.RankedRow> = []
+    for i in first..std.num.min(first.saturating_add(count), all.rows.len()) { rows.push(all.rows[i].clone()) }
+    let found: Option<(u64, accounts.RankedRow)> = .None
+    if all.places.get_cloned(player) is .Some(i) { found = .Some((i + 1, all.rows[i].clone())) }
+    BoardPart { rows, total: all.rows.len(), player: found }
+}
+
+/// Something read from the database, and when.
+pub struct Kept<T> {
+    key: str
+    at: i64
+    /// Whether a request is reading it anew. Until that is done the others get the old one.
+    pending: bool = false
+    value: T
+}
+
+/// What was read lately, at most `max` things, each good for `ttl` milliseconds.
+pub struct Shelf<T> {
+    kept: Vec<Kept<T>> = []
+    max: u64
+    ttl: i64
+}
+
+/// Whether somebody has to read the value under `key`: there is none, or it is old and nobody else
+/// has started to. In that case the caller has now.
+priv fn Shelf.wants<T>(mut s: Shelf<T>, key: str, now: i64) -> bool {
+    for i in 0..s.kept.len() {
+        if s.kept[i].key != key { continue }
+        if s.kept[i].pending || now - s.kept[i].at < s.ttl { return false }
+        s.kept[i].pending = true
+    }
+    true
+}
+
+/// Whether the value has been read since `now`.
+priv fn Shelf.has_new<T>(s: Shelf<T>, key: str, now: i64) -> bool {
+    for k in s.kept { if k.key == key { return !k.pending && k.at >= now } }
+    false
+}
+
+priv fn Shelf.put<T>(mut s: Shelf<T>, key: str, at: i64, move value: T) {
+    s.kept.retain { k => k.key != key }
+    while s.kept.len() >= s.max {
+        let oldest: u64 = 0
+        for i in 1..s.kept.len() { if s.kept[i].at < s.kept[oldest].at { oldest = i } }
+        let _ = try s.kept.remove(oldest)
+    }
+    s.kept.push(Kept { key: key.clone(), at, value: move value })
+}
+
+/// Keeps the old value for half a minute more after it could not be read anew.
+priv fn Shelf.put_off<T>(mut s: Shelf<T>, key: str, now: i64) {
+    for i in 0..s.kept.len() {
+        if s.kept[i].key != key { continue }
+        s.kept[i].pending = false
+        s.kept[i].at = now - s.ttl + 30_000
+    }
+}
+
+priv fn Shelf.get<T>(s: Shelf<T>, key: str) -> Option<view T> from { s } {
+    for i in 0..s.kept.len() { if s.kept[i].key == key { return .Some(s.kept[i].value) } }
+    .None
+}
+
+pub struct KeptBoards {
+    rankings: Shelf<Standings>
+    runite: Shelf<Vec<accounts.RuniteRow>>
+    /// Every bank of the board searched last. Searches differ too much to keep their results.
+    banks: Shelf<Vec<Bank>>
+}
+
+pub struct BoardState {
+    pub config: HiscoreConfig
+    pub db: Mutex<bsqlite.Database>
+    priv kept: Mutex<KeptBoards>
+}
+
+/// The account database opened for the hiscore pages, for every thread to use. Provide
+/// `Mounts.Hiscores` on it, and release it at the end.
+pub struct HiscoreBoards { pub inner: std.sync.Shared<BoardState> }
+
+pub fn HiscoreBoards.open(path: str, config: HiscoreConfig) -> HiscoreBoards needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let ttl = config.cache_ms
+    let kept = KeptBoards { rankings: Shelf { max: 200, ttl }, runite: Shelf { max: 200, ttl }, banks: Shelf { max: 1, ttl } }
+    let db = accounts.open_account_db(path)?
+    HiscoreBoards { inner: std.sync.Shared.new(BoardState { config: config.clone(), db: Mutex.new(move db), kept: Mutex.new(kept) }) }
+}
+
+pub fn HiscoreBoards.release(move b: HiscoreBoards) needs { std.sys.Fs } {
+    let HiscoreBoards { inner } = move b
+    inner.release_with { move state =>
+        let BoardState { db, kept, .. } = move state
+        let _ = Mutex.into_inner(move kept)
+        bsqlite.Database.close(Mutex.into_inner(move db))
+    }
+}
+
+/// Which board a page shows.
+pub struct BoardAsk {
+    pub profile: str
+    pub ironman: bool
+}
+
+pub fn BoardAsk.read(query: str) -> BoardAsk {
+    let mode = query_text(query, "ironman").lower()
+    BoardAsk { profile: plain_profile(query, "main"), ironman: mode == "1" || mode == "true" }
+}
+
+/// The profile a query names, or `fallback`, without anything a profile's name cannot hold.
+priv fn plain_profile(query: str, fallback: str) -> str {
+    let asked = query_text(query, "profile")
+    let bytes: [u8] = if asked.is_empty() { fallback } else { asked }
+    let out: Vec<u8> = []
+    for b in bytes { if is_plain(b) || b == '_' || b == '-' { out.push(b) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `b` is an ASCII letter or digit.
+priv fn is_plain(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn BoardAsk.key(a: BoardAsk) -> str { "${a.profile}:${a.ironman}" }
+
+pub fn BoardState.filter(s: BoardState, a: BoardAsk) -> accounts.BoardFilter {
+    accounts.BoardFilter { profile: a.profile.clone(), ironman: a.ironman, hidden: s.config.hidden.clone() }
+}
+
+/// Up to `count` rows of a board from `first` on, counted from 0, and the row of `player`, a name in
+/// lower case. Of several requests for a board that is too old, one reads it again and the others
+/// get it as it was. None when it could never be read.
+pub fn BoardState.board(s: BoardState, a: BoardAsk, category: i64, first: u64, count: u64, player: str) -> Option<BoardPart>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (key, now) = ("$category:${a.key()}", now_ms())
+    if Mutex.with(s.kept, { mut k => k.rankings.wants(key, now) }) { s.read_ranking(a, category, key, now) }
+    Mutex.with(s.kept) { k =>
+        let .Some(all) = k.rankings.get(key) else { return .None }
+        .Some(part_of(all, first, count, player))
+    }
+}
+
+priv fn BoardState.read_ranking(s: BoardState, a: BoardAsk, category: i64, key: str, now: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let filter = s.filter(a)
+    Mutex.with(s.db) { mut db =>
+        // While this one waited another may have read what was missing.
+        if Mutex.with(s.kept, { k => k.rankings.has_new(key, now) }) { return }
+        let found = told(try accounts.ranked_board(mut db, filter, category))
+        Mutex.with(s.kept) { mut k =>
+            if found is .Some(rows) { k.rankings.put(key, now, standings(rows)) } else { k.rankings.put_off(key, now) }
+        }
+    }
+}
+
+/// The ten best runite miners of the last `days` days, or of all time for 0.
+pub fn BoardState.miners(s: BoardState, a: BoardAsk, days: i64) -> Option<Vec<accounts.RuniteRow>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (key, now) = ("$days:${a.key()}", now_ms())
+    if Mutex.with(s.kept, { mut k => k.runite.wants(key, now) }) {
+        let filter = s.filter(a)
+        let since: Option<std.time.Timestamp> = if days == 0 { .None } else { .Some(std.time.Timestamp { ns: (now - days * DAY_MS) * 1_000_000 }) }
+        let found = told(Mutex.with(s.db) { mut db => try accounts.runite_board(mut db, filter, since, 10) })
+        Mutex.with(s.kept) { mut k =>
+            if found is .Some(rows) { k.runite.put(key, now, rows.clone()) } else { k.runite.put_off(key, now) }
+        }
+    }
+    Mutex.with(s.kept) { k =>
+        let .Some(rows) = k.runite.get(key) else { return .None }
+        .Some(rows.to_owned())
+    }
+}
+
+pub fn BoardState.search_banks(s: BoardState, a: BoardAsk, text: str) -> Option<Vec<Bank>> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (key, now) = (a.key(), now_ms())
+    if Mutex.with(s.kept, { mut k => k.banks.wants(key, now) }) {
+        let filter = s.filter(a)
+        let found = told(Mutex.with(s.db) { mut db => try accounts.bank_board(mut db, filter, -1) })
+        let banks: Option<Vec<Bank>> = if found is .Some(rows) { .Some(stored_banks(rows)) } else { .None }
+        Mutex.with(s.kept) { mut k =>
+            if banks is .Some(all) { k.banks.put(key, now, all.clone()) } else { k.banks.put_off(key, now) }
+        }
+    }
+    Mutex.with(s.kept) { k =>
+        let .Some(banks) = k.banks.get(key) else { return .None }
+        .Some(matching_banks(banks[..], text))
+    }
+}
+
+/// An answer of the database. A failure is reported and becomes none.
+priv fn told<T>(move answer: Result<T, bsqlite.Error>) -> Option<T> needs { std.sys.Stdio } {
+    match move answer {
+        .Ok(found) => .Some(found)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("[hiscores] cannot read the database: $e")
+            .None
+        }
+    }
+}

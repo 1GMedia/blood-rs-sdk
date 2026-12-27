@@ -1,0 +1,442 @@
+/// The hiscore pages: the boards by skill, one player, worn equipment, banks and runite.
+namespace web
+
+priv const SKILLS: [(i64, str); 20] = [
+    (1, "Attack"), (2, "Defence"), (3, "Strength"), (4, "Hitpoints"), (5, "Ranged"), (6, "Prayer"), (7, "Magic"),
+    (8, "Cooking"), (9, "Woodcutting"), (10, "Fletching"), (11, "Fishing"), (12, "Firemaking"), (13, "Crafting"),
+    (14, "Smithing"), (15, "Mining"), (16, "Herblore"), (17, "Agility"), (18, "Thieving"), (19, "Slayer"), (21, "Runecraft"),
+]
+
+priv const IRONMAN_ICON: str = "<img src=\"/img/ironman.png\" width=\"10\" height=\"13\" alt=\"\" style=\"image-rendering:pixelated;vertical-align:-2px;margin-right:3px\">"
+
+priv const HISCORE_CSS: str = """
+body, p, td { font-family: Arial, Helvetica, sans-serif; font-size: 13px; }
+body { background: #000; color: #fff; margin: 0; padding: 0; }
+a { text-decoration: none; }
+.b { border-style: outset; border-width: 3pt; border-color: #373737; }
+.b2 { border-style: outset; border-width: 3pt; border-color: #570700; }
+.e { border: 2px solid #382418; }
+.c { text-decoration: none; color: #fff; }
+.c:hover { text-decoration: underline; }
+.white { text-decoration: none; color: #FFFFFF; }
+.red { text-decoration: none; color: #E10505; }
+.lblue { text-decoration: none; color: #9DB8C3; }
+.dblue { text-decoration: none; color: #0D6083; }
+.yellow { text-decoration: none; color: #FFE139; }
+.green { text-decoration: none; color: #04A800; }
+.purple { text-decoration: none; color: #C503FD; }
+.text-orange { color: #ffbb22; }
+select { background-color: #B1977E; }
+input { margin-top: 4px; }
+"""
+
+priv const PAGE_TOP: str = r#"<body>
+<table width="100%" height="100%" cellpadding="0" cellspacing="0">
+<tr>
+<td valign="middle">
+<center>
+<div style="width: 600px; position: relative;">
+
+<!-- Top edge decoration -->
+<table cellpadding="0" cellspacing="0">
+<tr>
+<td valign="top"><img src="/img/edge_a.jpg" width="100" height="43"></td>
+<td valign="top"><img src="/img/edge_c.jpg" width="400" height="42"></td>
+<td valign="top"><img src="/img/edge_d.jpg" width="100" height="43"></td>
+</tr>
+</table>
+
+<!-- Main content area -->
+<table width="600" cellpadding="0" cellspacing="0" border="0" background="/img/background2.jpg">
+<tr>
+<td valign="bottom">
+<center>
+<br>
+"#
+
+priv const PAGE_END: str = r#"
+<br>
+</center>
+</td>
+</tr>
+</table>
+
+<!-- Bottom edge decoration -->
+<table cellpadding="0" cellspacing="0">
+<tr>
+<td valign="top"><img src="/img/edge_g2.jpg" width="100" height="43"></td>
+<td valign="top"><img src="/img/edge_c.jpg" width="400" height="42"></td>
+<td valign="top"><img src="/img/edge_h2.jpg" width="100" height="43"></td>
+</tr>
+</table>
+
+</div>
+</center>
+</td>
+</tr>
+</table>
+"#
+
+/// A whole page. `after` follows the page's table.
+priv fn hiscore_html(title: str, body: str, after: str) -> str {
+    "<!DOCTYPE html>\n<html>\n<head>\n<title>$title</title>\n<style>\n$HISCORE_CSS</style>\n</head>\n$PAGE_TOP$body$PAGE_END$after</body>\n</html>"
+}
+
+/// The black box with the page's name and `links` under it.
+priv fn title_box(width: i64, title: str, links: str) -> str {
+    "<!-- Title box -->\n<table width=\"$width\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\">\n<center>\n<b>$title</b><br>\n$links\n</center>\n</td>\n</tr>\n</table>\n<br>\n"
+}
+
+/// The list of boards beside `content`.
+priv fn two_columns(menu: str, width: i64, content: str) -> str {
+    "\n<!-- Two column layout: skills + data -->\n<table>\n<tr>\n<td width=\"160\" valign=\"top\">\n<center>\n<b>Select hiscore table</b><br>\n<table width=\"150\" height=\"400\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\" valign=\"top\">\n<center>\n<table width=\"100%\" height=\"380\" cellspacing=\"1\" cellpadding=\"0\">\n$menu\n</table>\n</center>\n</td>\n</tr>\n</table>\n</center>\n</td>\n\n<td width=\"$width\" valign=\"top\">\n<center>\n$content\n</center>\n</td>\n</tr>\n</table>\n"
+}
+
+/// The part of a link that keeps the profile and the mode.
+pub fn BoardAsk.link(a: BoardAsk) -> str { "profile=${a.profile}${if a.ironman { "&ironman=1" } else { "" }}" }
+pub fn BoardAsk.title(a: BoardAsk) -> str { if a.ironman { "Ironman " } else { "" } }
+pub fn BoardAsk.heading(a: BoardAsk) -> str { if a.ironman { "${IRONMAN_ICON}Ironman " } else { "" } }
+
+/// The links between everybody's board and the iron men's.
+priv fn mode_links(a: BoardAsk, path: str, params: [(str, str)], all: str) -> str {
+    let query = ""
+    for (name, value) in params {
+        if value.is_empty() { continue }
+        if !query.is_empty() { query.push("&") }
+        query.push("$name=${encode_form(value)}")
+    }
+    if a.ironman {
+        let href = if query.is_empty() { path.clone() } else { "$path?$query" }
+        return "<a href=\"${escape_html(href)}\" class=\"c\">$all</a> | <b class=\"yellow\">${IRONMAN_ICON}Ironman</b>"
+    }
+    let href = if query.is_empty() { "$path?ironman=1" } else { "$path?$query&ironman=1" }
+    "<b>$all</b> | <a href=\"${escape_html(href)}\" class=\"c\">${IRONMAN_ICON}Ironman</a>"
+}
+
+priv fn board_menu(a: BoardAsk, path: str, params: [(str, str)]) -> str {
+    let link = a.link()
+    let out = "<tr><td align=\"center\" style=\"white-space:nowrap;padding:2px 0 6px;border-bottom:1px solid #382418\">${mode_links(a, path, params, "All")}</td></tr>\n<tr><td style=\"height:4px\"></td></tr>\n"
+    out.push("<tr><td><a href=\"/hiscores?category=0&$link\" class=\"c\">Maxed</a></td></tr>")
+    for (kind, name) in SKILLS {
+        out.push("\n<tr><td><a href=\"/hiscores?category=$kind&$link\" class=\"c\"><img src=\"/img/skill/${name.lower()}.png\" width=\"15\" height=\"15\" style=\"vertical-align:middle;margin-right:3px\">$name</a></td></tr>")
+    }
+    out.push("\n<tr><td>&nbsp;</td></tr>\n<tr><td><a href=\"/hiscores?category=${accounts.QUEST_POINTS_TYPE}&$link\" class=\"c text-orange\"><img src=\"/img/quest.png\" width=\"15\" height=\"15\" style=\"image-rendering:pixelated;vertical-align:middle;margin-right:3px\">Quest Points</a></td></tr>")
+    for (page, name) in [("outfit", "Equipment"), ("bank", "Bank"), ("runite", "Lava Maze Runite")] {
+        out.push("\n<tr><td><a href=\"/hiscores/$page?$link\" class=\"c text-orange\">$name</a></td></tr>")
+    }
+    out
+}
+
+/// A time in ticks as hours, minutes and seconds, with the ticks to see on hover.
+priv fn played(ticks: i64, tick_ms: i64) -> str {
+    let seconds = ticks.saturating_mul(tick_ms).div_floor(1000)
+    let (h, m, s) = (seconds / 3600, seconds % 3600 / 60, seconds % 60)
+    let time = if h > 0 { "${h}h ${two(m)}m ${two(s)}s" } else if m > 0 { "${m}m ${two(s)}s" } else { "${s}s" }
+    "<span title=\"${commas(ticks)} ticks normalized to $tick_ms ms per tick\" style=\"font-variant-numeric: tabular-nums\">$time</span>"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn commas(n: i64) -> str { grouped(.Some(n.to_f64())) }
+
+/// A sum of coins, in thousands or millions once it is long.
+priv fn short_gold(value: f64) -> str {
+    if value >= 10_000_000.0 { return "${(value / 1_000_000.0).floor().to_i64()}M" }
+    if value >= 100_000.0 { return "${(value / 1000.0).floor().to_i64()}K" }
+    grouped(.Some(value))
+}
+
+/// How many of an item there are, without decimals. Nothing for one.
+priv fn stack_label(count: f64) -> str {
+    if count <= 1.0 { return "" }
+    if count >= 1_000_000_000.0 { return "${(count / 1_000_000_000.0).floor().to_i64()}B" }
+    if count >= 1_000_000.0 { return "${(count / 1_000_000.0).floor().to_i64()}M" }
+    if count >= 1000.0 { return "${(count / 1000.0).floor().to_i64()}K" }
+    "${count.to_i64()}"
+}
+
+priv fn player_link(name: str, a: BoardAsk) -> str { "<a href=\"/hiscores/player/${encode_path(name)}?${a.link()}\" class=\"c\">${escape_html(name)}</a>" }
+
+/// `text` as a form sends it in a query.
+priv fn encode_form(text: str) -> str { percent_encode(text, "*-._", true) }
+
+/// `text` as one step of a path.
+priv fn encode_path(text: str) -> str { percent_encode(text, "-_.!~*'()", false) }
+
+priv fn percent_encode(text: str, keep: str, plus: bool) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let bytes: [u8] = text
+    for b in bytes {
+        if is_plain(b) || keep.contains(std.text.from_utf8_lossy([b])) { out.push(b) }
+        else if b == ' ' && plus { out.push('+') }
+        else {
+            out.push('%')
+            out.push(digits[(b >> 4).to_u64()])
+            out.push(digits[(b & 15).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The boards by skill, 21 players at a time.
+pub fn BoardState.skill_page(s: BoardState, ask: Ask) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let a = BoardAsk.read(ask.query)
+    let asked = parse_int(query_text(ask.query, "category")) ?? 0
+    let category = if asked == -1 { 0 } else { asked }
+    let player = query_text(ask.query, "player").lower().trim()
+    let rank = parse_int(query_text(ask.query, "rank")) ?? -1
+    let quests = category == accounts.QUEST_POINTS_TYPE
+    let board = if quests { "Quest Points" } else { "Maxed" }
+    let known = category == 0 || quests
+    for (kind, name) in SKILLS { if kind == category {
+        board = name.clone()
+        known = true
+    } }
+    let first = if rank > 0 { (rank - 1).to_u64() } else { 0u64 }
+    let rows: Vec<accounts.RankedRow> = []
+    let found: Option<(u64, accounts.RankedRow)> = .None
+    // A number that is no board shows nobody.
+    if known {
+        let part = s.board(a, category, first, 21, player)?
+        rows = part.rows
+        found = part.player
+    }
+
+    let label = if quests { "Points" } else { "Level" }
+    let tick = s.config.tick_ms
+    let list = if rows.is_empty() { "<center><br>No players found</center>" } else {
+        let ranks = std.text.join(["${first + i + 1}<br>" for i in 0..rows.len()], "\n")
+        let names = std.text.join(["${player_link(r.username, a)}<br>" for r in rows], "\n")
+        let levels = std.text.join(["${commas(r.level)}<br>" for r in rows], "\n")
+        let times = std.text.join(["${played(r.playtime, tick)}<br>" for r in rows], "\n")
+        "<table>\n<tr>\n<td align=\"right\" valign=\"top\">\n<b>Rank</b><br>\n$ranks\n</td>\n<td>&nbsp;</td>\n<td valign=\"top\">\n<b>Name</b><br>\n$names\n</td>\n<td>&nbsp;</td>\n<td valign=\"top\">\n<b>$label</b><br>\n$levels\n</td>\n<td>&nbsp;</td>\n<td align=\"right\" valign=\"top\">\n<b>Time</b><br>\n$times\n</td>\n</tr>\n</table>"
+    }
+    let rank_param = if rank > 0 { "$rank" } else { "" }
+    let menu = board_menu(a, "/hiscores", [("category", "$category"), ("profile", a.profile.clone()), ("player", player.clone()), ("rank", rank_param)])
+    let content = "<b>${a.heading()}$board Hiscores</b><br>\n<table width=\"300\" height=\"400\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\" valign=\"top\">\n$list\n</td>\n</tr>\n</table>"
+
+    let result = if found is .Some((place, r)) {
+        "\n<br>\n<table width=\"400\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\">\n<center>\n<b>Search Result</b><br>\nRank: $place |\n${player_link(r.username, a)} |\n$label: ${commas(r.level)} |\nTime: ${played(r.playtime, tick)}\n</center>\n</td>\n</tr>\n</table>\n"
+    } else if !player.is_empty() {
+        "\n<br>\n<table width=\"400\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\">\n<center>Player \"${escape_html(player)}\" not found.</center>\n</td>\n</tr>\n</table>\n"
+    } else { "" }
+
+    let by_rank = "<form action=\"/hiscores\">\n<b>Search by rank</b><br>\n<input type=\"number\" maxlength=\"12\" size=\"12\" name=\"rank\" value=\"\">\n${search_end(a, category)}"
+    let by_name = "<form action=\"/hiscores\" autocomplete=\"off\">\n<b>Search by name</b><br>\n<input type=\"text\" maxlength=\"12\" size=\"12\" name=\"player\" value=\"${escape_html(player)}\" autocomplete=\"off\">\n${search_end(a, category)}"
+    let search = "\n<br>\n\n<!-- Search boxes -->\n<table>\n<tr>\n<td>\n${stone_box(by_rank)}\n</td>\n<td>&nbsp;&nbsp;&nbsp;</td>\n<td>\n${stone_box(by_name)}\n</td>\n</tr>\n</table>\n\n$result\n"
+    let body = "${title_box(250, "${a.heading()}$board Hiscores", "<a href=\"/\" class=\"c\">Main menu</a>")}${two_columns(menu, 290, content)}$search"
+    .Some(hiscore_html("${a.title()}$board Hiscores", body, ""))
+}
+
+priv fn search_end(a: BoardAsk, category: i64) -> str {
+    "<input type=\"hidden\" name=\"category\" value=\"$category\">\n<input type=\"hidden\" name=\"profile\" value=\"${a.profile}\">\n${ironman_field(a)}\n<br>\n<input type=\"submit\" value=\"Search\">\n</form>"
+}
+
+priv fn ironman_field(a: BoardAsk) -> str { if a.ironman { "<input type=\"hidden\" name=\"ironman\" value=\"1\">" } else { "" } }
+
+priv fn stone_box(form: str) -> str {
+    "<table width=\"200\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"b\" bgcolor=\"#474747\" background=\"/img/stoneback.gif\">\n<center>\n$form\n</center>\n</td>\n</tr>\n</table>"
+}
+
+/// One player's place on every board. `name` is as the address has it.
+pub fn BoardState.player_page(s: BoardState, ask: Ask, name: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let a = BoardAsk.read(ask.query)
+    let typed = decode_form(name.replace("+", "%2B"))
+    let hidden = s.config.hidden
+    let .Some(player) = told(Mutex.with(s.db, { mut db => try accounts.board_player(mut db, typed, hidden) })) else { return .None }
+    let .Some((id, username)) = player else {
+        return .Some(typed_reply(404, "text/html", "Player \"${escape_html(typed)}\" not found."))
+    }
+    let link = a.link()
+    let boards: Vec<(i64, str)> = [(0, "Maxed")]
+    for (kind, skill) in SKILLS { boards.push((kind, "<img src=\"/img/skill/${skill.lower()}.png\" width=\"16\" height=\"16\" style=\"vertical-align:middle;margin-right:4px\">$skill")) }
+    boards.push((accounts.QUEST_POINTS_TYPE, "<img src=\"/img/quest.png\" width=\"16\" height=\"16\" style=\"image-rendering:pixelated;vertical-align:middle;margin-right:4px\">Quest Points"))
+    let kinds = [kind for (kind, _) in boards]
+    let .Some(scores) = told(Mutex.with(s.db, { mut db => try accounts.scores_of(mut db, id, a.profile, kinds) })) else { return .None }
+    let rows = ""
+    for (kind, label) in boards {
+        let (rank, level, time) = ("-", "-", "-")
+        for score in scores {
+            if score.kind != kind { continue }
+            level = commas(score.level)
+            time = played(score.playtime, s.config.tick_ms)
+            if s.board(a, kind, 0, 0, username.lower())?.player is .Some((place, _)) { rank = "$place" }
+            break
+        }
+        let class = if kind == accounts.QUEST_POINTS_TYPE { "c text-orange" } else { "c" }
+        rows.push("\n<tr>\n<td><a href=\"/hiscores?category=$kind&$link\" class=\"$class\">$label</a></td>\n<td align=\"right\">$rank</td>\n<td align=\"right\">$level</td>\n<td align=\"right\">$time</td>\n</tr>\n")
+    }
+    let links = "<a href=\"/\" class=\"c\">Main menu</a> | <a href=\"/hiscores?$link\" class=\"c\">All Hiscores</a><br>\n${mode_links(a, "/hiscores/player/${encode_path(username)}", [("profile", a.profile.clone())], "All Players")}"
+    let body = "${title_box(350, "${a.heading()}Hiscores for ${escape_html(username)}", links)}\n<!-- Stats table -->\n<table width=\"400\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\">\n<table width=\"100%\" cellspacing=\"2\" cellpadding=\"2\">\n<tr>\n<td><b>Skill</b></td>\n<td align=\"right\"><b>Rank</b></td>\n<td align=\"right\"><b>Level</b></td>\n<td align=\"right\"><b>Time</b></td>\n</tr>\n$rows\n</table>\n</td>\n</tr>\n</table>\n"
+    .Some(html_reply(hiscore_html("${a.title()}Hiscores for ${escape_html(username)}", body, "")))
+}
+
+priv fn board_links(a: BoardAsk) -> str { "<a href=\"/\" class=\"c\">Main menu</a> | <a href=\"/hiscores?${a.link()}\" class=\"c\">All Hiscores</a>" }
+
+priv fn wide_box(content: str) -> str { "<table width=\"420\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\" valign=\"top\">\n$content\n</td>\n</tr>\n</table>" }
+
+/// A picture of a player from the look stored with the outfit. Players who have not been on since
+/// looks were stored have none.
+priv fn outfit_picture(look: Option<str>) -> str {
+    let .Some(json) = look else { return "" }
+    let .Ok(v) = (try std.json.Value.parse(json)) else { return "" }
+    let .Some(colors) = v.get_view("colors") else { return "" }
+    let .Some(slots) = v.get_view("slots") else { return "" }
+    let made = Appearance { gender: number_i32(v.get_view("gender")), colors: [0; 5], slots: [0; 12] }
+    for i in 0u64..5 { made.colors[i] = number_i32(colors.at_view(i)) }
+    for i in 0u64..12 { made.slots[i] = number_i32(slots.at_view(i)) }
+    "<img src=\"${player_sprite_url(made, 52, 88)}\" width=\"52\" height=\"88\" alt=\"\" loading=\"lazy\" decoding=\"async\" style=\"image-rendering:pixelated;vertical-align:middle\">"
+}
+
+priv fn number_i32(v: Option<view std.json.Value>) -> i32 {
+    let .Some(cell) = v else { return 0 }
+    std.num.clamp(cell.as_i64() ?? 0, 0, 0xffff).to_i32()
+}
+
+/// The 50 most expensive outfits, the first ten with a picture of the player.
+pub fn BoardState.outfit_page(s: BoardState, ask: Ask) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let a = BoardAsk.read(ask.query)
+    let found = told(Mutex.with(s.db, { mut db => try accounts.outfit_board(mut db, s.filter(a), 50) }))?
+    let rows = ""
+    for i in 0..found.len() {
+        let r = found[i]
+        let items = if stored_items(r.items) is .Some(list) { std.text.join([worn_item(item) for item in list], " ") } else { escape_html(r.items) }
+        rows.push("\n<tr>\n<td align=\"right\">${i + 1}</td>\n<td>${if i < 10 { outfit_picture(r.appearance) } else { "" }}</td>\n<td>${player_link(r.username, a)}</td>\n<td align=\"right\" class=\"yellow\" title=\"${commas(r.value)} gp\">${short_gold(r.value.to_f64())}</td>\n<td style=\"font-size:11px\">$items</td>\n</tr>\n")
+    }
+    let list = if rows.is_empty() { "<center><br>No outfit data found</center>" } else {
+        "<table width=\"100%\" cellspacing=\"2\" cellpadding=\"2\">\n<tr>\n<td><b>#</b></td>\n<td></td>\n<td><b>Name</b></td>\n<td align=\"right\"><b>Value</b></td>\n<td><b>Items</b></td>\n</tr>\n$rows\n</table>"
+    }
+    let menu = board_menu(a, "/hiscores/outfit", [("profile", a.profile.clone())])
+    let body = "${title_box(350, "${a.heading()}Equipment Hiscores", board_links(a))}${two_columns(menu, 400, "<b>Equipment</b><br>\n${wide_box(list)}")}"
+    .Some(hiscore_html("${a.title()}Equipment Hiscores", body, ""))
+}
+
+priv fn worn_item(item: BankItem) -> str {
+    let (name, value) = (escape_html(item.name), grouped(.Some(item.value)))
+    let .Some(id) = item.id else { return "<span title=\"$value gp\">$name</span>" }
+    "<img src=\"${item_sprite_url(id.to_i32())}\" title=\"$name ($value gp)\" alt=\"$name\" width=\"32\" height=\"32\" loading=\"lazy\" style=\"image-rendering:pixelated;vertical-align:middle\">"
+}
+
+/// The 50 richest banks, or with a search those with the most value in the items it finds.
+pub fn BoardState.bank_page(s: BoardState, ask: Ask) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let a = BoardAsk.read(ask.query)
+    let search = query_text(ask.query, "q").trim()
+    let term = escape_html(search)
+    let rows = ""
+    if search.is_empty() {
+        let found = told(Mutex.with(s.db, { mut db => try accounts.bank_board(mut db, s.filter(a), 50) }))?
+        for i in 0..found.len() {
+            let r = found[i]
+            let items = if stored_items(r.items) is .Some(list) { bank_items(list) } else { escape_html(r.items) }
+            rows.push(bank_row(a, i, r.username, r.value.to_f64(), items))
+        }
+    } else {
+        let found = s.search_banks(a, search)?
+        for i in 0..found.len() { rows.push(bank_row(a, i, found[i].username, found[i].value, bank_items(found[i].items))) }
+    }
+    let (note, items_name, nothing) = if search.is_empty() {
+        ("Ranked by total bank value. Search to rank only matching items.", "Top Items", "No bank data found")
+    } else {
+        ("Ranked by the combined value of banked items containing &ldquo;$term&rdquo; (ignoring case).", "Matching Items", "No banked items match &ldquo;$term&rdquo;")
+    }
+    let list = if rows.is_empty() { "<center><br>$nothing</center>" } else {
+        "<table width=\"100%\" cellspacing=\"2\" cellpadding=\"2\">\n<tr>\n<td><b>#</b></td>\n<td><b>Name</b></td>\n<td align=\"right\"><b>Value</b></td>\n<td><b>$items_name</b></td>\n</tr>\n$rows\n</table>"
+    }
+    let name = if search.is_empty() { "Bank Hiscores" } else { "Bank Hiscores: $term" }
+    let menu = board_menu(a, "/hiscores/bank", [("profile", a.profile.clone()), ("q", search.clone())])
+    let clear = if search.is_empty() { "" } else { "<br><a href=\"/hiscores/bank?${a.link()}\" class=\"c\">Clear</a>" }
+    let form = "<form method=\"GET\" action=\"/hiscores/bank\" autocomplete=\"off\">\n<b><label for=\"bank-item-search\">Search by item</label></b><br>\n<input id=\"bank-item-search\" type=\"text\" size=\"12\" name=\"q\" value=\"$term\" placeholder=\"e.g. shrimp\" autocomplete=\"off\">\n<input type=\"hidden\" name=\"profile\" value=\"${a.profile}\">\n${ironman_field(a)}\n<br>\n<input type=\"submit\" value=\"Search\">\n$clear\n</form>"
+    let content = "<b>Bank</b><br>\n<p style=\"margin:4px 0 8px;font-size:11px\">$note</p>\n${wide_box(list)}"
+    let body = "${title_box(350, "${a.heading()}$name", board_links(a))}${two_columns(menu, 400, content)}\n<br>\n<!-- Item search box -->\n${stone_box(form)}"
+    .Some(hiscore_html("${a.title()}$name", body, BANK_SCRIPT))
+}
+
+priv fn bank_row(a: BoardAsk, i: u64, name: str, value: f64, items: str) -> str {
+    "\n<tr>\n<td align=\"right\">${i + 1}</td>\n<td>${player_link(name, a)}</td>\n<td align=\"right\" class=\"yellow\" title=\"${grouped(.Some(value))} gp\">${short_gold(value)}</td>\n<td style=\"font-size:11px\">$items</td>\n</tr>\n"
+}
+
+/// Up to six items. The page's script draws their icons.
+priv fn bank_items(items: [BankItem]) -> str {
+    let out = ""
+    for i in 0..std.num.min(items.len(), 6) {
+        let item = items[i]
+        let label = stack_label(item.count)
+        let (name, value) = (escape_html(item.name), grouped(.Some(item.value)))
+        let titled = if label.is_empty() { name } else { "$name $label" }
+        let .Some(id) = item.id else {
+            out.push("<span title=\"$value gp\">$titled</span>")
+            continue
+        }
+        let mark = if label.is_empty() { "" } else { "<span style=\"position:absolute;bottom:0;right:1px;font-size:9px;color:#ff0;text-shadow:-1px 0 #000,0 1px #000,1px 0 #000,0 -1px #000;line-height:1\">$label</span>" }
+        out.push("<span style=\"display:inline-block;position:relative;vertical-align:middle;margin:0 1px;width:32px;height:32px\"><canvas class=\"item-icon\" data-item-id=\"$id\" data-item-count=\"${item.count.to_i64()}\" title=\"$titled ($value gp)\" width=\"32\" height=\"32\" style=\"image-rendering:pixelated\"></canvas>$mark</span>")
+    }
+    out
+}
+
+/// Who mined the most of the two runite rocks in the Lava Maze, over three periods.
+pub fn BoardState.runite_page(s: BoardState, ask: Ask) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let a = BoardAsk.read(ask.query)
+    let boards = ""
+    for (title, days) in [("All time", 0i64), ("This week", 7), ("Today", 1)] {
+        let found = s.miners(a, days)?
+        let rows = ""
+        for i in 0..found.len() {
+            rows.push("\n<tr>\n<td align=\"right\">${i + 1}</td>\n<td>${player_link(found[i].username, a)}</td>\n<td align=\"right\" class=\"yellow\">${commas(found[i].ore)}</td>\n</tr>")
+        }
+        let list = if rows.is_empty() { "<center><br>None yet<br><br></center>" } else { "<table width=\"100%\" cellspacing=\"1\" cellpadding=\"1\">\n$rows\n</table>" }
+        boards.push("\n<td width=\"33%\" valign=\"top\">\n<center>\n<b>$title</b><br>\n<table width=\"100%\" bgcolor=\"black\" cellpadding=\"2\">\n<tr>\n<td class=\"e\" valign=\"top\">\n$list\n</td>\n</tr>\n</table>\n</center>\n</td>")
+    }
+    let picture = "\n<!-- Location shot + rules blurb -->\n<table width=\"412\" bgcolor=\"black\" cellpadding=\"4\">\n<tr>\n<td class=\"e\" style=\"font-size:12px\">\n<center>\n<img src=\"/img/lava_maze_runite.jpg\" width=\"400\" height=\"250\" alt=\"The two runite rocks in the Lava Maze\" style=\"display:block\">\nRunite ore mined from the two Lava Maze rocks, level 46 Wilderness.\n</center>\n</td>\n</tr>\n</table>\n<br>\n"
+    let menu = board_menu(a, "/hiscores/runite", [("profile", a.profile.clone())])
+    let content = "<b>Runite ore mined</b><br>\n<table width=\"400\" cellspacing=\"2\" cellpadding=\"0\">\n<tr>\n$boards\n</tr>\n</table>"
+    let body = "${title_box(350, "${a.heading()}Lava Maze Runite", board_links(a))}$picture${two_columns(menu, 400, content)}"
+    .Some(hiscore_html("${a.title()}Lava Maze Runite Hiscores", body, ""))
+}
+
+/// Draws the banks' item icons, or puts their names where one cannot be drawn.
+priv const BANK_SCRIPT: str = r#"<!-- Hidden canvas required by viewer internals -->
+<canvas id="canvas" width="256" height="256" style="display:none"></canvas>
+<script type="module">
+    import { ItemViewer } from '/viewer/viewer.js';
+
+    const icons = document.querySelectorAll('canvas.item-icon');
+    if (icons.length > 0) {
+        const viewer = new ItemViewer();
+        try {
+            await viewer.init('');
+            let rendered = 0, failed = 0;
+            for (const el of icons) {
+                const id = parseInt(el.dataset.itemId);
+                const count = parseInt(el.dataset.itemCount) || 1;
+                if (isNaN(id)) continue;
+                try {
+                    const icon = viewer.renderItemIconAsImageData(id, count);
+                    if (icon) {
+                        el.getContext('2d').putImageData(icon, 0, 0);
+                        rendered++;
+                    } else {
+                        el.style.display = 'none';
+                        const fallback = document.createElement('span');
+                        fallback.textContent = el.title.split(' (')[0];
+                        fallback.title = el.title;
+                        el.parentNode.insertBefore(fallback, el);
+                        failed++;
+                    }
+                } catch (renderErr) {
+                    failed++;
+                }
+            }
+        } catch (err) {
+            console.error('ItemViewer init failed:', err);
+            for (const el of icons) {
+                const fallback = document.createElement('span');
+                fallback.textContent = el.title.split(' (')[0];
+                fallback.title = el.title;
+                el.parentNode.insertBefore(fallback, el);
+                el.style.display = 'none';
+            }
+        }
+    }
+</script>
+"#
