@@ -24,8 +24,8 @@ next one from there, and read [what was skipped and why](../docs/upstream-sync-2
 2. Compare our own ids at the end of `loc.pack` and `npc.pack` with theirs ([Ids](#ids-of-our-own)).
 3. Names change while ids stay: 289 renamed about 3,500 models, and also idks, seqs, npcs and interfaces. Our configs
    use names. The build stops at a name that is missing; find the new one by its id in the `.pack` file.
-4. Build with `BUILD_VERIFY=false`, since our content does not match the checksums of the original cache. Then run
-   `blood test server/engine server/packer server/web`.
+4. Build. The packer compares what it packs with checksums it knows and refuses anything else, so set
+   `BUILD_VERIFY=false` when it says "checksum mismatch". Then run `blood test server/engine server/packer server/web`.
 5. A new script command needs its number in `server/packer/scripts/commands.blood` and in
    `server/engine/src/engine/script/opcode.blood`, and its handler in one of the `*_ops.blood` beside the latter. Ours
    begin at 10000. The build stops at a command it does not know.

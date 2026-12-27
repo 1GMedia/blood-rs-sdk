@@ -118,8 +118,7 @@ You don't need to run your own gateway or web client bundler in order to run aut
 
 Server, gateway, clients, SDK, tools and MCP server are Blood. A browser starts WebAssembly only from
 JavaScript, so `server/webhost/host.js` lends the client its canvas, input, sockets, storage and sound. It
-and the start scripts `client.js` and `mapview.js` in `server/webclient/web` hold no game logic. The game's own
-content in `server/content` is RuneScript.
+holds no game logic. The game's own content in `server/content` is RuneScript.
 
 
 ## Running the server locally
@@ -161,14 +160,14 @@ The engine keeps its settings in `server/engine/data/config/world.json`. Environ
 
 ### Connect a bot to the local gateway
 
-The `SERVER` variable in `bot.env` controls where the bot connects. To use your local gateway, **leave `SERVER` blank**. `blood run bots.create.main -- <botname> --local` makes a bot for a local server:
+The `SERVER` variable in `bot.env` controls where the bot connects. `blood run bots.create.main -- <botname> --local` makes a bot for a local server, with these lines in `bots/<botname>/bot.env`:
 
-```bots/<botname>/bot.env
-BOT_USERNAME=mybot
-PASSWORD=test
-SERVER=
-SHOW_CHAT=true
+```sh
+SERVER=localhost:8888
+GATEWAY_URL=ws://localhost:7780
 ```
+
+To turn an existing bot into a local one, put them there yourself or **leave `SERVER` blank**.
 
 When `SERVER` is empty, all connection paths (scripts, CLI) default to `ws://localhost:7780`.
 

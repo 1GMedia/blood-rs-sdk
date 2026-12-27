@@ -1,5 +1,10 @@
 # Fly server performance investigation — October 20, 2026
 
+> This is a record about the TypeScript server that the Blood one replaced. Its patches are for that code and were
+> applied to it in commit `ca7faa576`, which also has the files and the benchmark named here. None of it can be run on
+> the current source. The Blood server's own benchmarks are `blood run packer.admin.main -- bench packets` and its
+> siblings `sqlite`, `checkpoints` and `frames`, in `server/engine`.
+
 Four small improvements are implemented and tested locally. The largest additional
 opportunity during this observation was whole-world checkpoint work during session
 churn and Grand Exchange operations. Production has not been patched or restarted.
