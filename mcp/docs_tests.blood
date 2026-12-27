@@ -41,12 +41,13 @@ test "samples are found and framed" {
 @timeout(ms: 600_000)
 test "the code samples in the docs compile" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-docs-test-${std.os.current_pid()}"
         let shop = Workshop {
-            root: ".", folder: "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-docs-test-${std.os.current_pid()}", compiler: find_compiler(),
+            root: ".", folder: base.clone(), workspace: "$base/build", compiler: find_compiler(),
         }
         defer { shop.close() }
-        let _ = shop.lay_out("docs", .Code { text: "" })?
-        let place = shop.place("docs")
+        let _ = shop.lay_out(.Code { text: "" })?
+        let place = shop.workspace.clone()
         let files = DOCS.to_vec()
         for e in std.sys.Fs.list("learnings")? { if e.name.ends_with(".md") { files.push("learnings/${e.name}") } }
         let count: u64 = 0
