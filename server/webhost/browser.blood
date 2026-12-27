@@ -17,12 +17,14 @@ namespace webhost
 /// Calls that answer with text or bytes return the size, and `take` then copies them out.
 pub extern service Browser {
     fn log(level: i32, text: [u8]) = "host_log";
-    /// Text the page knows: `search`, `host`, `protocol`, `hostname`, `agent`, `touch`
-    /// ("1"), or `hidden` ("1" while the page is out of sight).
+    /// Text the page knows: `search`, `host`, `protocol`, `hostname`, `agent`, or "1" for `touch`,
+    /// `fullscreen` and `hidden` (while the page is out of sight).
     fn info(name: [u8]) -> u32 = "host_info";
     fn take(mut out: [u8]) = "host_take";
     fn reply(json: [u8]) = "host_reply";
     fn random() -> f64 = "host_random";
+    /// Milliseconds on the clock that `app_tick` gets.
+    fn now() -> f64 = "host_now";
     fn open_url(url: [u8]) = "host_open_url";
     fn copy_text(text: [u8]) = "host_copy_text";
 
@@ -33,6 +35,8 @@ pub extern service Browser {
     fn canvas_put(px: [u32], w: i32, h: i32, x: i32, y: i32) = "host_canvas_put";
     fn canvas_fill(color: [u8], x: f64, y: f64, w: f64, h: f64) = "host_canvas_fill";
     fn canvas_stroke(color: [u8], x: f64, y: f64, w: f64, h: f64) = "host_canvas_stroke";
+    /// Fills a rectangle with corners of radius `r`.
+    fn canvas_round(color: [u8], x: f64, y: f64, w: f64, h: f64, r: f64) = "host_canvas_round";
     /// Left-aligned text on the baseline `y`.
     fn canvas_text(font: [u8], color: [u8], text: [u8], x: f64, y: f64) = "host_canvas_text";
     fn canvas_measure(font: [u8], text: [u8]) -> f64 = "host_canvas_measure";
@@ -82,6 +86,8 @@ pub extern service Browser {
     fn dom_focus(id: [u8], on: i32) = "host_dom_focus";
     /// Reports `name` events on the element with this id as `Dom` events numbered `tag`.
     fn dom_listen(id: [u8], name: [u8], tag: i32) = "host_dom_listen";
+    /// Reports what is typed into the element with this id as `KeyDown` and `KeyUp`.
+    fn dom_keys(id: [u8]) = "host_dom_keys";
     /// Calls the page's own function `name` with one number, if the page has it.
     fn page_call(name: [u8], value: f64) = "host_page_call";
 }
@@ -89,7 +95,8 @@ pub extern service Browser {
 /// What happened, as numbered by `host.js`.
 @derive(Copy, Eq)
 pub enum EventKind {
-    /// `a`, `b` are the pointer in the window, `id` the button, `data` a `Bounds`.
+    /// `a`, `b` are the pointer in the window, `id` the button (255 for none, plus 256 for a finger
+    /// or a pen), `data` a `Bounds`.
     MouseDown
     MouseUp
     PointerDown

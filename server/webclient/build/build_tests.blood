@@ -1,0 +1,17 @@
+namespace client.build
+
+test "the page settings are a module with quoted text" {
+    let page = PageSettings { bot: true, origin: "", rsa_e: "3", rsa_n: "a\"b" }
+    assert page.source() == "export default {\"bot\":true,\"origin\":\"\",\"rsa_e\":\"3\",\"rsa_n\":\"a\\\"b\"};\n"
+}
+
+test "the environment comes before the file, and an empty setting counts as none" {
+    let vars = std.sys.EnvMap.from([("LOGIN_RSAE", "7")])?
+    provide { std.sys.Env.Fixed(move vars) } {
+        let file = "LOGIN_RSAE=5\r\nLOGIN_RSAN = \"11\"\r\nSECURE_ORIGIN=\n# a note\n"
+        assert setting(file, "LOGIN_RSAE") == .Some("7")
+        assert setting(file, "LOGIN_RSAN") == .Some("11")
+        assert setting(file, "SECURE_ORIGIN") == .None
+        assert setting(file, "BUILD_MODE") == .None
+    }
+}

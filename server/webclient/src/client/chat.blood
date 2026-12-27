@@ -1,0 +1,309 @@
+namespace client
+
+/// What kinds of line the chat box has.
+pub const LINE_GAME: i32 = 0
+pub const LINE_PUBLIC_STAFF: i32 = 1
+pub const LINE_PUBLIC: i32 = 2
+pub const LINE_PRIVATE: i32 = 3
+pub const LINE_TRADE: i32 = 4
+pub const LINE_PRIVATE_INFO: i32 = 5
+pub const LINE_PRIVATE_SENT: i32 = 6
+pub const LINE_PRIVATE_STAFF: i32 = 7
+pub const LINE_DUEL: i32 = 8
+
+/// What the box that asks for a name or a message is for.
+pub const ASK_ADD_FRIEND: i32 = 1
+pub const ASK_DEL_FRIEND: i32 = 2
+pub const ASK_MESSAGE: i32 = 3
+pub const ASK_ADD_IGNORE: i32 = 4
+pub const ASK_DEL_IGNORE: i32 = 5
+
+priv const MAX_LINES: u64 = 100
+/// Longer than any message, for `rscache.pack_words`.
+priv const MAX_PACKED: u64 = 512
+priv const FULL_FRIENDS: str = "Your friendlist is full. Max of 100 for free users, and 200 for members"
+
+pub fn Client.add_line(mut c: Client, kind: i32, text: str, sender: str) {
+    if kind == LINE_GAME && c.tutorial != -1 {
+        c.tutorial_message = .Some(text.clone())
+        c.shell.click.button = 0
+    }
+    if c.chat_modal == -1 { c.redraw_chat = true }
+    c.next_line += 1
+    if c.lines.len() == MAX_LINES { let _ = c.lines.pop() ?? return }
+    c.lines.insert(0, Line { kind, sender: sender.clone(), text: text.clone(), tick: c.cast.cycle, sequence: c.next_line }) ?? return
+}
+
+/// The sender of a line without the crown before the name, and which crown that is or 0.
+pub fn sender_of(name: str) -> (str, i32) {
+    let crown: i32 = if name.starts_with("@cr1@") { 1 } else if name.starts_with("@cr2@") { 2 } else { 0 }
+    (if crown == 0 { name.clone() } else { name[5..].clone() }, crown)
+}
+
+/// The name of whoever has this hash, as it is shown.
+pub fn name_of(hash: i64) -> str { rsio.to_display_name(rsio.from_base37(hash)) }
+
+pub fn Client.own_name(c: Client) -> str { if c.me() is .Some(at) { c.cast.players.slab.items[at].name.clone() } else { "" } }
+
+/// Whether `name` is a friend's, or the player's own.
+pub fn Client.is_friend(c: Client, name: str) -> bool {
+    let low = name.lower()
+    for f in c.friends { if f.name.lower() == low { return true } }
+    low == c.own_name().lower()
+}
+
+/// Whether a line from `name` shows under a filter that is set to `mode`.
+pub fn Client.lets_through(c: Client, mode: i32, name: str) -> bool { mode == 0 || mode == 1 && c.is_friend(name) }
+
+pub fn Client.add_friend(mut c: Client, hash: i64) {
+    if hash == 0 { return }
+    if c.friends.len() >= 200 || c.friends.len() >= 100 && c.members_account != 1 {
+        c.add_line(LINE_GAME, FULL_FRIENDS, "")
+        return
+    }
+    let name = name_of(hash)
+    for f in c.friends {
+        if f.hash == hash {
+            c.add_line(LINE_GAME, "$name is already on your friend list", "")
+            return
+        }
+    }
+    if c.ignores.contains(hash) {
+        c.add_line(LINE_GAME, "Please remove $name from your ignore list first", "")
+        return
+    }
+    if name == c.own_name() { return }
+    c.friends.push(Friend { name, hash, node: 0 })
+    c.redraw_side = true
+    c.send(OUT_FRIENDLIST_ADD)
+    c.out.p8(hash)
+}
+
+pub fn Client.add_ignore(mut c: Client, hash: i64) {
+    if hash == 0 { return }
+    if c.ignores.len() >= 100 {
+        c.add_line(LINE_GAME, "Your ignore list is full. Max of 100 hit", "")
+        return
+    }
+    let name = name_of(hash)
+    if c.ignores.contains(hash) {
+        c.add_line(LINE_GAME, "$name is already on your ignore list", "")
+        return
+    }
+    for f in c.friends {
+        if f.hash == hash {
+            c.add_line(LINE_GAME, "Please remove $name from your friend list first", "")
+            return
+        }
+    }
+    c.ignores.push(hash)
+    c.redraw_side = true
+    c.send(OUT_IGNORELIST_ADD)
+    c.out.p8(hash)
+}
+
+pub fn Client.del_friend(mut c: Client, hash: i64) {
+    let before = c.friends.len()
+    if hash != 0 { c.friends.retain { f => f.hash != hash } }
+    if c.friends.len() == before { return }
+    c.redraw_side = true
+    c.send(OUT_FRIENDLIST_DEL)
+    c.out.p8(hash)
+}
+
+pub fn Client.del_ignore(mut c: Client, hash: i64) {
+    let before = c.ignores.len()
+    if hash != 0 { c.ignores.retain { h => h != hash } }
+    if c.ignores.len() == before { return }
+    c.redraw_side = true
+    c.send(OUT_IGNORELIST_DEL)
+    c.out.p8(hash)
+}
+
+pub fn Client.send_modes(mut c: Client) {
+    c.redraw_modes = true
+    c.send(OUT_CHAT_SETMODE)
+    c.out.p1(c.public_mode)
+    c.out.p1(c.private_mode)
+    c.out.p1(c.trade_mode)
+}
+
+/// A message without its bad words.
+pub fn Client.censor(c: Client, text: str) -> str { if c.words is .Some(w) { w.filter(text) } else { text.clone() } }
+
+/// A message as others see it: only the letters the game can send, in sentences, without bad words.
+pub fn Client.clean(c: Client, text: str) -> str {
+    let p = rsio.Packet.new()
+    rscache.pack_words(mut p, text, MAX_PACKED)
+    let size = p.pos
+    p.pos = 0
+    c.censor(rscache.unpack_words(mut p, size, MAX_PACKED))
+}
+
+pub fn Client.send_private(mut c: Client, to: i64, text: str) {
+    c.send(OUT_MESSAGE_PRIVATE)
+    c.out.p1(0)
+    let start = c.out.pos
+    c.out.p8(to)
+    rscache.pack_words(mut c.out, text, MAX_PACKED)
+    c.out.psize1(c.out.pos - start)
+    c.add_line(LINE_PRIVATE_SENT, c.clean(text), name_of(to))
+    if c.private_mode == 2 {
+        c.private_mode = 1
+        c.send_modes()
+    }
+}
+
+/// Says `text` in public with a colour and an effect, and returns what others see.
+pub fn Client.send_public(mut c: Client, text: str, colour: i32, effect: i32) -> str {
+    c.send(OUT_MESSAGE_PUBLIC)
+    c.out.p1(0)
+    let start = c.out.pos
+    c.out.p1(colour)
+    c.out.p1(effect)
+    rscache.pack_words(mut c.out, text, MAX_PACKED)
+    c.out.psize1(c.out.pos - start)
+    let seen = c.clean(text)
+    if c.me() is .Some(at) {
+        c.cast.players.slab.items[at].body.say(seen, colour, effect, 150)
+        let crown = if c.staff_level == 2 { "@cr2@" } else if c.staff_level == 1 { "@cr1@" } else { "" }
+        c.add_line(LINE_PUBLIC, seen, "$crown${c.own_name()}")
+    }
+    if c.public_mode == 2 {
+        c.public_mode = 3
+        c.send_modes()
+    }
+    seen
+}
+
+pub fn Body.say(mut b: Body, text: str, colour: i32, effect: i32, turns: i32) {
+    b.chat = .Some(text.clone())
+    b.chat_colour = colour
+    b.chat_effect = effect
+    b.chat_timer = turns
+}
+
+priv const SAY_COLOURS: [str; 12] = ["yellow:", "red:", "green:", "cyan:", "purple:", "white:", "flash1:", "flash2:", "flash3:", "glow1:", "glow2:", "glow3:"]
+priv const SAY_EFFECTS: [str; 5] = ["wave:", "wave2:", "shake:", "scroll:", "slide:"]
+
+/// Splits the colour and effect that a message starts with off it.
+pub fn split_style(text: str) -> (str, i32, i32) {
+    let rest = text.clone()
+    let colour: i32 = 0
+    for i in 0..SAY_COLOURS.len() {
+        if rest.lower().starts_with(SAY_COLOURS[i]) {
+            colour = i.to_i32()
+            rest = rest[SAY_COLOURS[i].len()..].clone()
+            break
+        }
+    }
+    for i in 0..SAY_EFFECTS.len() {
+        if rest.lower().starts_with(SAY_EFFECTS[i]) { return (rest[SAY_EFFECTS[i].len()..].clone(), colour, i.to_i32() + 1) }
+    }
+    (move rest, colour, 0)
+}
+
+/// Gives the keys of this turn to whatever is being typed into. Returns false when the connection was
+/// dropped on request.
+pub fn Client.typing_turn(mut c: Client) -> bool needs { webhost.Browser } {
+    c.sync_market()
+    if c.count_cycle(4, 192) { c.out.p1(232) }
+    while true {
+        let key = c.shell.poll_key()
+        if key == -1 { return true }
+        let enter = key == KEY_ENTER || key == 13
+        if c.market.is_open() {
+            if c.market.key(mut c.ui, key, c.date) is .Some(s) { c.send_search(s) }
+        } else if c.main_modal != -1 && c.main_modal == c.report_widget {
+            if key == KEY_BACK { drop_last(mut c.report_input) }
+            if is_name_key(key) && c.report_input.len() < 12 { c.report_input.push(char_text(key)) }
+        } else if c.social_open {
+            if edit(mut c.social_input, key, key >= 32 && key <= 122, 80) { c.redraw_chat = true }
+            if enter { c.finish_social() }
+        } else if c.dialog_open {
+            if edit(mut c.dialog_input, key, key >= 48 && key <= 57, 10) { c.redraw_chat = true }
+            if enter {
+                if !c.dialog_input.is_empty() { c.answer_count(std.num.parse_i64(c.dialog_input) ?? 0) }
+                c.dialog_open = false
+                c.redraw_chat = true
+            }
+        } else if c.chat_modal == -1 {
+            // A command may contain the tilde that calls a debug script.
+            let typed = key >= 32 && (key <= 122 || key <= 126 && c.chat_input.starts_with("::"))
+            if edit(mut c.chat_input, key, typed, 80) { c.redraw_chat = true }
+            if enter && !c.chat_input.is_empty() {
+                let text = c.chat_input.clone()
+                c.chat_input = ""
+                c.redraw_chat = true
+                if !c.submit_chat(text) { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn Client.answer_count(mut c: Client, count: i64) {
+    c.send(OUT_RESUME_P_COUNTDIALOG)
+    c.out.p4(if count > 0x7fff_ffff || count < -0x8000_0000 { 0 } else { count.to_i32() })
+}
+
+priv fn is_name_key(key: i32) -> bool { key >= 97 && key <= 122 || key >= 65 && key <= 90 || key >= 48 && key <= 57 || key == 32 }
+
+/// Applies a key to a line of text, and returns whether it changed.
+priv fn edit(mut text: str, key: i32, typed: bool, room: u64) -> bool {
+    if typed && text.len() < room {
+        text.push(char_text(key))
+        return true
+    }
+    if key != KEY_BACK || text.is_empty() { return false }
+    drop_last(mut text)
+    true
+}
+
+priv fn Client.finish_social(mut c: Client) {
+    c.social_open = false
+    c.redraw_chat = true
+    let hash = rsio.to_base37(c.social_input)
+    match c.social_kind {
+        ASK_ADD_FRIEND => c.add_friend(hash)
+        ASK_DEL_FRIEND => c.del_friend(hash)
+        ASK_MESSAGE => {
+            if !c.social_input.is_empty() {
+                let text = c.social_input.clone()
+                c.send_private(c.social_hash, text)
+                c.social_input = c.clean(text)
+            }
+        }
+        ASK_ADD_IGNORE => c.add_ignore(hash)
+        ASK_DEL_IGNORE => c.del_ignore(hash)
+        _ => {}
+    }
+}
+
+/// Sends a line typed into the chat box, or does what it commands.
+priv fn Client.submit_chat(mut c: Client, text: str) -> bool needs { webhost.Browser } {
+    if c.staff_level == 2 {
+        if text == "::clientdrop" {
+            c.lose_connection()
+            return false
+        }
+        if text == "::prefetchmusic" { for i in 0..c.demand.count(2) { c.demand.prefetch_priority(MIDIS, i, 1) } }
+        if text == "::lag" { webhost.log("loop-cycle:${c.cast.cycle} draw-cycle:${c.draw_cycle} ptype:${c.ptype} psize:${c.psize} fps:${c.shell.fps}") }
+    }
+    if text == "::fpson" {
+        c.show_fps = true
+    } else if text == "::fpsoff" {
+        c.show_fps = false
+    } else if text.starts_with("::fps ") {
+        let fps = std.num.parse_u64(text[6..].trim()) ?? 50
+        c.shell.target_fps = if fps == 0 || fps > 50 { 50 } else { fps.to_i32() }
+    } else if text.starts_with("::") {
+        c.send(OUT_CLIENT_CHEAT)
+        c.out.p1(text.len().to_i32() - 1)
+        c.out.pjstr(text[2..])
+    } else {
+        let (said, colour, effect) = split_style(text)
+        let _ = c.send_public(said, colour, effect)
+    }
+    true
+}

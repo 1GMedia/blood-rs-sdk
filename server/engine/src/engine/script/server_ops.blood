@@ -1,0 +1,189 @@
+// Commands about the world and its map.
+
+namespace engine
+
+/// The most tiles `map_findsquare` picks from, which are the ones furthest west.
+priv const MOST_SQUARES: u64 = 100
+
+/// Nothing past this many tiles from a tile is on the map.
+priv const MAP_SIZE: i32 = 16384
+
+/// Runs the world command `op`. False when it is none.
+pub fn World.run_server_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    let cache = d.cache
+    match op {
+        engine.op.MAP_BOOT => {
+            if w.boot_id == 0 { w.boot_id = (std.time.wall_ns() / 1_000_000_000 % 0x8000_0000).to_i32() }
+            s.push_int(w.boot_id)
+        }
+        engine.op.MAP_CLOCK => s.push_int(w.tick)
+        engine.op.MAP_MEMBERS => s.push_bool(d.config.node.members)
+        engine.op.MAP_LIVE => s.push_bool(d.config.node.production)
+        engine.op.MAP_PLAYERCOUNT => {
+            let (a, b) = s.pop2()
+            let from = check_coord(a)?
+            s.push_int(w.count_players(from, check_coord(b)?))
+        }
+        engine.op.PLAYERCOUNT => s.push_int(w.player_count())
+        engine.op.INZONE => {
+            let (a, b, c) = s.pop3()
+            let from = check_coord(a)?
+            let to = check_coord(b)?
+            let at = check_coord(c)?
+            s.push_bool(at.x >= from.x && at.x <= to.x && at.level >= from.level && at.level <= to.level && at.z >= from.z && at.z <= to.z)
+        }
+        engine.op.LINEOFWALK | engine.op.LINEOFSIGHT => {
+            let (a, b) = s.pop2()
+            let from = check_coord(a)?
+            let to = check_coord(b)?
+            let clear = from.level == to.level && w.is_open_to_all(to.x, to.z)
+            s.push_bool(clear && (if op == engine.op.LINEOFWALK {
+                w.ground.is_line_of_walk(from.level, from.x, from.z, to.x, to.z)
+            } else {
+                w.ground.is_line_of_sight(from.level, from.x, from.z, to.x, to.z)
+            }))
+        }
+        engine.op.SPOTANIM_MAP => {
+            let (spotanim, coord, height, delay) = s.pop4()
+            let at = check_coord(coord)?
+            w.ground.animate_tile(at, check_spotanim(cache, spotanim)?, height, delay)
+        }
+        engine.op.DISTANCE => {
+            let (a, b) = s.pop2()
+            let from = check_coord(a)?
+            let to = check_coord(b)?
+            s.push_int(square_distance(from.x, from.z, to.x, to.z))
+        }
+        engine.op.MOVECOORD => {
+            let (coord, x, y, z) = s.pop4()
+            s.push_int(move_coord(check_coord(coord)?, x, y, z))
+        }
+        engine.op.SEQLENGTH => s.push_int(check_seq(cache, s.pop_int())?.duration)
+        engine.op.COORDX => s.push_int(check_coord(s.pop_int())?.x)
+        engine.op.COORDY => s.push_int(check_coord(s.pop_int())?.level)
+        engine.op.COORDZ => s.push_int(check_coord(s.pop_int())?.z)
+        engine.op.MAP_BLOCKED => {
+            let at = check_coord(s.pop_int())?
+            s.push_bool(!w.is_open_to_all(at.x, at.z) || w.is_blocked(at))
+        }
+        engine.op.MAP_INDOORS => {
+            let at = check_coord(s.pop_int())?
+            s.push_bool(w.ground.collision.is_flagged(at.x, at.z, at.level, routefinder.flag.ROOF))
+        }
+        // Whoever puts the script in the world's queue takes the delay from its stack.
+        engine.op.WORLD_DELAY => s.execution = .WorldSuspended
+        engine.op.PROJANIM_PL | engine.op.PROJANIM_NPC | engine.op.PROJANIM_MAP => w.launch_projectile(cache, op, mut s)?
+        engine.op.MAP_LOCADDUNSAFE => {
+            let at = check_coord(s.pop_int())?
+            s.push_bool(w.has_solid_loc(cache, at, false)?)
+        }
+        engine.op.MAP_LOC => {
+            let at = check_coord(s.pop_int())?
+            s.push_bool(w.has_solid_loc(cache, at, true)?)
+        }
+        engine.op.MAP_FINDSQUARE => w.find_square(mut s)?
+        engine.op.MAP_MULTIWAY => s.push_bool(w.ground.is_multiway(Coord.unpack(s.pop_int())))
+        engine.op.MIDI_LENGTH => s.push_int(cache.midis.ticks(s.pop_int()))
+        _ => return false
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn move_coord(from: Coord, x: i32, y: i32, z: i32) -> i32 { Coord { level: from.level + y, x: from.x + x, z: from.z + z }.pack() }
+
+/// Whether this world has the tile: a free world lacks the members' part of the map.
+priv fn World.is_open_to_all(w: World, x: i32, z: i32) -> bool { w.ground.rules.members || w.ground.is_free(x, z) }
+
+priv fn World.is_blocked(w: World, at: Coord) -> bool { w.ground.collision.is_flagged(at.x, at.z, at.level, routefinder.flag.WALK_BLOCKED) }
+
+/// How many players are in a rectangle, on the level of `from`.
+priv fn World.count_players(w: World, from: Coord, to: Coord) -> i32 {
+    let n = 0i32
+    for x in (from.x >> 3)..(to.x + 7 >> 3) + 1 {
+        for z in (from.z >> 3)..(to.z + 7 >> 3) + 1 {
+            let .Some(zone) = w.ground.zone(zone_index(Coord { level: from.level, x: x << 3, z: z << 3 })) else { continue }
+            for slot in zone.players {
+                let who = w.players[slot.to_u64()]
+                let at = who.mob.at
+                if who.is_valid() && at.x >= from.x && at.x <= to.x && at.z >= from.z && at.z <= to.z { n += 1 }
+            }
+        }
+    }
+    n
+}
+
+priv fn World.launch_projectile(mut w: World, cache: rscache.Cache, op: i32, mut s: ScriptState) fails { ScriptFault } {
+    let a = s.pop_ints(9)
+    // The order of the checks decides what the error says.
+    if op == engine.op.PROJANIM_MAP { let _ = check_spotanim(cache, a[2])? }
+    let from = check_coord(a[0])?
+    let (to, target) = match op {
+        engine.op.PROJANIM_MAP => (check_coord(a[1])?, 0i32)
+        engine.op.PROJANIM_PL => {
+            let _ = check_spotanim(cache, a[2])?
+            let .Some(p) = w.player_by_uid(a[1]) else { fail ScriptFault { why: "attempted to use invalid player uid: ${a[1]}" } }
+            (w.players[p].mob.at, -w.players[p].slot - 1)
+        }
+        _ => {
+            let _ = check_spotanim(cache, a[2])?
+            let .Some(n) = w.npc_at(a[1] & 0xffff) else { fail ScriptFault { why: "attempted to use invalid npc uid: ${a[1]}" } }
+            (w.npcs[n].mob.at, w.npcs[n].nid + 1)
+        }
+    }
+    let projectile: ZoneMessage = .MapProjAnim {
+        x: from.x, z: from.z, to_x: to.x, to_z: to.z, target, spotanim: a[2]
+        from_height: a[3], to_height: a[4], start_delay: a[5], end_delay: a[6], peak: a[7], arc: a[8]
+    }
+    w.ground.shoot(from, projectile)
+}
+
+/// Whether a loc that can be used covers a tile. With `there`, only locs that are in the world as
+/// they are now count. Otherwise those that were or will be there do too, except walls.
+priv fn World.has_solid_loc(w: World, cache: rscache.Cache, at: Coord, there: bool) -> bool fails { ScriptFault } {
+    // A big loc can reach over from the zones to the west and south.
+    for (dx, dz) in [(-8i32, -8i32), (-8, 0), (0, -8), (0, 0)] {
+        let .Some(zone) = w.ground.zone(zone_index(Coord { level: at.level, x: at.x + dx, z: at.z + dz })) else { continue }
+        for key in zone.locs {
+            let .Some(l) = w.ground.loc(key) else { continue }
+            if there && !l.active { continue }
+            let is_usable = check_loc(cache, l.look.kind)?.active == 1
+            if !there {
+                let was_usable = check_loc(cache, l.base.kind)?.active == 1
+                if !is_usable && !was_usable || !l.active && l.layer() is .Some(.Wall) { continue }
+            } else if !is_usable {
+                continue
+            }
+            let turned = l.look.angle % 2 == 1
+            let (width, length) = if turned { (l.length, l.width) } else { (l.width, l.length) }
+            if at.x >= l.at.x && at.x < l.at.x + width && at.z >= l.at.z && at.z < l.at.z + length { return true }
+        }
+    }
+    false
+}
+
+/// Picks a random free tile between two distances from another, or gives that one back. With a line
+/// of walk or sight, only tiles that have one to it count.
+priv fn World.find_square(mut w: World, mut s: ScriptState) needs { std.sys.Random } fails { ScriptFault } {
+    let (coord, low, high, line) = s.pop4()
+    if low < 0 || high < 0 { fail ScriptFault { why: "An input number was negative." } }
+    let _ = check_range(line, 0, 2, "FindSquare")?
+    let from = check_coord(coord)?
+    let reach = std.num.min(high, MAP_SIZE)
+    let found: Vec<i32> = []
+    for x in from.x - reach..from.x + reach + 1 {
+        for z in from.z - reach..from.z + reach + 1 {
+            if square_distance(x, z, from.x, from.z) < low { continue }
+            if !w.is_open_to_all(x, z) || w.is_blocked(Coord { level: from.level, x, z }) { continue }
+            let clear = match line {
+                0 => w.ground.is_line_of_walk(from.level, x, z, from.x, from.z)
+                1 => w.ground.is_line_of_sight(from.level, x, z, from.x, from.z)
+                _ => true
+            }
+            if clear { found.push(Coord { level: from.level, x, z }.pack()) }
+            if found.len() >= MOST_SQUARES { break }
+        }
+        if found.len() >= MOST_SQUARES { break }
+    }
+    s.push_int(if found.is_empty() { coord } else { found[w.dice.below(found.len().to_i32()).to_u64()] })
+}

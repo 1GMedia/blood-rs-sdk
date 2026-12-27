@@ -1,0 +1,183 @@
+namespace client
+
+// The state as text, in columns.
+
+priv const KEY_SKILLS: [str; 7] = ["Hitpoints", "Attack", "Strength", "Defence", "Magic", "Ranged", "Prayer"]
+
+/// `text` with spaces after it up to `width`.
+priv fn left(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(' '))
+    out
+}
+
+/// A number with a comma between every three digits.
+priv fn grouped(n: i32) -> str {
+    let digits = "${n.to_i64().abs()}"
+    let out = if n < 0 { "-" } else { "" }
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// The options in brackets, or nothing.
+priv fn listed(options: [str]) -> str {
+    if options.is_empty() { return "" }
+    let all = std.text.join(options.to_vec(), ",")
+    "[$all]"
+}
+
+/// A heading and up to `most` of `rows`, saying how many are left out.
+priv fn section(mut out: Vec<str>, title: str, rows: [str], most: u64) {
+    out.push("--- $title ---")
+    if rows.is_empty() { out.push("None") }
+    for i in 0..std.num.min(rows.len(), most) { out.push(rows[i].clone()) }
+    if rows.len() > most { out.push("... +${rows.len() - most} more") }
+    out.push("")
+}
+
+priv fn trade_rows(mut out: Vec<str>, title: str, items: [sdk.TradeItem]) {
+    out.push(title.clone())
+    if items.is_empty() { out.push("  Nothing") }
+    for i in items { out.push("  [${i.slot}] ${i.name} x${i.count}") }
+}
+
+priv fn shop_rows(mut out: Vec<str>, title: str, items: [sdk.ShopItem]) {
+    out.push("")
+    out.push(title.clone())
+    if items.is_empty() { out.push("  None") }
+    for i in 0..std.num.min(items.len(), 10) {
+        let slot = left("[${items[i].slot}]", 4)
+        let name = left(items[i].name, 18)
+        out.push("  $slot $name x${items[i].count}")
+    }
+    if items.len() > 10 { out.push("  ... +${items.len() - 10} more") }
+}
+
+pub fn state_text(s: sdk.WorldState) -> str {
+    let out: Vec<str> = ["=== BOT SDK STATE ===", "Tick: ${s.tick}  In Game: ${s.in_game}", ""]
+    if s.player is .Some(p) {
+        out.push("--- PLAYER ---")
+        out.push("${p.name} (Combat ${p.combat_level})")
+        out.push("Pos: (${p.world_x}, ${p.world_z})  Level: ${p.level}")
+        out.push("Run: ${p.run_energy}%  Weight: ${p.run_weight}kg")
+        if p.is_dead {
+            let tick = if p.last_death_tick is .Some(t) { "$t" } else { "?" }
+            out.push("Status: DEAD  Life: ${p.life_id}  Death tick: $tick")
+        } else if p.respawn_count > 0 {
+            out.push("Life: ${p.life_id}  Respawns observed: ${p.respawn_count}")
+        }
+        out.push("")
+    }
+    out.push("--- KEY STATS ---")
+    for name in KEY_SKILLS {
+        let .Some(skill) = s.skill(name) else { continue }
+        let label = left(name, 10)
+        let level = right("${skill.level}", 2)
+        let base = left("${skill.base_level}", 2)
+        let xp = right(grouped(skill.experience), 10)
+        out.push("$label $level/$base $xp xp")
+    }
+    out.push("")
+
+    out.push("--- INVENTORY ---")
+    if s.inventory.is_empty() { out.push("Empty") }
+    let counts: Vec<(str, i64)> = []
+    for item in s.inventory {
+        let at: u64 = 0
+        while at < counts.len() && counts[at].0 != item.name { at += 1 }
+        if at == counts.len() { counts.push((item.name.clone(), 0)) }
+        counts[at].1 += item.count.to_i64()
+    }
+    for (name, count) in counts {
+        let label = left(name, 20)
+        out.push("$label x$count")
+    }
+    out.push("")
+
+    let npcs: Vec<str> = []
+    for n in s.nearby_npcs {
+        let name = left(n.name, 16)
+        let level = if n.combat_level > 0 { right("${n.combat_level}", 2) } else { "" }
+        level = if level.is_empty() { "    " } else { "Lv$level" }
+        let hp = "  ?/?"
+        if n.hp is .Some(now) && n.max_hp is .Some(most) {
+            hp = right("$now", 2)
+            hp.push("/")
+            hp.push(left("$most", 2))
+        }
+        let away = right("${n.distance}t", 3)
+        npcs.push("$name $level $hp $away ${listed([o.text.clone() for o in n.options_with_index])}")
+    }
+    section(mut out, "NEARBY NPCS", npcs, 5)
+
+    let people: Vec<str> = []
+    for p in s.nearby_players {
+        let name = left(p.name, 12)
+        let level = right("${p.combat_level}", 3)
+        people.push("$name Cb$level ${p.distance}t")
+    }
+    section(mut out, "NEARBY PLAYERS", people, 5)
+
+    let locs: Vec<str> = []
+    for l in s.nearby_locs {
+        let name = left(l.name, 16)
+        let place = left("(${l.x},${l.z})", 12)
+        let away = right("${l.distance}t", 3)
+        locs.push("$name $place $away ${listed(l.options)}")
+    }
+    section(mut out, "NEARBY OBJECTS", locs, 8)
+
+    let ground: Vec<str> = []
+    for g in s.ground_items {
+        let name = left(g.name, 20)
+        let count = left("${g.count}", 4)
+        ground.push("$name x$count ${g.distance}t")
+    }
+    section(mut out, "GROUND ITEMS", ground, 5)
+
+    let messages: Vec<str> = []
+    for m in s.game_messages[s.game_messages.len().saturating_sub(10)..] {
+        let text = bridge.strip_codes(m.text, false)
+        messages.push(if m.sender.is_empty() { move text } else { "${m.sender}: $text" })
+    }
+    section(mut out, "RECENT MESSAGES", messages, 10)
+
+    let dialogs: Vec<str> = []
+    for i in 0..std.num.min(s.recent_dialogs.len(), 5) {
+        let (text, cut) = bridge.cut_text(std.text.join(s.recent_dialogs[i].text, " | "), 80)
+        dialogs.push("[tick ${s.recent_dialogs[i].tick}] $text${if cut { "..." } else { "" }}")
+    }
+    section(mut out, "RECENT DIALOGS", dialogs, 5)
+
+    if s.menu_actions.len() > 1 {
+        out.push("--- AVAILABLE ACTIONS ---")
+        for i in 0..std.num.min(s.menu_actions.len(), 8) { out.push("${i + 1}. ${bridge.strip_codes(s.menu_actions[i].option, false)}") }
+        if s.menu_actions.len() > 8 { out.push("... and ${s.menu_actions.len() - 8} more") }
+    }
+    if s.shop.is_open {
+        out.push("")
+        out.push("--- SHOP OPEN ---")
+        out.push("Title: ${s.shop.title}")
+        shop_rows(mut out, "Shop Items (Buy):", s.shop.shop_items)
+        shop_rows(mut out, "Your Items (Sell):", s.shop.player_items)
+    }
+    if s.trade is .Some(t) && t.is_open {
+        out.push("")
+        out.push("--- TRADE OPEN (${if t.screen == .Some(.Confirm) { "confirm" } else { "offer" }} screen) ---")
+        out.push("Partner: ${t.partner ?? "Unknown"}")
+        if t.my_accepted { out.push("You have accepted - waiting for partner.") }
+        if t.partner_accepted { out.push("Partner has accepted.") }
+        trade_rows(mut out, "Your Offer:", t.my_offer)
+        trade_rows(mut out, "Their Offer:", t.their_offer)
+    }
+    std.text.join(out, "\n")
+}

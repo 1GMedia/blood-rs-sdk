@@ -1,0 +1,251 @@
+namespace client
+
+// The panel under the game that shows what a bot sees and does, and the page's connection to the
+// gateway, over which SDK programs play.
+
+/// The element that holds all of it.
+pub const OVERLAY: str = "bot-sdk-overlay"
+/// Where the page wants it, if it says.
+priv const PLACE: str = "sdk-panel-container"
+priv const STATE: str = "bot-sdk-content"
+priv const ACTIONS: str = "bot-sdk-actions"
+/// How long to wait before dialling the gateway again, in milliseconds.
+priv const REDIAL: f64 = 3000.0
+/// How long after an action the page's icon shows that the bot is busy, and how often it is set.
+priv const BUSY: f64 = 8000.0
+priv const ICON_EVERY: f64 = 500.0
+priv const MAX_ACTIONS: u64 = 50
+
+/// Tags of the overlay's own page events.
+priv const ON_LOG: i32 = 9000
+priv const ON_SWITCH: i32 = 9001
+priv const ON_CLEAR: i32 = 9002
+priv const ON_COPY: i32 = 9003
+priv const ON_CLOSE: i32 = 9004
+priv const ON_GRAB: i32 = 9005
+
+pub struct Bot {
+    pub gateway: bridge.Gateway
+    warnings: bridge.Warnings
+    packets: PacketLog = PacketLog {}
+    /// The connection to the gateway, or 0.
+    socket: i32 = 0
+    /// When to dial again, or 0.
+    dial_at: f64 = 0.0
+    /// Another session took over, so this one stays off the gateway.
+    replaced: bool = false
+    busy_until: f64 = 0.0
+    icon_at: f64 = 0.0
+    visible: bool = true
+    /// The state as it is shown.
+    shown: str = ""
+    /// What the bot did, newest first.
+    actions: Vec<str> = []
+}
+
+/// Shows the bot tools after a login, if the page has them, and starts them the first time.
+pub fn Client.bot_login(mut c: Client) needs { webhost.Browser } {
+    if !c.setup.bot { return }
+    if std.mem.take(mut c.bot) is .Some(b) {
+        let bot = b
+        bot.visible = true
+        webhost.Browser.dom_style(OVERLAY, "display", "block")
+        c.bot = .Some(bot)
+        return
+    }
+    let bot = Bot { gateway: bridge.Gateway.new(), warnings: bridge.Warnings.new() }
+    bot.gateway.watched = true
+    add_overlay()
+    bot.dial()
+    c.bot = .Some(bot)
+}
+
+pub fn Client.bot_hide(mut c: Client) needs { webhost.Browser } {
+    let .Some(b) = std.mem.take(mut c.bot) else { return }
+    let bot = b
+    bot.visible = false
+    webhost.Browser.dom_style(OVERLAY, "display", "none")
+    c.bot = .Some(bot)
+}
+
+/// Tells programs about a turn of the server. The state leaves with the next [[Client.bot_frame]].
+pub fn Client.bot_turn(mut c: Client) {
+    let .Some(b) = std.mem.take(mut c.bot) else { return }
+    let bot = b
+    bot.gateway.on_tick(mut c, ())
+    c.bot = .Some(bot)
+}
+
+/// Shows the state and moves the bot's actions on. Call it for each frame of the game.
+pub fn Client.bot_frame(mut c: Client) needs { webhost.Browser } {
+    let .Some(b) = std.mem.take(mut c.bot) else { return }
+    let bot = b
+    if bot.visible {
+        // Nothing on the panel says what can be reached, and finding out takes long.
+        c.watch.skip_reach = true
+        let text = state_text(c.bot_state(bot.gateway.tick, false))
+        c.watch.skip_reach = false
+        if text != bot.shown {
+            webhost.Browser.dom_text(STATE, text)
+            bot.shown = move text
+        }
+    }
+    bot.gateway.on_cycle(mut c, (), webhost.Browser.now().to_i64())
+    for target in std.mem.take(mut c.unreachable) { if bot.warnings.unreachable(target, c.now.to_i64()) is .Some(line) { webhost.warn(line) } }
+    bot.flush(c.date)
+    c.bot = .Some(bot)
+}
+
+/// Does what is due whether or not a game is on.
+pub fn Client.bot_clock(mut c: Client) needs { webhost.Browser } {
+    let .Some(b) = std.mem.take(mut c.bot) else { return }
+    let bot = b
+    if bot.dial_at != 0.0 && c.now >= bot.dial_at { bot.dial() }
+    if c.now >= bot.icon_at {
+        bot.icon_at = c.now + ICON_EVERY
+        webhost.Browser.page_call("setFaviconActive", if c.now < bot.busy_until { 1.0 } else { 0.0 })
+    }
+    bot.packets.clock(c.now)
+    c.bot = .Some(bot)
+}
+
+/// Takes an event of the page, and returns whether it was for the bot tools.
+pub fn Client.bot_event(mut c: Client, kind: webhost.EventKind, id: i32, a: f64, b: f64, data: [u8]) -> bool needs { webhost.Browser } {
+    let .Some(taken) = std.mem.take(mut c.bot) else { return false }
+    let bot = taken
+    let leave = false
+    let mine = match kind {
+        .SocketOpen | .SocketData | .SocketClose => bot.socket != 0 && id == bot.socket
+        .Dom => id >= ON_LOG && id <= ON_GRAB
+        .WindowMove => {
+            bot.packets.drag(a, b)
+            false
+        }
+        .WindowUp => {
+            bot.packets.held = .None
+            false
+        }
+        _ => false
+    }
+    if mine {
+        match kind {
+            .SocketOpen => c.introduce(mut bot)
+            .SocketData => leave = c.hear(mut bot, std.text.from_utf8_lossy(data))
+            .SocketClose => {
+                bot.socket = 0
+                bot.gateway.on_closed()
+                if !bot.replaced { bot.dial_at = c.now + REDIAL }
+            }
+            _ => match id {
+                ON_LOG | ON_CLOSE => bot.packets.toggle_panel()
+                ON_SWITCH => {
+                    let on = !bot.packets.on
+                    bot.packets.set(on)
+                }
+                ON_CLEAR => bot.packets.clear()
+                ON_COPY => bot.packets.copy_all(c.now)
+                _ => { bot.packets.held = .Some((a - bot.packets.left, b - bot.packets.top)) }
+            }
+        }
+        bot.flush(c.date)
+    }
+    c.bot = .Some(bot)
+    if leave { c.logout() }
+    mine
+}
+
+/// Registers with the gateway under the name that is playing. The page's own address may name
+/// another, as anyone can type a different one into the login screen.
+priv fn Client.introduce(c: Client, mut bot: Bot) {
+    let (name, password) = (c.login.user.clone(), c.login.pass.clone())
+    if name.is_empty() || password.is_empty() {
+        name = webhost.query_value(c.setup.query, "bot") ?? ""
+        if name.is_empty() { name = "default" }
+        password = webhost.query_value(c.setup.query, "password") ?? ""
+    }
+    bot.gateway.on_connected(name, password, "$name-${c.date.to_i64()}", c.setup.max_message)
+}
+
+/// Takes a message from the gateway, and returns whether it asks to log out.
+priv fn Client.hear(mut c: Client, mut bot: Bot, text: str) -> bool needs { webhost.Browser } {
+    match bot.gateway.on_message(text, webhost.Browser.now().to_i64()) {
+        .Nothing => {}
+        .Queued => {
+            bot.busy_until = c.now + BUSY
+            // A bot that acts is not idle.
+            c.shell.last_input = c.now
+        }
+        .Unreadable => webhost.warn("bad message from the gateway")
+        .Screenshot { id } => bot.gateway.show(id, webhost.canvas_png())
+        .Leave { reason } => {
+            webhost.warn("the gateway asks to log out: $reason")
+            bot.replaced = true
+            return true
+        }
+    }
+    false
+}
+
+priv fn Bot.dial(mut b: Bot) needs { webhost.Browser } {
+    b.dial_at = 0.0
+    let scheme = if webhost.info("protocol") == "https:" { "wss" } else { "ws" }
+    let host = webhost.info("host")
+    b.socket = webhost.Browser.socket_open("$scheme://$host/gateway", "")
+}
+
+/// Sends what the gateway should hear, and shows what happened to actions. The date is in
+/// milliseconds since 1970.
+priv fn Bot.flush(mut b: Bot, date: f64) needs { webhost.Browser } {
+    for line in std.mem.take(mut b.gateway.out) { let _ = webhost.Browser.socket_send_text(b.socket, line) }
+    if b.gateway.news.is_empty() { return }
+    let at = clock_text(date)
+    for n in std.mem.take(mut b.gateway.news) {
+        b.actions.insert(0, "[$at] ${n.what}: ${n.detail}") ?? return
+        b.actions.truncate(MAX_ACTIONS)
+    }
+    webhost.Browser.dom_text(ACTIONS, std.text.join(b.actions, "\n"))
+}
+
+/// The time of day where the page is.
+priv fn clock_text(date: f64) -> str needs { webhost.Browser } {
+    let behind = std.num.parse_i64(webhost.info("zone")) ?? 0
+    time_of_day(date.to_i64() / 1000 - behind.saturating_mul(60))
+}
+
+/// `seconds` as hours, minutes and seconds of a day.
+priv fn time_of_day(seconds: i64) -> str {
+    let s = (seconds % 86400 + 86400) % 86400
+    "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv const PANELS: str = """
+    <div id="bot-sdk-overlay" style="width: 100%; max-width: 700px; display: flex; flex-direction: column; background: rgba(0, 0, 0, 0.85); font-family: 'Consolas', 'Monaco', monospace; font-size: 11px; color: #04A800; overflow: hidden; margin-top: 10px;">
+        <style>.dark-scrollbar { scrollbar-width: none; } .dark-scrollbar::-webkit-scrollbar { display: none; }</style>
+        <div style="display: flex; flex-direction: row; flex: 1; min-height: 0;">
+            <div style="flex: 1; display: flex; flex-direction: column; min-width: 0; border-right: 1px solid rgba(4, 168, 0, 0.3);">
+                <div style="padding: 4px 10px; background: rgba(4, 168, 0, 0.15); font-weight: bold; font-size: 10px;">WORLD STATE</div>
+                <pre id="bot-sdk-content" class="dark-scrollbar" style="margin: 0; padding: 10px; overflow-y: auto; overflow-x: hidden; max-height: 350px; white-space: pre-wrap; word-break: break-word; tab-size: 4; flex: 1;"></pre>
+            </div>
+            <div style="flex: 1; display: flex; flex-direction: column; min-width: 0;">
+                <div style="padding: 4px 10px; background: rgba(255, 215, 0, 0.15); font-weight: bold; font-size: 10px; color: #FFD700; position: relative;">
+                    SDK ACTIONS
+                    <button id="bot-packets" style="position: absolute; right: 10px; top: 50%; transform: translateY(-50%); background: none; border: 1px solid #04A800; color: #04A800; cursor: pointer; padding: 2px 8px; font-size: 10px;">PKT</button>
+                </div>
+                <pre id="bot-sdk-actions" class="dark-scrollbar" style="margin: 0; padding: 10px; overflow-y: auto; overflow-x: hidden; max-height: 350px; white-space: pre-wrap; word-break: break-word; color: #FFD700; font-size: 10px; flex: 1; text-align: left;"></pre>
+            </div>
+        </div>
+    </div>
+    """
+
+priv const WELCOME: str = "Download the SDK to get started:\ngithub.com/MaxBittker/rs-sdk\n\n(waiting for SDK actions...)"
+
+priv fn add_overlay() needs { webhost.Browser } {
+    webhost.Browser.dom_append(PLACE, PANELS)
+    webhost.Browser.dom_text(ACTIONS, WELCOME)
+    webhost.Browser.dom_append("", PACKET_PANEL)
+    webhost.Browser.dom_text(PACKETS, HOW_TO)
+    for (id, tag) in [("bot-packets", ON_LOG), ("pkt-toggle", ON_SWITCH), ("pkt-clear", ON_CLEAR), ("pkt-copy", ON_COPY), ("pkt-close", ON_CLOSE)] { webhost.Browser.dom_listen(id, "click", tag) }
+    webhost.Browser.dom_listen("bot-packet-header", "mousedown", ON_GRAB)
+}

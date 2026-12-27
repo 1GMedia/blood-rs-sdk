@@ -129,6 +129,34 @@ test "saves: older versions count their ticks at the old speed" {
     assert older.playtime_ms == 3_000_000 && older.level_playtime_ms[MINING] == 0
 }
 
+test "saves: a playtime that cannot be is refused, and a boosted level loads as the base level" {
+    let game = sample_game()
+    for ms in [-1i64, 9_007_199_254_740_992] {
+        let p = SavedPlayer.fresh()
+        p.playtime_ms = ms
+        assert (try read_save(write_save(p), game.invs, game.varps)) is .Err(_)
+        p.playtime_ms = 0
+        p.level_playtime_ms[MINING] = ms
+        assert (try read_save(write_save(p), game.invs, game.varps)) is .Err(_)
+    }
+    let p = SavedPlayer.fresh()
+    p.levels[MINING] = 99
+    p.levels[HITPOINTS] = 4
+    let back = read_save(write_save(p), game.invs, game.varps)?
+    assert back.levels[MINING] == 1 && back.levels[HITPOINTS] == 4
+}
+
+test "the experience a level needs follows the game's own curve" {
+    let sum = 0i32
+    for level in 2i32..100 {
+        let before = level - 1
+        sum += (before.to_f64() + std.f64.pow(2.0, before.to_f64() / 10.0) * 300.0).to_i32()
+        let need = sum / 4 * 10
+        assert xp_of_level(level) == need && level_of_xp(need) == level && level_of_xp(need - 1) == before
+    }
+    assert level_of_xp(2_000_000_000) == 99
+}
+
 priv fn gain(mut p: SavedPlayer, stat: u64, xp: i32) {
     p.xp[stat] += xp
     let level = level_of_xp(p.xp[stat])

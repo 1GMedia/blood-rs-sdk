@@ -1,0 +1,75 @@
+namespace client
+
+/// Whether body part kit `k` can be chosen for `part` of the character.
+pub fn Client.fits(c: Client, k: i32, part: i32) -> bool {
+    let kit: view IdkType = c.cast.lib.kinds.idks.at(k)
+    !kit.disable && kit.part == part + if c.design_male { 0 } else { 7 }
+}
+
+/// Starts with the first body part of each sort.
+pub fn Client.check_design(mut c: Client) {
+    c.design_redraw = true
+    for part in 0..7u64 {
+        let first: i32 = -1
+        for k in 0..c.cast.lib.kinds.idks.rows.len().to_i32() {
+            if c.fits(k, part.to_i32()) {
+                first = k
+                break
+            }
+        }
+        c.design_parts[part] = first
+    }
+}
+
+/// Shows the next body part of this sort, or the one before.
+pub fn Client.change_part(mut c: Client, part: i32, forward: bool) {
+    let kit = c.design_parts[part.to_u64()]
+    if kit == -1 { return }
+    let count = c.cast.lib.kinds.idks.rows.len().to_i32()
+    for _ in 0..count {
+        kit = (kit + if forward { 1 } else { count - 1 }) % count
+        if c.fits(kit, part) {
+            c.design_parts[part.to_u64()] = kit
+            c.design_redraw = true
+            return
+        }
+    }
+}
+
+pub fn Client.change_colour(mut c: Client, part: u64, forward: bool) {
+    let count = COLOUR_COUNTS[part]
+    c.design_colours[part] = (c.design_colours[part] + if forward { 1 } else { count - 1 }) % count
+    c.design_redraw = true
+}
+
+pub fn Client.send_design(mut c: Client) {
+    c.send(OUT_IDK_SAVEDESIGN)
+    c.out.p1(if c.design_male { 0 } else { 1 })
+    for kit in c.design_parts { c.out.p1(kit) }
+    for colour in c.design_colours { c.out.p1(colour) }
+}
+
+/// Puts the character that is being designed in component `id`, turning.
+pub fn Client.show_design(mut c: Client, id: i32) {
+    let at = id.to_u64()
+    c.ui.all.rows[at].xan = 150
+    c.ui.all.rows[at].yan = (std.f64.sin(c.cast.cycle.to_f64() / 40.0) * 256.0).to_i32() & 0x7ff
+    if !c.design_redraw { return }
+    let ready = true
+    for kit in c.design_parts { if kit >= 0 && !c.cast.lib.kinds.idks.at(kit).ready(mut c.cast.lib.files) { ready = false } }
+    if !ready { return }
+    c.design_redraw = false
+    let parts: Vec<Model> = []
+    for kit in c.design_parts { if kit >= 0 { push_some(mut parts, c.cast.lib.kinds.idks.at(kit).model(mut c.cast.lib.files)) } }
+    let m = Model.join(parts)
+    for i in 0..5 { m.dye(i, c.design_colours[i]) }
+    m.gather_labels()
+    if c.me() is .Some(me) {
+        let stance = c.cast.lib.kinds.seqs.at(c.cast.players.slab.items[me].body.readyanim).frame(0)
+        if stance != -1 { m.pose(c.cast.lib.frames, c.r, stance) }
+    }
+    m.light(64, 850, -30, -50, -30)
+    let made = ModelRef { kind: MODEL_MADE }
+    c.ui.all.rows[at].model = made
+    c.cast.lib.set_widget_model(made, move m)
+}

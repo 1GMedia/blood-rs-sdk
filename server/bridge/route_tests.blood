@@ -1,0 +1,202 @@
+namespace bridge
+
+/// The generator the reference values were made with.
+@overflow(wrap)
+priv fn rnd(mut seed: u32, n: u32) -> i32 {
+    seed = seed * 1_103_515_245 + 12_345
+    ((seed >> 16) % n).to_i32()
+}
+
+@overflow(wrap)
+priv fn mix(mut h: i32, v: i32) { h = h * 31 + v }
+
+priv fn random_map(mut seed: u32) -> CollisionMap {
+    let map = CollisionMap.new()
+    for _ in 0..500 {
+        let x = 1 + rnd(mut seed, 102)
+        let z = 1 + rnd(mut seed, 102)
+        let kind = rnd(mut seed, 4)
+        let shape = rnd(mut seed, 4)
+        let angle = rnd(mut seed, 4)
+        let sight = rnd(mut seed, 2) == 1
+        let width = 1 + rnd(mut seed, 3)
+        let length = 1 + rnd(mut seed, 3)
+        match kind {
+            0 => map.add_loc(x, z, width, length, angle, sight)
+            1 => map.block_ground(x, z)
+            _ => map.add_wall(x, z, shape, angle, sight)
+        }
+    }
+    map
+}
+
+priv const WALLS: [i32; 5] = [0, 1, 2, 3, 9]
+
+// The expected values come from the TypeScript client.
+test "collision flags and reach rules match the browser client" {
+    let seed: u32 = 12_345
+    let map = random_map(mut seed)
+    let h: i32 = 0
+    for f in map.flags { mix(mut h, f) }
+    assert h == 1_868_632_065
+
+    h = 0
+    for _ in 0..20_000 {
+        let x = 2 + rnd(mut seed, 30)
+        let z = 2 + rnd(mut seed, 30)
+        let dx = x + rnd(mut seed, 5) - 2
+        let dz = z + rnd(mut seed, 5) - 2
+        let angle = rnd(mut seed, 4)
+        let wall = WALLS[rnd(mut seed, 5).to_u64()]
+        let decor = 4 + rnd(mut seed, 5)
+        let width = 1 + rnd(mut seed, 2)
+        let length = 1 + rnd(mut seed, 2)
+        let sides = rnd(mut seed, 16)
+        mix(mut h, if map.reaches_wall(x, z, dx, dz, wall, angle) { 1 } else { 0 })
+        mix(mut h, if map.reaches_decor(x, z, dx, dz, decor, angle) { 1 } else { 0 })
+        mix(mut h, if map.reaches_area(x, z, dx, dz, width, length, sides) { 1 } else { 0 })
+    }
+    assert h == 609_896_218
+}
+
+/// The bytes a client sends to run along a route in a build area at (3200, 3200).
+priv fn walk_packet(turns: [(i32, i32)], opcode: i32) -> Vec<i32> {
+    let (x, z) = turns[0]
+    let out: Vec<i32> = [opcode, turns.len().to_i32() * 2 + 3, 1, (x + 3200) >> 8, (x + 3200) & 0xff, (z + 3200) >> 8, (z + 3200) & 0xff]
+    for i in 1..turns.len() {
+        out.push((turns[i].0 - x) & 0xff)
+        out.push((turns[i].1 - z) & 0xff)
+    }
+    out
+}
+
+test "routes match the browser client, and the flood agrees with them" {
+    let seed: u32 = 12_345
+    let map = random_map(mut seed)
+    for _ in 0..200_000 { let _ = rnd(mut seed, 2) }
+    let h: i32 = 0
+    let found: i32 = 0
+    for _ in 0..400 {
+        let x = 1 + rnd(mut seed, 102)
+        let z = 1 + rnd(mut seed, 102)
+        let goal = Goal { x: 1 + rnd(mut seed, 102), z: 1 + rnd(mut seed, 102) }
+        let kind = rnd(mut seed, 4)
+        let angle = rnd(mut seed, 4)
+        let shape = 1 + rnd(mut seed, 10)
+        let width = 1 + rnd(mut seed, 3)
+        let length = 1 + rnd(mut seed, 3)
+        let sides = rnd(mut seed, 16)
+        if kind == 2 { goal = Goal { angle, wall: shape, ..goal } }
+        if kind == 3 { goal = Goal { width, length, blocked_sides: sides, ..goal } }
+        let route = find_route(map, x, z, goal, kind == 0)
+        if kind != 0 { assert flood(map, x, z, .None).reaches(map, goal) == (route is .Some(_)) }
+        if route is .Some(r) {
+            found += 1
+            mix(mut h, 1)
+            if r.turns.is_empty() {
+                mix(mut h, 0)
+                mix(mut h, 0)
+            } else {
+                mix(mut h, r.end.0)
+                mix(mut h, r.end.1)
+                let packet = walk_packet(r.turns, if kind == 0 { 234 } else { 67 })
+                for b in packet { mix(mut h, b) }
+            }
+        } else {
+            for _ in 0..3 { mix(mut h, 0) }
+        }
+    }
+    assert found == 393
+    assert h == 1_304_577_599
+}
+
+test "a route from outside the build area is refused" {
+    let map = CollisionMap.new()
+    assert find_route(map, -1, 5, Goal { x: 3, z: 3 }) is .None
+    assert find_route(map, 5, 104, Goal { x: 3, z: 3 }) is .None
+    assert !flood(map, -5, 0, .None).has(0, 0)
+}
+
+// Whether something counts as reachable has to agree with whether a route to it exists, on every tile.
+
+/// A ring of walls from `low` to `high` with some tiles left open.
+priv fn room(low: i32, high: i32, gaps: [(i32, i32)]) -> CollisionMap {
+    let map = CollisionMap.new()
+    for x in low..high + 1 {
+        for z in low..high + 1 {
+            let edge = x == low || x == high || z == low || z == high
+            if edge && !gaps.any({ g => g.0 == x && g.1 == z }) { map.block_ground(x, z) }
+        }
+    }
+    map
+}
+
+/// How many tiles from `low` to `high` can be reached from a tile, when each is a goal like `goal`.
+/// Fails if the flood and the router disagree about one.
+priv fn reached(map: CollisionMap, from: i32, low: i32, high: i32, goal: Goal) -> i32 {
+    let all = flood(map, from, from, .None)
+    let n: i32 = 0
+    for x in low..high + 1 {
+        for z in low..high + 1 {
+            let here = Goal { x, z, ..goal }
+            let routed = find_route(map, from, from, here) is .Some(_)
+            assert all.reaches(map, here) == routed
+            if routed { n += 1 }
+        }
+    }
+    n
+}
+
+priv const TILE: Goal = Goal { x: 0, z: 0 }
+
+test "a sealed room cannot be entered, and one gap opens all of it" {
+    assert reached(CollisionMap.new(), 50, 40, 60, TILE) == 21 * 21
+    let sealed = room(45, 55, [])
+    assert reached(sealed, 30, 44, 56, TILE) == 13 * 13 - 9 * 9 - 40
+    assert reached(sealed, 30, 46, 54, TILE) == 0
+    assert reached(room(45, 55, [(50, 45)]), 30, 46, 54, TILE) == 9 * 9
+    // From the inside it is the other way round.
+    let inside = flood(sealed, 50, 50, .None)
+    assert inside.has(51, 51) && !inside.has(30, 31)
+}
+
+test "a big npc can be reached from any open side" {
+    let map = CollisionMap.new()
+    for (x, z) in [(49i32, 50i32), (49, 51), (50, 52), (51, 52)] { map.block_ground(x, z) }
+    let _ = reached(map, 40, 48, 53, Goal.entity(0, 0, 2))
+    assert find_route(map, 40, 40, Goal.entity(50, 50, 2)) is .Some(_)
+}
+
+test "a loc that blocks its own tile is used from beside it" {
+    let one = Goal { x: 50, z: 50, width: 1, length: 1 }
+    let map = CollisionMap.new()
+    map.add_loc(50, 50, 1, 1, 0, false)
+    let _ = reached(map, 40, 47, 53, one)
+    assert find_route(map, 40, 40, one) is .Some(_)
+    assert find_route(map, 40, 40, Goal { blocked_sides: 0xf, ..one }) is .None
+    // Leave one side open at a time.
+    let sides = [(49i32, 50i32), (51, 50), (50, 49), (50, 51)]
+    for (open_x, open_z) in sides {
+        let walled = CollisionMap.new()
+        walled.add_loc(50, 50, 1, 1, 0, false)
+        for x in 49i32..52 {
+            for z in 49i32..52 { if !(x == 50 && z == 50) && !(x == open_x && z == open_z) { walled.block_ground(x, z) } }
+        }
+        assert find_route(walled, 40, 40, one) is .Some(_)
+        assert flood(walled, 40, 40, .None).reaches(walled, one)
+        walled.block_ground(open_x, open_z)
+        assert find_route(walled, 40, 40, one) is .None
+        assert !flood(walled, 40, 40, .None).reaches(walled, one)
+    }
+}
+
+test "a gate is used from its own side even if nobody can stand on it" {
+    let wall = Goal { x: 50, z: 50, wall: 1, angle: 0 }
+    let map = CollisionMap.new()
+    map.add_wall(50, 50, 0, 0, false)
+    assert reached(map, 40, 47, 53, wall) == 49
+    map.block_ground(50, 50)
+    assert find_route(map, 40, 40, Goal { x: 50, z: 50 }) is .None
+    assert find_route(map, 40, 40, wall) is .Some(_)
+    assert flood(map, 40, 40, .None).reaches(map, wall)
+}

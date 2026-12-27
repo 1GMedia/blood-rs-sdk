@@ -1,0 +1,77 @@
+// The ledgers of kills and trades: files of JSON lines for whoever watches the world, one for every
+// npc that players killed and one for every trade.
+
+namespace engine
+
+/// Whether each has failed, which is told once.
+@derive(Copy)
+pub struct Ledgers {
+    priv kills_failed: bool = false
+    priv trades_failed: bool = false
+}
+
+/// Notes who killed an npc and how much each did, before anyone forgets.
+pub fn World.record_kill(mut w: World, d: GameData, n: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let path = d.config.extra.kill_ledger
+    if path.is_empty() { return }
+    let npc = w.npcs[n]
+    let shares: Vec<(i32, i64)> = [(npc.hero_points.points[i], npc.hero_points.names[i]) for i in 0..16u64 if npc.hero_points.names[i] != -1 && npc.hero_points.points[i] > 0]
+    std.slice.sort_by_key(mut shares, { h => -h.0.to_i64() })
+    let split: Vec<str> = []
+    let killer = "null"
+    for (points, name) in shares {
+        let who = if w.player_by_name(name) is .Some(p) { std.json.encode(w.players[p].username) } else { "null" }
+        if split.is_empty() { killer = who.clone() }
+        split.push("{\"username\":$who,\"damage\":$points}")
+    }
+    let kind = d.cache.npcs.get(npc.kind)
+    let name = if kind is .Some(k) { if k.debugname.is_empty() { text_or_null(k.name) } else { std.json.encode(k.debugname) } } else { "null" }
+    let at = npc.mob.at
+    let line = "{\"ts\":\"${time_text()}\",\"tick\":${w.tick},\"npcId\":${npc.kind},\"npcName\":$name,\"killer\":$killer,\"contributors\":[${std.text.join(split, ",")}],\"x\":${at.x},\"z\":${at.z},\"level\":${at.level}}"
+    append_line("kill-ledger", path, line, mut w.ledgers.kills_failed)
+}
+
+/// Notes what two players gave each other and what it is worth.
+pub fn World.record_trade(mut w: World, d: GameData, from: u64, to: u64, given: [accounts.WealthItem], got: [accounts.WealthItem], given_value: i64, got_value: i64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let path = d.config.extra.trade_ledger
+    if path.is_empty() { return }
+    let names = "\"from\":${std.json.encode(w.players[from].username)},\"to\":${std.json.encode(w.players[to].username)}"
+    let items = "\"fromItems\":${items_json(given)},\"toItems\":${items_json(got)}"
+    let line = "{\"ts\":\"${time_text()}\",\"tick\":${w.tick},$names,$items,\"fromValue\":$given_value,\"toValue\":$got_value}"
+    append_line("trade-ledger", path, line, mut w.ledgers.trades_failed)
+}
+
+priv fn text_or_null(text: Option<str>) -> str { if text is .Some(t) { std.json.encode(t) } else { "null" } }
+
+/// The time as `2026-12-27T09:05:07.120Z`.
+priv fn time_text() -> str needs { std.sys.Clock } {
+    let now = std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() })
+    let text = std.time.format_civil(now, "%Y-%m-%dT%H:%M:%S.")
+    std.text.push_u64_pad_start(mut text, (now.time.nano / 1_000_000).to_u64(), 3, std.text.Char('0'))
+    "${text}Z"
+}
+
+priv fn items_json(items: [accounts.WealthItem]) -> str {
+    let all: Vec<str> = []
+    for i in items {
+        let id = if i.id is .Some(id) { "\"id\":$id," } else { "" }
+        all.push("{$id\"name\":${text_or_null(i.name)},\"count\":${i.count}}")
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn append_line(who: str, path: str, line: str, mut failed: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let written = try append_to(path, "$line\n")
+    if written is .Err(e) && !failed {
+        failed = true
+        std.sys.Stdio.eprintln("[$who] append to $path failed: ${e.kind}")
+    }
+}
+
+priv fn append_to(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try path.rfind("/")).ok() is .Some(cut) && cut > 0 { std.sys.Fs.make_dir_all(path[..cut].clone())? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { let _ = (try std.sys.Fs.close(move fd)) }
+    std.sys.Fs.write_all(fd, line)?
+}

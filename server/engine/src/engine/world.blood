@@ -2,11 +2,17 @@ namespace engine
 
 /// What the server is run with. It changes only when the packed data is read again.
 pub struct GameData {
+    /// Where the packed data was read from.
+    pub pack_dir: str = PACK_DIR
     pub cache: rscache.Cache
     pub scripts: Scripts
+    /// How many scripts the packed data has.
+    pub script_count: i32 = 0
     pub config: WorldConfig
+    pub login: LoginRules = LoginRules {}
     /// Filters what players say to each other.
     pub words: rscache.WordEnc = rscache.WordEnc.new()
+    pub items: ItemCatalog = ItemCatalog.empty()
 }
 
 /// A script that waits for the world rather than for someone.
@@ -76,6 +82,8 @@ pub struct World {
     pub tick_ms: i32
     /// Whether to read the packed data again after this tick, or to pack it first.
     pub reload_wanted: bool = false
+    /// Whether what the shops hold survives it.
+    pub reload_keeps_invs: bool = false
     pub rebuild_wanted: bool = false
 
     /// What the login server, the friend server and the logger are to be told.
@@ -85,12 +93,27 @@ pub struct World {
     pub journal: Journal = Journal {}
     /// Who has spoken to everyone of late.
     pub chat_throttle: GlobalChatThrottle = GlobalChatThrottle.new()
+    pub ledgers: Ledgers = Ledgers {}
+    /// The second this world was first asked when it began, which tells scripts one run of the server
+    /// from another. 0 until then.
+    pub boot_id: i32 = 0
     /// The number of the next private message. Clients ignore 0.
     pub next_pm: i32 = 1
+    /// Connections that have no player yet, by socket.
+    pub guests: std.OrderedMap<u64, Guest> = std.OrderedMap.new()
+    pub address_attempts: Attempts = Attempts.new(60_000)
+    pub device_attempts: Attempts = Attempts.new(15_000)
+    /// Whether to forget whom the login server was asked about.
+    pub logins_dropped: bool = false
+    pub outdated: OutdatedClients = OutdatedClients {}
+    pub figures: Figures = Figures.new()
+    pub feed: WorldFeed = WorldFeed {}
     /// Final saves the login server has not confirmed yet, by name.
     pub logouts: std.OrderedMap<str, LogoutWait> = std.OrderedMap.new()
     /// Final saves that are owed to the ledger, which was too busy to take them.
     pub owed_saves: Map<str, Vec<u8>> = Map.new()
+    /// What the grand exchange is moving right now.
+    pub trade: Option<Trade> = .None
     /// Whether everyone is to be saved together before this tick ends.
     pub checkpoint_due: bool = false
     /// Clients whose player has another one or is gone, to be sent the last of their bytes.
@@ -107,7 +130,10 @@ pub struct World {
 
 /// A world with nobody in it, as `data` describes it.
 pub fn World.new(data: GameData) -> World {
-    let rules = GroundRules { members: data.config.node.members }
+    let c = data.config
+    let rules = GroundRules {
+        members: c.node.members, reveal_ticks: c.node.obj_reveal_ticks, despawn_scale: c.node.obj_despawn_scale, exchange: c.extra.exchange
+    }
     let w = World {
         players: [Player.blank() for _ in 0..PLAYER_SLOTS]
         npcs: [Npc.blank() for _ in 0..MAX_NPCS]
@@ -232,3 +258,6 @@ pub fn Npc.enqueue(mut n: Npc, trigger: i32, delay: i32, last_int: i32) {
     n.queue.push(QueuedNpcScript { trigger, args: [], delay, last_int, ticket: n.next_ticket })
     n.next_ticket += 1
 }
+
+/// The time, in milliseconds since 1970. `World.now` has it for the tick.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }

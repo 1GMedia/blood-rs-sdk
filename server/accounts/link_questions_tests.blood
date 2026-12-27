@@ -1,0 +1,57 @@
+namespace accounts
+
+test "links: a question is forgotten once it was answered, took too long or could not be sent" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let server = Hub.listen(0)?
+        defer server.close()
+        let link = Link.new("127.0.0.1", server.port()?)?
+        defer link.close()
+
+        let first = link.ask("\"type\":\"player_login\"")
+        assert link.waiting() == 1
+        let answered = false
+        for _ in 0..200 {
+            if answered { break }
+            for event in server.wait(5)? {
+                if event is .Text { peer, text } {
+                    assert text.contains("\"replyTo\":\"id_$first\"")
+                    server.send(peer, "{\"replyTo\":\"id_$first\",\"response\":0}")
+                }
+            }
+            for event in link.wait(5)? {
+                if event is .Reply { id, msg } {
+                    assert id == first && msg.get("response")?.as_i64() == .Some(0)
+                    answered = true
+                }
+            }
+        }
+        assert answered && link.waiting() == 0
+
+        let second = link.ask("\"type\":\"player_login\"")
+        std.time.sleep(std.time.millis(REPLY_MS - 1000))
+        assert link.wait(0)?.is_empty() && link.waiting() == 1
+        std.time.sleep(std.time.millis(1000))
+        let events = link.wait(0)?
+        assert events.len() == 1 && events[0] is .Lost { id } && id == second
+        assert link.waiting() == 0
+    }
+}
+
+test "links: nobody answers where no server is" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.Clock.Test } {
+        let port: u16 = {
+            let probe = Hub.listen(0)?
+            defer probe.close()
+            probe.port()?
+        }
+        let link = Link.new("127.0.0.1", port)?
+        defer link.close()
+        let asked = link.ask("\"type\":\"player_login\"")
+        let lost = false
+        for _ in 0..200 {
+            if lost { break }
+            for event in link.wait(5)? { if event is .Lost { id } && id == asked { lost = true } }
+        }
+        assert lost && link.waiting() == 0
+    }
+}

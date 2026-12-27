@@ -1,0 +1,219 @@
+// What players come back with from the ledger's saves after a crash, and what a failed write leaves.
+
+namespace engine
+
+/// The player whom the ledger's save, or `sent` when there is none, brings back.
+pub fn Play.back(g: Play, name: str, sent: [u8]) -> Player needs { ExchangeLedger } fails { WorldFault } { g.w.load_save(g.d, name, sent)? }
+
+test "items in a trade or the like come back to their owner, once" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let actor = g.trader("recoveractor", [("coins", 100)])
+                let window = g.com("trademain:inv")
+                let root = if g.d.cache.components.get(window) is .Some(c) { c.root_layer } else { -1 }
+                let victims: Vec<(u64, Vec<u8>)> = []
+                for i in 0..RECOVERABLE.len() {
+                    let p = g.trader("recover$i", [("cert_logs", 100)])
+                    let sent = g.w.players[p].save_bytes(g.d.cache)
+                    g.take(p, "cert_logs", 100)
+                    g.give_in(p, RECOVERABLE[i], "cert_logs", 100)
+                    g.w.players[p].open_main_modal(root)
+                    victims.push((p, sent))
+                }
+                g.open(actor)
+                g.offer_logs(actor, "buy", 0, 1, 1)
+                for i in 0..victims.len() {
+                    let (p, sent) = victims[i]
+                    assert g.w.players[p].modal_main == root
+                    assert g.count_in(p, RECOVERABLE[i], "cert_logs") == 100
+                    let back = g.back("recover$i", sent)?
+                    // What was to be given back is given back in the first turn.
+                    let slot = g.w.players.len() - 1
+                    g.w.players[slot] = move back
+                    g.w.recover_items(g.d, slot)
+                    assert g.count(slot, "cert_logs") == 100
+                    assert g.count_in(slot, RECOVERABLE[i], "cert_logs") == 0
+                    let again = g.reload(g.w.players[slot].save_bytes(g.d.cache))?
+                    assert g.saved_count(again, "inv", "cert_logs") == 100 && again.recovery.is_empty()
+                    g.w.players[slot] = Player.blank()
+                }
+
+                // The trade ends, and only the one who got the items is saved: with everyone else.
+                let donor = victims[0].0
+                let _ = g.take_in(donor, "tradeoffer", "cert_logs", 100)
+                g.give(actor, "cert_logs", 100)
+                g.w.checkpoint(g.d, .Some(actor))?
+                let left = g.back("recover0", [])?
+                assert g.saved_count(left, "inv", "cert_logs") == 0 && left.recovery.is_empty()
+                assert g.saved_count(g.back("recoveractor", [])?, "inv", "cert_logs") == 100
+            }
+        }
+    }
+}
+
+test "coins handed over just before a logout are not there twice" {
+    provide { Bench } {
+        for confirmed in [false, true] {
+            let g = Play.bare()?
+            provide { std.sys.Fs = std.sys.MemFs() } {
+                let book = ExchangeBook.open(LEDGER_PATH)?
+                defer book.release()
+                provide { ExchangeLedger.Open(book) } {
+                    let giver = g.trader("giver", [("coins", 100)])
+                    let receiver = g.trader("receiver", [])
+                    let sent = g.w.players[giver].save_bytes(g.d.cache)
+                    g.take(giver, "coins", 100)
+                    g.give(receiver, "coins", 100)
+                    if confirmed {
+                        g.w.remove_player(g.d, giver)?
+                        assert ExchangeLedger.saved("giver")?.is_some()
+                    } else {
+                        // One whose save the login server has yet to take, and the ledger never saw.
+                        g.w.logouts.insert("giver", LogoutWait { save: g.w.players[giver].save_bytes(g.d.cache) })
+                        g.leave(giver)
+                    }
+                    g.open(receiver)
+                    g.offer_logs(receiver, "buy", 0, 1, 1)
+                    let escrow = 0i64
+                    for o in ExchangeLedger.offers("receiver")? { escrow += o.remaining * o.price }
+                    assert escrow == 1
+                    let total = g.saved_count(g.back("giver", sent)?, "inv", "coins") + g.saved_count(g.back("receiver", [])?, "inv", "coins")
+                    assert total.to_i64() + escrow == 100
+                }
+            }
+        }
+    }
+}
+
+test "what does not fit is kept until there is room, and notes are banked as items" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let most = accounts.MAX_GP.to_i32()
+                let p = g.trader("recoverfull", [("coins", most)])
+                g.give_in(p, "bank", "coins", most)
+                g.give_in(p, "tradeoffer", "coins", 100)
+                let coins = g.obj("coins")
+                for _ in 0..2 {
+                    g.w.checkpoint(g.d, .Some(p))?
+                    g.w.players[p] = g.seated(p, g.back("recoverfull", [])?)
+                    g.w.recover_items(g.d, p)
+                    assert g.w.players[p].recovery == [Item { id: coins, count: 100 }]
+                }
+                g.take(p, "coins", 50)
+                g.w.recover_items(g.d, p)
+                assert g.count(p, "coins") == most && g.w.players[p].recovery == [Item { id: coins, count: 50 }]
+                assert g.take_in(p, "bank", "coins", 50) == 50
+                g.w.recover_items(g.d, p)
+                assert g.count_in(p, "bank", "coins") == most && g.w.players[p].recovery.is_empty()
+                g.w.checkpoint(g.d, .Some(p))?
+                assert g.back("recoverfull", [])?.recovery.is_empty()
+
+                let n = g.trader("recovernotes", [])
+                g.give(n, "logs", 28)
+                g.give_in(n, "tradeoffer", "cert_logs", 100)
+                g.w.checkpoint(g.d, .Some(n))?
+                g.w.players[n] = g.seated(n, g.back("recovernotes", [])?)
+                g.w.recover_items(g.d, n)
+                assert g.count_in(n, "bank", "logs") == 100 && g.count_in(n, "bank", "cert_logs") == 0
+            }
+        }
+    }
+}
+
+test "collecting nothing saves nobody, and collecting from every offer saves everyone once" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let actor = g.trader("recoveractor", [("coins", 100)])
+                g.open(actor)
+                let slots = accounts.OFFER_SLOTS.to_i32()
+                for slot in 0..slots { g.offer_logs(actor, "buy", slot, 1, 1) }
+                let _ = g.trader("saveobserver", [("logs", 1)])
+                // Counts every save of the observer that the ledger is given.
+                book.sql("CREATE TABLE seen(n INTEGER); CREATE TRIGGER see BEFORE INSERT ON accounts WHEN NEW.owner = 'saveobserver' BEGIN INSERT INTO seen VALUES(1); END")?
+                for _ in 0..5 { g.tap(actor, "collect") }
+                assert book.number("SELECT COUNT(*) FROM seen")? == 0
+                for o in ExchangeLedger.offers("recoveractor")? { ExchangeLedger.cancel("recoveractor", o.id)? }
+                g.tap(actor, "collect")
+                assert book.number("SELECT COUNT(*) FROM seen")? == 1
+                assert ExchangeLedger.offers("recoveractor")?.is_empty() && g.count(actor, "coins") == 100
+            }
+        }
+    }
+}
+
+test "a write that fails leaves the goods, the ironman, the offers and every save as they were" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let maker = g.trader("maker", [("logs", 2), ("cert_logs", 8)])
+                let p = g.trader("actor", [("ashes", 1), ("coins", 100), ("logs", 1)])
+                let watcher = g.trader("watcher", [("logs", 1)])
+                let _ = g.trader("broken", [])
+                g.open(maker)
+                g.offer_logs(maker, "sell", 0, 10, 5)
+                let offers = ExchangeLedger.offers("maker")?
+                let kept = ExchangeLedger.saved("watcher")?
+                g.take(watcher, "logs", 1)
+                let bag = g.w.players[p].invs.clone()
+
+                g.open(p)
+                book.sql("CREATE TRIGGER fail_save BEFORE INSERT ON accounts WHEN NEW.owner = 'broken' BEGIN SELECT RAISE(ABORT, 'disk full'); END")?
+                // The save of the last player is the one that fails, after the others were written.
+                g.offer_logs(p, "buy", 0, 4, 5)
+                let s = g.state(g.told(p))
+                assert s.error == .Some("Exchange unavailable.") && s.receipt.is_none() && s.screen == .Draft
+                assert g.count(p, "coins") == 100 && g.w.players[p].invs[0].items == bag[0].items
+                assert g.w.players[p].ironman.eligible
+                assert ExchangeLedger.offers("actor")?.is_empty() && ExchangeLedger.offers("maker")? == offers
+                assert ExchangeLedger.saved("watcher")? == kept
+
+                // The same click works once the disk does, and takes the coins once.
+                book.sql("DROP TRIGGER fail_save")?
+                g.tap(p, "offer_confirm")
+                assert g.count(p, "coins") == 80 && !g.w.players[p].ironman.eligible
+                assert ExchangeLedger.saved("watcher")? != kept
+
+                book.sql("CREATE TRIGGER fail_save BEFORE INSERT ON accounts BEGIN SELECT RAISE(ABORT, 'disk full'); END")?
+                let before = ExchangeLedger.offers("actor")?
+                g.tap(p, "view_notes")
+                assert g.count(p, "cert_logs") == 0 && g.count(p, "coins") == 80
+                assert ExchangeLedger.offers("actor")? == before
+                book.sql("DROP TRIGGER fail_save")?
+                g.tap(p, "view_notes")
+                g.tap(p, "view_notes")
+                assert g.count(p, "cert_logs") == 4 && g.count(p, "coins") == 80
+            }
+        }
+    }
+}
+
+test "a save of version 7, from before items were given back, still loads" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.trader("oldversion", [("coins", 42)])
+        let now = g.w.players[p].save_bytes(g.d.cache)
+        // What the later versions added stands at the end, before the checksum.
+        let added = 32 + 16 * STAT_COUNT
+        let old = rsio.Packet.of(now[0..now.len() - 4 - added])
+        old.pos = 2
+        old.p2(7)
+        old.pos = now.len() - 4 - added
+        old.p4(std.hash.crc32(old.written()).to_i32())
+        assert g.saved_count(g.reload(old.written())?, "inv", "coins") == 42
+    }
+}
