@@ -37,3 +37,23 @@ test "a turn takes 14 ms, however long the frames are" {
         assert "$frame ms: ${each > 13.5 && each < 14.5}" == "$frame ms: true"
     }
 }
+
+test "an effect the page cannot play gets one more try, the turn after" {
+    let w = Wave { id: 7, loops: 1, delay: 1 }
+    let plays = [false, false]
+    let tries = 0u64
+    let turns = 0i64
+    let left: Option<Wave> = .Some(w)
+    while left is .Some(now) {
+        let ok = true
+        if now.delay <= 0 {
+            ok = plays[tries]
+            tries += 1
+        }
+        left = now.after(ok)
+        turns += 1
+    }
+    assert tries == 2 && turns == 3
+    // What plays is done with.
+    assert Wave { delay: 0, ..w }.after(true) is .None
+}

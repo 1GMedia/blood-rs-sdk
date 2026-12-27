@@ -16,6 +16,7 @@ This fork replaces every TypeScript/JavaScript program in RS-SDK with [Blood](ht
 | `accounts` | `server/accounts` | engine `src/db`, `src/server` (login, friend, logger), the ledger and search of `src/engine/market`, hiscore queries |
 | `app` | `server/app` | the programs: engine `src/app.ts` (`app.game.main`), `login.ts`, `friend.ts`, `logger.ts`, `hiscores.ts` |
 | `web` | `server/web` | engine `src/web` (except `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
+| `wsdeflate` | `server/wsdeflate` | The WebSocket compression that Bun has built in, for `web` and `gateway` |
 | `web.painter` | `server/web/painter` | engine `src/web/sprites`: the player and item pictures, drawn with `mapview` |
 | `engine` | `server/engine` | the rest of engine `src` |
 | `engine.config` | `server/engine/config` | engine `src/util/Environment.ts`, `WorldConfig.ts` |
@@ -236,8 +237,8 @@ its `data/pack` is the reference output. Print reference values from the origina
 - `gateway` refuses more: unmasked WebSocket frames, text that isn't UTF-8, fields of the wrong type,
   a first message above 1 MiB and request bodies above 1 MiB. It answers a badly encoded path with 400
   instead of 500, and removes control characters from its log lines.
-- `gateway` keeps no compression window between messages on the public port, so an idle connection costs
-  no memory. Messages compress a little less.
+- `gateway` and `web` compress WebSocket messages with `wsdeflate`, so the bytes differ from the original's.
+  They are about as many: 13.6% of the plain size for recorded bot states, and 13.4% in the original.
 - `gateway` records the address of IPv4 clients only.
 - `gateway` memory samples have no JavaScript heap, thread or worker fields.
 - `gateway` needs an `http://` address in `ENGINE_MANAGEMENT_URL`. It waits for the name server when it
@@ -298,8 +299,6 @@ its `data/pack` is the reference output. Print reference values from the origina
 - `web` answers a missing pack file with an empty 500, not Bun's error page.
 - `web` has no `/profile` and `/memory/heap` on the management port. Both returned data that only the
   JavaScript engine has. `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
-- `web` packs each WebSocket message by itself with its own encoder. The packed bytes differ from the
-  original's; the messages are the same.
 - `lite` reads and drops what only matters for drawing: colours, models, animations and positions of
   interface parts, scrolling, sounds and projectiles.
 - `lite` answers an action on an unknown loc with `target_not_found` or `invalid_target`, and an unknown

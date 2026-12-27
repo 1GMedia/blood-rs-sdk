@@ -238,18 +238,24 @@ export async function start(url, args = '', canvas = document.getElementById('ca
 
         host_audio_play(i, p, n, channels, rate, at) {
             const b = bus(i), frames = n / channels | 0;
-            if (!b || !frames) return;
-            const samples = new Float32Array(e.memory.buffer, p >>> 0, n);
-            const buffer = sound.createBuffer(channels, frames, rate), source = sound.createBufferSource();
-            for (let c = 0; c < channels; c++) {
-                const out = buffer.getChannelData(c);
-                for (let f = 0; f < frames; f++) out[f] = samples[f * channels + c];
+            if (!b || !frames) return false;
+            try {
+                const samples = new Float32Array(e.memory.buffer, p >>> 0, n);
+                const buffer = sound.createBuffer(channels, frames, rate), source = sound.createBufferSource();
+                for (let c = 0; c < channels; c++) {
+                    const out = buffer.getChannelData(c);
+                    for (let f = 0; f < frames; f++) out[f] = samples[f * channels + c];
+                }
+                source.buffer = buffer;
+                source.connect(b.gain);
+                source.onended = () => b.playing.delete(source);
+                source.start(at);
+                b.playing.add(source);
+                return true;
+            } catch (error) {
+                console.error(error);
+                return false;
             }
-            source.buffer = buffer;
-            source.connect(b.gain);
-            source.onended = () => b.playing.delete(source);
-            source.start(at);
-            b.playing.add(source);
         },
         host_audio_time: () => (bus(0), sound?.currentTime ?? 0),
         host_audio_gain(i, value) {

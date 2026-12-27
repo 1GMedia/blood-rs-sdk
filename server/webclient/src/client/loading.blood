@@ -128,9 +128,11 @@ priv fn Loading.open(mut l: Loading, which: u64, then: LoadStep) {
 }
 
 /// Unpacks one more file. One that is damaged will be missing.
-priv fn Loading.open_more(mut l: Loading) {
+priv fn Loading.open_more(mut l: Loading) needs { webhost.Browser } {
     if l.read < l.files[l.file].entries.len() {
-        let _: Option<()> = try l.opened.take(l.files[l.file], l.read)
+        l.opened.take(l.files[l.file], l.read) catch {
+            rsio.JagfileError.Truncated | rsio.JagfileError.BadCompression(_) | std.NotFound {} => webhost.warn("file ${l.read} of ${NEEDS[l.file].name} is damaged")
+        }
         l.read += 1
         return
     }
@@ -364,7 +366,7 @@ priv fn Client.check_file(mut c: Client) needs { webhost.Browser } {
 /// Opens the archive that just came and goes on to the next.
 priv fn Client.keep_file(mut c: Client) needs { webhost.Browser } {
     let parsed = rsio.Jagfile.parse(c.load.data) catch {
-        _ => {
+        rsio.JagfileError.Truncated | rsio.JagfileError.BadCompression(_) => {
             c.fail_loading("loaderror - ${c.load.text} ${c.load.percent}%: ${NEEDS[c.load.file].name} is damaged")
             return
         }
@@ -594,7 +596,7 @@ priv fn Client.cut_map(mut c: Client) {
 
 priv fn Client.read_words(mut c: Client) {
     let words = rscache.WordEnc.load(c.load.files[WORDS]) catch {
-        _ => {
+        rscache.CacheError.Truncated { .. } | rscache.CacheError.BadCode { .. } | rscache.CacheError.Missing { .. } | rscache.CacheError.BadArchive(_) => {
             c.fail_archive("wordenc")
             return
         }
