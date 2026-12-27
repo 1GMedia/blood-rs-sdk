@@ -119,6 +119,7 @@ priv fn Bot.ge_step(mut b: Bot, action: Action, goal: Goal, end: u64) -> GeState
     let sent = try { b.send_action(action)? } catch {
         Halt.NotConnected { .. } => fail uncertain("disconnected", lost),
         Halt.OutOfTime => fail Halt.OutOfTime,
+        Halt.Stopped { why } => fail Halt.Stopped { why },
     }
     if !sent.success {
         let reason = sent.reason.clone() ?? "dispatch_failed"
@@ -128,6 +129,7 @@ priv fn Bot.ge_step(mut b: Bot, action: Action, goal: Goal, end: u64) -> GeState
     let seen = try { b.wait_until(left, { w => is_answered(w, before, goal) })? } catch {
         Halt.NotConnected { .. } => fail uncertain("disconnected", lost),
         Halt.OutOfTime => fail Halt.OutOfTime,
+        Halt.Stopped { why } => fail Halt.Stopped { why },
     }
     if !seen { fail uncertain("timeout", "GE result was not observed. The action may have applied; inspect the GE state before retrying.") }
     let s = b.ge() ?? fail uncertain("session_changed", "The exchange session closed or changed; inspect offers before retrying.")
@@ -238,6 +240,7 @@ pub fn Bot.search_ge(mut b: Bot, query: str, side: GeSide = .Buy, timeout_ms: u6
         GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
         Halt.NotConnected { why } => fail .NotConnected { why },
         Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
     }
 }
 
@@ -258,6 +261,7 @@ pub fn Bot.place_offer(mut b: Bot, request: GeRequest, timeout_ms: u64 = 30_000)
         GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
         Halt.NotConnected { why } => fail .NotConnected { why },
         Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
     }
 }
 
@@ -312,6 +316,7 @@ pub fn Bot.cancel_offer(mut b: Bot, offer_id: i64, timeout_ms: u64 = 15_000) -> 
         GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
         Halt.NotConnected { why } => fail .NotConnected { why },
         Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
     }
 }
 
@@ -347,6 +352,7 @@ priv fn Bot.collect_claims(mut b: Bot, offer_id: Option<i64>, notes: bool, timeo
         GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
         Halt.NotConnected { why } => fail .NotConnected { why },
         Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
     }
 }
 
