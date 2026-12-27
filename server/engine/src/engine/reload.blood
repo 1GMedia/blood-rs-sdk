@@ -3,8 +3,6 @@
 namespace engine
 
 pub const PACK_DIR: str = "data/pack"
-/// The word filter's lists, which are not packed again.
-priv const WORDENC_PATH: str = "data/raw/wordenc"
 priv const LOGIN_KEY_PATH: str = "data/config/private.pem"
 
 /// The packed data could not be read.
@@ -24,7 +22,7 @@ pub fn GameData.load(config: WorldConfig, dir: str, kept: Scripts) -> GameData n
         e => fail LoadFault { why: "$e" }
     }
     if count == -1 { fail LoadFault { why: "There was an issue while reloading scripts." } }
-    let words = load_words(config.extra.profanity_filter) catch {
+    let words = load_words("$dir/../raw/wordenc", config.extra.profanity_filter) catch {
         std.sys.IoError { path, kind } => fail LoadFault { why: "$path: $kind" }
         e => fail LoadFault { why: "$e" }
     }
@@ -32,8 +30,9 @@ pub fn GameData.load(config: WorldConfig, dir: str, kept: Scripts) -> GameData n
     GameData { pack_dir: dir.clone(), items: ItemCatalog.new(cache), cache, scripts, script_count: count, config: config.clone(), login, words }
 }
 
-priv fn load_words(censor: bool) -> rscache.WordEnc needs { std.sys.Fs } fails { std.sys.IoError, rscache.CacheError } {
-    let words = rscache.WordEnc.load(rscache.load_jag(WORDENC_PATH)?)?
+/// Reads the word filter's lists, which are kept unpacked beside the packed data.
+priv fn load_words(path: str, censor: bool) -> rscache.WordEnc needs { std.sys.Fs } fails { std.sys.IoError, rscache.CacheError } {
+    let words = rscache.WordEnc.load(rscache.load_jag(path)?)?
     words.censor = censor
     words
 }
