@@ -100,6 +100,7 @@ reference output. Print reference values from the original code and put them in 
   - `map_boot` is the second a script first asked for it, not the second the server program started.
   - A search ends at the edge of the map, and `map_findsquare` looks no further than the map is wide.
     With a very large range the original stood still.
+  - Experience stops at 200 million. The original's sum could pass 2^31 and turn negative, as with `::maxme`.
   - `setidkcolour` refuses the slot after the last. The original took it and wrote a save it could not read.
   - Colour tags of text in other scripts than ASCII are found by bytes, and half a surrogate pair becomes
     U+FFFD.
