@@ -117,7 +117,8 @@ The server compiles the SDK when it starts, and calls wait for that. The compile
 what it built, so later calls and later sessions compile only the code of the call. That took
 2 to 7 seconds on a busy machine; code with an error came back in about 1 second. Programs
 are built one after the other, in `~/.cache/rs-mcp` (or under `XDG_CACHE_HOME`), and run at
-the same time.
+the same time. When a server starts and the compiler's cache for them is above 500 MB, it
+clears that, and the next start compiles the SDK again.
 The time that took is in the server's log: `[MCP] mybot: compiled in 1520 ms`.
 `BLOOD` names the compiler if it is neither in `~/.blood/bin` nor on the `PATH`.
 

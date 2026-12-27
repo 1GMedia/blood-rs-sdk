@@ -21,6 +21,9 @@ pub struct View {
     max_z: i32 = 0
     /// By eight pitches, 32 yaws and the offset in x and z: whether such a square may be on screen.
     visible: Vec<bool> = []
+    /// The part of a survey that is next, and what it found so far for single squares.
+    part: u64 = 0
+    seen: Vec<bool> = []
     /// Where the current pitch and yaw start in `visible`.
     facing: u64 = 0
     /// Whether to find the square under the mouse in the next frame.
@@ -61,9 +64,17 @@ pub fn View.sees(v: View, x0: i32, x1: i32, z0: i32, z1: i32) -> bool {
 /// Works out which squares may be on a `width` by `height` screen for every way the camera can face.
 /// `distances` holds how high the camera is at each pitch.
 pub fn View.survey(mut v: View, r: Raster, distances: [i32], below: i32, above: i32, width: i32, height: i32) {
+    v.part = 0
+    while v.survey_more(r, distances, below, above, width, height) {}
+}
+
+/// The next of the seventeen parts of a survey. Returns false when there is none.
+pub fn View.survey_more(mut v: View, r: Raster, distances: [i32], below: i32, above: i32, width: i32, height: i32) -> bool {
     let side = SPAN + 2
-    let seen: Vec<bool> = Vec.with_capacity(9 * 32 * side * side)
-    for pitch in 0..9 {
+    v.part += 1
+    if v.part <= 9 {
+        let pitch = v.part - 1
+        if pitch == 0 { v.seen = [] }
         for yaw in 0..32 {
             let p = 128 + pitch * 32
             let cam = Camera { sin_pitch: r.sin[p], cos_pitch: r.cos[p], sin_yaw: r.sin[yaw * 64], cos_yaw: r.cos[yaw * 64] }
@@ -75,30 +86,36 @@ pub fn View.survey(mut v: View, r: Raster, distances: [i32], below: i32, above: 
                         visible = cam.on_screen(dx * 128, distances[pitch] + y, dz * 128, width, height)
                         y += 128
                     }
-                    seen.push(visible)
+                    v.seen.push(visible)
                 }
             }
         }
+        return true
     }
-    v.visible = Vec.filled(8 * 32 * SPAN * SPAN, false)
-    for pitch in 0..8 {
-        for yaw in 0..32 {
-            for x in 0..SPAN - 1 {
-                for z in 0..SPAN - 1 {
-                    let visible = false
-                    for at in 0..9 {
-                        let cell = (x + at / 3) * side + z + at % 3
-                        for p in pitch..pitch + 2 {
-                            let start = p * 32 * side * side
-                            if seen[start + yaw * side * side + cell] || seen[start + (yaw + 1) % 31 * side * side + cell] { visible = true }
-                        }
-                        if visible { break }
+    if v.part > 17 {
+        v.part = 0
+        v.seen = []
+        return false
+    }
+    let pitch = v.part - 10
+    if pitch == 0 { v.visible = Vec.filled(8 * 32 * SPAN * SPAN, false) }
+    for yaw in 0..32 {
+        for x in 0..SPAN - 1 {
+            for z in 0..SPAN - 1 {
+                let visible = false
+                for at in 0..9 {
+                    let cell = (x + at / 3) * side + z + at % 3
+                    for p in pitch..pitch + 2 {
+                        let start = p * 32 * side * side
+                        if v.seen[start + yaw * side * side + cell] || v.seen[start + (yaw + 1) % 31 * side * side + cell] { visible = true }
                     }
-                    v.visible[((pitch * 32 + yaw) * SPAN + x) * SPAN + z] = visible
+                    if visible { break }
                 }
+                v.visible[((pitch * 32 + yaw) * SPAN + x) * SPAN + z] = visible
             }
         }
     }
+    true
 }
 
 @overflow(wrap)

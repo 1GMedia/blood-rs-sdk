@@ -1,0 +1,250 @@
+/// A program that provides `dotenv.Files` over `std.sys.SystemEnv` can be set up with a file:
+/// every variable it reads may stand in a `.env` file of the folder it starts in. The rules are Bun's,
+/// which ran these programs before, so that old files keep their meaning.
+namespace dotenv
+
+/// The files read, the strongest first. `mode` is what `NODE_ENV` says.
+pub fn file_names(mode: str) -> Vec<str> {
+    match mode {
+        "production" => [".env.production.local", ".env.local", ".env.production", ".env"]
+        // What is only for this machine must not change how a test ends.
+        "test" => [".env.test.local", ".env.test", ".env"]
+        _ => [".env.development.local", ".env.local", ".env.development", ".env"]
+    }
+}
+
+/// The environment, with the `.env` files under it: a variable that is set, even to nothing, wins over
+/// the files. They are read once, when this is provided, as in `provide { std.sys.Host, dotenv.Files }`.
+pub layer Files: std.sys.Env needs { std.sys.Env, std.sys.Fs } {
+    let all: std.sys.EnvMap = with_files(".")
+
+    fn var(name: str) -> Option<str> { all.get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { all.get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { all.entries_bytes() }
+    ..
+}
+
+/// The environment for a program this one starts, as `std.sys.Command.env` takes it. Without it, that
+/// program gets only what was set before.
+pub fn for_child() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }
+
+/// The environment with the files of `folder` under it.
+pub fn with_files(folder: str) -> std.sys.EnvMap needs { std.sys.Env, std.sys.Fs } {
+    let all = std.sys.Env.snapshot()
+    let set: Map<str, str> = Map.new()
+    for (name, value) in std.sys.Env.vars() { if !set.contains(name) { set.insert(name.clone(), value.clone()) } }
+    let texts: Vec<str> = []
+    for name in file_names(std.sys.Env.var("NODE_ENV") ?? "") {
+        // One that is not there or cannot be read counts as empty.
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read("$folder/$name")
+        if bytes is .Some(b) { texts.push(std.text.from_utf8_lossy(b.view_of())) }
+    }
+    // No program can be given a NUL.
+    let added = variables(set, texts).filter({ v => !v.1.contains("\0") })
+    let patch = patch_of(added) catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+    (move all).apply(patch)
+}
+
+priv fn patch_of(added: [(str, str)]) -> std.sys.EnvPatch fails { std.Malformed } {
+    let patch = std.sys.EnvPatch.new()
+    for (name, value) in added { patch = patch.set(name, value)? }
+    patch
+}
+
+/// The variables that the files `texts`, the strongest first, add to those that are `set`.
+pub fn variables(set: Map<str, str>, texts: [str]) -> Vec<(str, str)> {
+    let known = set.clone()
+    let added: Vec<str> = []
+    for text in texts {
+        let before = known.clone()
+        let own: Vec<str> = []
+        let r = Reader { text: if text.starts_with("\u{feff}") { text[3..].clone() } else { text.clone() } }
+        while r.at < r.text.len() {
+            let line = r.at
+            if r.key() is .Some(name) {
+                let value = r.value()
+                if before.contains(name) { continue }
+                if !known.contains(name) { own.push(name.clone()) }
+                known.insert(name, value)
+            } else {
+                r.at = line
+                r.skip_line()
+            }
+        }
+        // A value may name a variable that is set further down in the file.
+        for name in own {
+            let value = expand(known.get_cloned(name) ?? "", known, 0)
+            known.insert(name.clone(), value)
+        }
+        added.append_move(own)
+    }
+    [(name.clone(), known.get_cloned(name) ?? "") for name in added]
+}
+
+priv struct Reader { text: str, at: u64 = 0 }
+
+/// The byte at `i`, or 0 past the end.
+priv fn byte_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn is_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+priv fn Reader.skip_spaces(mut r: Reader) { while is_space(byte_at(r.text, r.at)) { r.at += 1 } }
+
+priv fn Reader.skip_line(mut r: Reader) {
+    while r.at < r.text.len() {
+        let b = r.text.byte(r.at)
+        r.at += 1
+        if b == '\n' || b == '\r' { return }
+    }
+}
+
+/// Reads `NAME=`, `export NAME=` or `NAME: `.
+priv fn Reader.key(mut r: Reader) -> Option<str> {
+    r.skip_spaces()
+    let name = r.word() ?? return .None
+    if name == "export" {
+        let at = r.at
+        if r.word() is .Some(next) && r.sign() { return .Some(next) }
+        r.at = at
+    }
+    if r.sign() { .Some(name) } else { .None }
+}
+
+/// Reads a name and the spaces after it.
+priv fn Reader.word(mut r: Reader) -> Option<str> {
+    let start = r.at
+    while is_name(byte_at(r.text, r.at)) || byte_at(r.text, r.at) == '-' || byte_at(r.text, r.at) == '.' { r.at += 1 }
+    if r.at == start { return .None }
+    let word = r.text[start..r.at].clone()
+    r.skip_spaces()
+    .Some(word)
+}
+
+priv fn Reader.sign(mut r: Reader) -> bool {
+    let b = byte_at(r.text, r.at)
+    if b == '=' { r.at += 1; return true }
+    if b == ':' && is_space(byte_at(r.text, r.at + 1)) { r.at += 2; return true }
+    false
+}
+
+priv fn Reader.value(mut r: Reader) -> str {
+    let start = r.at
+    // The quote may stand on a later line.
+    r.skip_spaces()
+    let quote = byte_at(r.text, r.at)
+    if quote == '"' || quote == '\'' || quote == '`' {
+        if r.quoted(quote) is .Some(value) { return value }
+    }
+    r.at = start
+    while r.at < r.text.len() {
+        let b = r.text.byte(r.at)
+        if b == '#' || b == '\n' || b == '\r' { break }
+        r.at += 1
+    }
+    let from = start
+    let to = r.at
+    while from < to && is_space(r.text.byte(from)) { from += 1 }
+    while to > from && is_space(r.text.byte(to - 1)) { to -= 1 }
+    r.skip_line()
+    r.text[from..to].clone()
+}
+
+/// Reads a value in quotes, which may go over many lines, and the rest of its last line. None without a
+/// second quote.
+priv fn Reader.quoted(mut r: Reader, quote: u8) -> Option<str> {
+    let start = r.at + 1
+    let end = start
+    while byte_at(r.text, end) != quote {
+        if end >= r.text.len() { return .None }
+        end += if r.text.byte(end) == '\\' { 2 } else { 1 }
+    }
+    if end >= r.text.len() { return .None }
+    r.at = end
+    r.skip_line()
+    let inside = r.text[start..end].clone().replace("\r\n", "\n").replace("\r", "\n")
+    if quote != '"' { return .Some(inside) }
+    // Only line ends are written with a backslash. Others keep theirs.
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < inside.len() {
+        if inside.byte(i) != '\\' { i += 1; continue }
+        let next = byte_at(inside, i + 1)
+        if next == 'n' || next == 'r' {
+            out.push(inside[from..i])
+            out.push(if next == 'n' { "\n" } else { "\r" })
+            from = i + 2
+        }
+        i += 2
+    }
+    out.push(inside[from..])
+    .Some(out)
+}
+
+/// How deep `$${A:-$${B:-..}}` may go, and how long a value may get. What is over stays as it is.
+priv const DEEPEST: u32 = 32
+priv const LONGEST: u64 = 1_048_576
+
+/// Puts variables in place of `$$NAME`, `$${NAME}` and `$${NAME:-otherwise}`. `\$$` is a dollar sign.
+priv fn expand(text: str, known: Map<str, str>, depth: u32) -> str {
+    if !text.contains("$$") || depth > DEEPEST { return text.clone() }
+    let out = ""
+    let i: u64 = 0
+    // What is before `from` is in `out`.
+    let from: u64 = 0
+    while i < text.len() && out.len() <= LONGEST {
+        let b = text.byte(i)
+        if b == '\\' && byte_at(text, i + 1) == '$' {
+            out.push(text[from..i])
+            from = i + 1
+            i += 2
+            continue
+        }
+        if b != '$' { i += 1; continue }
+        if byte_at(text, i + 1) == '{' {
+            let end = closing(text, i + 2) ?? break
+            let name_end = i + 2
+            while is_name(byte_at(text, name_end)) { name_end += 1 }
+            let rest = text[name_end..end]
+            if rest.is_empty() || rest.starts_with(":-") {
+                out.push(text[from..i])
+                match known.get_cloned(text[i + 2..name_end]) {
+                    .Some(value) => out.push(value)
+                    .None => if !rest.is_empty() { out.push(expand(rest[2..].clone(), known, depth + 1)) }
+                }
+                from = end + 1
+            }
+            i = end + 1
+            continue
+        }
+        let end = i + 1
+        while is_name(byte_at(text, end)) { end += 1 }
+        if end > i + 1 {
+            out.push(text[from..i])
+            if known.get_cloned(text[i + 1..end]) is .Some(value) { out.push(value) }
+            from = end
+        }
+        i = end
+    }
+    out.push(text[from..])
+    out
+}
+
+/// Where the brace that opened before `at` closes.
+priv fn closing(text: str, at: u64) -> Option<u64> {
+    let i = at
+    let open: u32 = 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '$' && byte_at(text, i + 1) == '{' { open += 1; i += 2; continue }
+        if b == '}' {
+            open -= 1
+            if open == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}

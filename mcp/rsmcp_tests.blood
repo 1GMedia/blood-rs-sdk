@@ -356,6 +356,29 @@ test "servers of one repository don't build in the same folder" {
     }
 }
 
+test "the compiler's cache for the workspace is cleared when it is large, and no other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-mcp-cache-${std.os.current_pid()}"
+        defer { let _ = (try std.sys.Fs.remove_tree(base)) }
+        for (key, path) in [("aa", "/work/other"), ("bb", "/work/mine")] {
+            std.sys.Fs.make_dir_all("$base/blood/v1/ws/$key/f1")?
+            std.sys.Fs.write("$base/blood/v1/ws/$key/origin", std.bytes.of_str("{\"version\":1,\"physical_path\":\"$path\"}\n"))?
+            std.sys.Fs.write("$base/blood/v1/ws/$key/f1/results", std.bytes.of_str("0123456789".repeat(100)))?
+        }
+        std.sys.Fs.make_dir_all("$base/blood/v1/ws/without-origin")?
+        let env = std.sys.EnvMap.from([("XDG_CACHE_HOME", base.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert trim_cache("/work/new", 10) == 0
+            assert trim_cache("", 10) == 0
+            let size = trim_cache("/work/mine", 5000)
+            assert size > 1000 && size < 5000
+            assert trim_cache("/work/mine", 1000) == 0
+            assert !std.sys.Fs.exists("$base/blood/v1/ws/bb")?
+            assert trim_cache("/work/other", 5000) > 1000
+        }
+    }
+}
+
 test "one build at a time" {
     let desk = Desk.new()
     assert desk.begin_build() && !desk.begin_build()
