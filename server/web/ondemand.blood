@@ -18,6 +18,7 @@ pub struct FileRequest {
 }
 
 /// What to do after reading requests from a client.
+@derive(Copy)
 pub enum Verdict { Keep, Close }
 
 priv struct FileQueue {
@@ -79,10 +80,17 @@ pub fn OnDemand.forget(mut o: OnDemand, client: u64) { let _ = o.clients.remove(
 
 pub fn OnDemand.is_idle(o: OnDemand) -> bool { o.clients.is_empty() }
 
-/// Gives the next client its turn and returns the chunks for it, or none when nobody waits.
-/// `read` finds a file of the game's cache by archive and number.
-pub fn OnDemand.serve(mut o: OnDemand, read: (u64, u64) -> Option<Vec<u8>>) -> Option<(u64, std.bytes.Bytes)> {
-    while o.turns.pop_front() is .Some(client) {
+/// Gives the next client its turn and returns the chunks for it, or none when nobody can take any.
+/// `full` lists the clients that are behind with what they already got, and `read` finds a file of
+/// the game's cache by archive and number.
+pub fn OnDemand.serve(mut o: OnDemand, full: std.Set<u64>, read: (u64, u64) -> Option<Vec<u8>>) -> Option<(u64, std.bytes.Bytes)> {
+    let tries = o.turns.len()
+    while tries > 0 && o.turns.pop_front() is .Some(client) {
+        tries -= 1
+        if o.clients.contains(client) && full.contains(client) {
+            o.turns.push_back(client)
+            continue
+        }
         let out = std.bytes.Bytes.new()
         let more = false
         let found = o.clients.modify(client) { mut q =>

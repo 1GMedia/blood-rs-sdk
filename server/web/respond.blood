@@ -1,0 +1,106 @@
+namespace web
+
+/// Pages that other packages add to the site, such as the hiscores. They are asked after the site's
+/// own pages and before its files.
+pub shareable service Mounts default Mounts.None {
+    fn respond(ask: Ask) -> Option<http.Response>;
+}
+
+pub layer Mounts.None: Mounts { fn respond(_ask: Ask) -> Option<http.Response> { .None } }
+
+/// Answers a request to the public site and counts it.
+pub fn respond(config: Config, ask: Ask) -> http.Response
+    needs { Site, World, Market, Mounts, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let reply = route(config, ask)
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    Site.record(route_key(ask.path, ask.query), ms)
+    if ms >= config.slow_ms {
+        let ip = trusted_ip(ask.real_ip, config.trust_proxy) ?? "?"
+        std.sys.Stdio.eprintln("[web] slow ${method_name(ask.method)} ${ask.path}${ask.search()} ${ms}ms ip=$ip")
+    }
+    reply
+}
+
+priv fn route(config: Config, ask: Ask) -> http.Response
+    needs { Site, World, Market, Mounts, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if ask.is_at("/gateway") { return plain_reply(200, "WebSocket endpoint for SDK connections") }
+    if bug_report(config, ask) is .Some(r) { return r }
+    if market_reply(config, ask) is .Some(r) { return r }
+    if ask.is_at("/engine-status") { return engine_status() }
+    if ask.is_at("/playercount") { return json_reply(200, "{\"count\":${World.player_count()}}") }
+    if ask.is_at("/playerpositions") { return json_reply(200, World.positions_json()) }
+    if proxy_reply(config, ask) is .Some(r) { return r }
+    if client_page(config, ask) is .Some(r) { return r }
+    if cache_file(config, ask) is .Some(r) { return r }
+    if static_page(ask) is .Some(r) { return r }
+    if screenshot_upload(config, ask) is .Some(r) { return r }
+    if collision_reply(ask) is .Some(r) { return r }
+    if ask.path == "/api/version" { return own_json(200, "{\"revision\":${config.revision}}") }
+    if Mounts.respond(ask) is .Some(r) { return r }
+    if sprite_reply(ask) is .Some(r) { return r }
+    if viewer_file(config, ask) is .Some(r) { return r }
+    if screenshot_page(config, ask) is .Some(r) { return r }
+    if public_file(config, ask) is .Some(r) { return r }
+    http.Response.empty(404)
+}
+
+priv fn engine_status() -> http.Response needs { Site, std.sys.Clock } {
+    let now = now_ms()
+    let up = std.num.max(0, now - Site.started_ms())
+    let o = std.json.object()
+    o.push("status", .Str { value: "running" })
+    o.push("server", .Str { value: "rs-agent-engine" })
+    o.push("timestamp", .Str { value: iso_time(now) })
+    o.push("uptime", std.json.Value.from_f64(up.to_f64() / 1000.0))
+    o.push("version", .Str { value: "1.0.0" })
+    json_reply(200, std.json.encode_pretty((move o).finish()))
+}
+
+/// The model viewer's built files. A missing one is an empty page, not an error.
+priv fn viewer_file(config: Config, ask: Ask) -> Option<http.Response> needs { std.sys.Fs } {
+    if !ask.path.starts_with("/viewer/") { return .None }
+    if !is_unsafe_path(ask.path) && read_file("${config.webclient_out}${ask.path}") is .Some(bytes) {
+        let kind = if ask.path.ends_with(".js") { "application/javascript" } else if ask.path.ends_with(".wasm") { "application/wasm" } else { "application/octet-stream" }
+        return .Some(http.Response.bytes(200, bytes).with_content_type(kind).with_header("Cache-Control", "public, max-age=600"))
+    }
+    .Some(http.Response.empty(200))
+}
+
+priv fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+        .Patch => "PATCH"
+        _ => "OTHER"
+    }
+}
+
+/// Answers a request to the management port, which must not be public.
+pub fn respond_management(config: Config, ask: Ask) -> http.Response needs { Site, World, std.sys.Clock } {
+    match ask.path {
+        "/prometheus" => typed_reply(200, "text/plain; version=0.0.4; charset=utf-8", World.metrics())
+        "/tickstats" => own_json(200, with_web_stats(World.tick_stats_json(), Site.stats()))
+        "/memory" => own_json(200, World.memory_json(query_value(ask.query, "history").is_some()))
+        "/outdated-client" => {
+            let name = query_text(ask.query, "username")
+            let last: Option<OutdatedClient> = if name.is_empty() { .None } else { World.outdated_client(rsio.to_safe_name(name)) }
+            let seen = if last is .Some(o) { "{\"revision\":${o.revision},\"at\":${o.at}}" } else { "null" }
+            own_json(200, "{\"serverRevision\":${config.revision},\"outdated\":$seen}")
+        }
+        _ => http.Response.empty(404)
+    }
+}
+
+priv fn with_web_stats(ticks: str, stats: std.json.Value) -> str {
+    let o = std.json.object()
+    if (try std.json.Value.parse(ticks)) is .Ok(.Object { keys, values }) {
+        for i in 0..keys.len() { o.push(keys[i], values[i]) }
+    }
+    o.push("web", stats)
+    (move o).finish().encode()
+}

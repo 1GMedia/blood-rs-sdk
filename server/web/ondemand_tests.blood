@@ -5,7 +5,7 @@ priv fn urgent(file: u16, priority: u8) -> FileRequest { FileRequest { archive: 
 /// The file number of every chunk that starts a file, in the order the client gets them.
 priv fn served(mut o: OnDemand, sizes: (u64) -> u64) -> Vec<u64> {
     let order: Vec<u64> = []
-    while o.serve({ _, file => .Some(std.Vec.filled(sizes(file), 7)) }) is .Some((_, out)) {
+    while o.serve(std.Set.new(), { _, file => .Some(std.Vec.filled(sizes(file), 7)) }) is .Some((_, out)) {
         let b = out.view_of()
         let at: u64 = 0
         while at + 6 <= b.len() {
@@ -25,7 +25,7 @@ test "a file goes out in numbered chunks of 500 bytes behind its archive, number
     assert asked == .Some(FileRequest { archive: 2, file: 259, priority: 0 })
     assert o.request(9, asked ?? urgent(0, 0)) is .Keep
     let from: (u64, u64) = (0, 0)
-    let .Some((client, out)) = o.serve({ archive, file =>
+    let .Some((client, out)) = o.serve(std.Set.new(), { archive, file =>
         from = (archive, file)
         .Some(std.Vec.filled(501, 5))
     }) else { return }
@@ -41,8 +41,9 @@ test "a file goes out in numbered chunks of 500 bytes behind its archive, number
 test "a missing file is one chunk of length zero" {
     let o = OnDemand.new()
     let _ = o.request(1, urgent(8, 2))
-    let .Some((_, out)) = o.serve({ _, _ => .None }) else { return }
-    assert out.view_of().to_vec() == [1, 0, 8, 0, 0, 0]
+    let sent: Vec<u8> = []
+    if o.serve(std.Set.new(), { _, _ => .None }) is .Some((_, out)) { sent = out.view_of().to_vec() }
+    assert sent == [1, 0, 8, 0, 0, 0]
 }
 
 test "requests for archives or priorities that do not exist are refused" {
@@ -73,7 +74,7 @@ test "clients take turns of at most sixteen chunks or 8000 bytes" {
     let _ = o.request(2, urgent(2, 0))
     let turns: Vec<u64> = []
     let most: u64 = 0
-    while o.serve({ _, _ => .Some(std.Vec.filled(10_000, 1)) }) is .Some((client, out)) {
+    while o.serve(std.Set.new(), { _, _ => .Some(std.Vec.filled(10_000, 1)) }) is .Some((client, out)) {
         turns.push(client)
         most = std.num.max(most, out.len())
     }
@@ -82,5 +83,5 @@ test "clients take turns of at most sixteen chunks or 8000 bytes" {
     let gone = OnDemand.new()
     let _ = gone.request(1, urgent(1, 2))
     gone.forget(1)
-    assert gone.serve({ _, _ => .None }).is_none()
+    assert gone.serve(std.Set.new(), { _, _ => .None }).is_none()
 }
