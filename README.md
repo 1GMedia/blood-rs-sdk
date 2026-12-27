@@ -7,9 +7,9 @@
 </div>
 
 <div align="center">
-    <a href="docs/media/blood-rs-sdk.mp4"><img src="docs/media/blood-rs-sdk.jpg" alt="Watch the Blood RS SDK video, 90 seconds with sound" width="800"></a>
+    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@main/docs/media/blood-rs-sdk.mp4"><img src="docs/media/blood-rs-sdk.jpg" alt="Watch the Blood RS SDK video, 90 seconds with sound" width="800"></a>
     <br>
-    <a href="docs/media/blood-rs-sdk.mp4">Watch the Blood RS SDK video (90 seconds, with sound)</a>
+    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@main/docs/media/blood-rs-sdk.mp4">Watch the Blood RS SDK video (90 seconds, with sound)</a>
 </div>
 
 [![Discord](docs/media/discord.svg)](https://discord.gg/3DcuU5cMJN)
