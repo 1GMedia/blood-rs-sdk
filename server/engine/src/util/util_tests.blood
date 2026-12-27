@@ -89,8 +89,22 @@ test "metrics read as Prometheus expects" {
     m.players = 3
     for ms in [25i64, 2000, 10] { m.cycle.observe(ms) }
     m.bytes_in = 80
-    let text = m.text()
+    let labelled = m.text(10)
+    assert labelled.contains("\nlostcity_active_players{nodeId=\"10\"} 3\n")
+    assert labelled.contains("\nlostcity_cycle_ms_bucket{le=\"20\",nodeId=\"10\"} 1\n")
+    assert labelled.contains("\nlostcity_cycle_ms_sum{nodeId=\"10\"} 2035\n")
+    let text = labelled.replace("{nodeId=\"10\"}", "").replace(",nodeId=\"10\"", "")
     assert text.len() == 5340 && std.hash.crc32(std.bytes.of_str(text)) == 3244857269
+}
+
+test "the process reports on itself" {
+    provide { std.sys.Host } {
+        let text = process_metrics(4)
+        for name in ["cpu_user_seconds_total", "start_time_seconds", "resident_memory_bytes", "open_fds", "max_fds"] {
+            assert text.contains("\nprocess_$name{nodeId=\"4\"} ") && !text.contains("\nprocess_$name{nodeId=\"4\"} -")
+        }
+        assert !text.contains("resident_memory_bytes{nodeId=\"4\"} 0\n") && !text.contains("max_fds{nodeId=\"4\"} 0\n")
+    }
 }
 
 test "a frozen world is noticed, a ticking one is left alone" {
