@@ -1,0 +1,148 @@
+/// `packer.admin.main`: what an operator does by hand to a server's players, databases and keys.
+namespace packer.admin
+
+const USAGE: str = """
+    usage: admin <command>, in the engine's directory
+
+    These change the save of a player who is not playing. --inspect only shows what it holds, and
+    --wait waits for the player to leave:
+
+      relocate <user> <x> <z> [level]
+      grant <user> <obj> [count]        put a stack in the player's bank
+      remove <user> <obj,..>            take these objects out of every inventory
+                                        [--backup-dir=data/item-removal-backups]
+        [--players-dir=data/players/main] [--db=data/market.sqlite] [--web=http://localhost:8080]
+
+      census                            count every object, as JSON
+      owners <obj,..>                   list who holds these objects
+        [--players-dir=data/players/main] [--ge=data/market.sqlite]
+      census-page <census.json> <out.html>
+        [--sprites=<address>] [--title=<text>] [--date=<text>]
+
+      track <user> [hours]              print where a player went in the last hours, 24 when not given
+      quest-points [--dry-run] [--verify]
+      outfits [--dry-run]               fill what the hiscores miss from the saves
+      backup-playtime [dir]             copy what the playtime migration changes
+      new-keys [--client=../webclient]  write a new login key pair to data/config, and the public key to
+                                        the .env file that the clients are built with
+
+      bench sqlite|packets|checkpoints|frames [streams.json]
+    """
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.DnsLookup, std.os.Libc,
+    } {
+        try { run_admin(std.os.args())? } catch {
+            packer.PackError { message } => {
+                std.sys.Stdio.eprintln("FAILED: $message")
+                return 1
+            }
+        }
+    }
+}
+
+priv fn run_admin(args: Vec<str>) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll,
+        std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    } fails { packer.PackError } {
+    if args.is_empty() { return admin_usage() }
+    let flags = Flags.parse(args[1..])
+    let count = flags.words.len()
+    let first = flags.words.get_cloned(0) ?? ""
+    let players = flags.get("players-dir") ?? PLAYERS_DIR
+    let ledger = flags.get("ge") ?? LEDGER_PATH
+    match args[0] {
+        "relocate" if count == 3 || count == 4 => {
+            let level = if count == 4 { flags.number(3, "the level", 0, 3)? } else { 0 }
+            let (x, z) = (flags.number(1, "x", 0, 16383)?, flags.number(2, "z", 0, 16383)?)
+            run_edit(EditTarget.new(flags, first)?, .Move { x: x.to_i32(), z: z.to_i32(), level: level.to_i32() }, flags.on("inspect"))?
+        }
+        "grant" if count == 2 || count == 3 => {
+            let stack = if count == 3 { flags.number(2, "the count", 1, 2_147_483_647)? } else { 1 }
+            let obj = flags.number(1, "the object", 0, 65_534)?
+            run_edit(EditTarget.new(flags, first)?, .Grant { obj: obj.to_i32(), count: stack }, flags.on("inspect"))?
+        }
+        "remove" if count == 2 => {
+            let target = EditTarget.new(flags, first)?
+            target.backup_dir = .Some(flags.get("backup-dir") ?? "data/item-removal-backups")
+            run_edit(target, .Remove { objs: flags.objs(1)? }, flags.on("inspect"))?
+        }
+        "census" if count == 0 => packer.say(take_census(players, ledger)?.to_json())
+        "owners" if count == 1 => print_owners(flags.objs(0)?, players, ledger)?
+        "census-page" if count == 2 => {
+            let c = Census.from_json(packer.read_text(first)?)?
+            let page = census_page(
+                c, load_objs("data/pack")?, flags.get("title") ?? "Item census", flags.get("date") ?? iso_time(now_ms())[..10].clone(),
+                flags.get("sprites") ?? "https://rs-sdk.maxbittker.com/sprite/item/",
+            )
+            packer.write_bytes(flags.words[1], page)?
+            packer.say("wrote ${flags.words[1]}: ${c.items.len()} items, ${page.len() / 1024} KB")
+        }
+        "track" if count == 1 || count == 2 => {
+            let hours = if count == 2 { std.num.parse_f64(flags.words[1]) catch { _ => fail refused("'${flags.words[1]}' is no number of hours") } } else { 24.0 }
+            print_track(first, hours, "db.sqlite", std.sys.Env.var("LOG_DB_DIR") ?? "")?
+        }
+        "quest-points" if count == 0 => {
+            let run: BackfillRun = if flags.on("verify") { .Verify } else if flags.on("dry-run") { .DryRun } else { .Fill }
+            if !backfill_quest_points(backfill_paths(), run)? { return 1 }
+        }
+        "outfits" if count == 0 => backfill_outfits(backfill_paths(), flags.on("dry-run"))?
+        "backup-playtime" if count <= 1 => {
+            let _ = backup_playtime(if count == 1 { first } else { "/opt/server/data" })?
+        }
+        "new-keys" if count == 0 => new_keys(flags.get("client") ?? "../webclient")?
+        "bench" if count == 1 || count == 2 && first == "frames" => return bench(first, flags.words.get_cloned(1))?
+        _ => return admin_usage()
+    }
+    0
+}
+
+priv fn admin_usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+priv fn backfill_paths() -> BackfillPaths needs { std.sys.Env } {
+    BackfillPaths { ledger: std.sys.Env.var_non_empty("GE_DATABASE") ?? LEDGER_PATH }
+}
+
+priv fn bench(what: str, file: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { packer.PackError } {
+    match what {
+        "sqlite" => bench_sqlite() catch { e => fail refused("$e") }
+        "packets" => bench_packets()
+        "checkpoints" => bench_checkpoints()?
+        "frames" => bench_frames(file)?
+        _ => return admin_usage()
+    }
+    0
+}
+
+/// Writes a new 1024-bit key pair for the server, and the public half into `client`'s `.env`, where the
+/// clients' build takes it from. Prints the public half only.
+priv fn new_keys(client: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { packer.PackError } {
+    if !packer.exists(client)? { fail refused("there is no $client for the clients' key; name its folder with --client") }
+    let pair = rsio.RsaPair.generate(1024, { size => std.sys.Random.bytes(size)? }) catch {
+        std.DivByZero {} => fail refused("cannot make a key")
+        e => fail refused("cannot make a key: $e")
+    }
+    let private = pair.private_pem() ?? fail refused("cannot make a key")
+    packer.write_bytes("data/config/public.pem", pair.public_pem())?
+    packer.write_bytes("data/config/private.pem", private)?
+    let env = "$client/.env"
+    packer.write_bytes(env, env_with_key(if packer.exists(env)? { packer.read_text(env)? } else { "" }, pair))?
+    packer.say("exponent: ${pair.e.to_str()}")
+    packer.say("modulus: ${pair.n.to_str()}")
+}
+
+/// The text of a `.env` file with the login key of `pair` in place of any it had.
+priv fn env_with_key(old: str, pair: rsio.RsaPair) -> str {
+    let out = ""
+    for line in old.lines() {
+        if !line.starts_with("LOGIN_RSAE=") && !line.starts_with("LOGIN_RSAN=") { out.push("$line\n") }
+    }
+    out.push("LOGIN_RSAE=${pair.e.to_str()}\nLOGIN_RSAN=${pair.n.to_str()}\n")
+    out
+}

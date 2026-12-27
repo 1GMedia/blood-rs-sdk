@@ -1,0 +1,331 @@
+namespace packer.admin
+
+/// A save of `version` with one of each inventory, as the game writes them.
+priv fn sample_save(version: i32, vars: [(i32, u32)], invs: [SaveInv]) -> Vec<u8> {
+    let p = rsio.Packet.new()
+    p.p2(SAVE_MAGIC)
+    p.p2(version)
+    p.p2(3200)
+    p.p2(3201)
+    p.p1(1)
+    for part in [0i32, 10, 18, 26, 255, 36, 42] { p.p1(part) }
+    for colour in [1i32, 2, 3, 4, 5] { p.p1(colour) }
+    p.p1(1)
+    p.p2(10000)
+    p.p4(5000)
+    for _ in 0..SKILLS {
+        p.p4(13)
+        p.p1(1)
+    }
+    if version >= 7 {
+        p.p2(vars.len.to_i32())
+        for entry in vars {
+            p.p2(entry.0)
+            p.pvarint(entry.1)
+        }
+    } else {
+        p.p2(3)
+        for i in 0i32..3 { p.p4(i * 7) }
+    }
+    let from = p.pos
+    p.p1(0)
+    if version >= 6 {
+        p.p1(1)
+        p.p4(77)
+        p.p2(0)
+        p.p1(0)
+        p.p8(123456789)
+    }
+    if version >= 8 {
+        p.p2(1)
+        p.p2(995)
+        p.p4(3)
+    }
+    if version >= 9 { for _ in 0..SKILLS { p.p4(9) } }
+    if version >= 10 { for i in 0i64..22 { p.p8(1_500_000 + i) } }
+    let bytes = sealed(p.written().to_vec())
+    let bare = SaveFile {
+        place: SavePlace { version, x: 0, z: 0, level: 0 }, body: [], colours: [], gender: 0, playtime: 0, playtime_ms: 0
+        vars: Map.new(), invs: [], bytes, invs_at: (from, from + 1)
+    }
+    bare.with_invs(invs)
+}
+
+priv fn stack(obj: i32, count: i64) -> Option<SaveItem> { .Some(SaveItem { obj, count }) }
+
+priv fn sample_invs() -> Vec<SaveInv> {
+    [
+        SaveInv { kind: 93, slots: [stack(995, 254), .None, stack(4151, 1)] }
+        SaveInv { kind: WORN, slots: [stack(1040, 1), .None, .None, .None, stack(995, 255)] }
+        SaveInv { kind: BANK, slots: [stack(1, 2), stack(995, 2_000_000_000), stack(3, 4), .None] }
+    ]
+}
+
+priv fn why<T>(outcome: Result<T, packer.PackError>) -> str {
+    match outcome {
+        .Ok(_) => "no error"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "a save is read" {
+    for version in [7i32, 8, 9, 10] {
+        let bytes = sample_save(version, [(3, 7), (400, 300_000)], sample_invs())
+        let save = SaveFile.open(bytes)?
+        assert save.place == SavePlace { version, x: 3200, z: 3201, level: 1 }
+        assert save.body == [0, 10, 18, 26, -1, 36, 42]
+        assert save.colours == [1, 2, 3, 4, 5]
+        assert save.varp(3) == 7
+        assert save.varp(400) == 300_000
+        assert save.varp(5) == 0
+        assert save.invs == sample_invs()
+        assert save.playtime == 5000
+        assert save.playtime_ms == (if version == 10 { 1_500_000i64 } else { 1_500_000 })
+        assert save.with_invs(save.invs) == bytes
+    }
+    let old = SaveFile.parse(sample_save(6, [], sample_invs()))?
+    assert old.varp(2) == 14
+    assert old.invs == sample_invs()
+}
+
+test "bytes that are no save are refused" {
+    let good = sample_save(10, [], sample_invs())
+    assert why(try SaveFile.open([])) == "not a save file"
+    let damaged = good.clone()
+    damaged[20] = damaged[20] ^ 1
+    assert why(try SaveFile.open(damaged)) == "CRC mismatch on existing save"
+    assert why(try save_place(damaged)) == "CRC mismatch on existing save"
+    assert why(try SaveFile.open(sample_save(6, [], []))) == "save version 6 outside 7-10; refusing to patch"
+    assert why(try SaveFile.open(sample_save(11, [], []))) == "save version 11 outside 7-10; refusing to patch"
+    assert why(try SaveFile.parse(sample_save(4, [], []))) == "save version 4 < 5 (no inv sizes)"
+    // What follows the time played is not read: the rest of the counters and the checksum.
+    for size in 0..good.len() - 21 * 8 - 4 { assert why(try SaveFile.parse(good.view_of()[..size])) == "the save ends early" || size < 4 }
+}
+
+test "a player is moved" {
+    let edit = SaveEdit.Move { x: 3222, z: 3218, level: 0 }
+    let bytes = sample_save(10, [], sample_invs())
+    assert !edit.is_done(bytes)?
+    let (after, _) = edit.apply(bytes)?
+    assert edit.is_done(after)?
+    assert SaveFile.open(after)?.invs == sample_invs()
+    // Any version keeps its coordinates in the same place.
+    let (old, _) = edit.apply(sample_save(5, [], []))?
+    assert edit.is_done(old)?
+}
+
+test "a stack goes into the first free slot of the bank" {
+    let edit = SaveEdit.Grant { obj: 4151, count: 300 }
+    let (after, what) = edit.apply(sample_save(10, [], sample_invs()))?
+    assert what == "put obj 4151 x300 in bank slot 3 (bank 4/4 used)"
+    assert edit.is_done(after)?
+    assert SaveFile.open(after)?.inv(BANK).get()?.slots[3] == stack(4151, 300)
+    assert why(try edit.apply(after)) == "bank already has obj 4151 in slot 3"
+    let other = SaveEdit.Grant { obj: 7, count: 1 }
+    assert why(try other.apply(after)) == "bank is full"
+    let (first, _) = edit.apply(sample_save(10, [], []))?
+    let save = SaveFile.open(first)?
+    assert save.invs.len() == 1 && save.invs[0].slots.len() == BANK_SLOTS && save.bank_slot(4151) == .Some(0)
+}
+
+test "objects are taken out of every inventory" {
+    let edit = SaveEdit.Remove { objs: [995, 4151] }
+    let bytes = sample_save(10, [], sample_invs())
+    assert edit.describe(bytes)? == "holds 2000000510 [inv93[0] obj 995 x254, inv93[2] obj 4151 x1, inv94[4] obj 995 x255, inv95[1] obj 995 x2000000000]"
+    let (after, what) = edit.apply(bytes)?
+    assert what == "removed 2000000510"
+    assert edit.is_done(after)?
+    let save = SaveFile.open(after)?
+    assert save.invs[0].slots == [.None, .None, .None]
+    assert save.invs[2].slots == [stack(1, 2), stack(3, 4), .None, .None]
+}
+
+test "both copies of a save are changed once the player is gone" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let temp = std.r#test.TempDir.with_prefix("edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let bytes = sample_save(10, [], sample_invs())
+        let target = EditTarget {
+            user: "bob", save_path: std.path.join(temp.path(), "bob.sav"), ledger_path: std.path.join(temp.path(), "market.sqlite")
+            web: "http://127.0.0.1:1", quiet_ms: 0, verify_ms: 0
+        }
+        packer.write_bytes(target.save_path, bytes)?
+        {
+            let ledger = accounts.MarketStore.open(target.ledger_path)?
+            defer accounts.MarketStore.close(move ledger)
+            ledger.checkpoint("bob", bytes, true)?
+        }
+        let edit = SaveEdit.Grant { obj: 7, count: 1 }
+        // Without the web server's word nothing is touched.
+        assert why(try run_edit(target, edit, false)) == "cannot reach web server"
+        assert packer.read_bytes(target.save_path)? == bytes
+        change_copies(target, edit)?
+        assert edit_stands(target, edit)?
+        assert edit.is_done(packer.read_bytes(target.save_path)?)?
+        assert ledger_save(target.ledger_path, "bob")? == .Some(packer.read_bytes(target.save_path)?)
+        assert ledger_save(target.ledger_path, "al")?.is_none()
+    }
+}
+
+test "the players of the web server's list" {
+    assert player_names("[{\"name\":\"Bob\",\"x\":1},{\"x\":2}]")? == ["Bob", ""]
+    assert (try player_names("<html>")) is .Err(_)
+    assert save_name("Bob the-2nd") == "bob_the_2nd"
+}
+
+test "flags and words are told apart" {
+    let flags = Flags.parse(["bob", "--wait", "--db=a=b", "995,7", "-5"])
+    assert flags.words == ["bob", "995,7", "-5"]
+    assert flags.on("wait") && !flags.on("inspect")
+    assert flags.get("db") == .Some("a=b")
+    assert flags.objs(1)? == [995, 7]
+    assert why(try flags.number(2, "x", 0, 10)) == "x must be from 0 to 10, not -5"
+    assert why(try flags.number(0, "x", 0, 10)) == "x must be a number, not 'bob'"
+}
+
+test "a census counts copies and holders" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("census")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for name in ["al", "bob"] { packer.write_bytes(std.path.join(temp.path(), "$name.sav"), sample_save(10, [], sample_invs()))? }
+        packer.write_bytes(std.path.join(temp.path(), "bad.sav"), "no save")?
+        let path = std.path.join(temp.path(), "market.sqlite")
+        {
+            let ledger = accounts.MarketStore.open(path)?
+            accounts.MarketStore.close(move ledger)
+            let db = accounts.open_db(path, 5000)?
+            defer bsqlite.Database.close(move db)
+            accounts.db_script(mut db, """
+                INSERT INTO offers(owner,slot,item,side,quantity,price,remaining,items,created) VALUES
+                    ('al',0,1,'sell',10,5,6,0,1), ('al',-1,1,'sell',10,5,9,0,1), ('al',1,1,'buy',10,5,6,4,1), ('bob',0,1,'buy',1,5,1,0,1);
+                """)?
+        }
+        let c = take_census(temp.path(), path)?
+        let json = "{\"files\":3,\"skipped\":1,\"geItems\":10,\"items\":{\"1\":[14,3],\"3\":[8,2],\"995\":[4000001018,2],\"1040\":[2,2],\"4151\":[2,2]}}"
+        assert c.to_json() == json
+        assert Census.from_json(json)?.to_json() == json
+        assert why(try Census.from_json("[]")).starts_with("not a census")
+    }
+}
+
+test "the page of a census is safe to open" {
+    let objs = rscache.Configs.new<rscache.ObjType>()
+    objs.push(rscache.ObjType { id: 0, debugname: "sword", name: .Some("</script>") })
+    let c = Census {}
+    c.add(0, 5, "al")
+    c.add(1, 2, "al")
+    let page = census_page(c, objs, "Items <b>", "2026-01-02", "/s/")
+    assert page.starts_with("<!doctype html>\n<html")
+    assert page.contains("<h1>Items &lt;b></h1>") || page.contains("<h1>Items &lt;b&gt;</h1>")
+    assert page.contains("\"rows\":[[1,\"obj1\",\"\",2,1,0,0,0],[0,\"\\u003c/script>\",\"sword\",5,1,1,1,0]]")
+}
+
+test "bits of a saved variable" {
+    assert bit_range(0b1101_0000, 4, 7) == 0b1101
+    assert bit_range(-1, 0, 31) == -1
+    assert bit_range(-1, 28, 31) == 15
+    assert bit_range(1 << 20, 20, 20) == 1
+}
+
+priv const QUEST_SCRIPT: str = r#"
+[proc,count_questpoints]()(int)
+def_int $questpoints = 0;
+if (%cook = ^cook_done | %cook = ^cook_eaten) {
+    $questpoints = add($questpoints, ^cook_points);
+}
+if (%dragon >= ^dragon_done) { // done or later
+    $questpoints = add($questpoints, ^two);
+}
+if (testbit(%shop, ^shop_bit) = ^true) {
+    $questpoints = add($questpoints, ^two);
+}
+if (~get_cog = ^cog_done) {
+    $questpoints = add($questpoints, ^cook_points);
+}
+if (%horror = ^two) {
+    $questpoints = add($questpoints, ^two);
+}
+return($questpoints);
+
+[proc,get_cog]()(int)
+return(getbit_range(%cog, 4, 7));
+"#
+
+test "quest points follow the script's own conditions" {
+    let varps = rscache.Configs.new<rscache.VarPlayerType>()
+    for (id, name) in [(0i32, "cook"), (1, "dragon"), (2, "shop"), (3, "cog"), (4, "horrorbits")] { varps.push(rscache.VarPlayerType { id, debugname: name.clone() }) }
+    let varbits = rscache.Configs.new<rscache.VarBitType>()
+    varbits.push(rscache.VarBitType { id: 0, debugname: "horror", basevar: 4, startbit: 3, endbit: 5 })
+    let constants: Map<str, i32> = Map.new()
+    for (name, value) in [("true", 1i32), ("cook_done", 2), ("cook_eaten", 9), ("cook_points", 1), ("dragon_done", 10), ("two", 2), ("shop_bit", 20), ("cog_done", 8)] { constants.insert(name.clone(), value) }
+    let source = QuestSource { scripts: [QUEST_SCRIPT], constants, varps, varbits }
+    let quests = quests_of(source, QUEST_SCRIPT)?
+    assert quests.summary() == "5 quests, 8 quest points available"
+    let cases: Vec<(i32, Vec<(i32, u32)>)> = [
+        (0, []), (1, [(0, 9), (1, 9)]), (7, [(1, 11), (2, 1 << 20), (3, 0x81), (4, 0x11)])
+    ]
+    for (want, vars) in cases { assert quests.points(SaveFile.parse(sample_save(10, vars, []))?) == want }
+    let bad = std.text.replace(QUEST_SCRIPT, "%cook = ^cook_done", "stat(cooking) = 5")
+    assert why(try quests_of(source, bad)) == "unsupported count_questpoints condition: stat(cooking) = 5"
+}
+
+test "worn objects hide the parts they cover" {
+    let objs = rscache.Configs.new<rscache.ObjType>()
+    objs.push(rscache.ObjType { id: 0, wearpos: 4, wearpos2: 6, wearpos3: 8 })
+    let save = SaveFile.parse(sample_save(10, [], [SaveInv { kind: WORN, slots: [.None, .None, .None, .None, stack(0, 1), .None, stack(5, 1)] }]))?
+    assert outfit_appearance(save, objs) == "{\"gender\":1,\"colors\":[1,2,3,4,5],\"slots\":[0,0,0,0,512,0,0,292,0,0,298,266]}"
+    assert wears(save, "[{\"id\":0},{\"id\":5}]")?
+    assert !wears(save, "[{\"id\":0}]")?
+}
+
+test "wire benchmark verifies complete messages and shrinks them" {
+    provide { std.sys.Clock.Live } {
+        let stream = sample_stream(8)
+        let plain = frame_trial(stream, false)?
+        assert plain.frames == 8
+        assert plain.wire_bytes >= plain.payload_bytes && plain.wire_bytes < plain.payload_bytes + 256
+        let packed = frame_trial(stream, true)?
+        assert packed.frames == 8
+        assert packed.wire_bytes < plain.wire_bytes / 2
+    }
+}
+
+test "offline backup includes ranking rows, the ledger's log and player files, and skips completed migrations" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("playtime-backup")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert backup_playtime(dir)?.is_none()
+        let db = accounts.open_db("$dir/db.sqlite", 5000)?
+        defer bsqlite.Database.close(move db)
+        accounts.db_script(mut db, """
+            CREATE TABLE hiscore(playtime INTEGER); INSERT INTO hiscore VALUES(100);
+            CREATE TABLE hiscore_large(playtime INTEGER); INSERT INTO hiscore_large VALUES(200);
+            CREATE TABLE _prisma_migrations(id TEXT, migration_name TEXT, finished_at TEXT, rolled_back_at TEXT);
+            """)?
+        // The ledger stays open, so its last write is only in the log.
+        let ledger = accounts.open_db("$dir/market.sqlite", 5000)?
+        defer bsqlite.Database.close(move ledger)
+        accounts.db_script(mut ledger, "PRAGMA journal_mode=WAL; CREATE TABLE accounts(owner TEXT,save BLOB); INSERT INTO accounts VALUES('a',x'010203')")?
+        assert std.sys.Fs.stat("$dir/market.sqlite-wal")?.len > 0
+        packer.write_bytes("$dir/players/main/a.sav", [1, 2, 3])?
+        let backup = backup_playtime(dir)?.get()?
+        let scores = accounts.open_db("$backup/hiscores.sqlite", 5000)?
+        defer bsqlite.Database.close(move scores)
+        assert accounts.cell_int(accounts.db_query(mut scores, "SELECT * FROM hiscore", [])?, 0, 0) == 100
+        let checkpoints = accounts.open_db("$backup/market.sqlite", 5000)?
+        defer bsqlite.Database.close(move checkpoints)
+        assert accounts.cell_text(accounts.db_query(mut checkpoints, "SELECT hex(save) FROM accounts", [])?, 0, 0) == "010203"
+        let _ = std.sys.Process.run(std.sys.argv_command(["tar", "-xzf", "$backup/players.tar.gz", "-C", backup.clone()]))?
+        assert packer.read_bytes("$backup/players/main/a.sav")? == [1, 2, 3]
+        assert packer.read_text("$backup/complete.json")?.contains("\"hiscore_large\":1")
+        accounts.db_script(mut db, "INSERT INTO _prisma_migrations VALUES('done','$PLAYTIME_MIGRATION','now',NULL)")?
+        assert backup_playtime(dir)?.is_none()
+    }
+}
+
+test "new keys replace those the clients are built with" {
+    let pair = rsio.RsaPair { n: std.bigint.BigInt.from_u64(77), e: std.bigint.BigInt.from_u64(17), d: std.bigint.BigInt.from_u64(53), p: std.bigint.BigInt.from_u64(7), q: std.bigint.BigInt.from_u64(11) }
+    assert env_with_key("", pair) == "LOGIN_RSAE=17\nLOGIN_RSAN=77\n"
+    assert env_with_key("SECURE_ORIGIN=true\nLOGIN_RSAN=5\nLOGIN_RSAE=3", pair) == "SECURE_ORIGIN=true\nLOGIN_RSAE=17\nLOGIN_RSAN=77\n"
+}

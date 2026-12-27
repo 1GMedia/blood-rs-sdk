@@ -1,7 +1,8 @@
 namespace sdk
 
 /// A way to a place, from `Bot.route`.
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
 pub struct Route {
     /// The corners to walk to, in order.
     pub corners: Vec<Waypoint> = []
@@ -94,7 +95,8 @@ priv fn Bot.drop_old_doors(mut b: Bot) needs { Link } {
 }
 
 /// What `open_door_at` found.
-@derive(std.Eq, Copy, std.Show)
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
 pub enum DoorResult {
     Opened
     AlreadyOpen
@@ -128,6 +130,15 @@ pub fn Bot.open_door_at(mut b: Bot, x: i32, z: i32) -> DoorResult needs { Link }
         if !b.cannot_reach(mark) && is_open_now(b.state, x, z, door.id) { return .Opened }
     }
     .CannotReach
+}
+
+/// Prepares another try after "I can't reach that": walks to another side of `at`, or else opens a door
+/// close by. False if neither helped.
+pub fn Bot.try_another_way(mut b: Bot, at: Option<(i32, i32)>) -> bool needs { Link } fails { Halt } {
+    let moved = match at { .Some((x, z)) => b.walk_beside(x, z)?, .None => false }
+    if !moved && !b.open_nearest_door(5)? { return false }
+    let _ = b.wait_ticks(1)?
+    true
 }
 
 /// The nearest thing within `tiles` that can be opened.
@@ -167,7 +178,8 @@ pub fn Bot.walk_beside(mut b: Bot, x: i32, z: i32) -> bool needs { Link } fails 
     false
 }
 
-@derive(Copy)
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
 pub struct WalkEnd {
     pub arrived: bool
     /// Whether the character stood still before it arrived.
@@ -236,6 +248,7 @@ pub fn Bot.walk_to(mut b: Bot, x: i32, z: i32, tolerance: i32 = 3, timeout_ms: u
     let how = try { b.walk_route(x, z, tolerance)? } catch {
         Halt.OutOfTime => did_not("timeout", "Walk timed out after ${timeout_ms}ms: at (${b.x()}, ${b.z()}), destination ($x, $z)"),
         Halt.NotConnected { why } => { b.restore_limit(outer); fail .NotConnected { why } }
+        Halt.Stopped { why } => { b.restore_limit(outer); fail .Stopped { why } }
     }
     b.restore_limit(outer)
     // The time of the whole script may be what ran out.
@@ -387,7 +400,7 @@ priv fn Bot.open_doors_at(mut b: Bot, mut w: Walk, mut doors: Vec<Door>, c: Wayp
         if axis_steps(d.x, d.z, c.x, c.z) > 1 { i += 1; continue }
         if b.is_avoiding(d.level, d.x, d.z) { return }
         let how = b.open_door_at(d.x, d.z)?
-        if !(how is .CannotReach) { let _ = try doors.remove(i) }
+        if !(how is .CannotReach) { doors.retain({ x => x != d }) }
         match how {
             .NotFound => continue,
             .Opened | .AlreadyOpen => { let _ = b.wait_ticks(1)? }

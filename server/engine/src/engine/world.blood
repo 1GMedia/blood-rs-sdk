@@ -5,17 +5,8 @@ pub struct GameData {
     pub cache: rscache.Cache
     pub scripts: Scripts
     pub config: WorldConfig
-}
-
-/// Which service a message of the world is for.
-@derive(Copy, Eq, Show)
-pub enum Service { Login, Friend, Logger }
-
-/// A message for one of the services that keep accounts, as JSON.
-@derive(Eq, Show)
-pub struct Mail {
-    pub to: Service
-    pub text: str
+    /// Filters what players say to each other.
+    pub words: rscache.WordEnc = rscache.WordEnc.new()
 }
 
 /// A script that waits for the world rather than for someone.
@@ -30,6 +21,13 @@ pub struct WaitingScript {
 pub struct NpcEvent {
     pub script: ScriptRef
     pub npc: NpcRef
+}
+
+/// A player who left, until the login server has the save.
+pub struct LogoutWait {
+    pub save: Vec<u8>
+    /// When it was last sent, in milliseconds since 1970.
+    pub sent_at: i64 = 0
 }
 
 /// An item that is yet to land.
@@ -57,6 +55,7 @@ pub struct World {
     pub ground: Ground
     pub infos: Infos
     pub finder: routefinder.PathFinder
+    pub dice: Dice
     /// The players in the world by slot, in eight groups by address. This is the order of their turns.
     pub turns: Vec<Vec<u64>>
     /// The players that join at the end of this tick.
@@ -72,8 +71,30 @@ pub struct World {
     pub npc_events: Vec<NpcEvent> = []
     pub delayed_objs: Vec<DelayedObj> = []
 
-    /// What the services are to be told.
-    pub mail: Vec<Mail> = []
+    /// The milliseconds since 1970 when this tick began, and how many a tick takes.
+    pub now: i64 = 0
+    pub tick_ms: i32
+    /// Whether to read the packed data again after this tick, or to pack it first.
+    pub reload_wanted: bool = false
+    pub rebuild_wanted: bool = false
+
+    /// What the login server, the friend server and the logger are to be told.
+    pub login_orders: Vec<accounts.LoginOrder> = []
+    pub friend_orders: Vec<accounts.FriendOrder> = []
+    pub logger_orders: Vec<accounts.LoggerOrder> = []
+    pub journal: Journal = Journal {}
+    /// Who has spoken to everyone of late.
+    pub chat_throttle: GlobalChatThrottle = GlobalChatThrottle.new()
+    /// The number of the next private message. Clients ignore 0.
+    pub next_pm: i32 = 1
+    /// Final saves the login server has not confirmed yet, by name.
+    pub logouts: std.OrderedMap<str, LogoutWait> = std.OrderedMap.new()
+    /// Final saves that are owed to the ledger, which was too busy to take them.
+    pub owed_saves: Map<str, Vec<u8>> = Map.new()
+    /// Whether everyone is to be saved together before this tick ends.
+    pub checkpoint_due: bool = false
+    /// Clients whose player has another one or is gone, to be sent the last of their bytes.
+    pub leaving: Vec<Client> = []
 
     /// Players by uid. The last uid given out.
     pub uids: Map<i32, PlayerRef> = Map.new()
@@ -93,7 +114,9 @@ pub fn World.new(data: GameData) -> World {
         ground: Ground.new(rules)
         infos: Infos.new()
         finder: routefinder.PathFinder.new()
+        dice: Dice.new()
         turns: [[] for _ in 0..8]
+        tick_ms: data.config.extra.tick_ms
     }
     for kind in data.cache.invs.all { if kind.scope == rscache.SCOPE_SHARED { w.invs.push(Inventory.of(kind)) } }
     w.vars = [start_value(v.var_type) for v in data.cache.varss.all]
@@ -170,29 +193,6 @@ pub fn World.shuts_down_soon(w: World) -> bool { w.shutdown_tick != -1 && w.tick
 
 /// Whether a script may have protected access to a player now.
 pub fn World.can_access(w: World, p: u64) -> bool { w.is_shut_down() || !w.players[p].protect && !w.players[p].is_busy() }
-
-/// What a target covers, and on which level. None when it is gone.
-pub fn World.place_of(w: World, t: Target) -> Option<(Footprint, i32)> {
-    match t {
-        .None => .None
-        .Player(r) => {
-            let mob = w.players[w.player(r)?].mob
-            .Some((mob.footprint(), mob.at.level))
-        }
-        .Npc(r) => {
-            let mob = w.npcs[w.npc(r)?].mob
-            .Some((mob.footprint(), mob.at.level))
-        }
-        .Loc(key) => {
-            let loc = w.ground.loc(key)?
-            .Some((Footprint { x: loc.at.x, z: loc.at.z, width: loc.width, length: loc.length }, loc.at.level))
-        }
-        .Obj(key) => {
-            let at = w.ground.obj(key)?.at
-            .Some((Footprint { x: at.x, z: at.z }, at.level))
-        }
-    }
-}
 
 /// Sends a message to a player's client, if it has one.
 pub fn Player.write(mut p: Player, message: ServerMessage) {

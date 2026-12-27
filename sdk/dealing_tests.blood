@@ -1,0 +1,156 @@
+namespace sdk
+
+// Shops, the bank and trades, with a scripted game.
+
+/// The character standing at 3200, 3201 with these inventory items and `more` fields.
+priv fn holding(tick: i32, items: str, more: str = "") -> str {
+    standing_at(3200, 3201, tick, ",\"nearbyLocs\":[{\"id\":1,\"name\":\"Tree\",\"distance\":9}],\"inventory\":[$items]$more")
+}
+
+priv fn coins(n: i32) -> str { "{\"slot\":0,\"id\":995,\"name\":\"Coins\",\"count\":$n}" }
+priv fn pots(n: i32) -> str { "{\"slot\":1,\"id\":1931,\"name\":\"Pot\",\"count\":$n}" }
+
+priv const SHOP: str = r#","shop":{"isOpen":true,"title":"General Store","shopItems":[{"slot":3,"id":1931,"name":"Pot","count":7},{"slot":4,"id":2,"name":"Jug","count":0}]}"#
+
+test "buying in steps reports what arrived when the money runs out" {
+    let rules = [
+        rule_start(holding(1, coins(9), SHOP)),
+        rule_on("shopBuy", [holding(2, "${coins(4)},${pots(5)}", SHOP)]),
+        rule_on("shopBuy", [holding(3, "${coins(3)},${pots(6)}", SHOP)]),
+        Rule { on: "shopBuy", say: [says_ok()] },
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.buy_from_shop("pot", 7)?
+        assert how.is_partial() && how.item is .Some { .. }
+        assert (how.success, how.amount, how.requested, how.reason) == (false, 6, 7, "partial_fill")
+        // Five at once, then single ones.
+        assert FakeCtl.sent().filter({ m => m.contains("shopBuy") && m.contains("\"amount\":5") }).len() == 1
+        assert b.buy_from_shop("jug")?.reason == "out_of_stock"
+        assert b.buy_from_shop("sword")?.reason == "item_not_found"
+        assert b.buy_from_shop("pot", 0)?.reason == "invalid_amount"
+        assert b.buy_from_shop("pot", 1_001)?.reason == "invalid_amount"
+    }
+}
+
+test "a shop that doesn't want an item ends the sale" {
+    let refusal = ",\"gameMessages\":[{\"type\":0,\"tick\":2,\"text\":\"You can't sell this item to this shop.\"}]"
+    let rules = [rule_start(holding(1, pots(12), SELLING_12)), rule_on("shopSell", [holding(2, pots(12), "$SELLING_12$refusal")])].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.sell_to_shop("pot", -1)?
+        assert (how.success, how.amount, how.requested, how.reason) == (false, 0, 12, "rejected")
+        assert how.message == "Shop doesn't buy Pot"
+    }
+}
+
+priv const SELLING_12: str = r#","shop":{"isOpen":true,"playerItems":[{"slot":1,"id":1931,"name":"Pot","count":12}]}"#
+
+priv const BANK: str = r#","interface":{"isOpen":true,"interfaceId":5292},"bank":{"isOpen":true,"items":[{"slot":0,"id":995,"name":"Coins","count":500},{"slot":1,"id":1931,"name":"Pot","count":3}]}"#
+
+test "the bank takes and gives, and says how much" {
+    let noted = BANK.replace("\"isOpen\":true,\"items\"", "\"isOpen\":true,\"noteMode\":true,\"items\"")
+    let rules = [
+        rule_start(holding(1, "${coins(9)},${pots(2)}", BANK)),
+        rule_on("bankDeposit", [holding(2, pots(2), BANK)]),
+        rule_on("bankDeposit", [holding(3, "", BANK)]),
+        rule_on("bankWithdraw", [holding(4, coins(500), BANK)]),
+        rule_on("5386", [holding(5, coins(500), noted)]),
+        rule_on("bankWithdraw", [holding(6, "${coins(500)},{\"slot\":2,\"id\":1932,\"name\":\"Pot\",\"count\":3}", noted)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.deposit_item("coins|pot")?.message == "Deposited 11 across Coins, Pot"
+        assert b.withdraw_item(0i32, -1)?.amount == 500
+        let notes = b.withdraw_item("pot", 3, true)?
+        assert notes.success && notes.item.map({ move i => i.id }) == .Some(1932)
+        assert b.withdraw_item("rune", 1)?.reason == "item_not_found"
+    }
+}
+
+// --- Trades ---
+
+priv const COOK: str = r#","nearbyPlayers":[{"index":7,"name":"Cook","distance":1}]"#
+
+priv fn trade_on(screen: str, theirs: str, accepted: bool = false, partner: str = "Cook") -> str {
+    "$COOK,\"trade\":{\"isOpen\":true,\"screen\":\"$screen\",\"partner\":\"$partner\",\"myOffer\":[],\"theirOffer\":[$theirs],\"myAccepted\":$accepted,\"partnerAccepted\":false}"
+}
+
+priv const LOBSTERS: str = r#"{"slot":0,"id":379,"name":"Lobster","count":5}"#
+priv const SAID_ACCEPTED: str = r#","gameMessages":[{"type":0,"tick":9,"text":"Accepted trade."}]"#
+
+test "a trade goes through both screens and reports what changed hands" {
+    let rules = [
+        rule_start(holding(1, coins(9), COOK)),
+        rule_on("interactPlayer", [holding(2, coins(9), trade_on("offer", LOBSTERS))]),
+        rule_on("3420", [holding(3, coins(9), trade_on("confirm", LOBSTERS))]),
+        rule_on("3546", [holding(9, "${coins(9)},$LOBSTERS", "$COOK$SAID_ACCEPTED"), holding(10, "${coins(9)},$LOBSTERS", "$COOK$SAID_ACCEPTED"), holding(11, "${coins(9)},$LOBSTERS", "$COOK$SAID_ACCEPTED"), holding(12, "${coins(9)},$LOBSTERS", "$COOK$SAID_ACCEPTED")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.trade("cook", TradePlan { want: [TradeSpec { item: "lobster", amount: 5 }] })?
+        assert how.message == "Trade completed with Cook: gave nothing, received Lobster x5"
+        assert how.success && how.possibly_dropped.is_empty()
+    }
+}
+
+test "an offer that shrinks on the second screen is turned down" {
+    let less = LOBSTERS.replace("\"count\":5", "\"count\":1")
+    let closed = [holding(5, coins(9), COOK), holding(6, coins(9), COOK), holding(7, coins(9), COOK), holding(8, coins(9), COOK), holding(9, coins(9), COOK)].to_vec()
+    let rules = [
+        rule_start(holding(1, coins(9), COOK)),
+        rule_on("interactPlayer", [holding(2, coins(9), trade_on("offer", LOBSTERS))]),
+        rule_on("3420", [holding(3, coins(9), trade_on("confirm", less))]),
+        rule_on("closeModal", closed),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.trade("cook", TradePlan { want: [TradeSpec { item: "lobster", amount: 5 }] })?
+        assert (how.success, how.reason) == (false, "want_not_met")
+        assert how.message.contains("missing: lobster x5")
+        assert FakeCtl.sent().filter({ m => m.contains("3546") }).is_empty()
+    }
+}
+
+test "a player's own words don't complete a trade" {
+    let lie = ",\"gameMessages\":[{\"type\":2,\"tick\":9,\"text\":\"Accepted trade.\"}]"
+    let rules = [
+        rule_start(holding(1, coins(9), trade_on("offer", ""))),
+        rule_on("3420", [holding(9, coins(9), "$COOK$lie"), holding(10, coins(9), "$COOK$lie"), holding(11, coins(9), "$COOK$lie"), holding(12, coins(9), "$COOK$lie")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.accept_trade()?.reason == "declined"
+    }
+}
+
+test "serving trades skips strangers and stops after enough of them" {
+    let done = holding(9, LOBSTERS, "$COOK$SAID_ACCEPTED")
+    let rules = [
+        rule_start(holding(1, "", COOK)),
+        rule_on("interactPlayer", [holding(5, "", trade_on("offer", LOBSTERS))]),
+        rule_on("3420", [holding(6, "", trade_on("confirm", LOBSTERS))]),
+        rule_on("3546", [done, done.replace("\"tick\":9,\"inGame", "\"tick\":10,\"inGame"), done.replace("\"tick\":9,\"inGame", "\"tick\":11,\"inGame"), done.replace("\"tick\":9,\"inGame", "\"tick\":12,\"inGame")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        // A trade that someone else opened in between, then a request from the right player.
+        FakeCtl.say([says_state(holding(2, "", ask_from("Stranger", 2))), says_state(holding(3, "", ask_from("Cook", 3)))])
+        let served = b.serve_trades(ServePlan { from: "cook", max_trades: .Some(1), plan: TradePlan { want: [TradeSpec { item: "lobster" }] } })?
+        assert served.reason == "max_trades"
+        assert served.trades.map({ t => t.message.clone() }) == ["Trade completed with Cook: gave nothing, received Lobster x5"]
+        assert FakeCtl.sent().filter({ m => m.contains("interactPlayer") }).len() == 1
+    }
+}
+
+priv fn ask_from(name: str, tick: i32) -> str {
+    "$COOK,\"gameMessages\":[{\"type\":4,\"tick\":$tick,\"observationId\":$tick,\"sender\":\"$name\",\"text\":\"wishes to trade with you.\"}]"
+}
+
+test "sums of items count each id once" {
+    let a = [TradeItem { id: 1, name: "Pot", count: 2 }, TradeItem { id: 1, name: "Pot", count: 3 }, TradeItem { id: 2, name: "Jug", count: 1 }]
+    let left = surplus(a, [TradeItem { id: 1, name: "Pot", count: 4 }])
+    assert left.map({ x => (x.id, x.count) }) == [(1, 1), (2, 1)]
+    assert surplus([TradeItem { id: 1, name: "Pot", count: 1 }], a).is_empty()
+    assert missing_from([TradeSpec { item: "pot", amount: 6 }, TradeSpec { item: "jug" }], a).map({ w => w.item.clone() }) == ["pot"]
+}

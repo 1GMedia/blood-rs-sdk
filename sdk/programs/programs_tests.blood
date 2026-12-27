@@ -1,0 +1,238 @@
+namespace sdk.programs
+
+priv const STANDING: str = r#"{"tick":5,"inGame":true,"player":{"worldX":3200,"worldZ":3201},"nearbyLocs":[{"id":1,"name":"Tree"}]}"#
+
+/// The gateway's side of a socket: whatever the bot sends with the first text in it gets the second.
+pub struct Stage {
+    answers: Vec<(str, str)>
+    queue: Vec<str> = []
+    sent: Vec<str> = []
+    logged: Vec<str> = []
+    now: u64 = 1_000
+}
+
+pub service StageCtl {
+    fn sent() -> Vec<str>;
+    fn logged() -> Vec<str>;
+}
+
+pub layer StageLink(answers: Vec<(str, str)>): sdk.Link, StageCtl {
+    let slot: std.sync.Mutex<Stage> = stage_new(answers)
+    defer drop_stage(move slot)
+
+    fn open(_url: str, _timeout_ms: u64) fails { sdk.LinkError } { slot.with { mut s => s.queue.clear() } }
+    fn is_open() -> bool { true }
+    fn send(text: str) fails { sdk.LinkError } { slot.with { mut s => stage_send(mut s, text) } }
+    fn receive(deadline: u64) -> sdk.LinkEvent { slot.with { mut s => stage_receive(mut s, deadline) } }
+    fn close() {}
+    fn get(_url: str, _timeout_ms: u64) -> sdk.Fetched fails { sdk.LinkError } { fail sdk.LinkError { why: "no web" } }
+    fn now() -> u64 { slot.with { mut s => s.now } }
+    fn unix_ms() -> i64 { slot.with { mut s => s.now.to_i64() } }
+    fn sleep(ms: u64) { slot.with { mut s => s.now += ms } }
+    fn env(_name: str) -> Option<str> { .None }
+    fn log(line: str) { slot.with { mut s => s.logged.push(line.clone()) } }
+    fn browse(_url: str) -> bool { false }
+    fn map_file() -> str fails { sdk.LinkError } { fail sdk.LinkError { why: "no map" } }
+    fn sent() -> Vec<str> { slot.with { mut s => s.sent.clone() } }
+    fn logged() -> Vec<str> { slot.with { mut s => s.logged.clone() } }
+}
+
+priv fn stage_new(answers: Vec<(str, str)>) -> std.sync.Mutex<Stage> { std.sync.Mutex.new(Stage { answers: answers.clone() }) }
+
+priv fn drop_stage(move slot: std.sync.Mutex<Stage>) { let _ = std.sync.Mutex.into_inner(move slot) }
+
+priv fn stage_send(mut s: Stage, text: str) {
+    s.sent.push(text.clone())
+    let m: Option<sdk.SdkMessage> = try std.json.decode<sdk.SdkMessage>(text)
+    let id = match m { .Some(got) => got.action_id.clone() ?? "", .None => "" }
+    for a in s.answers.clone() { if text.contains(a.0) { s.queue.push(a.1.replace("$$ID", id)) } }
+}
+
+priv fn stage_receive(mut s: Stage, deadline: u64) -> sdk.LinkEvent {
+    let line: Option<str> = try s.queue.remove(0)
+    match line {
+        .Some(text) => .Text(text),
+        .None => { s.now = std.num.max(s.now, deadline); .Quiet }
+    }
+}
+
+/// Lets the bot in and shows it `STANDING`.
+priv fn lets_in() -> Vec<(str, str)> {
+    [("sdk_connect", r#"{"type":"sdk_connected","success":true}"#), ("sdk_connect", "{\"type\":\"sdk_state\",\"state\":$STANDING}")]
+}
+
+priv fn put_login(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("bots/ann1")?
+    std.sys.Fs.write("bots/ann1/bot.env", std.bytes.of_str(text))?
+}
+
+/// A web server with one page. `$got` in a test is what was asked.
+priv fn page(path: str, status: u16, json: str) -> http.ClientStubConfig {
+    let headers = http.ClientHeaders.new()
+    let _ = try headers.set("content-type", "application/json")
+    http.ClientStubConfig { routes: [http.StubRoute.any(.Prefix { prefix: path.clone() }, .Ok { status, headers, body: std.bytes.of_str(json) })] }
+}
+
+test "cli shows the state that the gateway holds" {
+    let answer = "{\"state\":$STANDING,\"stateAge\":9400}"
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), http.Client.Stub(page("/state/a%20b", 200, answer)) } {
+        std.sys.Env.Test.set("PASSWORD", "p&w")
+        assert sdk.cli.run(["a b", "--server", "localhost"]) == 0
+        assert http.ClientStubCtrl.requests()[0].url == "http://localhost:7780/state/a%20b?password=p%26w"
+        let said = StageCtl.logged()
+        assert said[0] == "⚠ STALE DATA: State is 9s old (bot may not be actively connected)\n"
+        assert said[1].starts_with("# World State\nTick: 5 | In Game: true | Updated: 9s ago\n")
+        assert sdk.cli.run(["a b", "state", "--json", "-s", "localhost"]) == 0
+        assert StageCtl.logged()[2].starts_with("{\n  \"tick\": 5,\n  \"inGame\": true,")
+    }
+}
+
+test "cli tells a missing game client from an unreachable gateway" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), http.Client.Stub(page("/state/ann", 404, "{\"error\":\"none\"}")) } {
+        std.sys.Env.Test.set("SERVER", "localhost")
+        assert sdk.cli.run(["ann"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Error: No game state for 'ann' (gateway is fine - answered OK)\n  Nothing is logged into")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert sdk.cli.run(["bob"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Error: Failed to reach gateway at http://localhost:7780/state/bob\n  ")
+    }
+}
+
+test "cli asks an old gateway over a socket" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink(lets_in()), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/state/ann", 200, "RS gateway")
+        assert sdk.cli.run(["ann", "--server", "localhost"]) == 0
+        assert StageCtl.sent()[0].contains("\"mode\":\"observe\"")
+        assert StageCtl.logged()[0].starts_with("# World State\nTick: 5 |")
+        assert sdk.cli.run(["ann", "secret", "--server", "localhost"]) == 0
+        assert StageCtl.sent()[1].contains("\"password\":\"secret\"")
+    }
+}
+
+test "the login comes from the bot's file, and a remote server needs a password" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), http.Client.Stub(page("/", 200, "{\"messages\":[],\"botStatus\":\"dead\"}")) } {
+        put_login("BOT_USERNAME=ann\nPASSWORD=pw\nSERVER=play.example.com\n")?
+        assert sdk.chat.run(["ann1"]) == 0
+        assert http.ClientStubCtrl.requests()[0].url == "https://play.example.com/gateway/chat/ann?limit=20&password=pw"
+        assert StageCtl.logged() == ["(no chat in recent history)", "(bot client is dead - history only accumulates while it is connected)"]
+        // An empty SERVER is the local one.
+        put_login("BOT_USERNAME=ann\nPASSWORD=pw\nSERVER=\n")?
+        assert sdk.chat.run(["ann1", "--system", "--limit", "5"]) == 0
+        assert http.ClientStubCtrl.requests()[1].url == "http://localhost:7780/chat/ann?limit=5&system=1&password=pw"
+        assert sdk.cli.run(["nobody"]) == 1 && sdk.chat.run(["nobody"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Password required for remote servers\nError: Password required for remote servers\n"
+    }
+}
+
+test "chat shows who said what" {
+    let answer = r#"{"messages":[{"type":0,"text":"Welcome","sender":"","tick":1},{"type":2,"text":"hi","sender":"Bob","tick":2},{"type":3,"text":"psst","sender":"Eve","tick":3},{"type":6,"text":"yes?","sender":"Eve","tick":4}]}"#
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), http.Client.Stub(page("/chat/ann", 200, answer)) } {
+        assert sdk.chat.run(["ann", "--server", "localhost"]) == 0
+        assert StageCtl.logged() == ["* Welcome", "Bob: hi", "[PM from Eve] psst", "[PM to Eve] yes?"]
+    }
+}
+
+test "chat sends in public and to one player" {
+    let answer = r#"{"success":false,"results":[{"success":true,"message":"ok","chunk":"one","data":{"finalText":"One","truncated":true}},{"success":false,"message":"muted","chunk":"two"}]}"#
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), http.Client.Stub(page("/", 200, answer)) } {
+        assert sdk.chat.run(["ann", "--server", "localhost", "one", "two"]) == 1
+        let said = http.ClientStubCtrl.requests()[0].clone()
+        assert said.url == "http://localhost:7780/say/ann"
+        assert said.body == .Json { data: "{\"text\":\"one two\",\"password\":\"\",\"timeoutMs\":10000}" }
+        assert StageCtl.logged() == ["Sent: One", "  (truncated by server cap)"]
+        assert std.sys.Stdio.Capture.stderr_text()? == "Error: Failed to send: muted\n"
+        assert sdk.chat.run(["ann", "--server", "localhost", "--to", "Bob", "hey"]) == 1
+        let told = http.ClientStubCtrl.requests()[1].clone()
+        assert told.url == "http://localhost:7780/dm/ann"
+        assert told.body == .Json { data: "{\"text\":\"hey\",\"to\":\"Bob\",\"password\":\"\",\"timeoutMs\":10000}" }
+        assert StageCtl.logged()[2] == "Sent [PM to Bob]: One"
+    }
+}
+
+test "chat refuses what can't work" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), http.Client.Stub(page("/say/ann", 409, "{\"error\":\"Bot not connected\"}")) } {
+        assert sdk.chat.run([]) == 1 && sdk.chat.run(["--help"]) == 0 && sdk.chat.run(["--system"]) == 1
+        assert sdk.chat.run(["ann", "--to", "Bob"]) == 1
+        assert sdk.chat.run(["ann", "--to", "ALongPlayerName", "x"]) == 1
+        std.sys.Stdio.Capture.clear_stderr()
+        assert sdk.chat.run(["ann", "--server", "localhost", "hi"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Error: Failed to send: Bot not connected\n  No game client is logged in as 'ann'")
+    }
+}
+
+test "chat falls back to an observer's socket" {
+    let answers = lets_in()
+    answers.push(("\"say\"", r#"{"type":"sdk_action_result","actionId":"$ID","result":{"success":true,"message":"ok","data":{"finalText":"Hi","filtered":true}}}"#))
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink(answers), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/say/ann" }, 200, "RS gateway")
+        assert sdk.chat.run(["ann", "--server", "localhost", "hi"]) == 0
+        assert StageCtl.logged() == ["Sent: Hi", "  (altered by word filter)"]
+    }
+}
+
+test "a bug report is one POST, and only with telemetry on" {
+    provide {
+        std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), std.sys.Process.Test
+        http.Client.Stub(page("/bug-report", 200, "{\"ok\":true,\"id\":\"b7\"}"))
+    } {
+        let local = "http://127.0.0.1:1/bug-report"
+        assert sdk.bug_report.run(["walk_to", "lies"], local) == 0
+        let sent = http.ClientStubCtrl.requests()[0].clone()
+        assert sent.url == local && sent.body == .Json { data: "{\"text\":\"walk_to lies\",\"sdkVersion\":\"unknown\"}" }
+        assert StageCtl.logged()[0] == "Filed b7 (sdk unknown)"
+        assert sdk.bug_report.run([" "], local) == 1
+        std.sys.Env.Test.set("TELEMETRY", " Off ")
+        assert sdk.bug_report.run(["again"], local) == 0
+        assert StageCtl.logged()[1] == "Telemetry is off (TELEMETRY=false), report not sent"
+        assert sdk.bug_report.run([], local) == 0 && StageCtl.logged()[2].contains("Telemetry is off; set")
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a refused bug report shows why" {
+    provide {
+        std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), std.sys.Process.Test
+        http.Client.Stub(page("/limited", 429, "{\"error\":\"slow down\"}"))
+    } {
+        http.ClientStubCtrl.on(.Post, .Exact { path: "/broken" }, 502, "<html>")
+        assert sdk.bug_report.run(["x"], "http://127.0.0.1:1/limited") == 1
+        assert sdk.bug_report.run(["x"], "http://127.0.0.1:1/broken") == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "Bug report failed: slow down\nBug report failed: 502: <html>\n"
+    }
+}
+
+test "the map is replaced only on demand and by a whole, current one" {
+    let zones = "{\"zones\":[[0,3200,3200]]}"
+    let good = "${zones[0..zones.len() - 1]},\"doors\":[[0,3200,3200,9,1,1]]}"
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink([]), http.Client.Stub(page("/good", 200, good)) } {
+        http.ClientStubCtrl.on_get("/old/api/exportCollision", 200, zones)
+        http.ClientStubCtrl.on_get("/cut/api/exportCollision", 200, good[0..40])
+        http.ClientStubCtrl.on_get("/none/api/exportCollision", 200, "")
+        assert sdk.fetch_map.run([]) == 1
+        std.sys.Fs.make_dir_all("sdk")?
+        std.sys.Fs.write("sdk/package.blood", [])?
+        for bad in ["old", "cut", "none", "missing"] {
+            assert sdk.fetch_map.run(["--server=http://localhost:1/$bad"]) == 1
+            assert (try std.sys.Fs.exists(sdk.MAP_FILE)) == .Ok(false)
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("exported no diagonal doors")
+        assert sdk.fetch_map.run(["--server=http://localhost:1/good"]) == 0
+        assert std.sys.Fs.read_text(sdk.MAP_FILE)? == good
+        std.sys.Env.Test.set("COLLISION_SERVER", "http://localhost:1/none")
+        assert sdk.fetch_map.run([]) == 0
+        assert sdk.fetch_map.run(["--force"]) == 1
+        assert std.sys.Fs.read_text(sdk.MAP_FILE)? == good
+    }
+}
+
+test "cli and chat say when nothing plays the character" {
+    let empty: Vec<(str, str)> = [("sdk_connect", r#"{"type":"sdk_connected","success":true}"#)]
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.Stdio.Capture, StageLink(empty), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Any, 200, "RS gateway")
+        assert sdk.cli.run(["ann", "--server", "localhost"]) == 1
+        assert sdk.chat.run(["ann", "--server", "localhost"]) == 1
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.starts_with("Error: No game state for 'ann' (gateway is fine - answered OK)")
+        assert said.ends_with("Error: No game state for 'ann' - nothing is logged in as this bot, so there's no chat feed.\n")
+    }
+}

@@ -1,0 +1,256 @@
+namespace engine
+
+/// Moves an npc, and does what its mode asks for. False when it has a target its mode is not for.
+pub fn World.run_npc_mode(mut w: World, d: GameData, n: u64) -> bool needs { ScriptServices } {
+    let .Some(kind) = d.cache.npcs.get(w.npcs[n].kind) else { return true }
+    if w.npcs[n].mob.target_op == rscache.npc_mode.NULL { w.npcs[n].mob.target_op = kind.defaultmode }
+    let mode = w.npcs[n].mob.target_op
+    match mode {
+        rscache.npc_mode.NONE => {
+            let _ = w.move_npc(d, n)
+            return true
+        }
+        rscache.npc_mode.WANDER => {
+            w.wander(d, n, kind)
+            return true
+        }
+        rscache.npc_mode.PATROL => {
+            w.patrol(d, n, kind)
+            return true
+        }
+        _ => {}
+    }
+    let target = w.npcs[n].mob.target
+    let .Some(spot) = w.npc_goal(d, n, kind) else {
+        w.npcs[n].reset_mode(kind)
+        return true
+    }
+    match mode {
+        rscache.npc_mode.PLAYERESCAPE | rscache.npc_mode.PLAYERFOLLOW | rscache.npc_mode.PLAYERFACE | rscache.npc_mode.PLAYERFACECLOSE => {
+            if !(target is .Player(_)) { return false }
+            if mode == rscache.npc_mode.PLAYERESCAPE { w.escape(d, n, kind, spot) }
+            if mode == rscache.npc_mode.PLAYERFOLLOW {
+                w.send_npc(n, kind, spot)
+                let _ = w.move_npc(d, n)
+            }
+            if mode == rscache.npc_mode.PLAYERFACECLOSE && w.npcs[n].mob.footprint().distance(spot.area) > 1 { w.npcs[n].reset_mode(kind) }
+        }
+        _ => w.pursue(d, n, kind, spot)
+    }
+    true
+}
+
+/// Where an npc's target is, while the npc may go on with it.
+priv fn World.npc_goal(w: World, d: GameData, n: u64, kind: rscache.NpcType) -> Option<Spot> {
+    let me = w.npcs[n]
+    let spot = w.spot(d.cache, me.mob.target)?
+    if spot.level != me.mob.at.level || !me.is_in_range(kind, spot) { return .None }
+    match me.mob.target {
+        // One that is delayed can still be acted on. One that has turned into something else cannot.
+        .Npc(r) => if spot.kind != me.mob.target_kind || !w.npcs[w.npc(r)?].mob.active { return .None }
+        .Loc(_) => if spot.kind != me.mob.target_kind || !w.is_target_valid(me.mob.target, 0) { return .None }
+        _ => if !w.is_target_valid(me.mob.target, 0) { return .None }
+    }
+    .Some(spot)
+}
+
+/// Whether a mode runs a script on reaching its target, and whether from a distance.
+priv fn is_op(mode: i32) -> bool { mode >= rscache.npc_mode.OPPLAYER1 && mode < rscache.npc_mode.QUEUE1 && (mode - rscache.npc_mode.OPPLAYER1) % 10 < 5 }
+
+priv fn is_ap(mode: i32) -> bool { mode >= rscache.npc_mode.OPPLAYER1 && mode < rscache.npc_mode.QUEUE1 && (mode - rscache.npc_mode.OPPLAYER1) % 10 >= 5 }
+
+/// Whether a target is close enough to where the npc belongs.
+pub fn Npc.is_in_range(me: Npc, kind: rscache.NpcType, spot: Spot) -> bool {
+    let mode = me.mob.target_op
+    let dx = (spot.area.x - me.start.x).abs()
+    let dz = (spot.area.z - me.start.z).abs()
+    let far = std.num.max(dx, dz)
+    let most = kind.maxrange
+    // One more, for standing next to it, but not across the corner.
+    if is_op(mode) { return far <= most + 1 && !(dx == most + 1 && dz == most + 1) }
+    if is_ap(mode) { return far <= most + kind.attackrange }
+    if mode == rscache.npc_mode.PLAYERESCAPE {
+        let own = Footprint { x: me.start.x, z: me.start.z, width: me.mob.size, length: me.mob.size }
+        let its = Footprint { x: me.start.x, z: me.start.z, width: spot.area.width, length: spot.area.length }
+        return spot.area.distance(its) <= most || me.mob.footprint().distance(own) <= most
+    }
+    far <= most + 1
+}
+
+/// Takes an npc's step for this tick. False when it did not move.
+priv fn World.move_npc(mut w: World, d: GameData, n: u64) -> bool needs { ScriptServices } {
+    let .Some(kind) = d.cache.npcs.get(w.npcs[n].kind) else { return false }
+    if kind.moverestrict == rscache.move_restrict.NOMOVE { return false }
+    if w.npcs[n].mob.speed != .Instant { w.npcs[n].mob.speed = .Walk }
+    if w.npcs[n].mob.has_waypoints() {
+        if w.npcs[n].mob.walktrigger != -1 {
+            let trigger = engine.trigger.AI_QUEUE1 + w.npcs[n].mob.walktrigger
+            w.npcs[n].mob.walktrigger = -1
+            if w.npc_script(d, n, trigger) is .Some(script) {
+                let state = w.new_script(d, script, .Npc(w.npc_ref(n)), .None, [.Int(w.npcs[n].mob.walktrigger_arg)])
+                w.execute(d, mut state)
+                // It may have taken itself out of the world.
+                if !w.npcs[n].mob.active { return false }
+            }
+        }
+        let gait = w.npc_gait(d, n)
+        let _ = w.ground.walk(mut w.npcs[n].mob, gait, .Npc(w.npcs[n].nid))
+    }
+    let before = w.npcs[n].mob.last_tick
+    let at = w.npcs[n].mob.at
+    let moved = before.x != at.x || before.z != at.z
+    if moved {
+        w.npcs[n].mob.last_movement = w.tick + 1
+        w.npcs[n].stuck = 0
+    }
+    moved
+}
+
+priv fn World.npc_gait(w: World, d: GameData, n: u64) -> Option<Gait> { w.npcs[n].gait(d.cache.npcs.get(w.npcs[n].kind)?) }
+
+/// Sets an npc out for its target. One that stands on it steps aside, in any direction.
+priv fn World.send_npc(mut w: World, n: u64, kind: rscache.NpcType, spot: Spot) needs { std.sys.Random } {
+    if spot.moves && w.npcs[n].mob.footprint().intersects(spot.area) {
+        w.npcs[n].mob.random_walk(mut w.dice)
+    } else {
+        let gait = w.npcs[n].gait(kind)
+        w.ground.path_to(mut w.finder, mut w.dice, mut w.npcs[n].mob, gait, spot)
+    }
+}
+
+// ---- without a target ----
+
+priv const STUCK_WANDERING: i32 = 500
+priv const STUCK_PATROLLING: i32 = 32
+priv const STUCK_ESCAPING: i32 = 5
+
+/// A number from `-range` to `range`. The two ends come up half as often as the rest.
+priv fn World.stray(mut w: World, range: i32) -> i32 needs { std.sys.Random } {
+    let at = w.dice.unit() * (range * 2).to_f64() - range.to_f64()
+    std.f64.to_i32((at + 0.5).floor())
+}
+
+/// Walks about near its spawn, and goes back there when it has been stuck for five minutes.
+priv fn World.wander(mut w: World, d: GameData, n: u64, kind: rscache.NpcType) needs { ScriptServices } {
+    let start = w.npcs[n].start
+    if kind.moverestrict != rscache.move_restrict.NOMOVE && w.dice.unit() < 0.125 {
+        let x = start.x + w.stray(kind.wanderrange)
+        let z = start.z + w.stray(kind.wanderrange)
+        if x != w.npcs[n].mob.at.x || z != w.npcs[n].mob.at.z { w.npcs[n].mob.queue_waypoint(x, z) }
+    }
+    let _ = w.move_npc(d, n)
+    if w.npcs[n].stuck <= STUCK_WANDERING {
+        w.npcs[n].stuck += 1
+        return
+    }
+    if w.npcs[n].mob.at != start { w.teleport_npc(n, start) }
+    w.npcs[n].stuck = 0
+}
+
+priv fn World.teleport_npc(mut w: World, n: u64, to: Coord) { let _ = w.ground.teleport(mut w.npcs[n].mob, to, .Npc(w.npcs[n].nid), false) }
+
+/// Walks its round, and waits at each stop. When stuck it gets to the next stop all the same.
+priv fn World.patrol(mut w: World, d: GameData, n: u64, kind: rscache.NpcType) needs { ScriptServices } {
+    if kind.patrol.is_empty() {
+        let _ = w.move_npc(d, n)
+        return
+    }
+    // It may have been a type with a longer round.
+    if w.npcs[n].patrol_point >= kind.patrol.len() { w.npcs[n].patrol_point = 0 }
+    let stop = kind.patrol[w.npcs[n].patrol_point]
+    let goal = Coord.unpack(stop.coord)
+    if !w.npcs[n].mob.has_waypoints() && w.npcs[n].mob.target == .None { w.npcs[n].mob.queue_waypoint(goal.x, goal.z) }
+    w.npcs[n].stuck += 1
+    if w.npcs[n].stuck >= STUCK_PATROLLING || w.npcs[n].mob.at.level != goal.level {
+        w.teleport_npc(n, goal)
+        w.npcs[n].stuck = 0
+    }
+    if w.npcs[n].mob.at.x == goal.x && w.npcs[n].mob.at.z == goal.z {
+        if w.npcs[n].patrol_delay < 0 { w.npcs[n].patrol_delay = stop.delay }
+        w.npcs[n].patrol_delay -= 1
+        if w.npcs[n].patrol_delay < 0 {
+            w.npcs[n].patrol_point = (w.npcs[n].patrol_point + 1) % kind.patrol.len()
+            w.npcs[n].patrol_delay = -1
+            let next = Coord.unpack(kind.patrol[w.npcs[n].patrol_point].coord)
+            w.npcs[n].mob.queue_waypoint(next.x, next.z)
+        }
+    }
+    let _ = w.move_npc(d, n)
+}
+
+// ---- with a target ----
+
+/// Runs from a player, diagonally if it can, else along x and last along z, but not far from its
+/// spawn.
+priv fn World.escape(mut w: World, d: GameData, n: u64, kind: rscache.NpcType, from: Spot) needs { ScriptServices } {
+    let at = w.npcs[n].mob.at
+    let start = w.npcs[n].start
+    if square_distance(at.x, at.z, from.area.x, from.area.z) > 25 {
+        w.npcs[n].reset_mode(kind)
+        return
+    }
+    let dx: i32 = if from.area.x >= at.x { -1 } else { 1 }
+    let dz: i32 = if from.area.z >= at.z { -1 } else { 1 }
+    // One that cannot walk still picks a clear tile, and goes there if it turns into one that can.
+    let gait = w.npcs[n].gait(kind) ?? Gait { block: routefinder.flag.NULL }
+    for (by_x, by_z) in [(dx, dz), (dx, 0), (0, dz)] {
+        if !w.ground.can_travel(at, by_x, by_z, w.npcs[n].mob.size, gait) { continue }
+        if square_distance(at.x + by_x, at.z + by_z, start.x, start.z) > kind.maxrange { continue }
+        w.npcs[n].mob.queue_waypoint(at.x + by_x, at.z + by_z)
+        break
+    }
+    if !w.move_npc(d, n) { w.npcs[n].stuck += 1 }
+    // Cornered at both ends of its range, it stays.
+    let now = w.npcs[n].mob.at
+    let cornered = (now.x - start.x).abs() >= kind.maxrange && (now.z - start.z).abs() >= kind.maxrange
+    if w.npcs[n].stuck >= STUCK_ESCAPING && !cornered {
+        w.npcs[n].reset_mode(kind)
+        w.npcs[n].stuck = 0
+    }
+}
+
+/// Goes to its target and runs the script of its mode there.
+priv fn World.pursue(mut w: World, d: GameData, n: u64, kind: rscache.NpcType, spot: Spot) needs { ScriptServices } {
+    w.npcs[n].stuck = 0
+    if w.npc_act(d, n, spot, true) { return }
+    w.send_npc(n, kind, spot)
+    if w.move_npc(d, n) && !kind.givechase {
+        w.npcs[n].reset_mode(kind)
+        return
+    }
+    // A walktrigger may have given it another target, or none.
+    if w.spot(d.cache, w.npcs[n].mob.target) is .Some(now) { let _ = w.npc_act(d, n, now, false) }
+}
+
+/// Runs the script of an npc's mode if it is close enough to its target. False when it is not. Locs and
+/// items are only used before the npc has moved.
+priv fn World.npc_act(mut w: World, d: GameData, n: u64, spot: Spot, still: bool) -> bool needs { ScriptServices } {
+    let .Some(kind) = d.cache.npcs.get(w.npcs[n].kind) else { return false }
+    let mode = w.npcs[n].mob.target_op
+    let close = is_op(mode) && (spot.moves || still) && w.ground.is_operable(w.npcs[n].mob, spot)
+    if !close && !(is_ap(mode) && w.ground.is_approachable(w.npcs[n].mob, kind.attackrange, spot, true)) { return false }
+    if w.npc_script(d, n, mode_trigger(mode)) is .Some(script) {
+        let target = w.npcs[n].mob.target
+        w.run_npc_script(d, n, w.new_script(d, script, .Npc(w.npc_ref(n)), target, []))
+    }
+    true
+}
+
+/// The trigger of a mode that has one.
+priv fn mode_trigger(mode: i32) -> i32 {
+    let of: [i32; 8] = [
+        engine.trigger.AI_OPPLAYER1, engine.trigger.AI_APPLAYER1, engine.trigger.AI_OPLOC1, engine.trigger.AI_APLOC1
+        engine.trigger.AI_OPOBJ1, engine.trigger.AI_APOBJ1, engine.trigger.AI_OPNPC1, engine.trigger.AI_APNPC1
+    ]
+    if mode < rscache.npc_mode.OPPLAYER1 || mode >= rscache.npc_mode.QUEUE1 { return -1 }
+    let i = mode - rscache.npc_mode.OPPLAYER1
+    of[(i / 5).to_u64()] + i % 5
+}
+
+/// Gives an npc a target and a mode for it. False when the target is not there to act on.
+pub fn World.set_npc_target(mut w: World, d: GameData, n: u64, t: Target, mode: i32, com: i32) -> bool {
+    if !w.is_target_valid(t, 0) { return false }
+    let .Some(spot) = w.spot(d.cache, t) else { return false }
+    w.npcs[n].mob.set_target(t, spot, mode, com)
+    true
+}

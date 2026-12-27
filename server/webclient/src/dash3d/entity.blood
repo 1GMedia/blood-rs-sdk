@@ -1,0 +1,322 @@
+namespace client
+
+/// What players and npcs share: where they are, where they are going, and what they are doing.
+pub struct Body {
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub yaw: i32 = 0
+    /// Drawn with more room around it, because an animation reaches out of its square.
+    pub reaches: bool = false
+    pub size: i32 = 1
+    pub readyanim: i32 = -1
+    pub turnanim: i32 = -1
+    pub walkanim: i32 = -1
+    pub walkanim_b: i32 = -1
+    pub walkanim_l: i32 = -1
+    pub walkanim_r: i32 = -1
+    pub runanim: i32 = -1
+    pub chat: Option<str> = .None
+    pub chat_timer: i32 = 100
+    pub chat_colour: i32 = 0
+    pub chat_effect: i32 = 0
+    pub combat_cycle: i32 = -1000
+    pub damage: [i32; 4] = [0; 4]
+    pub damage_types: [i32; 4] = [0; 4]
+    pub damage_cycles: [i32; 4] = [0; 4]
+    pub health: i32 = 0
+    pub total_health: i32 = 0
+    /// An npc's number, a player's plus 32768, or -1.
+    pub face_entity: i32 = -1
+    pub face_x: i32 = 0
+    pub face_z: i32 = 0
+    /// The animation for standing or walking.
+    pub second_anim: i32 = -1
+    pub second_frame: i32 = 0
+    pub second_cycle: i32 = 0
+    /// The animation for what it does.
+    pub anim: i32 = -1
+    pub frame: i32 = 0
+    pub frame_cycle: i32 = 0
+    pub anim_delay: i32 = 0
+    pub anim_loop: i32 = 0
+    pub spot: i32 = -1
+    pub spot_frame: i32 = 0
+    pub spot_cycle: i32 = 0
+    pub spot_last_cycle: i32 = 0
+    pub spot_height: i32 = 0
+    /// A forced move: from and to in squares, and in which cycles.
+    pub exact_start_x: i32 = 0
+    pub exact_start_z: i32 = 0
+    pub exact_end_x: i32 = 0
+    pub exact_end_z: i32 = 0
+    pub exact_move_end: i32 = 0
+    pub exact_move_start: i32 = 0
+    pub exact_facing: i32 = 0
+    /// When it last appeared in an update.
+    pub cycle: i32 = 0
+    /// How tall its body is, for what is drawn over its head.
+    pub height: i32 = 200
+    /// How tall the last model drawn was, spells and all.
+    pub drawn_height: i32 = 1000
+    pub dst_yaw: i32 = 0
+    /// The squares it still has to walk, the last one first.
+    pub route_len: u64 = 0
+    pub route_x: [i32; 10] = [0; 10]
+    pub route_z: [i32; 10] = [0; 10]
+    pub route_run: [bool; 10] = [false; 10]
+    pub delay_move: i32 = 0
+    pub preanim_route_len: u64 = 0
+    pub turnspeed: i32 = 32
+}
+
+priv fn Body.stop_anim(mut b: Body, seqs: Table<SeqType>) {
+    if b.anim != -1 && seqs.at(b.anim).postanim_move == ABORT_ANIM { b.anim = -1 }
+}
+
+/// Adds a square to walk to.
+priv fn Body.push_step(mut b: Body, x: i32, z: i32, run: bool) {
+    if b.route_len < 9 { b.route_len += 1 }
+    for k in 0..b.route_len {
+        let i = b.route_len - k
+        b.route_x[i] = b.route_x[i - 1]
+        b.route_z[i] = b.route_z[i - 1]
+        b.route_run[i] = b.route_run[i - 1]
+    }
+    b.route_x[0] = x
+    b.route_z[0] = z
+    b.route_run[0] = run
+}
+
+/// Moves it to a square: walking if that is near and `jump` is false.
+pub fn Body.teleport(mut b: Body, seqs: Table<SeqType>, jump: bool, x: i32, z: i32) {
+    b.stop_anim(seqs)
+    if !jump {
+        let dx = x - b.route_x[0]
+        let dz = z - b.route_z[0]
+        if dx >= -8 && dx <= 8 && dz >= -8 && dz <= 8 {
+            b.push_step(x, z, false)
+            return
+        }
+    }
+    b.stop()
+    b.delay_move = 0
+    b.route_x[0] = x
+    b.route_z[0] = z
+    b.x = x * 128 + b.size * 64
+    b.z = z * 128 + b.size * 64
+}
+
+/// Walks one square on, in one of the eight directions counted from the north-west by rows.
+pub fn Body.step(mut b: Body, seqs: Table<SeqType>, run: bool, direction: i32) {
+    let dx: [i32; 8] = [-1, 0, 1, -1, 1, -1, 0, 1]
+    let dz: [i32; 8] = [1, 1, 1, 0, 0, -1, -1, -1]
+    let at = (direction & 7).to_u64()
+    b.stop_anim(seqs)
+    b.push_step(b.route_x[0] + dx[at], b.route_z[0] + dz[at], run)
+}
+
+pub fn Body.stop(mut b: Body) {
+    b.route_len = 0
+    b.preanim_route_len = 0
+}
+
+pub fn Body.hit(mut b: Body, cycle: i32, kind: i32, value: i32) {
+    for i in 0..4 {
+        if b.damage_cycles[i] <= cycle {
+            b.damage[i] = value
+            b.damage_types[i] = kind
+            b.damage_cycles[i] = cycle + 70
+            return
+        }
+    }
+}
+
+pub struct Npc {
+    pub body: Body = Body {}
+    /// Its type, or -1 until that is known.
+    pub kind: i32 = -1
+}
+
+/// Takes on the size and movements of type `kind`.
+pub fn Npc.become(mut n: Npc, npcs: Table<NpcType>, kind: i32) {
+    let t: view NpcType = npcs.at(kind)
+    n.kind = kind
+    n.body.size = t.size
+    n.body.turnspeed = t.turnspeed
+    n.body.walkanim = t.walkanim
+    n.body.walkanim_b = t.walkanim_b
+    n.body.walkanim_l = t.walkanim_l
+    n.body.walkanim_r = t.walkanim_r
+    n.body.readyanim = t.readyanim
+}
+
+/// Something in flight.
+pub struct Projectile {
+    pub spot: i32
+    pub level: i32
+    pub src_x: i32
+    pub src_z: i32
+    pub src_y: i32
+    /// The height it lands at, over the target.
+    pub dst_height: i32
+    /// In which cycles it flies.
+    pub start: i32
+    pub end: i32
+    pub angle: i32
+    /// How far from the source it starts.
+    pub startpos: i32
+    /// An npc's number plus one, minus a player's number less one, or 0.
+    pub target: i32
+    pub launched: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    speed_x: f64 = 0.0
+    speed_y: f64 = 0.0
+    speed_z: f64 = 0.0
+    speed: f64 = 0.0
+    pull: f64 = 0.0
+    pub yaw: i32 = 0
+    pub pitch: i32 = 0
+    pub frame: i32 = 0
+    pub frame_cycle: i32 = 0
+    pub drawn_height: i32 = 1000
+}
+
+/// Turns it so that it lands at the target.
+pub fn Projectile.aim(mut p: Projectile, x: i32, y: i32, z: i32, cycle: i32) {
+    if !p.launched {
+        let dx = (x - p.src_x).to_f64()
+        let dz = (z - p.src_z).to_f64()
+        let d = std.f64.sqrt(dx * dx + dz * dz)
+        p.x = p.src_x.to_f64() + dx * p.startpos.to_f64() / d
+        p.z = p.src_z.to_f64() + dz * p.startpos.to_f64() / d
+        p.y = p.src_y.to_f64()
+    }
+    let left = (p.end + 1 - cycle).to_f64()
+    p.speed_x = (x.to_f64() - p.x) / left
+    p.speed_z = (z.to_f64() - p.z) / left
+    p.speed = std.f64.sqrt(p.speed_x * p.speed_x + p.speed_z * p.speed_z)
+    if !p.launched { p.speed_y = -p.speed * std.f64.tan(p.angle.to_f64() * 0.02454369) }
+    p.pull = (y.to_f64() - p.y - p.speed_y * left) * 2.0 / (left * left)
+}
+
+pub fn Projectile.fly(mut p: Projectile, kinds: Kinds, frames: Frames, cycles: i32) {
+    let t = cycles.to_f64()
+    p.launched = true
+    p.x += p.speed_x * t
+    p.z += p.speed_z * t
+    p.y += p.speed_y * t + p.pull * 0.5 * t * t
+    p.speed_y += p.pull * t
+    p.yaw = (std.f64.atan2(p.speed_x, p.speed_z) * 325.949).to_i32() + 1024 & 0x7ff
+    p.pitch = (std.f64.atan2(p.speed_y, p.speed) * 325.949).to_i32() & 0x7ff
+    let anim = kinds.spots.at(p.spot).anim
+    if anim == -1 { return }
+    let _ = play(kinds.seqs.at(anim), frames, cycles, mut p.frame, mut p.frame_cycle)
+}
+
+/// Runs a looping animation on by `cycles`. True if it came to its end.
+priv fn play(s: SeqType, frames: Frames, cycles: i32, mut frame: i32, mut frame_cycle: i32) -> bool {
+    let ended = false
+    frame_cycle += cycles
+    while frame_cycle > s.delay(frames, frame) {
+        frame_cycle -= s.delay(frames, frame) + 1
+        frame += 1
+        if frame >= s.len() {
+            frame = 0
+            ended = true
+        }
+    }
+    ended
+}
+
+/// An effect that plays once in one place.
+@derive(Copy)
+pub struct Effect {
+    pub spot: i32
+    pub level: i32
+    pub x: i32
+    pub z: i32
+    pub y: i32
+    pub start: i32
+    pub over: bool = false
+    pub frame: i32 = 0
+    pub frame_cycle: i32 = 0
+    pub drawn_height: i32 = 1000
+}
+
+pub fn Effect.run(mut e: Effect, kinds: Kinds, frames: Frames, cycles: i32) {
+    let anim = kinds.spots.at(e.spot).anim
+    if anim != -1 && play(kinds.seqs.at(anim), frames, cycles, mut e.frame, mut e.frame_cycle) { e.over = true }
+}
+
+/// A loc that moves, or that looks different depending on a variable.
+@derive(Copy)
+pub struct LocAnim {
+    pub id: i32
+    pub shape: i32
+    pub angle: i32
+    y: Corners
+    /// -1 once it has stopped.
+    anim: i32 = -1
+    frame: i32 = 0
+    /// When the frame started.
+    since: i32 = 0
+    pub drawn_height: i32 = 1000
+}
+
+/// Brings the animation up to `cycle` and gives the frame to show, or -1.
+pub fn LocAnim.frame_at(mut l: LocAnim, seqs: Table<SeqType>, frames: Frames, cycle: i32) -> i32 {
+    if l.anim == -1 { return -1 }
+    let s: view SeqType = seqs.at(l.anim)
+    let past = cycle - l.since
+    if past > 100 && s.loops > 0 { past = 100 }
+    while past > s.delay(frames, l.frame) {
+        past -= s.delay(frames, l.frame)
+        l.frame += 1
+        if l.frame < s.len() { continue }
+        l.frame -= s.loops
+        if l.frame < 0 || l.frame >= s.len() {
+            l.anim = -1
+            break
+        }
+    }
+    l.since = cycle - past
+    if l.anim == -1 { -1 } else { s.frame(l.frame) }
+}
+
+/// Things with a fixed number, of which few are there at once.
+pub struct Crew<T> {
+    /// Where each number is in `slab`, or -1.
+    places: Vec<i32>
+    pub slab: Slab<T> = Slab {}
+}
+
+pub fn Crew.new<T>(room: u64) -> Crew<T> { Crew { places: Vec.filled(room, -1) } }
+
+/// Where number `i` is in `slab.items`.
+@inline
+pub fn Crew.find<T>(c: Crew<T>, i: i32) -> Option<u64> {
+    let at = i.to_u64()
+    if at >= c.places.len() || c.places[at] < 0 { return .None }
+    .Some(c.places[at].to_u64())
+}
+
+/// Puts `v` in as number `i`, in place of what was there. Numbers past the end are dropped.
+pub fn Crew.put<T>(mut c: Crew<T>, i: i32, move v: T) {
+    let at = i.to_u64()
+    if at >= c.places.len() { return }
+    if c.places[at] >= 0 { c.slab.items[c.places[at].to_u64()] = move v } else { c.places[at] = c.slab.put(move v) }
+}
+
+pub fn Crew.drop<T>(mut c: Crew<T>, i: i32, move blank: T) {
+    let at = i.to_u64()
+    if at >= c.places.len() || c.places[at] < 0 { return }
+    c.slab.drop(c.places[at], move blank)
+    c.places[at] = -1
+}
+
+pub fn Crew.clear<T>(mut c: Crew<T>) {
+    for p in mut c.places { p = -1 }
+    c.slab.clear()
+}

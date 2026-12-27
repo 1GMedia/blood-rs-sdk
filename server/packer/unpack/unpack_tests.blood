@@ -1,0 +1,74 @@
+namespace packer
+
+test "a map square survives packing and unpacking" {
+    let text = "==== MAP ====\n0 0 0: h30 o5;2;1 f1 u48\n0 0 1: o7\n3 63 63: h1\n\n==== LOC ====\n0 0 0: 4 22\n0 0 1: 4 10\n1 2 3: 900 0 3\n"
+    let m = MapSquare.parse("m1_1.jm2", text)?
+    let land = rsio.Packet.of(m.encode_land().written())
+    let locs = rsio.Packet.of(m.encode_locs().written())
+    assert format_square(read_tiles(mut land), read_locs(mut locs)) == text
+    assert !land.overrun && !locs.overrun
+}
+
+test "ground that ends early does not trap" {
+    let land = rsio.Packet.of([2, 5])
+    let _ = read_tiles(mut land)
+    assert land.overrun
+    let locs = rsio.Packet.of([5, 1])
+    let _ = read_locs(mut locs)
+    assert locs.overrun
+}
+
+test "an npc's properties are put in packing order" {
+    let source = "// kept out\n[man]\nhitpoints=7\nname=Man\nrecol1s=1\nmodel1=man_0\nop1=Talk-to\ndesc=One of many.\nparam=a,1\ncategory=men\n[guard]\nname=Guard\n"
+    let lines = [line.clone() for line in source.lines() if !line.is_empty()]
+    assert sort_npcs("a.npc", lines)? == "[man]\nop1=Talk-to\nname=Man\ndesc=One of many.\nmodel1=man_0\nrecol1s=1\ncategory=men\nhitpoints=7\nparam=a,1\n\n[guard]\nname=Guard\n"
+    match try sort_npcs("a.npc", ["[man]", "nonsense"]) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message == "a.npc: Invalid NPC property: nonsense"
+    }
+}
+
+test "a table of spawns replaces those of a map" {
+    let rows = parse_spawns("npcs.csv", "x,z,level,id\n3200,3201,0,5\n\n// a note,,,\n3210,3202,1,6\n", .Npc)?
+    assert rows.len() == 2
+    assert rows[0].square == (50, 50)
+    let lines: Vec<str> = ["==== MAP ====", "0 0 0: h1", "", "==== NPC ====", "0 1 1: 9", "", "==== OBJ ====", "0 2 2: 995 1", ""]
+    assert std.text.join(replace_spawns(lines, .Npc, rows), "\n") == "==== MAP ====\n0 0 0: h1\n\n==== NPC ====\n0 0 1: 5\n1 10 2: 6\n\n==== OBJ ====\n0 2 2: 995 1\n"
+    assert std.text.join(replace_spawns(lines, .Obj, []), "\n") == "==== MAP ====\n0 0 0: h1\n\n==== NPC ====\n0 1 1: 9\n"
+    match try parse_spawns("objs.csv", "x,z,level,id,quantity\n1,2,3,4,x\n", .Obj) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("objs.csv:2")
+    }
+}
+
+test "a font's glyphs go into square cells" {
+    let text = "info face=\"Sans Serif\" size=11\ncommon lineHeight=1 base=1\npage id=0 file=\"a b.png\"\nchar id=65 x=0 y=0 width=1 height=1 xoffset=0 yoffset=2\nchar id=66 x=1 y=0 width=1 height=1 xoffset=0 yoffset=-1\n"
+    let font = BmFont.parse("a.fnt", text)?
+    assert font.page == "a b.png"
+    assert font.cell() == 8
+    let page = image.Image { w: 2, h: 1, pixels: [255, 255, 255, 255, 200, 200, 200, 128] }
+    let sheet = font.sheet(page)
+    assert sheet.w == 96
+    // A white glyph starts two rows down, and the one above the sheet is cut off.
+    assert sheet.pixels.view_of()[2 * 96 * 4..2 * 96 * 4 + 4] == [255, 255, 255, 255]
+    assert sheet.pixels.view_of()[8 * 4..8 * 4 + 4] == [255, 0, 255, 255]
+    match try BmFont.parse("a.fnt", "common lineHeight=x\n") {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("a.fnt:1")
+    }
+}
+
+test "sound effects take the name of the same effect elsewhere" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        write_bytes("../content/pack/synth.pack", "0=sound_0\n1=bell\n2=sound_2\n")?
+        write_bytes("../content/pack/osrs-synth.pack", "7=anvil\n8=twin_a\n9=twin_b\n")?
+        for (name, body) in [("sound_0", "one"), ("bell", "two"), ("sound_2", "same")] { write_bytes("../content/synth/$name.synth", body)? }
+        for (id, body) in [(7i32, "one"), (8, "same"), (9, "same")] { write_bytes("data/pack/osrs-synth/$id.dat", body)? }
+        match_sounds()?
+        assert read_text("../content/pack/synth.pack")? == "0=anvil\n1=bell\n2=sound_2\n"
+        assert read_text("../content/synth/anvil.synth")? == "one"
+        rename_sound("1", "gong")?
+        assert read_text("../content/synth/gong.synth")? == "two"
+        assert (try rename_sound("2", "gong")) is .Err(_)
+    }
+}

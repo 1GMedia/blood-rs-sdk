@@ -22,7 +22,7 @@ pub fn main() -> u8 {
             lite.complain("Usage: lite-runner <botname>")
             return 1
         }
-        provide { std.tasks.PoolTasks, http.DnsLookup, lite.Link.Live } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, lite.Link.Live, lite.GameFiles.Live } {
             match try run(args[0]) {
                 .Ok(code) => code,
                 .Err(err) => {
@@ -35,7 +35,7 @@ pub fn main() -> u8 {
 }
 
 priv fn run(name: str) -> u8
-    needs { lite.Link, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Signals }
+    needs { lite.Link, lite.GameFiles, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Signals }
     fails { lite.SessionError } {
         let env = lite.BotEnv.find(name)?
         let options = env.session()?
@@ -43,10 +43,7 @@ priv fn run(name: str) -> u8
         options.machine = lite.Machine.from_env()
         options.censor = !lite.says_no(filter)
 
-        let depot = lite.Depot.new()
-        let entered = try lite.start_session(depot, options)
-        lite.Depot.close(move depot)
-        let started = move entered?
+        let started = lite.start_session(options)?
         lite.say("[lite-runner] '${options.username}' logged into ${options.host}")
 
         let gateway = env.non_empty("GATEWAY_URL") ?? std.sys.Env.var_non_empty("GATEWAY_URL") ?? lite.gateway_url(options.host)
@@ -72,7 +69,9 @@ priv fn run(name: str) -> u8
             lite.Started.run(move started, { mut session, g => code = try play(mut session, g, mut bridge, interrupts, incoming, outgoing) })
             talker.cancel()
         }
-        std.sys.SignalWatcher.close(move interrupts) catch { std.sys.IoError { .. } => () }
+        std.sys.SignalWatcher.close(move interrupts) catch {
+            std.sys.IoError { .. } => lite.complain("[lite-runner] could not stop watching for Ctrl-C")
+        }
         std.sync.Channel.release(move incoming)
         std.sync.Channel.release(move outgoing)
         match code {
@@ -118,7 +117,7 @@ priv fn keep_connected(url: str, direct: bool, incoming: std.sync.Channel<FromGa
     }
 
 /// Carries messages both ways until the connection or the task ends.
-priv fn relay(socket: u64, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>) needs { lite.Link, std.tasks.Tasks } {
+priv fn relay(socket: u64, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>) needs { lite.Link } {
     while !std.tasks.scope_cancelled() {
         while outgoing.try_recv() is .Ok(text) {
             if (try lite.Link.send_text(socket, text)) is .Err(_) { return }
@@ -155,7 +154,10 @@ priv fn play(mut session: lite.Session, game: lite.Game, mut bridge: lite.Bridge
             for _ in 0..MAX_MESSAGES {
                 let .Ok(event) = incoming.try_recv() else { break }
                 match event {
-                    .Connected => bridge.on_connected(session.client, std.sys.Clock.wall().ns / 1_000_000),
+                    .Connected => {
+                        lite.say("[lite-runner] Gateway connected, registering as '${session.client.username}'")
+                        bridge.on_connected(session.client, std.sys.Clock.wall().ns / 1_000_000)
+                    }
                     .Text(text) => bridge.on_message(text, now),
                     .Closed => bridge.on_closed(),
                 }

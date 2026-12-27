@@ -131,7 +131,7 @@ pub fn log_in(login: Login) -> LoggedIn needs { Link, std.sys.Clock, std.sys.Ran
 
 priv fn shake_hands(login: Login, key: rsio.RsaKey, socket: u64) -> LoggedIn
     needs { Link, std.sys.Clock, std.sys.Random } fails { SessionError } {
-    let inbox = Inbox {}
+    let inbox = Inbox.new()
     send(socket, [14u8, login_server(login.username).to_u8()])?
     // Eight bytes that mean nothing come before the answer.
     let _ = read(socket, mut inbox, 8)?
@@ -172,6 +172,7 @@ priv fn read(socket: u64, mut inbox: Inbox, n: u64) -> rsio.Packet needs { Link,
     loop {
         if inbox.take(n) is .Some(p) { return p }
         let now = std.sys.Clock.now() / 1_000_000
+        if std.tasks.scope_cancelled() { fail .Failed { message: "cancelled" } }
         if now >= end { fail .Failed { message: "the game server did not answer the login" } }
         match move Link.receive(socket, end - now) {
             .Bytes(bytes) => inbox.push(bytes),

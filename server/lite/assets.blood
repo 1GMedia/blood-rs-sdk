@@ -22,9 +22,30 @@ pub linear struct Assets {
     pub game: std.sync.Shared<Game>
 }
 
-/// The game files of the process. Every session of a server shares one copy.
-pub linear struct Depot {
-    slot: std.sync.Mutex<Option<Stored>>
+/// The servers' files. Every session of a server shares one copy.
+pub shareable service GameFiles {
+    /// The files of a server: those loaded before, or else from the disk or the server.
+    fn load(options: AssetOptions) -> Assets fails { SessionError }
+    /// Forgets the files, so that the next `load` asks the server again. Sessions keep theirs.
+    fn forget()
+}
+
+/// Keeps the files of the last server asked for.
+pub layer GameFiles.Live: GameFiles needs { Link, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let slot: std.sync.Mutex<Option<Stored>> = std.sync.Mutex.new(Option<Stored>.None)
+    defer release_slot(move slot)
+
+    fn load(options: AssetOptions) -> Assets fails { SessionError } {
+        if kept(slot, options.origin) is .Some(assets) { return assets }
+        // Two sessions may load at once. The second then throws its copy away.
+        let fresh = load_assets(options)?
+        let copy = fresh.share()
+        let old = slot.with { mut s => std.mem.replace(mut s, Option.Some(Stored { origin: options.origin.clone(), assets: move copy })) }
+        release_stored(move old)
+        fresh
+    }
+
+    fn forget() { release_stored(slot.with { mut s => std.mem.replace(mut s, Option<Stored>.None) }) }
 }
 
 priv linear struct Stored {
@@ -44,12 +65,7 @@ pub fn Assets.release(move a: Assets) {
     std.sync.Shared.release(move game)
 }
 
-pub fn Depot.new() -> Depot { Depot { slot: std.sync.Mutex.new(Option<Stored>.None) } }
-
-pub fn Depot.close(move d: Depot) {
-    let Depot { slot } = move d
-    release_stored(std.sync.Mutex.into_inner(move slot))
-}
+priv fn release_slot(move slot: std.sync.Mutex<Option<Stored>>) { release_stored(std.sync.Mutex.into_inner(move slot)) }
 
 priv fn release_stored(move old: Option<Stored>) {
     match move old {
@@ -61,29 +77,10 @@ priv fn release_stored(move old: Option<Stored>) {
     }
 }
 
-/// Forgets the files, so that the next [[Depot.load]] asks the server again. Sessions keep theirs.
-pub fn Depot.forget(d: Depot) {
-    release_stored(d.slot.with { mut slot => std.mem.replace(mut slot, Option<Stored>.None) })
-}
-
-/// The server's files: those loaded before, or else from the disk or the server.
-pub fn Depot.load(d: Depot, options: AssetOptions) -> Assets
-    needs { Link, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SessionError } {
-    if d.kept(options.origin) is .Some(assets) { return assets }
-    // Two sessions may load at once. The second then throws its copy away.
-    let fresh = load_assets(options)?
-    let kept = fresh.share()
-    let old = d.slot.with { mut slot =>
-        std.mem.replace(mut slot, Option.Some(Stored { origin: options.origin.clone(), assets: move kept }))
-    }
-    release_stored(move old)
-    fresh
-}
-
-priv fn Depot.kept(d: Depot, origin: str) -> Option<Assets> {
-    d.slot.with { mut slot =>
-        match slot {
-            .Some(s) if s.origin == origin => Option.Some(s.assets.share()),
+priv fn kept(slot: std.sync.Mutex<Option<Stored>>, origin: str) -> Option<Assets> {
+    slot.with { mut s =>
+        match s {
+            .Some(stored) if stored.origin == origin => Option.Some(stored.assets.share()),
             _ => Option.None,
         }
     }
@@ -216,7 +213,8 @@ pub fn index_world(move squares: rsio.Packet, files: [u8]) -> WorldIndex fails {
 
 priv fn map_file(archive: zip.Archive, id: i32) -> Option<rsio.Packet> {
     // Maps are the fourth of the server's file stores.
-    let packed = archive.bytes("4.$id", zip.Options.default()) catch { _ => return .None }
+    // The index counts a map it cannot read.
+    let .Ok(packed) = try archive.bytes("4.$id", zip.Options.default()) else { return .None }
     let .Some(plain) = rsio.gunzip(packed) else { return .None }
     .Some(rsio.Packet.from_vec(plain))
 }

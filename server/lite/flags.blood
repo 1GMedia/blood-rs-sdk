@@ -1,0 +1,30 @@
+namespace lite
+
+/// A program's arguments: plain ones, and flags such as `--minutes=10`.
+pub struct Flags {
+    pub plain: Vec<str> = []
+    priv named: Map<str, str> = Map.new()
+}
+
+pub fn Flags.parse(args: [str]) -> Flags {
+    let flags = Flags {}
+    for arg in args {
+        if !arg.starts_with("-") {
+            flags.plain.push(arg.clone())
+            continue
+        }
+        if !arg.starts_with("--") { continue }
+        if (try arg[2..].split_once("=")) is .Ok(pair) { flags.named.insert(pair.before.clone(), pair.after.clone()) }
+    }
+    flags
+}
+
+pub fn Flags.text(f: Flags, name: str, default: str) -> str { f.named.get_cloned(name) ?? default.clone() }
+
+/// A number that is at least 0. Anything else fails with a message for the user.
+pub fn Flags.number(f: Flags, name: str, default: f64) -> f64 fails { SessionError } {
+    let .Some(raw) = f.named.get_view(name) else { return default }
+    let value = std.num.parse_f64(raw) ?? -1.0
+    if !value.is_finite() || value < 0.0 { fail .Failed { message: "--$name must be a number, not '$raw'" } }
+    value
+}

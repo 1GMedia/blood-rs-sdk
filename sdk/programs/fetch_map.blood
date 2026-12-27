@@ -1,0 +1,84 @@
+/// Refreshes `sdk/collision-data.json`, the map that `walk_to` finds its way with.
+///
+/// The file is in git, so a fresh clone has it already. Run this after the map changed, or to take
+/// the map of another server, and commit the result.
+namespace sdk.fetch_map
+
+priv const DEFAULT_SERVER: str = "https://${sdk.PUBLIC_SERVER}"
+
+pub fn main() -> u8 {
+    provide { sdk.Online, http.ClientFetch(sdk.programs.WEB_POLICY) } { run(std.os.args()) }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { sdk.Link, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let force = args.contains("--force")
+    let server = std.sys.Env.var_non_empty("COLLISION_SERVER") ?? DEFAULT_SERVER.clone()
+    for a in args {
+        if a.starts_with("--server=") && a.len() > 9 { server = a[9..a.len()].clone(); break }
+    }
+    match try refresh(server, force) {
+        .Ok(_) => 0,
+        .Err(sdk.LinkError { why }) => {
+            std.sys.Stdio.eprintln("\nFailed to fetch collision data: $why")
+            std.sys.Stdio.eprintln("Walking (sdk.Bot.walk_to) will not work until this file exists.")
+            std.sys.Stdio.eprintln("Retry with:  blood run sdk.fetch_map.main -- --force --server=$server")
+            1
+        }
+    }
+}
+
+/// A size as `28.1MB`.
+priv fn megabytes(bytes: u64) -> str {
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10}MB"
+}
+
+priv fn refresh(server: str, force: bool) needs { sdk.Link, http.Client, std.sys.Fs } fails { sdk.LinkError } {
+    let root = sdk.repository() ?? fail sdk.LinkError { why: "this folder is not in the repository" }
+    let path = "$root/${sdk.MAP_FILE}"
+    let old: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match old {
+        .Some(file) if !force => {
+            sdk.Link.log("collision-data.json already present (${megabytes(file.len)}) - skipping. Use --force to refresh.")
+            return
+        }
+        _ => (),
+    }
+
+    let url = "$server/api/exportCollision"
+    sdk.Link.log("Fetching collision data from $url ...")
+    let minutes: u64 = 60_000
+    let options = http.RequestOptions {
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: minutes / 2, headers_ms: 5 * minutes, total_ms: 15 * minutes, idle_ms: minutes,
+        }),
+        max_response_bytes: .Some(256 * 1024 * 1024),
+    }
+    let answer = http.Client.get(url, options) catch { err => fail sdk.LinkError { why: "$err" } }
+    if !answer.is_ok() { fail sdk.LinkError { why: "$url returned ${answer.status}" } }
+    if answer.body.is_empty() { fail sdk.LinkError { why: "$url returned an empty body" } }
+    let problem = find_problem(std.text.from_utf8_lossy(answer.body))
+    if !problem.is_empty() { fail sdk.LinkError { why: "$url $problem" } }
+    // At once, so that an interrupted download can't leave half a map behind.
+    std.sys.Fs.write_atomic(path, answer.body) catch { err => fail sdk.LinkError { why: "could not write $path: $err" } }
+    sdk.Link.log("Wrote $path (${megabytes(answer.body.len())})")
+}
+
+/// Diagonal doors have this shape.
+priv const DIAGONAL_DOOR: i64 = 9
+
+@derive(std.Json)
+priv struct Doors {
+    doors: Vec<Vec<i64>> = []
+}
+
+/// What is wrong with a map, or empty text.
+priv fn find_problem(text: str) -> str {
+    let map: Option<sdk.WorldMap> = try sdk.WorldMap.parse(text)
+    if map is .None { return "is not a map that walk_to can read" }
+    let read: Option<Doors> = try std.json.decode<Doors>(text)
+    let found = read ?? Doors {}
+    if found.doors.any({ d => (d.get_cloned(3) ?? 0) == DIAGONAL_DOOR }) { return "" }
+    // Without them there would be walls in the way, as in the Wizards' Tower.
+    "exported no diagonal doors - that server predates the diagonal-door export; refresh from one running current main"
+}
