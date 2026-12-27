@@ -39,7 +39,7 @@ priv fn Client.guarded(mut c: Client, game: Game, option: i32, component: i32) -
 priv fn Client.answer(mut c: Client, game: Game, action: sdk.Action) -> sdk.ActionResult {
     match c.execute(game, action) {
         .Done { result } => result
-        .NeedsCount { .. } => result(false, "asked for a number")
+        .NeedsCount { .. } => bridge.result(false, "asked for a number")
     }
 }
 
@@ -50,7 +50,7 @@ test "a guarded click on an unchanged page is sent" {
     let page = c.page_id(game)
     assert page is .Some(_)
     assert c.page_id(game) == page
-    assert c.dialog_options(game)[0].component_id == .Some(9201)
+    assert bridge.dialog_options(c, game)[0].component_id == .Some(9201)
     let click = c.guarded(game, 1, 9201)
     assert c.answer(game, click).success
     assert c.out.take() == wire(lite.client_prot.IF_BUTTON, [9201])
@@ -139,7 +139,7 @@ test "options are named after what they make" {
     game.define(button(9004, "\n\n\n\n15 Arrow Shafts", "Make 1"))
     let c = test_client(game)
     c.open_chat(game, 9000)
-    let options = c.dialog_options(game)
+    let options = bridge.dialog_options(c, game)
     assert [o.text.clone() for o in options] == ["Make X", "Make 10", "Make 5", "15 Arrow Shafts"]
     assert options[3].index == 4
 }
@@ -153,7 +153,7 @@ test "interface options leave out hidden layers and prefer the shown text" {
     game.define(rscache.Component { width: 0, ..button(104, "No room", "Select") })
     let c = test_client(game)
     c.main_modal = 100
-    let options = c.interface_options(game)
+    let options = bridge.interface_options(c, game, false)
     assert options.len() == 1
     assert options[0].index == 1
     assert options[0].text == "Collect as banknotes and coins"
@@ -167,7 +167,7 @@ test "components that contain each other end" {
     let c = test_client(game)
     c.main_modal = 100
     c.chat_modal = 100
-    assert c.interface_options(game).is_empty()
+    assert bridge.interface_options(c, game, false).is_empty()
     assert c.page_id(game) is .Some(_)
 }
 
@@ -191,15 +191,19 @@ priv fn exchange_game() -> Game {
 test "the exchange's state is only there while it is open and whole" {
     let game = exchange_game()
     let c = test_client(game)
-    let .Some(state) = c.ui.exchange(game, 200) else { fail std.NotFound {} }
+    c.main_modal = 200
+    let .Some(state) = bridge.exchange(c, game) else { fail std.NotFound {} }
     assert state.session == 1 && state.revision == 2 && state.screen == .Home
     assert state.controls.get_cloned("home") == .Some(10)
-    assert c.ui.exchange(game, -1) is .None
-    assert c.ui.exchange(game, 999) is .None
+    for closed in [-1i32, 999] {
+        c.main_modal = closed
+        assert bridge.exchange(c, game) is .None
+    }
+    c.main_modal = 200
     c.ui.set_text(game, 202, "{")
-    assert c.ui.exchange(game, 200) is .None
+    assert bridge.exchange(c, game) is .None
     c.ui.set_text(game, 202, "")
-    assert c.ui.exchange(game, 200) is .None
+    assert bridge.exchange(c, game) is .None
 }
 
 test "a search is sent only while the catalogue is open" {
@@ -225,7 +229,7 @@ test "a search result sends the item it shows" {
     let game = exchange_game()
     let c = test_client(game)
     c.main_modal = 200
-    c.ui.set_slots(game, 205, [Slot { item: 1334, count: 1 }])
+    c.ui.set_slots(game, 205, [bridge.Slot { item: 1334, count: 1 }])
     assert c.press(game, 204)
     let sent = rsio.Packet.from_vec(c.out.take())
     assert sent.g1() == lite.client_prot.MARKET_SEARCH
@@ -250,7 +254,7 @@ priv const BAR: i32 = 7002
 priv fn armed(game: Game, weapon: i32, energy: i32, on: bool) -> Client {
     let c = test_client(game)
     c.side_tabs[0] = TAB
-    c.give(game, EQUIPMENT, [(3, weapon)])
+    c.give(game, bridge.EQUIPMENT, [(3, weapon)])
     c.vars[300] = energy
     c.vars[301] = if on { 1 } else { 0 }
     c
@@ -271,11 +275,11 @@ test "the special attack bar is pressed only to change it" {
     let cases = [(false, true, true), (true, true, false), (true, false, true), (false, false, false)]
     for (was, want, pressed) in cases {
         let c = armed(game, 1215, 1000, was)
-        assert c.set_special(game, want).success
+        assert bridge.set_special(mut c, game, want).success
         assert c.out.take() == (if pressed { wire(lite.client_prot.IF_BUTTON, [BAR]) } else { [] })
     }
     let c = armed(game, 1215, 1000, false)
-    let r = c.set_special(game, true)
+    let r = bridge.set_special(mut c, game, true)
     assert r.phase == .Some(.Dispatch)
     assert data_of(r) == "{\"specialEnergy\":100,\"specialActive\":false,\"clicked\":true,\"needed\":25,\"instant\":false}"
 }
@@ -283,29 +287,29 @@ test "the special attack bar is pressed only to change it" {
 test "a weapon without a special attack hides the bar" {
     let game = combat_game(true)
     let c = armed(game, 1277, 1000, false)
-    let r = c.set_special(game, true)
+    let r = bridge.set_special(mut c, game, true)
     assert !r.success && r.reason == .Some("no_special_attack") && r.phase == .Some(.Validation)
-    assert c.set_special(game, false).success
+    assert bridge.set_special(mut c, game, false).success
     assert c.out.take().is_empty()
-    assert c.ui.special_bar(game, -1) is .None
-    assert c.ui.special_bar(game, BACKPACK) is .None
+    assert bridge.special_bar(c, game, -1) is .None
+    assert bridge.special_bar(c, game, bridge.BACKPACK) is .None
 }
 
 test "a special attack needs its energy" {
     let game = combat_game(false)
     let c = armed(game, 1215, 240, false)
-    let r = c.set_special(game, true)
+    let r = bridge.set_special(mut c, game, true)
     assert !r.success && r.reason == .Some("insufficient_energy")
     assert r.message.contains("have 24%, need 25%")
     assert data_of(r) == "{\"specialEnergy\":24,\"specialActive\":false,\"clicked\":false,\"needed\":25}"
     assert c.out.take().is_empty()
     // The battleaxe's happens at once.
     let axe = armed(game, 1377, 1000, false)
-    assert data_of(axe.set_special(game, true)).ends_with("\"needed\":100,\"instant\":true}")
+    assert data_of(bridge.set_special(mut axe, game, true)).ends_with("\"needed\":100,\"instant\":true}")
     let unknown = armed(game, 9999, 100, false)
-    let u = unknown.set_special(game, true)
+    let u = bridge.set_special(mut unknown, game, true)
     assert u.success && u.message.contains("cost unknown")
     assert data_of(u).contains("\"needed\":null")
     c.vars[300] = 755
-    assert c.special_energy() == 75
+    assert bridge.special_energy(c, game) == 75
 }

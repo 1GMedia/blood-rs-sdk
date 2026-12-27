@@ -1,0 +1,161 @@
+// What the world tells the logger, and the friend and login servers.
+
+namespace engine
+
+/// Whom a line of the session log is for.
+@derive(Copy, Eq, Show)
+pub enum LogKind {
+    Engine
+    Wealth
+    Moderator
+    /// Shown to players.
+    Adventure
+}
+
+pub fn LogKind.code(k: LogKind) -> i32 {
+    match k {
+        .Engine => 0
+        .Wealth => 1
+        .Moderator => 2
+        .Adventure => 3
+    }
+}
+
+/// The kinds of wealth event, as `WealthEvent.kind` has them.
+namespace engine.wealth
+
+pub const TRADE: i32 = 0
+pub const PVP: i32 = 1
+pub const STAKE: i32 = 2
+pub const DEATH: i32 = 3
+pub const DROP: i32 = 4
+pub const PICKUP: i32 = 5
+pub const SHOP_BUY: i32 = 6
+pub const SHOP_SELL: i32 = 7
+pub const LOW_ALCHEMY: i32 = 8
+pub const HIGH_ALCHEMY: i32 = 9
+pub const PARTY_ROOM: i32 = 10
+
+namespace engine
+
+/// What is to be logged at the end of the tick.
+pub struct Journal {
+    pub sessions: Vec<accounts.SessionEvent> = []
+    pub wealth: Vec<accounts.WealthEvent> = []
+    /// Losses of many items at once, which make one event.
+    pub losses: Vec<accounts.WealthEvent> = []
+    pub movement: Vec<accounts.MovementSample> = []
+    /// How many lines there have been.
+    pub session_count: u64 = 0
+}
+
+/// Writes a line in the log of a player's session.
+pub fn World.log_session(mut w: World, p: u64, kind: LogKind, move text: str) {
+    let session = w.players[p].session.clone()
+    w.log_visit(session, w.players[p].mob.at, kind, text)
+}
+
+/// The same for a session that is not in the world yet.
+pub fn World.log_visit(mut w: World, move session: str, at: Coord, kind: LogKind, move text: str) {
+    w.journal.sessions.push(accounts.SessionEvent { session, at: w.now, coord: at.pack(), text, kind: kind.code() })
+    w.journal.session_count += 1
+}
+
+/// Logs that a player gained or lost something. `at`, `session` and `coord` of `event` are filled in.
+/// Small drops and pickups are left out.
+pub fn World.log_wealth(mut w: World, d: GameData, p: u64, move event: accounts.WealthEvent) {
+    let e = event
+    if (e.kind == engine.wealth.DROP || e.kind == engine.wealth.PICKUP) && e.value.abs() < d.config.node.minimum_wealth_value_event.to_i64() { return }
+    e.at = w.now
+    e.session = w.players[p].session.clone()
+    e.coord = w.players[p].mob.at.pack()
+    if e.kind != engine.wealth.DEATH && e.kind != engine.wealth.PVP && e.kind != engine.wealth.PARTY_ROOM {
+        w.journal.wealth.push(e)
+        return
+    }
+    let same = w.journal.losses.find_index({ x => x.kind == e.kind && x.session == e.session && x.other_session == e.other_session && x.coord == e.coord })
+    let .Some(i) = same else {
+        w.journal.losses.push(e)
+        return
+    }
+    w.journal.losses[i].value += e.value
+    for item in move e.items { w.journal.losses[i].items.push(move item) }
+}
+
+/// Counts an ore mined from a rock of the runite board.
+pub fn World.notify_runite_mined(mut w: World, p: u64) {
+    w.logger_orders.push(.Runite { at: w.now, username: w.players[p].username.clone() })
+}
+
+/// The reports that start tracking what the player reported does.
+priv const REPORT_BUG_ABUSE: i32 = 3
+priv const REPORT_MACROING: i32 = 6
+
+pub fn World.report_player(mut w: World, p: u64, offender: str, reason: i32) {
+    if reason == REPORT_MACROING || reason == REPORT_BUG_ABUSE {
+        if w.player_by_name(rsio.to_base37(offender)) is .Some(o) { w.players[o].input.active = true }
+    }
+    w.logger_orders.push(.Report { session: w.players[p].session.clone(), coord: w.players[p].mob.at.pack(), offender: offender.clone(), reason })
+}
+
+/// Bans an account until a time in milliseconds since 1970, and sends its player away.
+pub fn World.ban_player(mut w: World, staff: str, username: str, until: i64) {
+    if w.player_by_name(rsio.to_base37(username)) is .Some(p) {
+        w.players[p].logging_out = true
+        w.players[p].hang_up()
+    }
+    w.login_orders.push(.Ban { staff: staff.clone(), username: username.clone(), until: from_ms(until) })
+}
+
+pub fn World.mute_player(mut w: World, staff: str, username: str, until: i64) {
+    if w.player_by_name(rsio.to_base37(username)) is .Some(p) { w.players[p].muted_until = until }
+    w.login_orders.push(.Mute { staff: staff.clone(), username: username.clone(), until: from_ms(until) })
+}
+
+/// The time so many milliseconds after 1970.
+pub fn from_ms(ms: i64) -> std.time.Timestamp { std.time.Timestamp { ns: ms.saturating_mul(1_000_000) } }
+
+// ---- friends ----
+
+pub fn World.add_friend(mut w: World, p: u64, target: i64) { w.friend_orders.push(.AddFriend { username: w.players[p].username.clone(), target }) }
+
+pub fn World.remove_friend(mut w: World, p: u64, target: i64) { w.friend_orders.push(.RemoveFriend { username: w.players[p].username.clone(), target }) }
+
+pub fn World.add_ignore(mut w: World, p: u64, target: i64) { w.friend_orders.push(.AddIgnore { username: w.players[p].username.clone(), target }) }
+
+pub fn World.remove_ignore(mut w: World, p: u64, target: i64) { w.friend_orders.push(.RemoveIgnore { username: w.players[p].username.clone(), target }) }
+
+/// Tells the friend server who may send a player private messages.
+pub fn World.send_chat_mode(mut w: World, p: u64) { w.friend_orders.push(.SetChat { username: w.players[p].username.clone(), chat: w.players[p].private_chat }) }
+
+/// Tells the friend server that a player is here.
+pub fn World.announce_player(mut w: World, p: u64) {
+    let me = w.players[p]
+    w.friend_orders.push(.Login { username: me.username.clone(), chat: me.private_chat, staff_level: me.staff_level })
+}
+
+@overflow(wrap)
+pub fn World.send_private_message(mut w: World, d: GameData, p: u64, target: i64, move text: str) needs { std.sys.Random } {
+    let pm_id = (d.config.node.id << 24).to_i64() + (w.dice.below(0xff) << 16).to_i64() + w.next_pm.to_i64()
+    w.next_pm += 1
+    let me = w.players[p]
+    w.friend_orders.push(.PrivateMessage { username: me.username.clone(), staff_level: me.staff_level, pm_id, target, chat: text, coord: me.mob.at.pack() })
+}
+
+pub fn World.log_public_chat(mut w: World, p: u64, move chat: str) {
+    w.friend_orders.push(.PublicMessage { session: w.players[p].session.clone(), coord: w.players[p].mob.at.pack(), chat })
+}
+
+// ---- to everyone ----
+
+/// Shows a message in everyone's chat box, a line of it at a time.
+pub fn World.broadcast(mut w: World, d: GameData, text: str) {
+    for p in w.online() { for line in text.split("\n") { w.players[p].message_wrapped(d.cache, line) } }
+}
+
+/// Stops the server in `ticks` ticks, and tells everyone.
+pub fn World.reboot_timer(mut w: World, ticks: i32) {
+    w.shutdown_tick = std.num.clamp(w.tick.to_i64() + ticks.to_i64(), 0, std.i32.MAX.to_i64()).to_i32()
+    let left = w.shutdown_tick - w.tick
+    for p in w.online() { w.players[p].write(.RebootTimer { ticks: left }) }
+}

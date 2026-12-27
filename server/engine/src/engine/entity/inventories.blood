@@ -1,0 +1,249 @@
+// The inventories a player sees: its own, and the shared ones of the world.
+
+namespace engine
+
+/// Where an inventory is kept, as an index into `World.invs` or the player's `invs`. Good until
+/// either changes.
+@derive(Copy, Eq, Show)
+pub enum InvPlace { Shared(u64), Own(u64) }
+
+/// The world's inventory of a type, made when it is first asked for.
+pub fn World.shared_inv(mut w: World, d: GameData, inv: i32) -> Option<u64> {
+    let kind = d.cache.invs.get(inv)?
+    if w.invs.find_index({ v => v.inv == inv }) is .Some(i) { return .Some(i) }
+    w.invs.push(Inventory.of(kind))
+    .Some(w.invs.len() - 1)
+}
+
+/// The inventory of a type as a player sees it, made when it is first asked for. None when there is
+/// no such type.
+pub fn World.find_inv(mut w: World, d: GameData, p: u64, inv: i32) -> Option<InvPlace> {
+    let kind = d.cache.invs.get(inv)?
+    if kind.scope == rscache.SCOPE_SHARED { return .Some(.Shared(w.shared_inv(d, inv)?)) }
+    if w.players[p].inv_index(inv) is .Some(i) { return .Some(.Own(i)) }
+    w.players[p].invs.push(Inventory.of(kind))
+    .Some(.Own(w.players[p].invs.len() - 1))
+}
+
+pub fn World.inv_at(w: World, p: u64, at: InvPlace) -> view Inventory {
+    match at {
+        .Shared(i) => w.invs[i]
+        .Own(i) => w.players[p].invs[i]
+    }
+}
+
+/// Lets `change` change the inventory at a place.
+pub fn World.change_inv<R>(mut w: World, p: u64, at: InvPlace, change: (mut Inventory) -> R) -> R {
+    match at {
+        .Shared(i) => change(mut w.invs[i])
+        .Own(i) => change(mut w.players[p].invs[i])
+    }
+}
+
+priv fn World.need_inv(mut w: World, d: GameData, p: u64, inv: i32, who: str) -> InvPlace fails { ScriptFault } {
+    let .Some(at) = w.find_inv(d, p, inv) else { fail ScriptFault { why: "$who: Invalid inventory type: $inv" } }
+    at
+}
+
+priv fn World.need_slot(w: World, p: u64, at: InvPlace, slot: i32, who: str) -> u64 fails { ScriptFault } {
+    if !w.inv_at(p, at).is_slot(slot) { fail ScriptFault { why: "$who: Invalid slot: $slot" } }
+    slot.to_u64()
+}
+
+pub fn World.inv_get_slot(mut w: World, d: GameData, p: u64, inv: i32, slot: i32) -> Option<Item> fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invGetSlot")?
+    let i = w.need_slot(p, at, slot, "invGetSlot")?
+    w.inv_at(p, at).items[i]
+}
+
+pub fn World.inv_clear(mut w: World, d: GameData, p: u64, inv: i32) fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invClear")?
+    w.change_inv(p, at, { v => v.clear() })
+}
+
+/// Adds items, and returns how many fitted.
+pub fn World.inv_add(mut w: World, d: GameData, p: u64, inv: i32, obj: i32, count: i32) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invAdd")?
+    w.change_inv(p, at, { v => v.add(d.cache.objs, obj, count, -1) })
+}
+
+pub fn World.inv_set(mut w: World, d: GameData, p: u64, inv: i32, obj: i32, count: i32, slot: i32) fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invSet")?
+    let i = w.need_slot(p, at, slot, "invSet")?
+    w.change_inv(p, at, { v => v.set(i, .Some(Item { id: obj, count })) })
+}
+
+/// Takes items away, those from slot `start` on first, or from the first slot for -1. Returns how many.
+pub fn World.inv_del(mut w: World, d: GameData, p: u64, inv: i32, obj: i32, count: i32, start: i32) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invDel")?
+    if start < -1 || start >= w.inv_at(p, at).size() { fail ScriptFault { why: "invDel: Invalid beginSlot: $start" } }
+    let .Some(kind) = d.cache.invs.get(inv) else { return 0 }
+    w.change_inv(p, at, { v => v.remove(kind, obj, count, start) })
+}
+
+pub fn World.inv_del_slot(mut w: World, d: GameData, p: u64, inv: i32, slot: i32) fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invDelSlot")?
+    let i = w.need_slot(p, at, slot, "invDelSlot")?
+    w.change_inv(p, at, { v => v.set(i, .None) })
+}
+
+pub fn World.inv_size(mut w: World, d: GameData, p: u64, inv: i32) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invSize")?
+    w.inv_at(p, at).size()
+}
+
+/// How many of an item an inventory holds.
+pub fn World.inv_total(mut w: World, d: GameData, p: u64, inv: i32, obj: i32) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invTotal")?
+    w.inv_at(p, at).count(obj)
+}
+
+pub fn World.inv_free_space(mut w: World, d: GameData, p: u64, inv: i32) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invFreeSpace")?
+    w.inv_at(p, at).free_slots()
+}
+
+/// How many of `count` items would not fit, when only `size` slots may be used.
+pub fn World.inv_item_space(mut w: World, d: GameData, p: u64, inv: i32, obj: i32, count: i32, size: i32) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invItemSpace")?
+    let .Some(kind) = d.cache.objs.get(obj) else { fail ScriptFault { why: "invItemSpace: Invalid obj type: $obj" } }
+    let held = w.inv_at(p, at).count(obj)
+    let free = w.inv_at(p, at).free_slots()
+    let slots = w.inv_at(p, at).size()
+    let is_note = kind.certtemplate >= 0 && kind.certlink >= 0 && kind.certlink != obj
+    let left = count.to_i64()
+    if kind.stackable || is_note || w.inv_at(p, at).stacking == .Always {
+        if held == 0 && free == 0 && !is_stocked(d.cache, inv, obj) { return count }
+        left -= (STACK_LIMIT - held).to_i64()
+    } else {
+        left -= free.to_i64() - (slots.to_i64() - size.to_i64())
+    }
+    std.num.clamp(left, 0, STACK_LIMIT.to_i64()).to_i32()
+}
+
+/// Whether an inventory of a type has a place for an item even when it has none of it.
+priv fn is_stocked(cache: rscache.Cache, inv: i32, obj: i32) -> bool {
+    let .Some(kind) = cache.invs.get(inv) else { return false }
+    for s in kind.stock { if s.obj == obj { return true } }
+    false
+}
+
+/// Swaps the contents of two slots.
+pub fn World.inv_move_to_slot(mut w: World, d: GameData, p: u64, from_inv: i32, to_inv: i32, from_slot: i32, to_slot: i32) fails { ScriptFault } {
+    let from = w.need_inv(d, p, from_inv, "invMoveToSlot")?
+    let i = w.need_slot(p, from, from_slot, "invMoveToSlot")?
+    let to = w.need_inv(d, p, to_inv, "invMoveToSlot")?
+    let j = w.need_slot(p, to, to_slot, "invMoveToSlot")?
+    let moved = w.inv_at(p, from).items[i]
+    let replaced = w.inv_at(p, to).items[j]
+    w.change_inv(p, to, { v => v.set(j, moved) })
+    w.change_inv(p, from, { v => v.set(i, replaced) })
+}
+
+/// Moves what a slot holds to another inventory. Returns the item, with how many had no room and are
+/// gone from both.
+pub fn World.inv_move_from_slot(mut w: World, d: GameData, p: u64, from_inv: i32, to_inv: i32, from_slot: i32) -> Item fails { ScriptFault } {
+    let from = w.need_inv(d, p, from_inv, "invMoveFromSlot")?
+    let to = w.need_inv(d, p, to_inv, "invMoveFromSlot")?
+    let i = w.need_slot(p, from, from_slot, "invMoveFromSlot")?
+    let .Some(item) = w.inv_at(p, from).items[i] else {
+        fail ScriptFault { why: "invMoveFromSlot: Invalid from obj was null. This means the obj does not exist at this slot: $from_slot" }
+    }
+    w.change_inv(p, from, { v => v.set(i, .None) })
+    let added = w.change_inv(p, to, { v => v.add(d.cache.objs, item.id, item.count, -1) })
+    Item { id: item.id, count: item.count - added }
+}
+
+@overflow(wrap)
+pub fn World.inv_total_cat(mut w: World, d: GameData, p: u64, inv: i32, category: i32) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invTotalCat")?
+    let total = 0i32
+    for held in w.inv_at(p, at).items {
+        if held is .Some(item) && d.cache.objs.get(item.id) is .Some(kind) && kind.category == category { total += item.count }
+    }
+    total
+}
+
+/// Adds up a param over the slots, or over every single item with `each`.
+@overflow(wrap)
+pub fn World.inv_total_param(mut w: World, d: GameData, p: u64, inv: i32, param: i32, each: bool) -> i32 fails { ScriptFault } {
+    let at = w.need_inv(d, p, inv, "invTotalParam")?
+    let .Some(kind) = d.cache.params.get(param) else { fail ScriptFault { why: "invTotalParam: Invalid param type: $param" } }
+    let total = 0i32
+    for held in w.inv_at(p, at).items {
+        let .Some(item) = held else { continue }
+        let .Some(obj) = d.cache.objs.get(item.id) else { continue }
+        let value = rscache.int_param(obj.params, param, kind.default_int)
+        total += if each { item.count * value } else { value }
+    }
+    total
+}
+
+// ---- showing them ----
+
+/// Shows an inventory on a component until told otherwise. `source` is the uid of the player it
+/// belongs to.
+pub fn Player.inv_listen_on_com(mut p: Player, cache: rscache.Cache, inv: i32, com: i32, source: i32) {
+    let .Some(kind) = cache.invs.get(inv) else { return }
+    if p.inv_listeners.find_index({ l => l.com == com }) is .Some(i) {
+        if p.inv_listeners[i].inv == inv { return }
+        p.inv_listeners.retain { l => l.com != com }
+    }
+    p.inv_listeners.push(InvListener { inv, com, source: if kind.scope == rscache.SCOPE_SHARED { -1 } else { source }, first_seen: true })
+}
+
+pub fn Player.inv_stop_listen_on_com(mut p: Player, com: i32) {
+    if p.inv_listeners.find_index({ l => l.com == com }) is .None { return }
+    p.inv_listeners.retain { l => l.com != com }
+    p.write(.InvStopTransmit { com })
+}
+
+/// Sends every inventory it is shown again.
+pub fn Player.refresh_invs(mut p: Player) { for l in mut p.inv_listeners { l.first_seen = true } }
+
+/// The inventory a player is shown on a component, or none while it has never been used.
+pub fn World.listened_inv(w: World, p: u64, com: i32) -> Option<view Inventory> {
+    let i = w.players[p].inv_listeners.find_index({ l => l.com == com })?
+    let shown = w.players[p].inv_listeners[i]
+    if shown.source == -1 {
+        let k = w.invs.find_index({ v => v.inv == shown.inv })?
+        return .Some(w.invs[k])
+    }
+    let owner = w.player_by_uid(shown.source)?
+    let k = w.players[owner].inv_index(shown.inv)?
+    .Some(w.players[owner].invs[k])
+}
+
+// ---- weight and lost items ----
+
+/// Works out again how much a player carries.
+@overflow(wrap)
+pub fn Player.weigh(mut p: Player, cache: rscache.Cache) {
+    let grams = 0i32
+    for v in p.invs {
+        let .Some(kind) = cache.invs.get(v.inv) else { continue }
+        if !kind.runweight { continue }
+        for held in v.items {
+            if held is .Some(item) && cache.objs.get(item.id) is .Some(obj) && !obj.stackable { grams += obj.weight * item.count }
+        }
+    }
+    p.run_weight = grams
+}
+
+/// Gives a player back what had no room before, as far as there is room now: in the backpack, or
+/// else in the bank, where notes become the items they stand for.
+pub fn World.recover_items(mut w: World, d: GameData, p: u64) {
+    if w.players[p].recovery.is_empty() { return }
+    let .Some(pack) = w.find_inv(d, p, d.cache.inv) else { return }
+    let .Some(bank) = w.find_inv(d, p, d.cache.invs.id_of("bank")) else { return }
+    let left: Vec<Item> = []
+    for item in std.mem.take(mut w.players[p].recovery) {
+        let count = item.count - w.change_inv(p, pack, { v => v.add(d.cache.objs, item.id, item.count, -1) })
+        if count > 0 {
+            let plain = if d.cache.objs.get(item.id) is .Some(kind) && kind.certtemplate != -1 { kind.certlink } else { item.id }
+            count -= w.change_inv(p, bank, { v => v.add(d.cache.objs, plain, count, -1) })
+        }
+        if count > 0 { left.push(Item { id: item.id, count }) }
+    }
+    w.players[p].recovery = left
+}

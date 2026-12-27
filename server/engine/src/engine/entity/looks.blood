@@ -1,0 +1,199 @@
+// What others see of a player, and what it hears: its looks, animations, hits, songs and hints.
+
+namespace engine
+
+/// Shows others the player as it is now, wearing the inventory `inv`.
+pub fn Player.build_appearance(mut p: Player, inv: i32) {
+    p.appearance_inv = inv
+    p.mob.masks |= engine.player_mask.APPEARANCE
+}
+
+/// The part of the body in a slot of what a player wears, as the client numbers it, or 0.
+priv fn Player.body_part(p: Player, slot: u64) -> i32 {
+    let part = match slot {
+        8 => p.body[0]
+        11 => p.body[1]
+        4 => p.body[2]
+        6 => p.body[3]
+        9 => p.body[4]
+        7 => p.body[5]
+        10 => p.body[6]
+        _ => -1
+    }
+    if part == -1 { 0 } else { 0x100 + part }
+}
+
+/// Writes what clients read of a player's looks.
+pub fn World.make_look(mut w: World, d: GameData, p: u64) {
+    let worn: Vec<Option<Item>> = if w.find_inv(d, p, w.players[p].appearance_inv) is .Some(at) { w.inv_at(p, at).items.clone() } else { [] }
+    w.players[p].write_look(d.cache, worn)
+    w.players[p].look_tick = w.tick
+}
+
+priv fn Player.write_look(mut p: Player, cache: rscache.Cache, worn: [Option<Item>]) {
+    // A full helmet covers hair and beard, a platebody the arms.
+    let covered = [false; 12]
+    for held in worn {
+        let .Some(item) = held else { continue }
+        let .Some(kind) = cache.objs.get(item.id) else { continue }
+        for slot in [kind.wearpos2, kind.wearpos3] { if slot >= 0 && slot < 12 { covered[slot.to_u64()] = true } }
+    }
+    let out = rsio.Packet.new()
+    out.p1(p.gender)
+    out.p1(p.head_icons)
+    if p.npc_kind != -1 {
+        out.p2(-1)
+        out.p2(p.npc_kind)
+    } else {
+        for slot in 0..12u64 {
+            if covered[slot] {
+                out.p1(0)
+            } else if slot < worn.len() && worn[slot] is .Some(item) {
+                out.p2(0x200 + item.id)
+            } else {
+                let part = p.body_part(slot)
+                if part < 1 { out.p1(0) } else { out.p2(part) }
+            }
+        }
+    }
+    for c in p.colors { out.p1(c) }
+    for anim in [p.ready_anim, p.turn_anim, p.walk_anim, p.walk_anim_back, p.walk_anim_left, p.walk_anim_right, p.run_anim] { out.p2(anim) }
+    out.p8(p.name37)
+    out.p1(p.combat_level)
+    out.p2(p.skill_level)
+    p.look = out.written().to_vec()
+}
+
+/// Plays an animation, or stops the one that plays with -1. One of lower priority does not replace
+/// it.
+pub fn Player.play_animation(mut p: Player, cache: rscache.Cache, anim: i32, delay: i32) {
+    if anim >= cache.seqs.count() || p.anim_protect { return }
+    let playing = if cache.seqs.get(p.mob.anim) is .Some(seq) { seq.priority } else { std.i32.MIN }
+    let priority = if cache.seqs.get(anim) is .Some(seq) { seq.priority } else { std.i32.MAX }
+    if priority < playing { return }
+    p.mob.anim = anim
+    p.mob.anim_delay = delay
+    p.mob.masks |= engine.player_mask.ANIM
+}
+
+pub fn Player.spotanim(mut p: Player, id: i32, height: i32, delay: i32) {
+    p.mob.spotanim = id
+    p.mob.spotanim_height = height
+    p.mob.spotanim_delay = delay
+    p.mob.masks |= engine.player_mask.SPOT_ANIM
+}
+
+/// Takes hitpoints, no more than the player has, and shows the hit.
+pub fn Player.apply_damage(mut p: Player, damage: i32, kind: i32) {
+    let hitpoints = p.levels[engine.stat.HITPOINTS]
+    let taken = std.num.min(damage, hitpoints)
+    p.levels[engine.stat.HITPOINTS] = std.num.min(hitpoints.to_i64() - taken.to_i64(), 255).to_i32()
+    if p.mob.hits % 2 == 1 {
+        p.mob.hit2 = Hit { damage: taken, kind }
+        p.mob.masks |= engine.player_mask.DAMAGE2
+    } else {
+        p.mob.hit = Hit { damage: taken, kind }
+        p.mob.masks |= engine.player_mask.DAMAGE
+    }
+    p.mob.hits += 1
+}
+
+pub fn Player.say(mut p: Player, move text: str) {
+    p.mob.say = .Some(text)
+    p.mob.masks |= engine.player_mask.SAY
+}
+
+pub fn Player.face_square(mut p: Player, x: i32, z: i32) { p.mob.face_square(x, z) }
+
+/// Hides a player from others or shows it again. Hidden, it stands in nobody's way.
+pub fn World.set_visibility(mut w: World, p: u64, v: Visibility) {
+    let code: i32 = match v { .Default => 0, .Soft => 1, .Hard => 2 }
+    if v == .Soft {
+        let now: i32 = if w.players[p].visibility == .Default { 0 } else { 2 }
+        w.players[p].message_game("vis: $code (not implemented - you are still on vis: $now)")
+        return
+    }
+    w.players[p].visibility = v
+    let at = w.players[p].mob.at
+    if v == .Default {
+        w.players[p].mob.block_walk = .Player
+        w.ground.block_mob(w.players[p].mob, at, .Add)
+    } else {
+        w.ground.block_mob(w.players[p].mob, at, .Remove)
+        w.players[p].mob.block_walk = .None
+    }
+    w.players[p].message_game("vis: $code")
+}
+
+// ---- songs, hints and messages of the client's own ----
+
+pub fn Player.play_song(mut p: Player, id: i32) { p.write(.MidiSong { id }) }
+
+pub fn Player.play_jingle(mut p: Player, cache: rscache.Cache, id: i32) { p.write(.MidiJingle { id, delay: cache.midis.get(id) }) }
+
+pub fn Player.hint_npc(mut p: Player, nid: i32) { p.write(.Hint { at: .Npc { slot: nid } }) }
+
+/// Points at a tile. `position` is where on it, from 2 to 6.
+pub fn Player.hint_tile(mut p: Player, position: i32, x: i32, z: i32, height: i32) { p.write(.Hint { at: .Tile { position, x, z, height } }) }
+
+pub fn Player.hint_player(mut p: Player, slot: i32) { p.write(.Hint { at: .Player { slot } }) }
+
+pub fn Player.stop_hint(mut p: Player) { p.write(.Hint { at: .None }) }
+
+/// Stops the player, and takes the flag off its map.
+pub fn Player.unset_map_flag(mut p: Player) {
+    p.mob.clear_waypoints()
+    p.write(.UnsetMapFlag)
+}
+
+/// Shows when the player was last here, and makes that now.
+pub fn World.last_login_info(mut w: World, d: GameData, p: u64) {
+    let last = if w.players[p].last_login == 0 { w.now } else { w.players[p].last_login }
+    let days = std.num.clamp((w.now - last) / 86_400_000, 0, 0xffff).to_i32()
+    let warn_members = !d.config.node.members && w.players[p].members
+    let unread = w.players[p].message_count
+    // The client hides the line about recovery questions for 201, and shows no address for 127.0.0.1.
+    w.players[p].write(.LastLogin { ip: 2130706433, days_since_login: days, days_since_recovery: 201, unread, warn_members })
+    w.players[p].last_login = w.now
+}
+
+/// Tells the client that it is out of the game, and hangs up. The player stays until it can leave.
+pub fn Player.hang_up(mut p: Player) {
+    p.write(.Logout)
+    p.end_connection(false)
+}
+
+/// Cuts the client off at once, without a word.
+pub fn Player.drop_connection(mut p: Player) { p.end_connection(true) }
+
+priv fn Player.end_connection(mut p: Player, at_once: bool) {
+    let client = std.mem.take(mut p.client)
+    if move client is .Some(c) {
+        let ending = move c
+        ending.closing = true
+        ending.at_once = ending.at_once || at_once
+        p.client = .Some(move ending)
+    }
+}
+
+// ---- where it lingers ----
+
+/// How wide an area counts as one place, and after how many ticks there a player is away.
+priv const AFK_AREA: i32 = 21
+priv const AFK_TICKS: i32 = 1000
+
+/// Notes whether the player is still in one of the last two areas it was in.
+@overflow(wrap)
+pub fn Player.update_afk_zones(mut p: Player) {
+    p.last_afk_zone = std.num.min(AFK_TICKS, p.last_afk_zone + 1)
+    for corner in p.afk_zones {
+        let at = Coord.unpack(corner)
+        if p.mob.footprint().intersects(Footprint { x: at.x, z: at.z, width: AFK_AREA, length: AFK_AREA }) { return }
+    }
+    let corner = Coord { level: 0, x: p.mob.at.x - 10, z: p.mob.at.z - 10 }.pack()
+    p.afk_zones[1] = if p.mob.speed == .Instant && p.mob.jump { corner } else { p.afk_zones[0] }
+    p.afk_zones[0] = corner
+    p.last_afk_zone = 0
+}
+
+pub fn Player.is_afk(p: Player) -> bool { p.last_afk_zone == AFK_TICKS }
