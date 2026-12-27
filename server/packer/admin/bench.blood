@@ -60,7 +60,7 @@ pub fn bench_sqlite() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys
 
 priv fn mebibytes(bytes: u64) -> f64 { bytes.to_f64() / 1048576.0 }
 
-/// Copying payloads into a packet, whole and in part.
+/// Copying payloads into a packet, whole and in part, and writing the saves of new players.
 pub fn bench_packets() needs { std.sys.Clock, std.sys.Stdio } {
     let writes: i64 = 1_000_000
     let packet = rsio.Packet.zeroed(5000)
@@ -85,27 +85,60 @@ pub fn bench_packets() needs { std.sys.Clock, std.sys.Stdio } {
         }
     }
     part.print(writes)
+    let player = accounts.SavedPlayer.fresh()
+    let saves = sample("save-2000-minimal-players", 7) {
+        for i in 0i32..2000 {
+            player.x = 3200 + (i & 31)
+            sum += accounts.write_save(player)[4].to_i64()
+        }
+    }
+    saves.print(2000)
     packer.say("{\"checksum\":$sum}")
 }
 
-/// Storing the saves of 2000 players in a ledger of its own, when none and when all have changed.
+/// Players with some variables set and an empty bank.
+priv fn sample_players(count: i32) -> Vec<accounts.SavedPlayer> {
+    let vars: Vec<(i32, i32)> = [(id * 31, id * 31 + 1) for id in 0i32..32]
+    let slots: Vec<Option<accounts.SavedObj>> = [.None for _ in 0..BANK_SLOTS]
+    [
+        {
+            let p = accounts.SavedPlayer.fresh()
+            p.x = 3200 + i % 50
+            p.z = 3200
+            p.vars = vars.clone()
+            p.invs = [accounts.SavedInv { type_id: BANK, slots: slots.clone() }]
+            p
+        }
+        for i in 0i32..count
+    ]
+}
+
+/// Writing the saves of 2000 players, and storing them in a ledger of its own when none and when all
+/// have changed.
 pub fn bench_checkpoints() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { packer.PackError } {
     let temp = std.r#test.TempDir.with_prefix("checkpoint-bench") catch { e => fail refused("$e") }
     defer std.r#test.TempDir.close_quiet(move temp)
     let path = std.path.join(temp.path(), "market.sqlite")
     let ledger = accounts.MarketStore.open(path) catch { e => fail refused("$path: $e") }
     defer accounts.MarketStore.close(move ledger)
-    let saves: Vec<accounts.PlayerSave> = [accounts.PlayerSave { owner: "bench$i", bytes: [(i & 0xff).to_u8() for _ in 0..1500] } for i in 0..2000]
+    let players = sample_players(2000)
+    let bytes: u64 = 0
+    let written = sample("serialize-2000", 9) { for p in players { bytes += accounts.write_save(p).len() } }
+    written.print(2000)
     let checkpoints = accounts.Checkpoints.new()
     try {
-        let same = sample("checkpoint-2000-unchanged", 9) { let _ = checkpoints.store(mut ledger, [], saves)? }?
+        let same = sample("checkpoint-2000-unchanged", 9) { let _ = checkpoints.store(mut ledger, [], player_saves(players))? }?
         same.print(2000)
         let changing = sample("checkpoint-2000-changing", 9) {
-            for save in mut saves { save.bytes[40] = save.bytes[40].wrapping_add(1) }
-            let _ = checkpoints.store(mut ledger, [], saves)?
+            for p in mut players { p.playtime += 1 }
+            let _ = checkpoints.store(mut ledger, [], player_saves(players))?
         }?
         changing.print(2000)
     } catch { e => fail market_error(path, e) }
+}
+
+priv fn player_saves(players: Vec<accounts.SavedPlayer>) -> Vec<accounts.PlayerSave> {
+    [accounts.PlayerSave { owner: "bench$i", bytes: accounts.write_save(players[i]) } for i in 0..players.len()]
 }
 
 /// What a bot's client tells the gateway each tick, for `count` ticks.

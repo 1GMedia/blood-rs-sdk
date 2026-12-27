@@ -1,0 +1,344 @@
+/// Sends and reads chat without taking control of the bot.
+///
+/// It uses the gateway's web pages, so each use is one short request. An older gateway without them
+/// gets an observer's socket instead, and so does `--watch`, which needs the live feed.
+namespace sdk.chat
+
+/// Nothing but `--watch` may take longer, whatever goes wrong.
+priv const HARD_DEADLINE_MS: u64 = 90_000
+
+priv const USAGE: str = """
+    SDK Chat CLI - send and read chat without stealing bot control
+
+    Usage:
+      blood run sdk.chat.main -- <botname>                 # Show recent chat
+      blood run sdk.chat.main -- <botname> <message...>    # Send a message
+      blood run sdk.chat.main -- <botname> --to <player> <message...>  # Send a private message
+      blood run sdk.chat.main -- <botname> --watch         # Tail chat live (Ctrl+C to stop)
+
+    Options:
+      --to <player>     Send as a private message to this player instead of public chat
+      --limit <n>       Messages of history to show (default: 20)
+      --system          Include system/game messages, not just player chat
+      --server <host>   Server hostname (default: from bot.env or rs-sdk.maxbittker.com)
+      --timeout <ms>    Budget per network request (default: 5000)
+      --help            Show this help
+
+    Examples:
+      blood run sdk.chat.main -- mybot "meet me at the bank"
+      blood run sdk.chat.main -- mybot --to otherbot "got the ruby, banking now"
+      blood run sdk.chat.main -- mybot --watch
+      blood run sdk.chat.main -- mybot --limit 50 --system
+
+    Private messages reach the target anywhere in the world (no friends-list setup
+    needed) and show up in chat reads as "[PM from ...]" / "[PM to ...]".
+
+    Sending requires a game client (browser or lite) to be logged in as the bot;
+    this tool only relays chat through it. Reading works off the same state feed
+    observers get.
+    """
+
+pub fn main() -> u8 {
+    provide { sdk.Online, http.ClientFetch(sdk.programs.WEB_POLICY) } { run(std.os.args()) }
+}
+
+/// What the command line asks for.
+priv struct Order {
+    words: Vec<str> = []
+    server: str = ""
+    /// The player who gets a private message.
+    to: str = ""
+    timeout_ms: u64 = 5_000
+    limit: u64 = 20
+    watch: bool = false
+    system: bool = false
+    help: bool = false
+}
+
+priv fn read_order(args: Vec<str>) -> Order {
+    let o = Order {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => { o.help = true }
+            "--watch" => { o.watch = true }
+            "--system" => { o.system = true }
+            "--to" => { i += 1; o.to = args.get_cloned(i) ?? "" }
+            "--server" => { i += 1; o.server = args.get_cloned(i) ?? "" }
+            "--timeout" => { i += 1; o.timeout_ms = sdk.programs.count_or(args.get_cloned(i) ?? "", o.timeout_ms) }
+            "--limit" => { i += 1; o.limit = sdk.programs.count_or(args.get_cloned(i) ?? "", o.limit) }
+            word => o.words.push(word.clone()),
+        }
+        i += 1
+    }
+    o
+}
+
+priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+pub fn run(args: Vec<str>) -> u8 needs { sdk.Link, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let o = read_order(args)
+    if o.help || args.is_empty() {
+        sdk.Link.log(USAGE.trim_end())
+        return if args.is_empty() { 1 } else { 0 }
+    }
+    if o.words.is_empty() { complain("Error: Bot name required"); return 1 }
+    let message = std.text.join(o.words[1..o.words.len()].to_vec(), " ")
+    if !o.to.is_empty() && message.is_empty() { complain("Error: --to requires a message to send"); return 1 }
+    if o.to.len() > 12 { complain("Error: '--to ${o.to}' - player names are at most 12 characters"); return 1 }
+    let login = find_login(o) ?? {
+        complain("Error: Password required for remote servers")
+        return 1
+    }
+    if o.watch { return use_socket(login, o, "") }
+
+    let end = sdk.Link.now() + HARD_DEADLINE_MS
+    let done = if message.is_empty() { read_page(login, o) } else { post_message(login, o.to, message) }
+    match done {
+        .Some(code) => return code,
+        .None => (),
+    }
+    let left = end.saturating_sub(sdk.Link.now())
+    if left == 0 {
+        complain("Error: chat CLI exceeded its ${HARD_DEADLINE_MS / 1000}s deadline - giving up")
+        return 1
+    }
+    use_socket(login, o, message, left)
+}
+
+/// The login from the bot's file or the environment. `.None` if it lacks a password and needs one.
+priv fn find_login(o: Order) -> Option<sdk.Config> needs { std.sys.Env, std.sys.Fs } {
+    let username = o.words[0].clone()
+    let password = std.sys.Env.var("PASSWORD") ?? ""
+    let server = o.server.clone()
+    let gateway = std.sys.Env.var("GATEWAY_URL") ?? ""
+    match sdk.BotEnv.find(username) {
+        .Some(env) if !env.get("BOT_USERNAME").is_empty() && !env.get("PASSWORD").is_empty() => {
+            username = env.get("BOT_USERNAME")
+            password = env.get("PASSWORD")
+            if server.is_empty() { server = env.get("SERVER") }
+            if gateway.is_empty() { gateway = env.get("GATEWAY_URL") }
+            // An empty SERVER in the file means the local server.
+            if server.is_empty() && env.names("SERVER") && std.sys.Env.var_non_empty("SERVER") is .None { server = "localhost" }
+        }
+        _ => (),
+    }
+    if server.is_empty() { server = std.sys.Env.var_non_empty("SERVER") ?? sdk.PUBLIC_SERVER.clone() }
+    if password.is_empty() && server != "localhost" && !server.starts_with("localhost:") { return .None }
+    .Some(sdk.Config {
+        username, password, gateway_url: sdk.derive_gateway_url(server, gateway),
+        // Observers may chat, and they never push a controller out.
+        mode: .Observe, launch_browser: .Never, ready_timeout: 0,
+        connect_timeout: o.timeout_ms, action_timeout: 15_000, auto_reconnect: o.watch,
+    })
+}
+
+priv fn format_message(m: sdk.GameMessage) -> str {
+    match m.kind {
+        0 => "* ${m.text}",
+        3 | 7 => "[PM from ${m.sender}] ${m.text}",
+        6 => "[PM to ${m.sender}] ${m.text}",
+        _ => "${m.sender}: ${m.text}",
+    }
+}
+
+/// What the server made of one line.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SaidLine {
+    final_text: Option<str> = .None
+    truncated: Option<bool> = .None
+    filtered: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct SaidResult {
+    success: bool = false
+    message: str = ""
+    chunk: str = ""
+    data: Option<SaidLine> = .None
+}
+
+/// Shows whether one line was sent.
+priv fn show_sent(r: SaidResult, to: str) needs { sdk.Link, std.sys.Stdio } {
+    if !r.success { return complain("Error: Failed to send: ${r.message}") }
+    let line = r.data.clone() ?? SaidLine {}
+    let how = if to.is_empty() { "" } else { " [PM to $to]" }
+    sdk.Link.log("Sent$how: ${line.final_text.clone() ?? r.chunk.clone()}")
+    if line.truncated == .Some(true) { sdk.Link.log("  (truncated by server cap)") }
+    if line.filtered == .Some(true) { sdk.Link.log("  (altered by word filter)") }
+}
+
+priv fn explain_no_client(username: str) needs { std.sys.Stdio } {
+    complain("  No game client is logged in as '$username' - chat is relayed through it.\n  Log the bot in (browser or lite client), then retry.")
+}
+
+// --- Over the web ---
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SendRequest {
+    text: str
+    @std.Json(omit_empty: true)
+    to: str
+    password: str
+    timeout_ms: u64
+}
+
+@derive(std.Json)
+priv struct SendAnswer {
+    results: Option<Vec<SaidResult>> = .None
+    error: Option<str> = .None
+}
+
+/// Returns the exit code, or `.None` if the gateway has no such page. Private messages have their own
+/// page, so an old gateway can't mistake one for public chat.
+priv fn post_message(login: sdk.Config, to: str, text: str) -> Option<u8> needs { sdk.Link, http.Client, std.sys.Stdio } {
+    let url = "${sdk.programs.gateway_web(login.gateway_url)}/${if to.is_empty() { "say" } else { "dm" }}/"
+    std.url.encode_component(mut url, login.username)
+    let request = SendRequest { text: text.clone(), to: to.clone(), password: login.password.clone(), timeout_ms: 10_000 }
+    // The gateway gives each line ten seconds and stops at the first that fails.
+    let answer = sdk.programs.ask_web(url, .Some(std.json.encode(request)), 60_000) catch {
+        sdk.LinkError { why } => {
+            complain("Error: Failed to reach gateway at $url\n  $why")
+            return .Some(1)
+        }
+    }
+    if !answer.is_json { return .None }
+    let body: Option<SendAnswer> = try std.json.decode<SendAnswer>(answer.body)
+    let got = body ?? SendAnswer {}
+    if answer.status == 409 {
+        complain("Error: Failed to send: ${got.error.clone() ?? "Bot not connected"}")
+        explain_no_client(login.username)
+        return .Some(1)
+    }
+    let results = got.results.clone() ?? {
+        complain("Error: Failed to send: ${got.error.clone() ?? "gateway answered ${answer.status}"}")
+        return .Some(1)
+    }
+    for r in results { show_sent(r, to) }
+    .Some(if results.any({ r => !r.success }) { 1 } else { 0 })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ChatAnswer {
+    messages: Option<Vec<sdk.GameMessage>> = .None
+    bot_status: Option<str> = .None
+    error: Option<str> = .None
+}
+
+/// Shows the last messages. Returns the exit code, or `.None` if the gateway has no such page.
+priv fn read_page(login: sdk.Config, o: Order) -> Option<u8> needs { sdk.Link, http.Client, std.sys.Stdio } {
+    let url = "${sdk.programs.gateway_web(login.gateway_url)}/chat/"
+    std.url.encode_component(mut url, login.username)
+    url.push("?limit=${o.limit}")
+    if o.system { url.push("&system=1") }
+    let place = url.clone()
+    if !login.password.is_empty() {
+        url.push("&password=")
+        std.url.encode_component(mut url, login.password)
+    }
+    let answer = sdk.programs.ask_web(url, .None, std.num.min(o.timeout_ms, HARD_DEADLINE_MS / 2)) catch {
+        sdk.LinkError { why } => {
+            complain("Error: Failed to reach gateway at $place\n  $why")
+            return .Some(1)
+        }
+    }
+    if !answer.is_json { return .None }
+    let body: Option<ChatAnswer> = try std.json.decode<ChatAnswer>(answer.body)
+    let got = body ?? ChatAnswer {}
+    let messages = match got.messages {
+        .Some(all) if answer.status >= 200 && answer.status < 300 => all.clone(),
+        _ => {
+            complain("Error: Failed to read chat: ${got.error.clone() ?? "gateway answered ${answer.status}"}")
+            return .Some(1)
+        }
+    }
+    if messages.is_empty() {
+        sdk.Link.log("(no chat in recent history)")
+        match got.bot_status {
+            .Some(status) if status != "active" => sdk.Link.log("(bot client is $status - history only accumulates while it is connected)"),
+            _ => (),
+        }
+    }
+    for m in messages { sdk.Link.log(format_message(m)) }
+    .Some(0)
+}
+
+// --- Over an observer's socket ---
+
+/// `within_ms` of 0 sets no limit.
+priv fn use_socket(login: sdk.Config, o: Order, message: str, within_ms: u64 = 0) -> u8
+    needs { sdk.Link, std.sys.Clock, std.sys.Stdio } {
+    let b = sdk.Bot.new(login)
+    if within_ms > 0 { let _ = b.limit_time(within_ms) }
+    match try b.connect() {
+        .Ok(_) => (),
+        .Err(err) => {
+            complain("Error: Failed to connect to ${login.gateway_url}\n  ${sdk.why_halted(err)}")
+            return 1
+        }
+    }
+    let code = match if message.is_empty() { try read_feed(mut b, o) } else { try send_message(mut b, o.to, message) } {
+        .Ok(n) => n,
+        .Err(err) => {
+            complain("Error: ${sdk.why_halted(err)}")
+            1
+        }
+    }
+    b.disconnect()
+    code
+}
+
+priv fn send_message(mut b: sdk.Bot, to: str, message: str) -> u8 needs { sdk.Link, std.sys.Stdio } fails { sdk.Halt } {
+    let results = if to.is_empty() { b.say(message)? } else { b.dm(to, message)? }
+    let code: u8 = 0
+    for r in results {
+        let line: Option<SaidLine> = try std.json.decode<SaidLine>(std.json.encode(r.data))
+        show_sent(SaidResult { success: r.success, message: r.message.clone(), chunk: message.clone(), data: line }, to)
+        if r.success { continue }
+        code = 1
+        let why = r.message.lower()
+        if why.contains("bot not connected") { explain_no_client(b.config.username) }
+        if !to.is_empty() && why.contains("observe mode can only send 'say'") {
+            complain("  This gateway predates private-message support - redeploy the gateway to enable DMs.")
+        }
+    }
+    code
+}
+
+/// Shows the last messages, and with `--watch` every new one until the program is stopped.
+priv fn read_feed(mut b: sdk.Bot, o: Order) -> u8 needs { sdk.Link, std.sys.Clock, std.sys.Stdio } fails { sdk.Halt } {
+    let came = try b.wait_until(b.config.connect_timeout, { _ => true })
+    if !b.has_state {
+        let who = b.config.username.clone()
+        complain(if came is .Ok(_) { "Error: No game state for '$who' - nothing is logged in as this bot, so there's no chat feed." }
+            else { "Error: No state received for '$who'" })
+        return 1
+    }
+    let filter = sdk.ChatFilter { kinds: if o.system { [0, 1, 2, 3, 6, 7] } else { [] }, include_self: true }
+    let history = b.recent_chat(filter, o.limit)
+    if history.is_empty() { sdk.Link.log("(no chat in recent history)") }
+    for m in history { sdk.Link.log(format_message(m)) }
+    if !o.watch { return 0 }
+
+    sdk.Link.log("--- watching chat for '${b.config.username}' (Ctrl+C to stop) ---")
+    let any = sdk.Pattern.new("")
+    let seen = b.chat.seen()
+    while true {
+        let _ = b.wait_for_change(60_000, { _ => true })?
+        for m in b.chat.since(seen) {
+            if filter.accepts(m, any) { sdk.Link.log("[${clock_time()}] ${format_message(m)}") }
+        }
+        seen = b.chat.seen()
+    }
+    0
+}
+
+/// The local time as `14:05:09`.
+priv fn clock_time() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let local: Option<std.time.DateTime> = try std.time.local(now)
+    std.time.format_civil(local ?? std.time.utc(now), "%H:%M:%S")
+}

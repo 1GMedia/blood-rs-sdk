@@ -1,0 +1,71 @@
+namespace setup
+
+/// The value the page has in the field called `name`, or none without such a field.
+priv fn field(page: str, name: str) -> Option<str> {
+    let at = (try page.find(" name=\"$name\" value=\"")).ok()?
+    let rest = page[at + name.len() + 16..]
+    let end = (try rest.find("\"")).ok()?
+    .Some(rest[..end].clone())
+}
+
+priv fn ticked(page: str, name: str) -> bool { page.contains(" name=\"$name\" checked>") }
+
+priv fn text_of(r: http.Response) -> str {
+    match r.body {
+        .Text(text) => text.clone()
+        _ => ""
+    }
+}
+
+test "the page holds every setting but those of MySQL" {
+    let c = engine.WorldConfig {}
+    c.web.allowed_origin = "\"><script>"
+    let page = setup_page(c, Notice { text: "a < b" }, .None)
+    assert field(page, "node.xpRate") == .Some("25")
+    assert field(page, "web.allowedOrigin") == .Some("&quot;&gt;&lt;script&gt;")
+    assert ticked(page, "website.registration") && !ticked(page, "easyStartup")
+    assert page.contains(" name=\"easyStartup\">") && page.contains(" name=\"db.verbose\">")
+    assert field(page, "db.pass").is_none() && !page.contains("db.backend")
+    assert page.contains("a &lt; b") && !page.contains("<script")
+}
+
+test "a submitted form becomes settings" {
+    let c = engine.WorldConfig {}
+    c.db.pass = "kept"
+    let next = config_from_form(c, "node.xpRate=7&node.debugProcChar=%26&node.members=on&web.port=x&build.srcDir=..%2Fa+b")
+    assert next.node.xp_rate == 7 && next.node.debug_proc_char == "&" && next.node.members && next.build.src_dir == "../a b"
+    // A box without a tick is not sent, and text that is no number counts as 0.
+    assert !next.website.registration && next.web.port == 0
+    assert next.db.pass == "kept"
+}
+
+test "presets differ from the defaults as they say" {
+    let c = Preset.SingleWorld.config()
+    assert c.node.production && !c.node.debug && c.node.xp_rate == 1 && c.easy_startup && !c.website.registration
+    assert c.login.enabled && c.friend.enabled && c.logger.enabled
+    assert Preset.LocalDev.config().to_json() == engine.WorldConfig {}.to_json()
+    assert Preset.FullStackDev.config().node.xp_rate == 25
+    assert preset_of("full-stack-dev") == .Some(.FullStackDev) && preset_of("").is_none()
+}
+
+test "settings are read and saved over HTTP" {
+    provide { std.sys.MemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let shown = respond(Ask { path: "/setup", query: "preset=single-world" }, "db.sqlite")
+        assert shown.status == 200
+        assert text_of(shown).contains("Single-world setup preset applied.") && field(text_of(shown), "node.xpRate") == .Some("1")
+        assert !std.sys.Fs.exists(engine.WORLD_CONFIG_PATH)?
+        assert respond(Ask { method: .Post, path: "/setup", origin: .Some("http://elsewhere"), host: "localhost:8898" }, "db.sqlite").status == 403
+        let saved = respond(Ask { method: .Post, path: "/setup", origin: .Some("http://localhost:8898"), host: "localhost:8898", body: "node.xpRate=3" }, "db.sqlite")
+        assert saved.status == 200 && text_of(saved).contains("Configuration saved.")
+        assert engine.WorldConfig.load_file().node.xp_rate == 3
+        let put = respond(Ask { method: .Put, path: "/setup/config", body: "{\"node\":{\"xpRate\":4},\"zzz\":1}" }, "db.sqlite")
+        assert put.status == 200 && text_of(put).contains("\"restartRequired\": true")
+        let read = std.json.Value.parse(text_of(respond(Ask { path: "/setup/config" }, "db.sqlite")))?
+        assert read.get_view("config").get()?.get_view("node").get()?.get_view("xpRate").get()?.as_f64() == .Some(4.0)
+        assert respond(Ask { method: .Put, path: "/setup/config", body: "{" }, "db.sqlite").status == 400
+        assert respond(Ask { method: .Delete, path: "/setup/config" }, "db.sqlite").status == 405
+        assert respond(Ask { path: "/" }, "db.sqlite").status == 404
+        let mysql = respond(Ask { method: .Put, path: "/setup/config", body: "{\"login\":{\"enabled\":true},\"db\":{\"backend\":\"mysql\"}}" }, "db.sqlite")
+        assert mysql.status == 500 && text_of(mysql).contains("SQLite only")
+    }
+}
