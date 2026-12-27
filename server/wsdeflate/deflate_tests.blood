@@ -2,13 +2,13 @@ namespace wsdeflate
 
 /// What a client makes of a packed message, which it completes as RFC 7692 says. A final block follows, so
 /// that the decoder here sees an end.
-priv fn unpack(packed: [u8]) -> Vec<u8> {
+priv fn unpack(packed: [u8]) -> Option<Vec<u8>> {
     let whole = packed.to_vec()
     whole.push_bytes([0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff])
-    std.compress.deflate.inflate_raw(whole, 1_000_000) catch { _ => [255, 255, 255] }
+    try std.compress.deflate.inflate_raw(whole, 1_000_000)
 }
 
-priv fn round_trip(input: [u8]) -> bool { unpack(pack(input)) == input.to_vec() }
+priv fn round_trip(input: [u8]) -> bool { unpack(pack(input)) == .Some(input.to_vec()) }
 
 test "compressed messages come back the same" {
     let mixed: Vec<u8> = []
@@ -21,11 +21,22 @@ test "compressed messages come back the same" {
     assert round_trip([])
     assert round_trip([7])
     assert round_trip([7, 7])
+    // Noise, which gets a little longer.
+    assert round_trip(mixed[0..1000])
     assert round_trip(std.Vec.filled(100_000, 65u8))
     let json = ""
     for i in 0..3000 { json.push("{\"name\":\"bot$i\",\"x\":${3200 + i % 50},\"z\":${i * 7 % 6400}},") }
     assert round_trip(json)
     assert pack(json).len() * 4 < json.len()
+}
+
+test "a message has no final block, which some clients take for the end of the connection's data" {
+    for text in ["", "a", "abc abc abc abc"] {
+        let whole = pack(std.bytes.of_str(text))
+        whole.push_bytes([0, 0, 0xff, 0xff])
+        let read: Option<Vec<u8>> = try std.compress.deflate.inflate_raw(whole, 1000)
+        assert read is .None
+    }
 }
 
 test "a code never gets too long, however uneven the uses" {
