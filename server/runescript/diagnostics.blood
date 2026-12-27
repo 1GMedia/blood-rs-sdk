@@ -1,0 +1,55 @@
+namespace runescript
+
+/// Writes the collected diagnostics as text, each with the line it is about.
+priv fn print_diagnostics(c: Compiler, mut out: str) {
+    let file: u32 = 0xFFFF_FFFF
+    let lines: Vec<u64> = []
+    for d in c.log {
+        let source = c.files[d.file.to_u64()]
+        if d.file != file {
+            file = d.file
+            lines = line_starts(source.text)
+        }
+        out.push("${source.path}:${d.line}:${d.col}: ${severity_text(d.severity)}: ${d.text}\n")
+        print_line(source.text, lines, d.line, d.col, mut out)
+    }
+}
+
+priv fn severity_text(s: Severity) -> str {
+    match s {
+        .Hint => "HINT"
+        .Warning => "WARNING"
+        .Error => "ERROR"
+        .Syntax => "SYNTAX_ERROR"
+    }
+}
+
+/// Where each line of a text begins, with the end of the text after the last.
+priv fn line_starts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] == '\n' { out.push(i + 1) }
+    }
+    out.push(b.len() + 1)
+    out
+}
+
+/// Prints a line with a mark under a column. Tabs are shown as four spaces, and every one on the
+/// line moves the mark.
+priv fn print_line(s: str, starts: [u64], line: i32, col: i32, mut out: str) {
+    if line < 1 || line.to_u64() >= starts.len() { return }
+    let from = starts[line.to_u64() - 1]
+    let to = starts[line.to_u64()] - 1
+    if to > from && s.byte(to - 1) == '\r' && to < s.len() { to -= 1 }
+    let text = s[from..to].clone()
+    let tabs: u64 = 0
+    let b: [u8] = text
+    for x in b {
+        if x == '\t' { tabs += 1 }
+    }
+    let shown = text.replace("\t", "    ")
+    out.push("    > $shown\n    > ")
+    for _ in 0..tabs * 3 + (std.num.max(col, 1) - 1).to_u64() { out.push(" ") }
+    out.push("^\n")
+}
