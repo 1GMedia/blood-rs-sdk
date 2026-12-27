@@ -233,7 +233,7 @@ priv fn generate(mut c: Compiler, mut s: Code, id: u32) {
             while i > 0 {
                 i -= 1
                 let v = node(c.tree, item(c.tree, n.kids, i))
-                let op: Op = if v.kind == .Local { .PopLocal } else if v.value != 0 { .PopVar2 } else { .PopVar }
+                let op: Op = if v.kind == .Local { .PopLocal } else if v.number != 0 { .PopVar2 } else { .PopVar }
                 emit_at(mut s, op, v.symbol, v)
             }
         }
@@ -280,7 +280,7 @@ priv fn generate(mut c: Compiler, mut s: Code, id: u32) {
             if n.b != 0 { generate(mut c, mut s, n.b) }
             emit_at(mut s, .PushLocal, n.symbol, n)
         }
-        .Game => emit_at(mut s, if n.value != 0 { .PushVar2 } else { .PushVar }, n.symbol, n)
+        .Game => emit_at(mut s, if n.number != 0 { .PushVar2 } else { .PushVar }, n.symbol, n)
         .Constant => generate(mut c, mut s, n.b)
         .Integer => {
             if n.symbol != 0 {
@@ -293,7 +293,7 @@ priv fn generate(mut c: Compiler, mut s: Code, id: u32) {
                 emit_at(mut s, .PushInt, n.number.to_u32(), n)
             }
         }
-        .Coord | .Boolean | .Character => emit_at(mut s, .PushInt, n.value.to_u32(), n)
+        .Coord | .Boolean | .Character => emit_at(mut s, .PushInt, n.number.to_u32(), n)
         .Null => match type_of(c.types, n.ty).base {
             .Text => {
                 let text = intern(mut c.names, "null")
@@ -388,8 +388,7 @@ priv fn key_value(mut c: Compiler, id: u32) -> Option<i32> {
     if n.kind == .Constant { return key_value(mut c, n.b) }
     if n.symbol != 0 { return .Some(symbol(c, n.symbol).id) }
     match n.kind {
-        .Integer => .Some(n.number.to_i32())
-        .Coord | .Boolean => .Some(n.value)
+        .Integer | .Coord | .Boolean => .Some(n.number.to_i32())
         .Null => .Some(-1)
         _ => {
             error(mut c, id, "This value cannot be used as a switch case.")
@@ -509,16 +508,16 @@ priv fn describe(c: Compiler, id: u32) -> str {
         .Local => "$$undefined"
         .Game => "%undefined"
         .Constant => "^undefined"
-        .Integer => match n.value {
+        .Integer => match n.a {
             16 => "0x$text"
             2 => "0b$text"
             _ => text
         }
-        .Coord => "${n.value}"
-        .Boolean => if n.value != 0 { "true" } else { "false" }
+        .Coord => "${n.number}"
+        .Boolean => if n.number != 0 { "true" } else { "false" }
         .Character => {
             let out: str = "'"
-            out.push_scalar(n.value.to_u32())
+            out.push_scalar(n.number.to_u32())
             out.push("'")
             out
         }

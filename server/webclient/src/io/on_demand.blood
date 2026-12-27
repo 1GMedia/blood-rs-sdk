@@ -305,11 +305,15 @@ priv fn OnDemand.order_missing(mut d: OnDemand, now: f64) needs { webhost.Browse
 priv fn OnDemand.order_extra(mut d: OnDemand, now: f64) needs { webhost.Browser } {
     while d.urgent == 0 {
         if d.extra >= AT_ONCE || d.top_priority == 0 { return }
-        while !d.ahead.is_empty() {
-            let id = d.ahead[0]
-            let _ = d.ahead.remove(0) ?? id
-            if d.priority(id) != 0 && d.order_one_extra(id, now) { return }
+        let done: u64 = 0
+        let enough = false
+        while done < d.ahead.len() && !enough {
+            let id = d.ahead[done]
+            done += 1
+            enough = d.priority(id) != 0 && d.order_one_extra(id, now)
         }
+        d.ahead.drop_front(done)
+        if enough { return }
         for archive in 0..4 {
             for file in 0..d.priorities[archive].len() {
                 if d.priorities[archive][file] == d.top_priority && d.order_one_extra(FileId { archive: archive.to_i32(), file: file.to_i32() }, now) { return }

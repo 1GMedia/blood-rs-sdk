@@ -190,7 +190,6 @@ priv fn LowPass.pass(mut f: LowPass, x: f64) -> f32 {
 }
 
 /// One sample being played for one note.
-@derive(Copy)
 priv struct Voice {
     on: bool = true
     /// Set when the key was released while the sustain pedal was down.
@@ -362,7 +361,10 @@ pub fn Synth.reset(mut s: Synth) {
 priv const DRUMS: u64 = 9
 
 priv fn Synth.open(mut s: Synth, channel: u64) {
-    while s.channels.len() <= channel { s.channels.push(Channel {}) }
+    if s.channels.len() <= channel {
+        s.channels.reserve(channel + 1 - s.channels.len())
+        while s.channels.len() <= channel { s.channels.push(Channel {}) }
+    }
 }
 
 pub fn Synth.send(mut s: Synth, e: MidiEvent) {
@@ -505,7 +507,7 @@ priv fn Synth.key_down(mut s: Synth, channel: u64, key: i32, velocity: f32) {
     let note = s.notes
     s.notes += 1
     for i in 0..s.font.presets[c.preset].regions.len() {
-        let r = s.font.presets[c.preset].regions[i]
+        let r = s.font.presets[c.preset].regions[i].clone()
         if key < r.low_key || key > r.high_key || strike < r.low_velocity || strike > r.high_velocity { continue }
         // Sounds of one group silence each other, as an open and a closed hi-hat do.
         if r.group != 0 {
@@ -516,7 +518,7 @@ priv fn Synth.key_down(mut s: Synth, channel: u64, key: i32, velocity: f32) {
         voice.gain_db = 0.0 - r.attenuation - decibels(1.0 / velocity) + c.gain_db
         voice.bend(c.shift())
         voice.pan(c.pan_offset)
-        s.place(voice)
+        s.place(move voice)
     }
 }
 
@@ -529,7 +531,7 @@ priv fn new_voice(r: Region, c: Channel, note: u32, key: i32, strike: i32) -> Vo
         key
         channel: 0
         note
-        sound: r
+        sound: r.clone()
         position: r.offset.to_f64()
         gain_db: 0.0
         loop_start: if loops { r.loop_start } else { 0 }
@@ -543,14 +545,14 @@ priv fn new_voice(r: Region, c: Channel, note: u32, key: i32, strike: i32) -> Vo
 }
 
 /// Puts a voice in the first free place. The order decides how sums round.
-priv fn Synth.place(mut s: Synth, voice: Voice) {
+priv fn Synth.place(mut s: Synth, move voice: Voice) {
     for i in 0..s.voices.len() {
         if !s.voices[i].on {
-            s.voices[i] = voice
+            s.voices[i] = move voice
             return
         }
     }
-    if s.voices.len() < MAX_VOICES { s.voices.push(voice) }
+    if s.voices.len() < MAX_VOICES { s.voices.push(move voice) }
 }
 
 /// Releases the oldest note still held on a key.
