@@ -3,7 +3,8 @@ namespace rscache
 /// How long each jingle and song in the client cache plays, in milliseconds.
 pub struct MidiLengths {
     priv ms: Vec<i32> = []
-    /// The ids whose file is missing or unreadable.
+    /// The ids without a file, and those whose file cannot be read.
+    pub missing: Vec<i32> = []
     pub bad: Vec<i32> = []
 }
 
@@ -14,13 +15,16 @@ pub fn MidiLengths.new() -> MidiLengths { MidiLengths {} }
 pub fn MidiLengths.load(cache: rsio.FileStream) -> MidiLengths {
     let out = MidiLengths {}
     for i in 0..cache.count(3) {
-        let bytes = cache.read_unpacked(3, i) ?? []
-        let length = midi_length(bytes) ?? 0
-        if length == 0 { out.bad.push(i.to_i32()) }
+        let bytes = cache.read_unpacked(3, i)
+        let length = midi_length(bytes ?? []) ?? 0
+        if bytes.is_none() { out.missing.push(i.to_i32()) } else if length == 0 { out.bad.push(i.to_i32()) }
         out.ms.push(length)
     }
     out
 }
+
+/// Whether the client cache has no place for any.
+pub fn MidiLengths.is_empty(m: MidiLengths) -> bool { m.ms.is_empty() }
 
 /// The length of `id` in milliseconds, or 0.
 pub fn MidiLengths.get(m: MidiLengths, id: i32) -> i32 {

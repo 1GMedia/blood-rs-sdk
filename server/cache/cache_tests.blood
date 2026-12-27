@@ -180,6 +180,14 @@ test "midi lengths follow tempo changes" {
     assert rscache.midi_length(riff.data).get()? == 2500
     assert rscache.midi_length(b"MThd").is_none()
     assert rscache.midi_length([]).is_none()
+
+    let files = rsio.FileStream.new()
+    assert rscache.MidiLengths.load(files).is_empty()
+    assert files.write(3, 0, rsio.gzip(file.data))
+    assert files.write(3, 2, rsio.gzip([1, 2]))
+    let songs = rscache.MidiLengths.load(files)
+    assert !songs.is_empty() && songs.get(0) == 2500
+    assert songs.missing == [1] && songs.bad == [2]
 }
 
 test "sprites survive packing in either pixel order" {
