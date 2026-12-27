@@ -15,11 +15,16 @@ priv fn start() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.
     let args = std.os.args()
     let which = if args.len() == 1 { args[0].clone() } else { "" }
     let c = engine.WorldConfig.load()
+    let samples = std.sys.Env.var("MEMORY_DIAGNOSTICS_DIR") ?? ""
     try {
         match which {
-            "login" => login(c)?
-            "friend" => accounts.run_friend_server(port_of(c.friend.port), DATABASE, c.node.profile)?
-            "logger" => logger(c)?
+            "login" | "friend" | "logger" => scope {
+                let watch = fork { watch_memory(which, samples) }
+                defer std.tasks.Task.cancel(watch)
+                if which == "login" { login(c)? } else if which == "logger" { logger(c)? } else {
+                    accounts.run_friend_server(port_of(c.friend.port), DATABASE, c.node.profile)?
+                }
+            }
             "hiscores" => hiscores(c)?
             _ => {
                 std.sys.Stdio.eprintln(USAGE)
@@ -36,6 +41,15 @@ priv fn start() -> u8 needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.
 priv fn stopped(which: str, why: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("$which stopped: $why")
     1
+}
+
+/// Samples the memory in use until the program ends.
+priv fn watch_memory(role: str, dir: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let log = engine.MemoryLog.in_dir(role, dir)
+    while !std.tasks.scope_cancelled() {
+        log.record(std.json.object().finish())
+        if (try std.tasks.sleep(std.time.millis(engine.MEMORY_SAMPLE_MS.to_i64()))) is .Err(_) { return }
+    }
 }
 
 /// A port from the settings. One that cannot be is 0, which no server is asked for.
