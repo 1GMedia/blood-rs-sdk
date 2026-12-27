@@ -138,7 +138,7 @@ test "only protected access changes a protected inventory" {
     let (w, s) = stage(d)
     s.pointers = engine.pointer.PLAYER
     let said = perform(d, mut w, mut s)
-    assert std.text.starts_with(said, "Player script error - username:ann\nscript error: inv_add $$inv requires protected access: inv1\n")
+    assert said.contains("\t ERROR\t Player script error - username:ann\nscript error: inv_add $$inv requires protected access: inv1\n")
     assert w.players[1].inv_index(1) is .None
     let (w, s) = stage(d)
     assert perform(d, mut w, mut s) == ""
@@ -233,4 +233,17 @@ test "kills and trades are written down" {
         assert std.text.ends_with(std.sys.Fs.read_text("trades.jsonl")?, "\"tick\":100,\"from\":\"ann\",\"to\":\"bob\",\"fromItems\":[{\"id\":1,\"name\":\"Coins\",\"count\":5}],\"toItems\":[],\"fromValue\":5,\"toValue\":0}\n")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
+}
+
+test "a script's session log keeps every kind of line, counted from the third" {
+    let ops: Vec<ScriptOp> = []
+    for kind in [-1i32, 0, 1, 5, -2] {
+        ops.push(int(kind))
+        ops.push(op(engine.op.PUSH_CONSTANT_STRING, 1))
+        ops.push(op(engine.op.SESSION_LOG, 0))
+    }
+    let (w, _, said) = play(ops)
+    assert said == ""
+    assert [e.kind for e in w.journal.sessions] == [1, 2, 3, 7, 0]
+    assert w.journal.sessions.all({ e => e.text == "hello" && e.coord == w.players[1].mob.at.pack() })
 }

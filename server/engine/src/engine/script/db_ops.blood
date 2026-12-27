@@ -16,13 +16,13 @@ priv fn ColumnRef.of(packed: i32) -> ColumnRef {
 
 /// The rows whose column holds the value on the stack, which its type, 2 for text, says where to
 /// find. The column is below it.
-priv fn pop_search(cache: rscache.Cache, mut s: ScriptState) -> (ColumnRef, Vec<i32>) needs { std.sys.Stdio } fails { ScriptFault } {
+priv fn pop_search(cache: rscache.Cache, mut s: ScriptState) -> (ColumnRef, Vec<i32>) needs { std.sys.Clock, std.sys.Stdio } fails { ScriptFault } {
     let value: rscache.Value = if s.pop_int() == 2 { .Str(s.pop_text()) } else { .Int(s.pop_int()) }
     let at = ColumnRef.of(s.pop_int())
     let table = check_table(cache, at.table)?
     let .Some(rows) = cache.db_index.find(value, at.packed) else {
         let column = if table.columns.get_view(at.column.to_u64()) is .Some(c) { c.name.clone() } else { "undefined" }
-        print_line("dbtable ${table.debugname}:$column is not INDEXED, finding will fail")
+        rslog.log(.Warn, "dbtable ${table.debugname}:$column is not INDEXED, finding will fail")
         return (at, [])
     }
     (at, move rows)
@@ -37,7 +37,7 @@ priv fn ScriptState.found_rows(mut s: ScriptState, move rows: Vec<i32>, with_cou
     if with_count { s.push_int(count) }
 }
 
-priv fn find_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) needs { std.sys.Stdio } fails { ScriptFault } {
+priv fn find_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) needs { std.sys.Clock, std.sys.Stdio } fails { ScriptFault } {
     let (_, rows) = pop_search(cache, mut s)?
     s.search.started = true
     s.found_rows(move rows, with_count)
@@ -51,7 +51,7 @@ priv fn list_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) fa
 }
 
 /// Keeps those rows found before that match this as well.
-priv fn refine_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) needs { std.sys.Stdio } fails { ScriptFault } {
+priv fn refine_rows(cache: rscache.Cache, mut s: ScriptState, with_count: bool) needs { std.sys.Clock, std.sys.Stdio } fails { ScriptFault } {
     let (_, rows) = pop_search(cache, mut s)?
     let also: Set<i32> = Set.new()
     for r in rows { also.insert(r) }
@@ -109,7 +109,7 @@ priv fn push_field_count(cache: rscache.Cache, mut s: ScriptState) fails { Scrip
 priv fn check_searched(s: ScriptState) fails { ScriptFault } { if !s.search.started { fail ScriptFault { why: "No table selected" } } }
 
 /// Runs the database command `op`. False when it is none.
-priv fn run_db_op(cache: rscache.Cache, op: i32, mut s: ScriptState) -> bool needs { std.sys.Stdio } fails { ScriptFault } {
+priv fn run_db_op(cache: rscache.Cache, op: i32, mut s: ScriptState) -> bool needs { std.sys.Clock, std.sys.Stdio } fails { ScriptFault } {
     match op {
         engine.op.DB_FIND => find_rows(cache, mut s, false)?
         engine.op.DB_FIND_WITH_COUNT => find_rows(cache, mut s, true)?

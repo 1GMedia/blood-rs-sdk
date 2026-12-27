@@ -46,10 +46,10 @@ pub struct Delivery { pub archive: i32, pub file: i32, pub data: Option<Vec<u8>>
 /// Fetches files from the browser's store or the server: those needed now first, then the rest by
 /// priority.
 pub struct OnDemand {
-    versions: [Vec<i32>; 4]
-    crcs: [Vec<u32>; 4]
+    versions: [Vec<i32>; 4] = [[], [], [], []]
+    crcs: [Vec<u32>; 4] = [[], [], [], []]
     /// How soon to fetch each file nobody asked for yet; 0 for never.
-    priorities: [Vec<u8>; 4]
+    priorities: [Vec<u8>; 4] = [[], [], [], []]
     top_priority: u8 = 0
     model_use: Vec<u8> = []
     maps: Vec<MapFiles> = []
@@ -87,35 +87,35 @@ pub struct OnDemand {
     quiet: i32 = 0
 }
 
-pub fn OnDemand.new(jag: rsio.Jagfile) -> OnDemand {
+pub fn OnDemand.new(jag: rsio.Jagfile) -> OnDemand fails { MissingFile } {
     let versions: [Vec<i32>; 4] = [[], [], [], []]
     let crcs: [Vec<u32>; 4] = [[], [], [], []]
     let priorities: [Vec<u8>; 4] = [[], [], [], []]
     let names: [str; 4] = ["model", "anim", "midi", "map"]
     for i in 0..4 {
         let name = names[i]
-        let v = config_file(jag, "${name}_version")
-        let c = config_file(jag, "${name}_crc")
+        let v = config_file(jag, "${name}_version")?
+        let c = config_file(jag, "${name}_crc")?
         let count = v.len() / 2
         versions[i] = [v.g2() for _ in 0..count]
         crcs[i] = [c.g4() for _ in 0..count]
         priorities[i] = Vec.filled(count, 0)
     }
-    let m = config_file(jag, "map_index")
+    let m = config_file(jag, "map_index")?
     let maps = [MapFiles { square: m.g2(), land: m.g2(), loc: m.g2(), free: m.g1() != 0 } for _ in 0..m.len() / 7]
     OnDemand {
         versions: move versions
         crcs: move crcs
         priorities: move priorities
         maps
-        model_use: whole_file(jag, "model_index")
-        frame_count: (config_file(jag, "anim_index").len() / 2).to_i32()
-        jingles: whole_file(jag, "midi_index")
+        model_use: whole_file(jag, "model_index")?
+        frame_count: (config_file(jag, "anim_index")?.len() / 2).to_i32()
+        jingles: whole_file(jag, "midi_index")?
     }
 }
 
-priv fn whole_file(jag: rsio.Jagfile, name: str) -> Vec<u8> {
-    let p = config_file(jag, name)
+priv fn whole_file(jag: rsio.Jagfile, name: str) -> Vec<u8> fails { MissingFile } {
+    let p = config_file(jag, name)?
     p.gdata(p.len())
 }
 
@@ -176,9 +176,6 @@ pub fn OnDemand.prefetch_maps(mut d: OnDemand, members: bool) {
         d.prefetch_priority(MAPS, m.land, 2)
     }
 }
-
-/// Whether files are still being looked up in the browser's store.
-pub fn OnDemand.is_looking(d: OnDemand) -> bool { !d.lookups.is_empty() }
 
 priv fn OnDemand.priority(d: OnDemand, id: FileId) -> u8 { d.priorities[id.archive.to_u64()][id.file.to_u64()] }
 
@@ -294,9 +291,9 @@ priv fn OnDemand.order_missing(mut d: OnDemand, now: f64) needs { webhost.Browse
     d.urgent = 0
     d.extra = 0
     for o in d.pending { if o.urgent { d.urgent += 1 } else { d.extra += 1 } }
-    while d.urgent < AT_ONCE && !d.missing.is_empty() {
-        let id = d.missing[0]
-        let _ = d.missing.remove(0) ?? id
+    let next = d.missing[..std.num.min(d.missing.len(), std.num.max(AT_ONCE - d.urgent, 0).to_u64())].to_vec()
+    d.missing.drop_front(next.len())
+    for id in next {
         if d.priority(id) != 0 { d.loaded += 1 }
         d.order(id, true, now)
         d.urgent += 1
@@ -447,5 +444,3 @@ priv fn OnDemand.complete(mut d: OnDemand, id: FileId, exists: bool) needs { web
     let urgent = o.urgent
     d.deliver(id, urgent, if exists { .Some(move o.data) } else { .None })
 }
-
-pub fn OnDemand.stop(mut d: OnDemand) needs { webhost.Browser } { d.hang_up() }

@@ -56,7 +56,7 @@ test "damaged cache files give things that are safe to draw" {
     let drawn: i32 = 0
     for _ in 0..12 {
         let jag = dice.archive(30)
-        let lib = Library { kinds: Kinds.read(jag, dice.below(2) == 0, mut dice), files: ModelFiles.new(3200) }
+        let lib = Library { kinds: Kinds.read(jag, dice.below(2) == 0, mut dice)?, files: ModelFiles.new(3200) }
         for id in 0..3200u64 { if id < 12 || dice.below(3) == 0 { lib.files.put(id, dice.model()) } }
         for _ in 0..20 { lib.frames.add(dice.file(20 + dice.below(400))) }
         let vars = [dice.below(8) for _ in 0..300]
@@ -69,7 +69,10 @@ test "damaged cache files give things that are safe to draw" {
                 m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400)
                 drawn += 1
             } }
-            if lib.npc_model(r, id, frame, dice.below(40) - 1, [1, 2, 9999999]) is .Some(m) { m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400) }
+            if lib.npc_model(r, id, frame, dice.below(40) - 1, [1, 2, 9999999]) is .Some(m) {
+                assert m.pick_box
+                m.draw(mut r, mut s, 0, dice.below(2048), 0, 128, 0, 0, 400)
+            }
             if lib.spot_model(id) is .Some(m) { m.draw(mut r, mut s, 0, 0, 0, 0, 0, 0, 300) }
             let _ = lib.icon(mut r, mut s, id, dice.below(9), 0)
             let _ = lib.kinds.locs.at(id).multi.choose(lib.kinds.bits, vars)
@@ -87,7 +90,26 @@ test "damaged interfaces are read to their end" {
         data.p2(dice.below(300))
         data.pdata(dice.file(dice.below(3000)))
         jag.write("data", data.written())
-        let all = Components.read(jag, media)
+        let all = Components.read(jag, media)?
         assert all.all.rows.len() <= 65536
     }
+}
+
+test "an archive that lacks a file is refused by the file's name" {
+    let dice = JavaRandom.new(7)
+    let whole = dice.archive(0)
+    let _ = Kinds.read(whole, true, mut dice)?
+    for lost in FILES {
+        let jag = rsio.Jagfile.new()
+        for name in FILES { if name != lost {
+            jag.write("$name.idx", [0, 0])
+            jag.write("$name.dat", [0, 0])
+        } }
+        let said = ""
+        let _ = Kinds.read(jag, true, mut dice) catch { MissingFile { name } => { said = name.clone(); Kinds {} } }
+        assert said.starts_with(lost)
+    }
+    let empty = rsio.Jagfile.new()
+    assert (try Components.read(empty, empty)).is_err()
+    assert (try OnDemand.new(empty)).is_err()
 }

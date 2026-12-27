@@ -22,14 +22,14 @@ test "logs: ids of a new day continue past every earlier file" {
         assert dir.ends_with("/logs")
         assert log_directory(database, "elsewhere") == "elsewhere"
 
-        let first = open_new_day(mut main, dir, "2026-10-31")?
+        let first = open_new_day(mut main, dir, "2026-10-31", QueryLog {})?
         defer bsqlite.Database.close(move first)
         let a = add_wealth(mut first)?
         assert a == 41 + 1_000_000 + 1
         assert table_floor(mut main, "session_wealth")? == a - 1
 
         // No file for the first of the month: the newest earlier file counts.
-        let third = open_new_day(mut main, dir, "2026-11-02")?
+        let third = open_new_day(mut main, dir, "2026-11-02", QueryLog {})?
         defer bsqlite.Database.close(move third)
         let b = add_wealth(mut third)?
         assert b == a + 1_000_000 + 1
@@ -39,7 +39,7 @@ test "logs: ids of a new day continue past every earlier file" {
         let indexes = db_query(mut third, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'player_telemetry_segment_start_time_idx'", [])?
         assert cell_int(indexes, 0, 0) == 1
         // Opening a day again keeps its ids.
-        let again = open_new_day(mut main, dir, "2026-11-02")?
+        let again = open_new_day(mut main, dir, "2026-11-02", QueryLog {})?
         defer bsqlite.Database.close(move again)
         assert add_wealth(mut again)? == b + 1
     }

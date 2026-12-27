@@ -41,7 +41,9 @@ pub struct Figures {
 
 pub fn Figures.new() -> Figures { Figures { metrics: Metrics.new() } }
 
-priv fn elapsed_ms(since: u64) -> i64 needs { std.sys.Clock } { (std.u64.saturating_sub(std.sys.Clock.now(), since) / 1_000_000).to_i64() }
+/// Counts the milliseconds that began since then, not the full ones that passed. Most parts of a tick take
+/// less than one, and would never show up in a sum over many ticks otherwise.
+priv fn elapsed_ms(since: u64) -> i64 needs { std.sys.Clock } { std.u64.saturating_sub(std.sys.Clock.now() / 1_000_000, since / 1_000_000).to_i64() }
 
 /// Notes how long a part took that began at `since`, and returns when the next one begins.
 pub fn Figures.end_phase(mut f: Figures, phase: u64, since: u64) -> u64 needs { std.sys.Clock } {
@@ -52,7 +54,7 @@ pub fn Figures.end_phase(mut f: Figures, phase: u64, since: u64) -> u64 needs { 
 /// Notes a whole tick that began at `start`.
 pub fn Figures.end_tick(mut f: Figures, start: u64) needs { std.sys.Clock } {
     f.now[engine.phase.CYCLE] = elapsed_ms(start)
-    f.now[engine.phase.INTERVAL] = if f.last_start == 0 { 0 } else { (std.u64.saturating_sub(start, f.last_start) / 1_000_000).to_i64() }
+    f.now[engine.phase.INTERVAL] = if f.last_start == 0 { 0 } else { std.u64.saturating_sub(start / 1_000_000, f.last_start / 1_000_000).to_i64() }
     f.last_start = start
     f.rows.push_back(f.now)
     if f.rows.len() > TICK_HISTORY { let _ = f.rows.pop_front() }

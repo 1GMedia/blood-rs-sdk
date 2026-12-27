@@ -9,6 +9,7 @@ same commit that finishes the replacement.
 | Package | Folder | Replaces |
 |---|---|---|
 | `rsio` | `server/io` | `server/engine/src/io`, `server/webclient/src/io`, bzip2-wasm, node-forge |
+| `rslog` | `server/log` | engine `src/util/Logger.ts` |
 | `routefinder` | `server/routefinder` | `server/vendor/rsmod-pathfinder`, engine `src/engine/routefinder` |
 | `runescript` | `server/runescript` | npm `@lostcityrs/runescript` |
 | `rscache` | `server/cache` | engine `src/cache` (config types, graphics, midi, wordenc) |
@@ -32,6 +33,7 @@ same commit that finishes the replacement.
 | `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
 | `webhost` | `server/webhost` | the browser half of the web client: page, canvas, input, sockets, storage, audio |
 | `client` | `server/webclient` | the rest of `server/webclient` |
+| `previews` | `server/previews` | engine `test/market-preview.ts`, `market-location-preview.ts`, `market-protocol.ts`, and the part of `market-integration.ts` where bots trade: server and client in one program |
 | `wiki` | `wiki` | `wiki` |
 | `bots` | `bots` | `bots` |
 
@@ -96,6 +98,8 @@ reference output. Print reference values from the original code and put them in 
   pressure; the original also listed limits, skipped states and frames.
 - `/prometheus` has the numbers of the world and the process, and the login times that the original counted but
   never showed. The `nodejs_` numbers are gone, and `/tickstats` has no `heapMB`.
+  Outgoing bandwidth counts every byte. The original forgot what it wrote before a tick's last phase, such as
+  the packets of a login.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
 - `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat`
@@ -117,11 +121,33 @@ reference output. Print reference values from the original code and put them in 
   - Colour tags of text in other scripts than ASCII are found by bytes, and half a surrogate pair becomes
     U+FFFD.
   - A ledger that cannot be written names the kind of failure, not the system's message.
+- `engine`'s grand exchange:
+  - A ledger that cannot be read or written tells the player "Exchange unavailable.", and the fault goes to
+    stderr. The original showed SQLite's text, or stopped the cycle. If it cannot be read, the screen closes.
+  - Visits and receipts take their numbers from the world's one counter, so numbers are left out between
+    them. In the text for programs, an offer's `name` comes before its `side`.
+  - An offer that is gone once everything was collected leads straight to the first screen. The original
+    first sent the 43 messages that begin an offer's screen, which the next ones undid.
+  - An offer being filled in goes back to the first screen when a reload ends the trade in its item.
+  - The market's web pages list no items until the world has read the packed data, and follow a reload.
+  - `market-recovery.ts` made a save fail by replacing a function. Its test here lets the database refuse it.
+- `previews.main` replaces `market-preview.ts` and `market-location-preview.ts`, and draws both sets of
+  pictures into one folder. It takes no names of other locs to draw. Its tests compare every picture with the
+  original's, and hold what was `market-protocol.ts`.
 - The engine's tests run the content's own scripts against a world without sockets, in
   `server/engine/src/engine/content`. Where an original replaced a script or an engine function with a
   stand-in, the real one runs. These parts of the originals mean nothing in Blood: buffers that share
   bytes with what is read from them, guard bytes around them, removing from a list while something walks
   it, and a memory log that starts its worker again.
+- The servers log the original's lines, in its format and to its streams, with these differences:
+  - `[web] listening on` names both ports. The original's `[web-transport] listening on` named the first.
+  - The logger makes the day's file, and says so, when it starts, not when the first event comes.
+  - Errors are in Blood's words, without a JavaScript stack.
+  - The line of `NODE_DEBUG_PROFILE` for a tick leaves out the heap, which Blood does not measure.
+  - A map that names an unknown npc, object or loc is reported and the world starts without it. The
+    original ended on an unknown npc or loc.
+  - A picture is drawn on the thread that asks for it, so none times out. A failure names the picture's
+    address instead of a number.
 - `engine` refuses a login whose save cannot be read, and tells the login server that the player is out again.
   The same goes for a player whose first login ended before the answer came.
 - `engine` ends when a tick fails, after it saved everyone it could. The original logged some faults and went on
@@ -159,9 +185,11 @@ reference output. Print reference values from the original code and put them in 
   server of its own, and it needs `/crc`, the client archives and `/ondemand.zip`.
 - The world map leaves out place names when the archive has no fonts for them. The original drew them in a
   system font. The shipped archive has the fonts.
-- `client` is one WebAssembly module, `client.wasm`, started by a small `client.js` with the same `Client`
-  class for the pages. `client.build.main` replaces `bundle.ts` with the same `BUILD_MODE` and key settings.
-  It makes no source maps and no copies in `out/` itself, and it needs no minifier.
+- `client` is one WebAssembly module, `client.wasm`. The build writes a `client.js` of three lines, which makes
+  the `Client` class of the pages from `pageClass` in `host.js`. That class has what the pages, the console
+  helpers and the SDK's browser tests use (`client.PAGE_METHODS`), and not the original's other members.
+- `client.build.main` replaces `bundle.ts` with the same `BUILD_MODE` and key settings. It makes no source
+  maps and no copies in `out/` itself, and it needs no minifier.
 - `client` reads a damaged cache file or packet as far as it goes. The original threw, and an error in a
   packet logged the player out. A packet about players or npcs that does not add up still logs out.
 - `client` draws an item note's picture without a note inside it. No shipped item asks for that, and the
@@ -180,6 +208,9 @@ reference output. Print reference values from the original code and put them in 
 - `accounts` login server: an empty password gets "invalid credentials", not silence. A name that would
   leave the save folder is refused. Saves are written to a second file and then renamed. All boards of a
   logout change in one transaction. The original's counters per address are gone, as nothing read them.
+- `KYSELY_VERBOSE` prints each query of `db.sqlite` that worked, with its values, in the login, friend, logger
+  and hiscore servers. Password hashes are left out, which the original printed. Private chat and
+  addresses are printed, as before.
 - `accounts` logger skips a damaged part of a stored trace, and compacts only days whose file exists.
 - The hiscore pages live in `web`, and `app.services.main hiscores` serves them on their own port:
   - The markup has no indentation; everything a browser shows is the same.
@@ -315,7 +346,14 @@ reference output. Print reference values from the original code and put them in 
     `Outcome` with the original's reasons. `Halt` ends a program when the connection is gone, the time is
     over, or the script says so (`Halt.Stopped`).
   - Name patterns are strings: regular expressions without regard to case. A target is always given, and
-    `""` means any where the original took none.
+    `""` means what the original takes without one: any tree, logs, door or amulet.
+  - The lookups take `reachable` as an argument, and `new_chat` takes the same `ChatFilter` as the other chat
+    calls. `screenshot` returns why there is no picture.
+  - There are no listeners for states or for the connection. A stored function can't use anything around it
+    in Blood, and a bot changes only during its own calls. To act on something in the middle of a task, send
+    the step with a `send_` call and wait with `wait_until`. To watch while a program works, a second one with
+    `mode: .Observe` gets every state (`next_state`) and sees its connection (`connection`).
+  - A refused first connection isn't tried again in the background. `connect` can be called again.
   - `interact_loc`, `interact_npc` and `smith_at_anvil` take no option numbers or component ids. The
     `send_` calls do.
   - Waits return `false` or `.None` when their time is up, where the original threw an error. Without a

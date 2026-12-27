@@ -19,7 +19,7 @@ priv fn leave_text(kind: str, name: str, node: i64, save: [u8]) -> str {
     "{\"type\":\"$kind\",\"replyTo\":\"r\",\"nodeId\":$node,\"profile\":\"main\",\"username\":\"$name\",\"save\":\"${std.enc.base64_str(save, .Standard)}\"}"
 }
 
-priv fn test_config(dir: str) -> LoginServerConfig needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, MigrateError } {
+priv fn test_config(dir: str) -> LoginServerConfig needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, MigrateError } {
     LoginServerConfig {
         database: seeded_accounts(dir, [])?, players_dir: std.path.join(dir, "players"),
         banned_words: ["rude"], hop_ms: 0, takeover_ms: 60_000,
@@ -182,7 +182,7 @@ test "links: logins get one answer each, with a server, without one, and alone" 
         let hub = Hub.listen(port)?
         defer Hub.close(mut hub)
         scope {
-            let client = fork { try { run_orders(link, [LoginOrder.WorldStartup, who.clone(), again.clone()], answers, times)? } catch { _ => {} } }
+            let client = fork { try { run_orders(link, [LoginOrder.WorldStartup, who.clone(), again.clone()], answers, times)? } catch { e => std.sys.Stdio.eprintln("login link: $e") } }
             defer client.join_ok()
             let got: Vec<LoginAnswer> = []
             while got.len() < 2 {

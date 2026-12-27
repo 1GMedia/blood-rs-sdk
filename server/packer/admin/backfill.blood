@@ -45,7 +45,7 @@ pub enum BackfillRun {
 pub fn backfill_quest_points(paths: BackfillPaths, run: BackfillRun) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { packer.PackError } {
     let quests = Quests.load(paths.content, paths.pack)?
-    packer.say(quests.summary())
+    rslog.say(quests.summary())
     let varps = packer.load_split_from<rscache.VarPlayerType>(paths.pack, "varp")?
     let qp = varps.id_of("qp")
     let db = accounts.open_account_db(paths.database) catch { e => fail db_error(paths.database, e) }
@@ -69,10 +69,10 @@ priv fn verify_quest_points(mut db: bsqlite.Database, paths: BackfillPaths, ques
         let counted = quests.points(save)
         if counted != saved {
             mismatched += 1
-            packer.say("MISMATCH $user: saved %qp=$saved, recounted $counted")
+            rslog.say("MISMATCH $user: saved %qp=$saved, recounted $counted")
         }
     }
-    packer.say("[verify] $checked saves with %qp checked, $mismatched mismatched")
+    rslog.say("[verify] $checked saves with %qp checked, $mismatched mismatched")
     mismatched == 0
 }
 
@@ -129,7 +129,7 @@ priv fn fill_quest_points(mut db: bsqlite.Database, paths: BackfillPaths, quests
     let top: Vec<str> = []
     for points in totals { if top.len() < 8 { top.push("${points}qp x${spread.get_cloned(points) ?? 0}") } }
     let (mark, verb) = if dry_run { ("[dry run] ", "would be filled") } else { ("", "filled") }
-    packer.say("$mark${rows.len()} candidates without a quest row: $filled $verb (top: ${std.text.join(top, ", ")}), $no_quests with no quests, $no_save without a save, $banned banned, $failed failed")
+    rslog.say("$mark${rows.len()} candidates without a quest row: $filled $verb (top: ${std.text.join(top, ", ")}), $no_quests with no quests, $no_save without a save, $banned banned, $failed failed")
 }
 
 /// The outfit as it looks on the player: for each of twelve parts 0, 0x100 and an identity kit, or
@@ -215,5 +215,5 @@ pub fn backfill_outfits(paths: BackfillPaths, dry_run: bool)
             [accounts.sql_text(look), .Int(accounts.cell_int(rows, i, 0)), accounts.sql_text(profile)]) catch { e => fail db_error(paths.database, e) }
     }
     let mark = if dry_run { "[dry run] " } else { "" }
-    packer.say("$mark${rows.len()} rows without appearance: $filled filled, $stale stale (items changed since), $no_save without a save, $failed failed")
+    rslog.say("$mark${rows.len()} rows without appearance: $filled filled, $stale stale (items changed since), $no_save without a save, $failed failed")
 }

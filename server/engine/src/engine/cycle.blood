@@ -43,6 +43,8 @@ pub fn World.cycle(mut w: World, d: GameData) needs { CycleServices } fails { Wo
     w.ground.compute_shared()
     at = w.figures.end_phase(engine.phase.ZONE, at)
     w.compute_infos(d)
+    // The time that took counts for the whole tick, but for no part of it.
+    at = std.sys.Clock.now()
     for p in w.online() { if w.players[p].is_connected() { w.update_client(d, p) } }
     w.flush_clients()
     let _ = w.figures.end_phase(engine.phase.CLIENT_OUT, at)
@@ -63,12 +65,12 @@ pub fn World.cycle(mut w: World, d: GameData) needs { CycleServices } fails { Wo
     w.ground.tick = w.tick
 }
 
-priv fn World.print_profile(w: World) needs { std.sys.Stdio } {
+priv fn World.print_profile(w: World) needs { std.sys.Clock, std.sys.Stdio } {
     let n = w.figures.now
     let (locs, objs) = w.ground.counts()
-    std.sys.Stdio.eprintln("tick ${w.tick}: ${n[engine.phase.CYCLE]}/${w.tick_ms} ms")
-    std.sys.Stdio.eprintln("${w.player_count()}/$LAST_PLAYER_SLOT players | ${w.npc_count()}/$MAX_NPCS npcs | ${w.ground.zone_count()} zones | $locs locs | $objs objs")
-    std.sys.Stdio.eprintln("${n[engine.phase.WORLD]} ms world | ${n[engine.phase.CLIENT_IN]} ms client in | ${n[engine.phase.NPC]} ms npcs | ${n[engine.phase.PLAYER]} ms players | ${n[engine.phase.LOGOUT]} ms logout | ${n[engine.phase.LOGIN]} ms login | ${n[engine.phase.ZONE]} ms zones | ${n[engine.phase.CLIENT_OUT]} ms client out | ${n[engine.phase.CLEANUP]} ms cleanup")
+    rslog.log(.Info, "tick ${w.tick}: ${n[engine.phase.CYCLE]}/${w.tick_ms} ms")
+    rslog.log(.Debug, "${w.player_count()}/$LAST_PLAYER_SLOT players | ${w.npc_count()}/$MAX_NPCS npcs | ${w.ground.zone_count()} zones | $locs locs | $objs objs")
+    rslog.log(.Debug, "${n[engine.phase.WORLD]} ms world | ${n[engine.phase.CLIENT_IN]} ms client in | ${n[engine.phase.NPC]} ms npcs | ${n[engine.phase.PLAYER]} ms players | ${n[engine.phase.LOGOUT]} ms logout | ${n[engine.phase.LOGIN]} ms login | ${n[engine.phase.ZONE]} ms zones | ${n[engine.phase.CLIENT_OUT]} ms client out | ${n[engine.phase.CLEANUP]} ms cleanup")
 }
 
 // ---- the world's own ----
@@ -181,7 +183,11 @@ pub fn World.flush_clients(mut w: World) needs { web.Sockets } {
     for p in w.online() {
         let .Some(c) = w.players[p].client.take() else { continue }
         let client = move c
-        if client.flush(mut sent) { w.players[p].client = .Some(move client) } else { w.log_session(p, .Engine, "Socket closed") }
+        if client.flush(mut sent) {
+            w.players[p].client = .Some(move client)
+        } else {
+            w.partings.insert(client.socket, Parting { session: w.players[p].session.clone(), at: w.players[p].mob.at })
+        }
     }
     let leaving = std.mem.replace(mut w.leaving, [])
     for c in move leaving {
@@ -304,13 +310,13 @@ pub fn Inventory.restock(mut v: Inventory, kind: rscache.InvType, objs: rscache.
 }
 
 /// Sends everyone away once the server stops, and hurries when they had time to hear it.
-priv fn World.process_shutdown(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
+priv fn World.process_shutdown(mut w: World, d: GameData) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } fails { WorldFault } {
     for p in w.online() { w.players[p].hang_up() }
     let since = w.tick - w.shutdown_tick
     if since >= STOP_TICKS {
         for p in w.online() {
             w.log_session(p, .Engine, "Player force removed!")
-            std.sys.Stdio.eprintln("Player '${w.players[p].username}' force removed!")
+            rslog.log(.Error, "Player '${w.players[p].username}' force removed!")
             w.remove_player(d, p)?
         }
     }
@@ -321,11 +327,11 @@ priv fn World.process_shutdown(mut w: World, d: GameData) needs { ExchangeLedger
 pub fn World.is_done(w: World) -> bool { w.is_shut_down() && w.player_count() == 0 && w.logouts.is_empty() }
 
 /// Saves whom it can after a failure.
-pub fn World.abandon(mut w: World, d: GameData) needs { ExchangeLedger, std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Removing all players...")
+pub fn World.abandon(mut w: World, d: GameData) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } {
+    rslog.log(.Error, "Removing all players...")
     for p in w.online() {
         let name = w.players[p].username.clone()
         if (try w.remove_player(d, p)) is .Err(e) { std.sys.Stdio.eprintln("Failed to remove $name during fatal shutdown: ${e.why}") }
     }
-    std.sys.Stdio.eprintln("All players removed.")
+    rslog.log(.Error, "All players removed.")
 }

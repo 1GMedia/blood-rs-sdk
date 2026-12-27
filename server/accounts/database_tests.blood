@@ -1,0 +1,179 @@
+namespace accounts
+
+/// A folder with an empty one, `volume`, in it.
+priv fn with_volume() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("links")?
+    errdefer std.r#test.TempDir.close_quiet(move temp)
+    std.sys.Fs.make_dir_all(std.path.join(temp.path(), "volume"))?
+    temp
+}
+
+/// The names in `dir` that start with `db.sqlite` or `market.sqlite`.
+priv fn databases_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.join([e.name.clone() for e in std.sys.Fs.list(dir)? if e.name.contains(".sqlite")], " ")
+}
+
+test "a database opened through a link keeps its log beside the real file" {
+    provide { std.sys.Host } {
+        let temp = with_volume()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let (real, link) = ("$dir/volume/db.sqlite", "$dir/db.sqlite")
+        bsqlite.Database.close(open_account_db(real)?)
+        std.sys.Fs.symlink(real, link)?
+        let db = open_account_db(link)?
+        defer bsqlite.Database.close(move db)
+        db_script(mut db, "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (7)")?
+        assert std.sys.Fs.exists("$real-wal")?
+        assert databases_in(dir)? == "db.sqlite"
+        // Programs that open either name see what is still in the log.
+        for path in [real, link] {
+            let other = open_db_to_read(path, 1000)?
+            defer bsqlite.Database.close(move other)
+            assert cell_int(db_query(mut other, "SELECT x FROM t", [])?, 0, 0) == 7
+        }
+    }
+}
+
+test "a database is created where a dangling link points" {
+    provide { std.sys.Host } {
+        let temp = with_volume()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        // As the Docker image does before the first migration; the second link is a relative one.
+        for (target, link) in [("$dir/volume/db.sqlite", "$dir/db.sqlite"), ("volume/b.sqlite", "$dir/b.sqlite")] {
+            std.sys.Fs.symlink(target, link)?
+            let real = std.path.join(dir, target)
+            {
+                let db = open_account_db(link)?
+                defer bsqlite.Database.close(move db)
+                let _ = apply_migrations(mut db, migrations(), { _ => {} })?
+                assert std.sys.Fs.exists(real)? && std.sys.Fs.exists("$real-wal")? && !std.sys.Fs.exists("$link-wal")?
+                assert std.sys.Fs.stat(link)?.kind is .Symlink
+                let reader = open_db_to_read(real, 1000)?
+                defer bsqlite.Database.close(move reader)
+                assert pending_migrations(migration_records(mut reader)?, migrations()) == .Some([])
+            }
+            // Starting over deletes the real files, and the link leads to the new ones.
+            delete_database(link)?
+            assert !std.sys.Fs.exists(real)? && !std.sys.Fs.exists("$real-wal")?
+            assert std.sys.Fs.stat(link)?.kind is .Symlink
+        }
+    }
+}
+
+test "the ledger is kept in the folder that a linked folder leads to" {
+    provide { std.sys.Host } {
+        let temp = with_volume()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        // The second link leads to a folder that does not exist yet.
+        for (target, link) in [("$dir/volume", "$dir/data"), ("$dir/later", "$dir/more")] {
+            std.sys.Fs.symlink(target, link)?
+            let s = MarketStore.open("$link/market.sqlite")?
+            defer MarketStore.close(move s)
+            assert std.sys.Fs.exists("$target/market.sqlite")?
+            db_script(mut s.db, "PRAGMA journal_mode = WAL; CREATE TABLE t (x INTEGER)")?
+            assert std.sys.Fs.exists("$target/market.sqlite-wal")?
+        }
+        assert std.sys.Fs.stat("$dir/data")?.kind is .Symlink
+    }
+}
+
+test "links that lead in a circle are refused, and a database in memory has no file" {
+    provide { std.sys.Host } {
+        let temp = with_volume()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.symlink("$dir/b", "$dir/a")?
+        std.sys.Fs.symlink("$dir/a", "$dir/b")?
+        let opened = try open_db("$dir/a", 100)
+        match move opened {
+            .Ok(db) => {
+                bsqlite.Database.close(move db)
+                assert false
+            }
+            .Err(e) => { assert e is .Io }
+        }
+        assert database_path(":memory:")? == ":memory:"
+    }
+}
+
+test "a printed query shows its values, but no password hash" {
+    let hash = "$$2b$$10$$${std.text.repeat("a", 53)}"
+    let text = query_text("INSERT INTO account VALUES (?, ?, ?, ?, ?)", [sql_text("bob \"b\"\n"), sql_text(hash), .Int(7), .Null, bsqlite.OwnedVal.blob([1, 2])])
+    assert text == "INSERT INTO account VALUES (?, ?, ?, ?, ?)\n[\"bob \\\"b\\\"\\n\", (a password hash), 7, null, (2 bytes)]"
+    provide { std.sys.Host } { assert is_bcrypt_hash(bcrypt_hash("secret", 4)?) }
+}
+
+test "statements are printed only when that is wanted" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let db = open_db(":memory:", 100)?
+        defer bsqlite.Database.close(move db)
+        let _ = QueryLog {}.run(mut db, "CREATE TABLE t (x)", [])?
+        let _ = QueryLog { on: true }.run(mut db, "INSERT INTO t VALUES (?)", [.Int(3)])?
+        assert QueryLog { on: true }.query(mut db, "SELECT x FROM t", [])?.len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "INSERT INTO t VALUES (?)\n[3]\nSELECT x FROM t\n[]\n"
+    }
+}
+
+test "programs that start together after a crash all get their database" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = with_volume()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let left = "${temp.path()}/left.sqlite"
+        let db = open_account_db(left)?
+        defer bsqlite.Database.close(move db)
+        let _ = apply_migrations(mut db, migrations(), { _ => {} })?
+        for round in 0..12 {
+            // The files as a server that was killed leaves them.
+            let path = "${temp.path()}/$round.sqlite"
+            for suffix in ["", "-wal"] { let _ = std.sys.Fs.copy_file("$left$suffix", "$path$suffix")? }
+            scope {
+                let starts = [fork { opens(path) } for _ in 0..6]
+                for start in move starts { assert start.join_ok() == "" }
+            }
+        }
+    }
+}
+
+/// Opens the account database and leaves it. Answers why that failed, or nothing.
+priv fn opens(path: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    try {
+        let db = open_account_db(path)?
+        bsqlite.Database.close(move db)
+        ""
+    } catch { e => "$e" }
+}
+
+test "a full disk costs the statement that met it, not the connection" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let at = account_db_at("/accounts.sqlite")
+        let db = at.open()?
+        defer bsqlite.Database.close(move db)
+        db_script(mut db, "CREATE TABLE t (x BLOB)")?
+        let kept: i64 = 0
+        let failed: i64 = 0
+        for step in 0u64..30 {
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 20_000 + step * 3000 })
+            let ran = try {
+                db_script(mut db, "BEGIN IMMEDIATE")?
+                for _ in 0..4 { let _ = db_run(mut db, "INSERT INTO t VALUES (zeroblob(9000))", [])? }
+                db_script(mut db, "COMMIT")?
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if ran is .Err(_) {
+                failed += 1
+                at.recover(mut db)
+            } else {
+                kept += 4
+            }
+            assert !db.is_in_transaction() && !db.is_poisoned()
+            db_script(mut db, "BEGIN IMMEDIATE; INSERT INTO t VALUES (1); COMMIT")?
+            kept += 1
+            assert cell_int(db_query(mut db, "SELECT count(*) FROM t", [])?, 0, 0) == kept
+        }
+        assert failed > 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/accounts.sqlite: opened again after a failure")
+    }
+}

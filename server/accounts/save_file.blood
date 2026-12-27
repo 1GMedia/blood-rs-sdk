@@ -162,7 +162,7 @@ pub fn SavedPlayer.var(p: SavedPlayer, id: i32) -> i32 {
 
 pub fn SavedPlayer.set_var(mut p: SavedPlayer, id: i32, value: i32) {
     p.vars.retain({ v => v.0 != id })
-    if value != 0 { p.vars.push((id, value)) }
+    p.vars.push((id, value))
 }
 
 @derive(Eq, Show)
@@ -297,8 +297,8 @@ priv fn move_death_mark(mut p: SavedPlayer, varps: rscache.Configs<rscache.VarPl
     p.set_var(358, 0)
 }
 
-/// The save of the newest version for `p`. All of `p.vars` and `p.invs` are written, so the caller
-/// leaves out what the game does not keep.
+/// The save of the newest version for `p`. All of `p.vars` that are not 0 and all of `p.invs` are
+/// written, so the caller leaves out what the game does not keep.
 pub fn write_save(p: SavedPlayer) -> Vec<u8> {
     let sav = rsio.Packet.new()
     sav.p2(MAGIC)
@@ -315,8 +315,9 @@ pub fn write_save(p: SavedPlayer) -> Vec<u8> {
         sav.p4(p.xp[i])
         sav.p1(p.levels[i])
     }
-    sav.p2(p.vars.len().to_i32())
-    for (id, value) in p.vars {
+    let kept = [v for v in p.vars if v.1 != 0]
+    sav.p2(kept.len().to_i32())
+    for (id, value) in kept {
         sav.p2(id)
         sav.pvarint(value.to_u32())
     }

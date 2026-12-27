@@ -9,14 +9,15 @@ at `/market`.
 
 | Part | Files |
 |---|---|
-| Matching, transactions, snapshots, history | `server/engine/src/engine/market/MarketStore.ts` |
-| Tradeable catalogue, notes and shared fuzzy matching | `server/engine/src/engine/market/{MarketCatalog,ItemSearch}.ts` |
-| Native search keyboard and result selection | `server/webclient/src/client/MarketSearchInput.ts`, `Client.ts`, lite component dispatch; `MarketSearch` packet/model/decoder/handler |
-| Native UI and inventory adapter | `server/engine/src/engine/market/GrandExchange.ts` |
+| Matching, transactions, snapshots, history | `server/accounts/market_store.blood`, `checkpoints.blood` |
+| Shared fuzzy matching | `server/accounts/item_search.blood` |
+| Tradeable catalogue and notes | `server/engine/src/engine/market/item_catalog.blood` |
+| Native search keyboard and result selection | `server/webclient/src/client/market.blood`, `server/lite/market.blood`; the packet `MARKET_SEARCH` in `server/engine/src/network/client_message.blood` and its handler in `network/handlers/handle.blood` |
+| Native UI and inventory adapter | `server/engine/src/engine/market/exchange.blood`, `exchange_view.blood`, `exchange_ledger.blood` |
 | Interface, reused bank table/teller and placements | `server/content/scripts/interface_bank/`, interface/loc/npc manifests, `maps/m49_53.jm2` |
-| Engine hooks | `GE_OPEN(coord)` script opcode, native button/count handlers, World tick for offer updates, Player save/load |
-| Read-only web/API | `server/engine/src/web/pages/market.ts`, `public/market.html`, web route and navigation |
-| SDK | `sdk/market.ts`, `sdk/ge-actions.ts`, `sdk/ge-types.d.ts` and methods in `sdk/index.ts` / `sdk/actions.ts` |
+| Engine hooks | `GE_OPEN(coord)` script opcode, native button/count handlers, world tick for offer updates, player save/load |
+| Read-only web/API | `server/web/market.blood`, `market_page.blood`, `ledger.blood` |
+| SDK | `sdk/market.blood`, `sdk/exchange.blood`, and the types in `sdk/wire` |
 
 Reuses `IF_OPENMAIN_SIDE`, `UPDATE_INV_FULL`, `INV_BUTTON1`, `IF_SETTEXT`,
 `IF_BUTTON` and `P_COUNTDIALOG`. The standard
@@ -42,7 +43,7 @@ active interface, session, floor, distance and player readiness on the server.
 
 ## Persistence and operation
 
-The Bun server creates `data/market.sqlite` automatically (override with
+The game server creates `data/market.sqlite` automatically (override with
 `GE_DATABASE`). It uses SQLite WAL, `synchronous=FULL`, immediate transactions,
 parameterized queries and indexes. Do not place this database on ephemeral
 storage. This is a **single game-world process** design, not a shared multiworld
@@ -92,32 +93,43 @@ would strand escrow and discard authoritative checkpoints.
 From the repository root:
 
 ```sh
-# Required after changing custom content (upstream checksums describe vanilla data).
-(cd server/engine && BUILD_VERIFY=false bun run build)
-(cd server/webclient && bun run build)
-bun run test:market:integration
-bun run check
-(cd server/engine && bunx tsc --noEmit)
-bun run docs:api:check
+# Packs changed content. The game server does this itself when it starts and while it runs.
+(cd server/engine && blood run packer.main -- build)
+(cd server/webclient && blood run client.build.main)
+blood test server/accounts -k market
+blood test server/engine -k exchange
+blood test server/web -k market
+blood test sdk
+blood run sdk.api_docs.main -- --check
 ```
 
-The integration script creates a temporary ledger and disposable in-memory
-players. It loads the real packed map and scripts, checks the actual table,
-runs the table and both teller triggers, verifies collision/reachability and
-SDK footprint agreement, tests live fill updates, exercises the search packet decoder/handler (including
-stale/invalid selections), clicks through native server handlers, sells noted
-logs, matches a second player, verifies collection/tax/save recovery, and checks
-public API responses. Unit tests exercise matching priority, asset conservation,
-partial fills and refunds, limits, ownership, full inventories, rollback,
-restart persistence and quantity-weighted history. No test funds or offers are
-inserted into the production market.
+The packer compares the result with the original game's checksums, and this repository's content passes. If
+content you changed is refused with "checksum mismatch", set `"verify": false` in the `build` section of
+`server/engine/data/config/world.json`. For the game server alone, `BUILD_VERIFY=false` does the same.
 
-Visual checks use disposable fixtures and write generated images to the ignored
-`screenshots/grand-exchange/` directory at the repository root:
+The tests of `server/engine` create a temporary ledger and disposable in-memory
+players. They load the real packed map and scripts, check the actual table,
+run the table and both teller triggers, verify collision/reachability and
+SDK footprint agreement, test live fill updates, search with
+stale/invalid selections, click through native server handlers, sell noted
+logs, match a second player, and verify collection/tax/save recovery. They need packed
+content. The tests of `server/accounts` exercise matching priority, asset conservation,
+partial fills and refunds, limits, ownership, full inventories, rollback,
+restart persistence and quantity-weighted history, those of `server/web` the public API
+and pages. No test funds or offers are inserted into the production market.
+
+The scene `grand-exchange` trades between two bots on a running local server, see
+[the SDK's tests](../sdk/README.md#tests):
 
 ```sh
-(cd server/engine && bun test/market-preview.ts)
-(cd server/engine && bun test/market-location-preview.ts)
+(cd server/engine && blood run previews.main)
+```
+
+This draws the exchange with the server and the client in one program. For the bots' trade:
+
+```sh
+blood build lite.runner.main -o lite-runner
+RS_LIVE_SERVER=localhost:8888 RS_LITE_RUNNER=./lite-runner blood run sdk.live.main -- grand-exchange
 ```
 
 Before a release, exercise normal browser clients through login, trading,
@@ -128,8 +140,6 @@ Automated handler tests do not cover the complete browser/socket/tick loop.
 The protocol regression test checks missing interface components without losing
 packet alignment. Optional SDK metadata is skipped when absent. Rebuild content
 and clients together, and reload existing browser tabs after cache changes.
-`file-stream.test.ts` covers same-build reads after packed-file writes so map
-CRCs and `ondemand.zip` use the updated bytes.
 
 ## Research and historical choices
 
@@ -144,7 +154,7 @@ at commit `9f634148bab11fad821943864cb71d7c6af98da4`:
 - [GrandExchangeInterface.java](https://gitlab.com/2009scape/2009scape/-/blob/9f634148bab11fad821943864cb71d7c6af98da4/Server/src/main/content/global/handlers/iface/ge/GrandExchangeInterface.java): offer-selection and collection flows.
 
 These are behavioral references; this implementation is newly written in
-TypeScript/SQL and does not copy the reference's Java/Kotlin source. The
+Blood/SQL and does not copy the reference's Java/Kotlin source. The
 reference repository's license is AGPL-3.0. It also has explicit artificial
 market stock and bots: those are intentionally absent here.
 

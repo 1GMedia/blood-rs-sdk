@@ -177,7 +177,7 @@ priv fn sort_value(r: MarketRow, sort: str) -> f64 {
 }
 
 /// The market's page and its read-only API.
-priv fn market_reply(config: Config, ask: Ask) -> Option<http.Response> needs { Site, Market, std.sys.Clock, std.sys.Stdio } {
+priv fn market_reply(config: Config, ask: Ask) -> Option<http.Response> needs { Site, Market, std.sys.Clock } {
     let page = ask.is_at("/market")
     let status = ask.path == "/api/market/status"
     if !page && !status && ask.path != "/api/market" && !ask.path.starts_with("/api/market/") { return .None }
@@ -200,10 +200,7 @@ priv fn market_reply(config: Config, ask: Ask) -> Option<http.Response> needs { 
     .Some(match (try market_api(ask)) {
         .Ok(reply) => reply
         .Err(.BadAsk { why }) => brief(json_reply(400, error_json(why)))
-        .Err(.Unavailable) => {
-            std.sys.Stdio.eprintln("[market] Read failed")
-            json_reply(503, error_json("Market temporarily unavailable")).with_header("Cache-Control", "no-store")
-        }
+        .Err(.Unavailable) => json_reply(503, error_json("Market temporarily unavailable")).with_header("Cache-Control", "no-store")
     })
 }
 

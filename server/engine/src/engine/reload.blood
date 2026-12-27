@@ -44,8 +44,16 @@ priv fn load_login_key() -> Option<rsio.RsaKey> needs { std.sys.Fs, std.sys.Stdi
     key
 }
 
+/// Warns of the songs and jingles that a script cannot wait for.
+pub fn GameData.report_songs(d: GameData) needs { std.sys.Clock, std.sys.Stdio } {
+    let songs = d.cache.midis
+    if songs.is_empty() { rslog.log(.Warn, "No MIDI data in cache.") }
+    for id in songs.missing { rslog.log(.Warn, "Missing midi id=$id") }
+    for id in songs.bad { rslog.log(.Warn, "Failed to parse midi id=$id") }
+}
+
 /// Reads the data again and fits the world to it. When it cannot be read, the old data stays.
-pub fn World.reload(mut w: World, mut d: GameData) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn World.reload(mut w: World, mut d: GameData) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let keep_invs = w.reload_keeps_invs
     w.reload_wanted = false
     w.reload_keeps_invs = false
@@ -53,7 +61,7 @@ pub fn World.reload(mut w: World, mut d: GameData) needs { std.sys.Fs, std.sys.S
         .Ok(data) => data
         .Err(e) => {
             std.sys.Stdio.eprintln("Cannot reload: ${e.why}")
-            w.report_reload(d, "There was an issue while reloading scripts.")
+            w.report_reload(d, .Error, "There was an issue while reloading scripts.")
             return
         }
     }
@@ -61,11 +69,14 @@ pub fn World.reload(mut w: World, mut d: GameData) needs { std.sys.Fs, std.sys.S
     d = fresh
     if !keep_invs { w.renew_invs(d.cache.invs) }
     if d.cache.varss.all.len() != old_vars { w.renew_vars(d.cache.varss) }
-    w.report_reload(d, "Loaded ${d.script_count} scripts.")
+    w.report_scripts(d)
 }
 
-priv fn World.report_reload(mut w: World, d: GameData, text: str) needs { std.sys.Stdio } {
-    if d.config.node.debug { w.broadcast(d, text) } else { std.sys.Stdio.eprintln(text) }
+/// Tells how many scripts there are.
+pub fn World.report_scripts(mut w: World, d: GameData) needs { std.sys.Clock, std.sys.Stdio } { w.report_reload(d, .Debug, "Loaded ${d.script_count} scripts.") }
+
+priv fn World.report_reload(mut w: World, d: GameData, level: rslog.Level, text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if d.config.node.debug { w.broadcast(d, text) } else { rslog.log(level, text) }
 }
 
 /// Fills the shops again, and drops inventories that players keep only while they play.
@@ -84,9 +95,10 @@ priv fn World.renew_vars(mut w: World, kinds: rscache.Configs<rscache.VarSharedT
 }
 
 /// Reads the maps, and puts what is on them in the world.
-pub fn World.load_maps(mut w: World, d: GameData) needs { std.sys.Fs, std.sys.Stdio } fails { LoadFault } {
+pub fn World.load_maps(mut w: World, d: GameData) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { LoadFault } {
     let maps = "${d.config.build.src_dir}/maps"
     if !(std.sys.Fs.exists(maps) catch { std.sys.IoError { .. } => false }) { return }
+    rslog.log(.Debug, "Loading game map")
     w.ground.multiway = load_zone_list("$maps/multiway.csv")
     w.ground.free = load_zone_list("$maps/free2play.csv")
     let squares = read_maps(d.pack_dir) catch {
@@ -95,17 +107,17 @@ pub fn World.load_maps(mut w: World, d: GameData) needs { std.sys.Fs, std.sys.St
     }
     for square in squares {
         let (spawns, faults) = w.ground.load_square(d.cache, square)
-        for fault in faults { std.sys.Stdio.eprintln(fault) }
+        for fault in faults { rslog.log(.Error, fault) }
         for spawn in spawns {
             if d.cache.npcs.get(spawn.kind) is .Some(kind) { let _ = w.add_npc(d, Npc.new(d.cache, spawn.at, kind, .Respawn), -1) }
         }
     }
-    std.sys.Stdio.eprintln("${w.npc_count()}/$MAX_NPCS static NPCs added")
+    rslog.log(.Debug, "${w.npc_count()}/$MAX_NPCS static NPCs added")
 }
 
-priv fn load_zone_list(path: str) -> std.Set<i32> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_zone_list(path: str) -> std.Set<i32> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let text: Option<str> = try std.sys.Fs.read_text(path)
     let (zones, bad) = parse_zone_list(text ?? "")
-    for line in bad { std.sys.Stdio.eprintln("$path: not a zone: $line") }
+    for line in bad { rslog.log(.Warn, "CSV map line is not aligned to a zone: $line") }
     zones
 }

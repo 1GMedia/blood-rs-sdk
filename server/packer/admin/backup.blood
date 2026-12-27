@@ -9,7 +9,7 @@ priv const PLAYTIME_MIGRATION: str = "20261022000000_hiscore_playtime_ms"
 /// Putting a copy back after play resumes loses everything since, so nothing does that on its own.
 pub fn backup_playtime(dir: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { packer.PackError } {
-    let database = "$dir/db.sqlite"
+    let database = accounts.database_path("$dir/db.sqlite") catch { e => fail io_error(e) }
     if !packer.exists(database)? { return .None }
     let backup = "$dir/backups/playtime-ms-${now_ms()}"
     let db = accounts.open_db(database, 10_000) catch { e => fail db_error(database, e) }
@@ -17,7 +17,7 @@ pub fn backup_playtime(dir: str) -> Option<str>
     let tables = tables_to_back_up(mut db) catch { e => fail db_error(database, e) }
     if tables.is_empty() { return .None }
     let counts = copy_tables(mut db, "$backup/hiscores.sqlite", tables)?
-    let ledger = "$dir/market.sqlite"
+    let ledger = accounts.database_path("$dir/market.sqlite") catch { e => fail io_error(e) }
     if packer.exists(ledger)? { back_up_ledger(ledger, "$backup/market.sqlite")? }
     if packer.exists("$dir/players")? {
         let tar = std.sys.argv_command(["tar", "-czf", "$backup/players.tar.gz", "-C", dir.clone(), "players"])
@@ -36,7 +36,7 @@ pub fn backup_playtime(dir: str) -> Option<str>
     w.field_str("rollback", "Save version 10 requires the new loader. Do not deploy an old image against upgraded saves. Prefer a forward fix; an offline restoration of these snapshots would lose all progress since backup.")
     w.end_object()
     packer.write_bytes("$backup/complete.json", "${w.finish()}\n")?
-    packer.say("[playtime-migration] backups complete: $backup")
+    rslog.say("[playtime-migration] backups complete: $backup")
     .Some(backup)
 }
 

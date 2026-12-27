@@ -104,14 +104,14 @@ pub fn store_config(c: engine.WorldConfig, database: str) needs { std.sys.Fs, st
     let has_side_server = c.login.enabled || c.friend.enabled || c.logger.enabled
     if !has_side_server || c.db.host.trim().lower() != "localhost" { return }
     if c.db.backend != "sqlite" { fail SetupError { message: "Migration failed: this server keeps accounts in SQLite only, not in ${c.db.backend}", saved: true } }
-    std.sys.Stdio.eprintln("Bringing $database up to date...")
+    rslog.log(.Info, "Bringing $database up to date...")
     migrate(database) catch {
         accounts.MigrateError.NotEmpty => fail migration_error("the database is not empty and has no record of migrations")
         accounts.MigrateError.Unfinished { name, .. } => fail migration_error("an earlier run left $name unfinished, which must be put right by hand")
         accounts.MigrateError.Failed { name, why } => fail migration_error("$name: $why")
         e => fail migration_error("$e")
     }
-    std.sys.Stdio.eprintln("Database ready!")
+    rslog.log(.Info, "Database ready!")
 }
 
 priv fn migration_error(why: str) -> SetupError { SetupError { message: "Migration failed: $why", saved: true } }

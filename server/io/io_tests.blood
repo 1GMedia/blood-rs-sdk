@@ -13,8 +13,8 @@ test "packet writes match the original bytes and read back" {
     p.p8(-9)
     p.pbool(true)
     p.pjstr("café")
-    p.psmart_signed(-64)
-    p.psmart_signed(100)
+    p.p1(0)
+    p.p2(0xc064)
     p.psmart_unsigned(127)
     p.psmart_unsigned(300)
     p.pvarint(127)
@@ -32,7 +32,7 @@ test "packet writes match the original bytes and read back" {
     let r = rsio.Packet.of(p.written())
     assert r.g1() == 200
     assert r.g2s() == -2
-    assert r.ig2() == 0x1234
+    assert r.g2() == 0x3412
     assert r.g3() == 0x123456
     assert r.g4s() == -5
     r.skip(4)
@@ -138,7 +138,7 @@ test "jagfiles round trip in both layouts" {
         j.write("logo.dat", b"gone")
         j.delete("logo.dat")
         let back = rsio.Jagfile.parse(j.encode())?
-        assert back.count() == 2 && back.whole == whole
+        assert back.entries.len() == 2 && back.whole == whole
         assert back.entries[1].name == "title.dat"
         assert back.read("INDEX.DAT")?.data.to_str()? == "replaced"
         assert back.read("title.dat")?.len() == 500
@@ -167,6 +167,7 @@ test "gzip round trip" {
 test "login rsa matches node-forge and decrypts" {
     provide { std.sys.SystemFs } {
         let public = rsio.RsaKey.from_pem(std.sys.Fs.read_text("server/engine/data/config/public.pem")?)?
+        assert public.deployment_token("world-1") == "d4440ebca770b069e680db9d352c3c72b0ef8721"
         let private = rsio.RsaKey.from_pem(std.sys.Fs.read_text("server/engine/data/config/private.pem")?)?
         let p = rsio.Packet.new()
         p.p1(10)

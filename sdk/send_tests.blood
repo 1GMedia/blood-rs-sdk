@@ -64,3 +64,50 @@ test "a long text is said in several lines" {
         assert said.len() == 3
     }
 }
+
+test "how a long text is cut and paced can be chosen" {
+    provide { Link.Fake([login_with("{\"tick\":1}")], "") } {
+        let b = connect(quick())?
+        let words = std.text.repeat("word ", 8)
+        assert b.say(words, SayOptions { max_length: 20, delay_ticks: 3 })?.len() == 2
+        assert FakeCtl.sent().filter({ m => m.contains("\"wait\"") && m.contains("\"ticks\":3") }).len() == 1
+        assert b.dm("Ann", words, SayOptions { max_length: 20, delay_ticks: 0 })?.len() == 2
+        assert FakeCtl.sent().filter({ m => m.contains("\"wait\"") }).len() == 1
+        // The server's own limit stays.
+        assert b.say(std.text.repeat("word ", 40), SayOptions { max_length: 5_000 })?.len() == 3
+    }
+    let config = quick()
+    config.mode = .Observe
+    provide { Link.Fake([login_with("{\"tick\":1}")], "") } {
+        let b = connect(config)?
+        let start = Link.now()
+        assert b.say("one two", SayOptions { max_length: 3, delay_ticks: 5 })?.len() == 2
+        // Both lines wait 10 ms for an answer that doesn't come.
+        assert Link.now() - start == 3_020
+        assert FakeCtl.sent().filter({ m => m.contains("\"wait\"") }).is_empty()
+    }
+}
+
+test "a button of an interface is found by its text or its place" {
+    let state = r#"{"interface":{"isOpen":true,"interfaceId":7,"options":[{"index":4,"text":"Make 10 plates","componentId":70},{"index":9,"text":"Make 1","componentId":71}]}}"#
+    provide { Link.Fake([login_with(state)], "") } {
+        let b = connect(quick())?
+        assert b.wait_for_update()?
+        let _ = b.click_interface_option("make 1$$")?
+        assert last_action().contains("\"componentId\":71")
+        let _ = b.send_click_interface_option(0)?
+        assert last_action().contains("\"componentId\":70")
+        let before = FakeCtl.sent().len()
+        let beyond = b.send_click_interface_option(2)?
+        assert beyond.reason == .Some("no_match") && beyond.message == "Invalid array position 2; interface has 2 options (0..1)"
+        assert b.send_click_interface_option(-1)?.reason == .Some("no_match")
+        let none = b.click_interface_option("smelt")?
+        assert none.reason == .Some("no_match") && none.message.contains("Available: \"Make 10 plates\", \"Make 1\"")
+        assert FakeCtl.sent().len() == before
+    }
+    provide { Link.Fake([login_with("{\"tick\":1}")], "") } {
+        let b = connect(quick())?
+        assert b.click_interface_option("x")?.reason == .Some("no_interface")
+        assert b.send_click_interface_option(0)?.reason == .Some("no_interface")
+    }
+}

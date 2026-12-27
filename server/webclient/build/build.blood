@@ -58,7 +58,6 @@ priv fn build_all(dev: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
     for (dir, bot) in targets {
         std.sys.Fs.make_dir_all(dir)?
         for name in ["client.wasm", "mapview.wasm"] { let _ = std.sys.Fs.copy_file("out/$name", "$dir/$name")? }
-        for name in ["client.js", "mapview.js"] { let _ = std.sys.Fs.copy_file("web/$name", "$dir/$name")? }
         let _ = std.sys.Fs.copy_file("../webhost/host.js", "$dir/host.js")?
         let host = setting(file, "SECURE_ORIGIN") ?? "false"
         let page = PageSettings {
@@ -67,7 +66,8 @@ priv fn build_all(dev: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
             rsa_e: setting(file, "LOGIN_RSAE") ?? LOGIN_E
             rsa_n: setting(file, "LOGIN_RSAN") ?? LOGIN_N
         }
-        std.sys.Fs.write("$dir/settings.js", std.bytes.of_str(page.source()))?
+        std.sys.Fs.write("$dir/client.js", std.bytes.of_str(page.source()))?
+        std.sys.Fs.write("$dir/mapview.js", std.bytes.of_str(page_module("MapView", "mapview.wasm", "{}, {}, {}")))?
     }
     let _ = std.sys.Fs.copy_file("../mapview/items/index.html", "out/viewer/index.html")?
     std.sys.Stdio.write_out("Build complete!\n")?
@@ -82,7 +82,7 @@ priv fn compile(m: Module, dev: bool) needs { std.sys.Env, std.sys.Stdio, std.sy
     let _ = std.sys.Process.run(cmd)?
 }
 
-/// What `client.js` learns when the client is built.
+/// What `client` learns when it is built.
 @derive(std.Json)
 pub struct PageSettings {
     pub bot: bool
@@ -92,8 +92,23 @@ pub struct PageSettings {
     pub rsa_n: str
 }
 
-/// The text of `settings.js`.
-pub fn PageSettings.source(p: PageSettings) -> str { "export default ${std.json.encode(p)};\n" }
+/// The text of `client.js`, whose `Client` class the game pages use.
+pub fn PageSettings.source(p: PageSettings) -> str {
+    let waits = std.json.encode([w.clone() for w in client.PAGE_WAITS])
+    page_module("Client", "client.wasm", "${std.json.encode(p)}, ${answers(client.PAGE_FIELDS)}, ${answers(client.PAGE_METHODS)}, $waits")
+}
+
+/// Names and JSON values as an object.
+priv fn answers(all: [(str, str)]) -> str {
+    let rows = ["\"$name\":$value" for (name, value) in all]
+    "{${std.text.join(rows, ",")}}"
+}
+
+/// A module that exports class `name`, which runs `file`. `rest` are the other arguments of `pageClass`.
+/// The page's `?v=` goes on to the file, so that browsers fetch both anew.
+priv fn page_module(name: str, file: str, rest: str) -> str {
+    "import { pageClass } from './host.js';\nconst url = new URL(import.meta.url);\nexport const $name = pageClass(new URL('./$file' + url.search, url), $rest);\n"
+}
 
 /// Setting `name` from the environment, or from `file`, which has the lines of a `.env`.
 pub fn setting(file: str, name: str) -> Option<str> needs { std.sys.Env } {

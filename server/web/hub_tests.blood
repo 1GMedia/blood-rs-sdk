@@ -20,7 +20,7 @@ priv fn connect_client(terms: Terms) -> (u64, Far) needs { Sockets, std.sys.Net 
     let far = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     let raw = std.os.into_raw(move far)
     let near = std.os.into_raw(std.sys.Net.accept(listener)?)
-    set_nonblocking(raw)
+    assert set_nonblocking(raw)
     let flight = Sockets.expect(terms)
     if !Sockets.join(flight, near, "127.0.0.1", []) { close_fd(near) }
     (flight, Far { fd: raw })
@@ -33,9 +33,9 @@ priv fn Far.write(f: Far, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } {
     for _ in 0..2000 {
         if sent == bytes.len() { return }
         match send_some(f.fd, tx, sent) {
-            .Some(0) => std.time.sleep(std.time.millis(2))
-            .Some(n) => sent += n
-            .None => return
+            .Out(0) => std.time.sleep(std.time.millis(2))
+            .Out(n) => sent += n
+            .Broken(_) => return
         }
     }
 }
@@ -47,7 +47,7 @@ priv fn Far.more(mut f: Far) -> bool needs { std.sys.Net, std.sys.Clock } {
     for _ in 0..2500 {
         match receive(f.fd, mut f.rx) {
             .Data => return true
-            .Ended => return false
+            .Ended | .Broken(_) => return false
             .Nothing => std.time.sleep(std.time.millis(2))
         }
     }
@@ -92,7 +92,7 @@ priv fn Far.next_text(mut f: Far) -> str needs { std.sys.Net, std.sys.Clock } {
 /// Plays the gateway for the next connection: answers its upgrade.
 priv fn accept_gateway(listener: std.os.Fd) -> (str, Far) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let far = Far { fd: std.os.into_raw(std.sys.Net.accept(listener)?) }
-    set_nonblocking(far.fd)
+    assert set_nonblocking(far.fd)
     while !std.text.from_utf8_lossy(far.rx.view_of()).contains("\r\n\r\n") { if !far.more() { break } }
     let head = std.text.from_utf8_lossy(far.rx.view_of())
     far.rx = std.bytes.Bytes.new()
@@ -128,12 +128,50 @@ priv fn next_game_event() -> Option<SocketEvent> needs { Sockets } {
     .None
 }
 
+/// How the world hears that a game connection ended.
+priv fn next_end(id: u64) -> Option<SocketEnd> needs { Sockets } {
+    while next_game_event() is .Some(e) { if e is .Closed { id: gone, end } && gone == id { return .Some(end) } }
+    .None
+}
+
 /// Whether the world hears that a game connection ended.
 priv fn hears_close(id: u64) -> bool needs { Sockets } {
     while next_game_event() is .Some(e) {
-        if e is .Closed { id: gone } && gone == id { return true }
+        if e is .Closed { id: gone, .. } && gone == id { return true }
     }
     false
+}
+
+test "the world hears how a plain connection ended" {
+    let board = Switchboard.new()
+    defer board.release()
+    let config = Config { agent_port: 1 }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(config)
+    } {
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            let (web, far) = connect_client(Terms {})?
+            close_fd(far.fd)
+            assert next_end(web) == .Some(.Web)
+            let (closed, left) = connect_client(Terms { raw: true })?
+            close_fd(left.fd)
+            assert next_end(closed) == .Some(.Tcp)
+            // To close with bytes unread breaks the connection.
+            let (broken, rude) = connect_client(Terms { raw: true })?
+            Sockets.send(broken, [1, 2, 3])
+            assert rude.more()
+            Sockets.send(broken, [4])
+            std.time.sleep(std.time.millis(300))
+            close_fd(rude.fd)
+            assert next_end(broken) == .Some(.Broken { why: "read ECONNRESET" })
+        }
+    }
 }
 
 test "game bytes pass in order, and a close waits for what was sent" {
@@ -175,6 +213,34 @@ test "game bytes pass in order, and a close waits for what was sent" {
             close_fd(far.fd)
             assert hears_close(id)
         }
+    }
+}
+
+test "what the game sends to a client that is gone is told once in a while" {
+    let board = Switchboard.new()
+    defer board.release()
+    let config = Config { agent_port: 1 }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs()
+        std.tasks.Tasks = std.tasks.PoolTasks, World.None, Market.None, SpritePainter.None, Sockets.On(board), Site.Live(config)
+    } {
+        scope {
+            let hub = fork { run_quietly(config) }
+            defer {
+                Sockets.stop()
+                hub.join()
+            }
+            for terms in [Terms { raw: true }, Terms { address: "9.8.7.6" }, Terms {}] {
+                let (id, far) = connect_client(terms)?
+                // Held back until the hub has seen that the client went.
+                Sockets.begin_batch()
+                Sockets.send(id, [1, 2, 3])
+                close_fd(far.fd)
+                assert hears_close(id)
+                Sockets.end_batch()
+            }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "[WSClientSocket] send() dropped 3 bytes to 9.8.7.6 (ws closed/closing; 1 drops total)\n"
     }
 }
 

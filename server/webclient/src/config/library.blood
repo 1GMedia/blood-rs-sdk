@@ -2,29 +2,29 @@ namespace client
 
 /// Every kind of thing in the game.
 pub struct Kinds {
-    pub locs: Table<LocType>
-    pub npcs: Table<NpcType>
-    pub objs: Table<ObjType>
-    pub idks: Table<IdkType>
-    pub seqs: Table<SeqType>
-    pub spots: Table<SpotType>
-    pub flos: Table<FloType>
-    pub varps: Table<VarpType>
-    pub bits: Table<VarBitType>
+    pub locs: Table<LocType> = Table { blank: LocType {} }
+    pub npcs: Table<NpcType> = Table { blank: NpcType {} }
+    pub objs: Table<ObjType> = Table { blank: ObjType {} }
+    pub idks: Table<IdkType> = Table { blank: IdkType {} }
+    pub seqs: Table<SeqType> = no_seqs()
+    pub spots: Table<SpotType> = Table { blank: SpotType {} }
+    pub flos: Table<FloType> = Table { blank: FloType {} }
+    pub varps: Table<VarpType> = Table { blank: VarpType {} }
+    pub bits: Table<VarBitType> = Table { blank: VarBitType {} }
 }
 
-pub fn Kinds.read(jag: rsio.Jagfile, members: bool, mut random: JavaRandom) -> Kinds {
-    let seqs = SeqType.table(jag)
+pub fn Kinds.read(jag: rsio.Jagfile, members: bool, mut random: JavaRandom) -> Kinds fails { MissingFile } {
+    let seqs = SeqType.table(jag)?
     Kinds {
-        locs: LocType.table(jag)
-        flos: FloType.table(jag, mut random)
-        objs: ObjType.table(jag, members)
-        npcs: NpcType.table(jag)
-        idks: IdkType.table(jag)
-        spots: SpotType.table(jag, seqs)
+        locs: LocType.table(jag)?
+        flos: FloType.table(jag, mut random)?
+        objs: ObjType.table(jag, members)?
+        npcs: NpcType.table(jag)?
+        idks: IdkType.table(jag)?
+        spots: SpotType.table(jag, seqs)?
         seqs: move seqs
-        varps: VarpType.table(jag)
-        bits: VarBitType.table(jag)
+        varps: VarpType.table(jag)?
+        bits: VarBitType.table(jag)?
     }
 }
 
@@ -126,6 +126,7 @@ priv fn loc_part(mut parts: Cache<Model>, mut files: ModelFiles, file: i32, flip
 }
 
 /// An npc's model. `first` and `second` are frames or -1; the parts in `mask` follow `second`.
+/// Npcs of any size are picked by box, like the original's from the moment a player is on screen.
 pub fn Library.npc_model(mut lib: Library, r: Raster, id: i32, first: i32, second: i32, mask: [i32]) -> Option<Model> {
     let n: view NpcType = lib.kinds.npcs.at(id)
     let found = lib.npc_models.find(id.to_i64())
@@ -142,7 +143,7 @@ pub fn Library.npc_model(mut lib: Library, r: Raster, id: i32, first: i32, secon
     m.pose_both(lib.frames, r, first, second, mask)
     if n.resizeh != 128 || n.resizev != 128 { m.scale(n.resizeh, n.resizev, n.resizeh) }
     m.measure()
-    if n.size == 1 { m.pick_box = true }
+    m.pick_box = true
     .Some(move m)
 }
 
