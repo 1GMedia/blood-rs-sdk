@@ -1,11 +1,11 @@
-namespace web
+namespace wsdeflate
 
 /// One WebSocket message compressed the way RFC 7692 asks for: raw DEFLATE that uses nothing from
 /// earlier messages, without the `00 00 ff ff` that ends it.
 ///
 /// `std.compress` marks its last block as final, which the RFC allows but some clients take for the
 /// end of the connection's data, Node's own among them. These blocks are never final.
-priv fn deflate_message(input: [u8]) -> Vec<u8> {
+pub fn pack(input: [u8]) -> Vec<u8> {
     let bits = BitSink { out: std.Vec.with_capacity(input.len() / 3 + 16) }
     let heads: Vec<u32> = std.Vec.filled(HASH_SIZE, 0)
     let links: Vec<u32> = std.Vec.filled(input.len(), 0)
@@ -13,11 +13,25 @@ priv fn deflate_message(input: [u8]) -> Vec<u8> {
     let at: u64 = 0
     while at < input.len() {
         let (len, distance) = best_match(input, at, heads, links)
+        let noted = false
+        // A longer match may start one byte later. Then this byte goes out as it is.
+        while len >= MIN_MATCH && len < GOOD_MATCH && at + 1 < input.len() {
+            note_position(input, at, mut heads, mut links)
+            let (later, back) = best_match(input, at + 1, heads, links)
+            if later <= len {
+                noted = true
+                break
+            }
+            tokens.push(input[at].to_u32())
+            at += 1
+            len = later
+            distance = back
+        }
         let step: u64 = if len >= MIN_MATCH { len } else { 1 }
         tokens.push(if len >= MIN_MATCH { (len.to_u32() << 16) | distance.to_u32() } else { input[at].to_u32() })
-        for i in at..at + step { note_position(input, i, mut heads, mut links) }
+        for i in (if noted { at + 1 } else { at })..at + step { note_position(input, i, mut heads, mut links) }
         at += step
-        if tokens.len() == BLOCK_TOKENS {
+        if tokens.len() >= BLOCK_TOKENS {
             put_block(mut bits, tokens)
             tokens.clear()
         }
@@ -34,8 +48,10 @@ priv const BLOCK_TOKENS: u64 = 32768
 priv const MIN_MATCH: u64 = 4
 priv const MAX_MATCH: u64 = 258
 priv const WINDOW: u64 = 32768
+/// Looking for something better than this isn't worth the time.
+priv const GOOD_MATCH: u64 = 32
 /// How many earlier places are tried for a match.
-priv const MAX_CHAIN: u64 = 12
+priv const MAX_CHAIN: u64 = 4
 priv const END_OF_BLOCK: u64 = 256
 priv const LITERAL_CODES: u64 = 286
 priv const DISTANCE_CODES: u64 = 30
@@ -86,8 +102,7 @@ priv fn best_match(input: [u8], at: u64, heads: [u32], links: [u32]) -> (u64, u6
         if at - from > WINDOW { break }
         // A longer match has to agree where the best one ended.
         if best == 0 || input[from + best] == input[at + best] {
-            let n: u64 = 0
-            while n < limit && input[from + n] == input[at + n] { n += 1 }
+            let n = std.bytes.common_prefix_len(input[from..from + limit], input[at..at + limit])
             if n > best {
                 best = n
                 distance = at - from

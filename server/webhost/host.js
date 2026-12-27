@@ -243,18 +243,24 @@ export async function start(url, args = '', canvas = document.getElementById('ca
 
         host_audio_play(i, p, n, channels, rate, at) {
             const b = bus(i), frames = n / channels | 0;
-            if (!b || !frames) return;
-            const samples = new Float32Array(e.memory.buffer, p >>> 0, n);
-            const buffer = sound.createBuffer(channels, frames, rate), source = sound.createBufferSource();
-            for (let c = 0; c < channels; c++) {
-                const out = buffer.getChannelData(c);
-                for (let f = 0; f < frames; f++) out[f] = samples[f * channels + c];
+            if (!b || !frames) return false;
+            try {
+                const samples = new Float32Array(e.memory.buffer, p >>> 0, n);
+                const buffer = sound.createBuffer(channels, frames, rate), source = sound.createBufferSource();
+                for (let c = 0; c < channels; c++) {
+                    const out = buffer.getChannelData(c);
+                    for (let f = 0; f < frames; f++) out[f] = samples[f * channels + c];
+                }
+                source.buffer = buffer;
+                source.connect(b.gain);
+                source.onended = () => b.playing.delete(source);
+                source.start(at);
+                b.playing.add(source);
+                return true;
+            } catch (error) {
+                console.error(error);
+                return false;
             }
-            source.buffer = buffer;
-            source.connect(b.gain);
-            source.onended = () => b.playing.delete(source);
-            source.start(at);
-            b.playing.add(source);
         },
         host_audio_time: () => (bus(0), sound?.currentTime ?? 0),
         host_audio_gain(i, value) {
@@ -286,13 +292,13 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             });
         },
         host_dom_keys(p, n) {
-            const el = byId(p, n);
-            for (const [name, kind] of [['keydown', KEY_DOWN], ['keyup', KEY_UP]]) el?.addEventListener(name, key(kind));
-            // Android names no keys while typing; it reports the text instead.
-            el?.addEventListener('input', ev => {
-                if (navigator.userAgent.includes('Android') && ev.inputType === 'insertText' && ev.data) {
-                    for (const kind of [KEY_DOWN, KEY_UP]) send(kind, 0, 0, 0, utf8.encode(ev.data));
-                }
+            // Android names few keys while typing; it reports the text instead.
+            const el = byId(p, n), android = navigator.userAgent.includes('Android');
+            for (const [name, kind] of [['keydown', KEY_DOWN], ['keyup', KEY_UP]]) {
+                el?.addEventListener(name, ev => { if (!android || ev.key === 'Enter' || ev.key === 'Backspace') send(kind, 0, 0, 0, utf8.encode(ev.key)); });
+            }
+            if (android) el?.addEventListener('input', ev => {
+                if (ev.inputType === 'insertText' && ev.data) for (const kind of [KEY_DOWN, KEY_UP]) send(kind, 0, 0, 0, utf8.encode(ev.data));
             });
         },
         host_page_call: (np, nn, p, n) => { window[str(np, nn)]?.(str(p, n)); },

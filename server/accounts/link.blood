@@ -14,6 +14,7 @@ pub enum LinkEvent {
     News { msg: std.json.Value }
 }
 
+@derive(Copy)
 priv struct Question {
     priv id: u64
     priv until: i64
@@ -35,7 +36,7 @@ pub fn Link.new(host: str, port: u16) -> Link needs { std.sys.Poll } fails { std
     Link { hub: Hub.new()?, host: host.clone(), port, peer: .None, queue: [], questions: [], next: 1, lost: [] }
 }
 
-pub fn Link.close(mut l: Link) needs { std.sys.Poll, std.sys.Net } { l.hub.close() }
+pub fn Link.close(mut l: Link) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } { l.hub.close() }
 
 /// How many questions are still open.
 pub fn Link.waiting(l: Link) -> u64 { l.questions.len() }
@@ -108,8 +109,7 @@ priv fn Link.sort(mut l: Link, move msg: std.json.Value) -> LinkEvent {
     for i in 0..l.questions.len() {
         let id = l.questions[i].id
         if to == "id_$id" {
-            // `i` is in range, so this cannot fail.
-            let _ = try l.questions.remove(i)
+            let _ = l.questions.try_remove(i)
             return LinkEvent.Reply { id, msg }
         }
     }

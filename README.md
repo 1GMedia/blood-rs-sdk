@@ -65,7 +65,8 @@ Then, in another terminal:
 ```sh
 blood run bots.{username}.main
 ```
-Without a client the script exits with `No game client is attached`.
+Without a client the script exits with `No game client is attached`. The name in this command is in small letters, and
+one that starts with a digit has `bot_` before it: `bots.create.main` prints the command for your bot.
 
 The first start of each program compiles it, which can take some minutes. For a fleet, build the lite
 client once and start the binary for each bot:
@@ -118,8 +119,7 @@ You don't need to run your own gateway or web client bundler in order to run aut
 
 Server, gateway, clients, SDK, tools and MCP server are Blood. A browser starts WebAssembly only from
 JavaScript, so `server/webhost/host.js` lends the client its canvas, input, sockets, storage and sound. It
-and the start scripts `client.js` and `mapview.js` in `server/webclient/web` hold no game logic. The game's own
-content in `server/content` is RuneScript.
+holds no game logic. The game's own content in `server/content` is RuneScript.
 
 
 ## Running the server locally
@@ -153,7 +153,7 @@ blood run gateway.main
 
 The game is then at `http://localhost:8888`. The gateway listens on `ws://localhost:7780` by default (configurable via `AGENT_PORT` env var).
 
-The engine keeps its settings in `server/engine/data/config/world.json`. Environment variables win over that file, and some settings are only environment variables. A `server/engine/.env` from an older checkout is turned into `world.json` once; settings that `world.json` has no place for, such as the three below, are not taken over from it.
+The engine keeps its settings in `server/engine/data/config/world.json`. Environment variables win over that file, and some settings, such as the three below, are only environment variables. Each program also reads variables from a `.env` in the folder it starts in, here `server/engine/.env`; a variable that is already set wins. A `.env` from an older checkout is turned into `world.json` once.
 
 - `NODE_TICKRATE` is the tickrate in ms (default is 400, try 200 or 30 for faster gameplay, especially useful for headless testing): `NODE_TICKRATE=200 blood run app.game.main`. You can also change it at runtime with the in-game `::speed <ms>` command (minimum 20ms, doesn't persist across restarts).
 - `NODE_PROFANITY_FILTER=false` disables the chat profanity filter (default on). The server censors chat before broadcasting and injects the setting into the browser client; headless lite runners have no config channel from the server, so also set `PROFANITY_FILTER=false` in the bot's `bot.env` (or process env) to stop their local re-censoring.
@@ -161,14 +161,14 @@ The engine keeps its settings in `server/engine/data/config/world.json`. Environ
 
 ### Connect a bot to the local gateway
 
-The `SERVER` variable in `bot.env` controls where the bot connects. To use your local gateway, **leave `SERVER` blank**. `blood run bots.create.main -- <botname> --local` makes a bot for a local server:
+The `SERVER` variable in `bot.env` controls where the bot connects. `blood run bots.create.main -- <botname> --local` makes a bot for a local server, with these lines in `bots/<botname>/bot.env`:
 
-```bots/<botname>/bot.env
-BOT_USERNAME=mybot
-PASSWORD=test
-SERVER=
-SHOW_CHAT=true
+```sh
+SERVER=localhost:8888
+GATEWAY_URL=ws://localhost:7780
 ```
+
+To turn an existing bot into a local one, put them there yourself or **leave `SERVER` blank**.
 
 When `SERVER` is empty, all connection paths (scripts, CLI) default to `ws://localhost:7780`.
 

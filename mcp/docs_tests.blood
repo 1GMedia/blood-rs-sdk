@@ -70,3 +70,99 @@ test "the code samples in the docs compile" {
         assert errors == ""
     }
 }
+
+/// Docs whose paths, links and programs must exist.
+priv const GUIDES: [str; 14] = [
+    "README.md", "DEVELOPERS.md", "CLAUDE.md", "PORTING.md", "sdk/README.md", "sdk/MARKET.md", "mcp/README.md", "learnings/README.md",
+    "docs/grand-exchange.md", "server/PATCHES.md", "server/engine/README.md", "server/webclient/README.md", "server/lite/README.md",
+    "docs/upstream-sync-2026-12-16.md",
+]
+
+/// What a program makes, so a fresh clone lacks it.
+priv const MADE: [str; 4] = ["server/engine/data/config/world.json", "server/engine/.env", "server/webclient/out", "mcp/rsmcp"]
+
+/// The parts of a text between backticks.
+priv fn quoted(line: str) -> Vec<str> {
+    let parts = line.split("`").map({ p => p.clone() })
+    [parts[i].clone() for i in 0..parts.len() if i % 2 == 1]
+}
+
+/// Whether a quoted text is a path from the repository's root, with no part to fill in.
+priv fn is_repository_path(text: str) -> bool {
+    let top = ["server/", "sdk/", "mcp/", "wiki/", "docs/", "learnings/", "bots/_template"].any({ t => text.starts_with(t) })
+    top && ![" ", "{", "<", "*"].any({ c => text.contains(c) })
+}
+
+/// Where the relative links of a line lead, without the place in the page.
+priv fn link_targets(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = line.split("](").map({ p => p.clone() })
+    for i in 1..parts.len() {
+        let end: Option<u64> = try parts[i].find(")")
+        let target = parts[i][0..end ?? parts[i].len()].clone()
+        let place: Option<u64> = try target.find("#")
+        let file = target[0..place ?? target.len()].clone()
+        if !file.is_empty() && !file.contains(":") { out.push(file) }
+    }
+    out
+}
+
+/// The programs that a line runs or builds, without those of a bot to be made.
+priv fn programs(line: str) -> Vec<str> {
+    let words = line.replace("`", " ").split(" ").filter({ w => !w.is_empty() }).map({ w => w.clone() })
+    let out: Vec<str> = []
+    for i in 2..std.num.max(words.len(), 2) {
+        let at = if words[i - 1].starts_with("--") && i > 2 { i - 2 } else { i - 1 }
+        let runs = (words[at] == "run" || words[at] == "build") && words[at - 1].ends_with("blood")
+        if runs && words[i].ends_with(".main") && !words[i].contains("{") && !words[i].contains("<") && !words[i].starts_with("bots.my") { out.push(words[i].clone()) }
+    }
+    out
+}
+
+/// Adds the namespace of every program below `folder`.
+priv fn find_programs(folder: str, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for e in std.sys.Fs.list(folder)? {
+        let path = "$folder/${e.name}"
+        if e.kind == .Dir {
+            if !["content", "data", "out", "node_modules"].any({ n => e.name == n }) { find_programs(path, mut found)? }
+        } else if e.name.ends_with(".blood") {
+            let text = std.sys.Fs.read_text(path)?
+            if text.contains("\npub fn main(") && find_namespace(text) is .Some(space) { found.push("$space.main") }
+        }
+    }
+}
+
+test "paths, links and programs are found in a line" {
+    assert quoted("Use `a/b` or `c`.") == ["a/b", "c"]
+    assert is_repository_path("sdk/API.md") && !is_repository_path("sdk/{name}.md") && !is_repository_path("/market")
+    assert link_targets("[a](../x.md#top), [b](https://x.org) and [c](#here)") == ["../x.md"]
+    assert programs("| `blood run launcher.main` | then blood build --dev rsmcp.main -o mcp/rsmcp") == ["launcher.main", "rsmcp.main"]
+    assert programs("blood run bots.{name}.main") == [] && programs("blood test sdk") == []
+}
+
+test "the paths, links and programs in the docs exist" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let known: Vec<str> = []
+        for top in ["bots", "mcp", "sdk", "server", "wiki"] { find_programs(top, mut known)? }
+        assert known.contains("rsmcp.main")
+        let wrong: Vec<str> = []
+        for file in GUIDES {
+            let parts = file.split("/").map({ p => p.clone() })
+            let folder = std.text.join(parts[0..parts.len() - 1].to_vec(), "/")
+            for line in std.sys.Fs.read_text(file)?.split("\n") {
+                for name in programs(line) { if !known.contains(name) { wrong.push("$file: program $name") } }
+                for to in link_targets(line) {
+                    let path = if folder.is_empty() { to.clone() } else { "$folder/$to" }
+                    if !std.sys.Fs.exists(path)? { wrong.push("$file: link $to") }
+                }
+                // PORTING.md also names the original's files, and the sync was with the original.
+                if file == "PORTING.md" || file.starts_with("docs/upstream") { continue }
+                for path in quoted(line) {
+                    if is_repository_path(path) && !MADE.any({ m => path == m }) && !std.sys.Fs.exists(path)? { wrong.push("$file: path $path") }
+                }
+            }
+        }
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        assert wrong == []
+    }
+}

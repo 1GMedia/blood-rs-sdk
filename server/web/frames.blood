@@ -126,7 +126,7 @@ priv fn inflate_message(move packed: Vec<u8>) -> Option<Vec<u8>> {
     let options = std.compress.deflate.Options { max_out: MAX_MESSAGE }
     let out: Vec<u8> = []
     // A sender that marked its own last block as final is done before the bytes added here.
-    if (try std.compress.deflate.inflate_consumed_into(packed, options, WINDOW, mut out)) is .Err(_) { return .None }
+    if (try std.compress.deflate.inflate_consumed_into(packed, options, std.compress.deflate.WINDOW, mut out)) is .Err(_) { return .None }
     .Some(out)
 }
 
@@ -135,21 +135,16 @@ priv fn is_close_code(code: u16) -> bool {
     (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999)
 }
 
-/// Appends one message, compressed when the peer reads that and it makes the message shorter.
+/// Appends one message, compressed when that is asked for and the peer agreed to it. That goes for short
+/// messages too, because WebKit drops a connection on which only some are compressed.
 priv fn put_message(p: WsPeer, mut out: std.bytes.Bytes, is_text: bool, payload: [u8], compress: bool) {
     let opcode: u8 = if is_text { 1 } else { 2 }
-    if compress && p.deflate && payload.len() >= MIN_COMPRESSED {
-        let packed = deflate_message(payload)
-        if packed.len() < payload.len() {
-            put_frame(mut out, 0xc0 | opcode, packed)
-            return
-        }
+    if compress && p.deflate {
+        put_frame(mut out, 0xc0 | opcode, wsdeflate.pack(payload))
+    } else {
+        put_frame(mut out, 0x80 | opcode, payload)
     }
-    put_frame(mut out, 0x80 | opcode, payload)
 }
-
-/// Shorter messages gain nothing.
-priv const MIN_COMPRESSED: u64 = 64
 
 priv fn put_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
     let body: Vec<u8> = [(code >> 8).to_u8(), (code & 0xff).to_u8()]

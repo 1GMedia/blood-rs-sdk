@@ -1,6 +1,6 @@
 # Grand Exchange maintenance
 
-The Grand Exchange is a custom backport for the Lost City 274 server.
+The Grand Exchange is our own addition to the Lost City server, revision 289.
 For player instructions, trading rules and the public API, see
 [the market guide](../sdk/MARKET.md). The dashboard is served by the game server
 at `/market`.
@@ -9,7 +9,7 @@ at `/market`.
 
 | Part | Files |
 |---|---|
-| Matching, transactions, snapshots, history | `server/accounts/market_store.blood`, `checkpoints.blood` |
+| Matching, transactions, snapshots, history | `server/accounts/market_store.blood` |
 | Shared fuzzy matching | `server/accounts/item_search.blood` |
 | Tradeable catalogue and notes | `server/engine/src/engine/market/item_catalog.blood` |
 | Native search keyboard and result selection | `server/webclient/src/client/market.blood`, `server/lite/market.blood`; the packet `MARKET_SEARCH` in `server/engine/src/network/client_message.blood` and its handler in `network/handlers/handle.blood` |
@@ -103,7 +103,7 @@ blood test sdk
 blood run sdk.api_docs.main -- --check
 ```
 
-The packer compares the result with the original game's checksums, and this repository's content passes. If
+The packer compares the result with checksums it knows, and this repository's content passes. If
 content you changed is refused with "checksum mismatch", set `"verify": false` in the `build` section of
 `server/engine/data/config/world.json`, or `BUILD_VERIFY=false` in the environment.
 
@@ -118,14 +118,15 @@ partial fills and refunds, limits, ownership, full inventories, rollback,
 restart persistence and quantity-weighted history, those of `server/web` the public API
 and pages. No test funds or offers are inserted into the production market.
 
-The scene `grand-exchange` trades between two bots on a running local server, see
-[the SDK's tests](../sdk/README.md#tests):
+To see the screens, draw them with the server and the client in one program. The pictures go to
+`screenshots/grand-exchange`:
 
 ```sh
 (cd server/engine && blood run previews.main)
 ```
 
-This draws the exchange with the server and the client in one program. For the bots' trade:
+The scene `grand-exchange` trades between two bots on a running local server, see
+[the SDK's tests](../sdk/README.md#tests):
 
 ```sh
 blood build lite.runner.main -o lite-runner

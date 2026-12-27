@@ -155,6 +155,36 @@ test "sessions: slow logouts take one tick each, but all at once when the world 
     }
 }
 
+/// Whether a player stays who lost the connection, and who last answered, so many ticks ago.
+priv fn Play.stays(mut g: Play, lost: i32, silent: i32, fighting: bool) -> bool needs { ScriptServices } fails { WorldFault } {
+    let p = g.join("quiet", 3200, 3200)
+    g.w.players[p].last_connected = g.w.tick - lost
+    g.w.players[p].last_response = g.w.tick - silent
+    if fighting { g.w.players[p].prevent_logout_until = g.w.tick + 10 }
+    g.w.process_logouts(g.d)?
+    let stayed = g.w.online().contains(p)
+    if stayed { g.leave(p) }
+    stayed
+}
+
+test "sessions: who has no connection for five minutes or does not answer for ten leaves" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.set_tick(100_000)
+        assert g.stays(499, 999, false)?
+        assert !g.stays(500, 0, false)?
+        assert !g.stays(0, 1000, false)?
+        // A fight holds back only those whose client may still come back.
+        assert g.stays(999, 999, true)?
+        assert !g.stays(1000, 1000, true)?
+        // Someone who debugs a client may stop it for ten hours.
+        g.d.config.extra.debug_socket = true
+        assert g.stays(59_999, 59_999, false)?
+        assert !g.stays(60_000, 0, false)?
+        assert !g.stays(0, 60_000, false)?
+    }
+}
+
 test "sessions: a new login takes over a player in the world, even one that is dying" {
     provide { Quiet } {
         let g = Play.bare()?

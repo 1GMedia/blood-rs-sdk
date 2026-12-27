@@ -1341,7 +1341,7 @@ struct Config {
 | `sdk.BotEnv.parse(text: str) -> BotEnv` | Reads `KEY=value` lines. Blank lines, comments and lines without a key are skipped. |
 | `bot_env.get(key: str) -> str` | The value, or empty text if there is none. |
 | `bot_env.names(key: str) -> bool` | Whether the file names the key, even without a value. |
-| `sdk.BotEnv.find(name: str) -> Option<BotEnv>` | Reads `bots/NAME/bot.env` in this folder or the nearest one above it that has the file. |
+| `sdk.BotEnv.find(name: str, repository: str = "") -> Option<BotEnv>` | Reads `bots/NAME/bot.env` in this folder or the nearest one above it that has the file. |
 | `sdk.shows_chat(value: str) -> bool` | Whether other players' chat is shown. It is unless `SHOW_CHAT` says `false`. |
 | `sdk.parse_launch_browser(value: str) -> Option<LaunchBrowser>` | `AUTO_LAUNCH_BROWSER`, or `.None` if it says nothing known. |
 | `sdk.repository() -> Option<str>` | The repository that this folder is in: the nearest one above with the SDK's package. |
@@ -1490,7 +1490,7 @@ service Link default Link.Live {
 Everything a program with a bot provides: `provide { sdk.Online } { .. }`.
 
 ```blood
-bundle Online = { std.sys.Host, http.DnsLookup, Link.Live }
+bundle Online = { std.sys.Host, dotenv.Files, http.DnsLookup, Link.Live }
 ```
 
 ## The world state
@@ -1808,6 +1808,7 @@ struct DialogComponent {
     text: str = ""
     scripts: Option<str> = .None
     script_operand: Option<str> = .None
+    client_code: Option<i32> = .None
 }
 ```
 
