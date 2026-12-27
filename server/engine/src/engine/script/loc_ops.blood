@@ -1,0 +1,75 @@
+// Commands about scenery.
+
+namespace engine
+
+/// Runs the loc command `op`. False when it is none.
+pub fn World.run_loc_op(mut w: World, cache: rscache.Cache, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    match op {
+        engine.op.LOC_ADD => w.add_loc_for(cache, mut s)?
+        engine.op.LOC_FIND => {
+            let (coord, id) = s.pop2()
+            let kind = check_loc(cache, id)?.id
+            let found = w.ground.find_loc(check_coord(coord)?, kind)
+            if found is .Some(key) { w.hold_loc(mut s, key) }
+            s.push_bool(found.is_some())
+        }
+        engine.op.LOC_FINDALLZONE => s.loc_search = .Some(w.search_zone(check_coord(s.pop_int())?))
+        engine.op.LOC_FINDNEXT => {
+            let found = w.go_on(cache, mut s.loc_search, .Loc)?
+            if found is .Some(.Loc(key)) { w.hold_loc(mut s, key) }
+            s.push_bool(found.is_some())
+        }
+        engine.op.LOC_ANGLE => s.push_int(w.active_loc(s)?.last.look.angle)
+        engine.op.LOC_SHAPE => s.push_int(check_range(w.active_loc(s)?.last.look.shape, 0, LAST_LOC_SHAPE, "LocShape")?)
+        engine.op.LOC_COORD => s.push_int(w.active_loc(s)?.last.at.pack())
+        engine.op.LOC_TYPE => s.push_int(check_loc(cache, w.active_loc(s)?.last.look.kind)?.id)
+        engine.op.LOC_CATEGORY => s.push_int(check_loc(cache, w.active_loc(s)?.last.look.kind)?.category)
+        engine.op.LOC_NAME => s.push_text(check_loc(cache, w.active_loc(s)?.last.look.kind)?.name.clone() ?? "null")
+        engine.op.LOC_PARAM => {
+            let param = check_param(cache, s.pop_int())?
+            push_param(mut s, check_loc(cache, w.active_loc(s)?.last.look.kind)?.params, param)
+        }
+        engine.op.LOC_ANIM => {
+            let seq = check_seq(cache, s.pop_int())?.id
+            w.ground.animate_loc(w.active_loc(s)?.key, seq)
+        }
+        engine.op.LOC_CHANGE => {
+            let (id, ticks) = s.pop2()
+            let _ = check_duration(ticks)?
+            let kind = check_loc(cache, id)?.id
+            let held = w.active_loc(s)?
+            w.ground.change_loc(cache, held.key, LocLook { kind, ..held.last.look }, ticks)
+        }
+        engine.op.LOC_DEL => {
+            let ticks = check_duration(s.pop_int())?
+            let held = w.active_loc(s)?
+            w.ground.remove_loc(cache, held.key, ticks)
+            s.locs[s.side()] = .Some(move held)
+        }
+        _ => return false
+    }
+    true
+}
+
+priv const LAST_LOC_SHAPE: i32 = routefinder.loc_shape.GROUND_DECOR
+
+/// Puts a loc on a tile for a while. One that is or was there on the same layer changes into it.
+priv fn World.add_loc_for(mut w: World, cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let a = s.pop_ints(5)
+    let at = check_coord(a[0])?
+    let kind = check_loc(cache, a[1])?
+    let look = LocLook { kind: kind.id, shape: check_range(a[3], 0, LAST_LOC_SHAPE, "LocShape")?, angle: check_range(a[2], 0, 3, "LocAngle")? }
+    let ticks = check_duration(a[4])?
+    let layer = routefinder.loc_layer(look.shape)
+    if w.ground.zone(zone_index(at)) is .Some(zone) {
+        for key in zone.locs {
+            let .Some(l) = w.ground.loc(key) else { continue }
+            if l.at.x != at.x || l.at.z != at.z || l.layer() != layer { continue }
+            w.ground.change_loc(cache, key, look, ticks)
+            w.hold_loc(mut s, key)
+            return
+        }
+    }
+    let new = Loc.new(at, kind.width, kind.length, .Despawn, look.kind, look.shape, look.angle)
+    w.hold_loc(mut s, w.ground.add_loc(cache, move new, ticks))
+}
