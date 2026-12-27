@@ -394,7 +394,7 @@ variables and messages.
   `SERVER` means this machine, as for the other programs.
 - `bots.create` refuses a name that differs from an existing bot's only by case, since the game treats them as one
   player. It exits with 1 after an error and has `--help`. A bot's program is `bots/NAME/script.blood`, in the
-  namespace `bots.NAME`.
+  namespace `bots.NAME`, with NAME in small letters.
 - `sdk.live` replaces the 52 scripts of `sdk/test` that drive a live server:
   - One program plays scenes from a table. The characters run in the lite client, not in Puppeteer.
   - `pathfinding` includes `long-distance-navigation`, and `sdk/real_map_tests.blood` replaces
