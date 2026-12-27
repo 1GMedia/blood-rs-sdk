@@ -23,8 +23,8 @@ The upstream project organizes historical versions into branches. This engine an
 Install [Blood](https://github.com/anomalyco/blood) 0.0.23. This repository has the engine and the content that belong together, in `server/engine` and `server/content`:
 
 ```sh
-git clone https://github.com/MaxBittker/rs-sdk.git
-cd rs-sdk
+git clone https://git.cafe/rs-sdk/blood-rs-sdk
+cd blood-rs-sdk
 blood pkg fetch  # once
 cd server/engine
 blood run app.game.main

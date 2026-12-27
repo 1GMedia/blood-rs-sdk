@@ -2,6 +2,8 @@
 
 Research-oriented starter kit for runescape-style bots, including an SDK, agent documentation and bindings, and a server emulator, all written in [Blood](https://github.com/anomalyco/blood). Works out of the box - tell it what to automate! 
 
+This is a port of [RS-SDK by Max Bittker](https://github.com/MaxBittker/rs-sdk) from TypeScript to Blood. [PORTING.md](PORTING.md) says what replaced what.
+
 <div align="center">
     <img src="docs/media/promo.gif" alt="RS-SDK Demo" width="800">
 </div>
@@ -28,8 +30,8 @@ See the [benchmark comparing models](https://github.com/MaxBittker/rs-bench) for
 You need [Blood](https://github.com/anomalyco/blood) 0.0.23, the version that `workspace.blood` names. There is nothing else to install.
 
 ```sh
-git clone https://github.com/MaxBittker/rs-sdk.git
-cd rs-sdk
+git clone https://git.cafe/rs-sdk/blood-rs-sdk
+cd blood-rs-sdk
 blood --version
 blood pkg fetch  # once: downloads the few Blood packages it uses
 ```
