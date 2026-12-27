@@ -1,0 +1,57 @@
+// What the friend server tells the world, and what moderators ask through it.
+
+namespace engine
+
+pub fn World.take_friend_news(mut w: World, d: GameData, news: accounts.FriendNews) needs { std.sys.Stdio } {
+    match news {
+        .Friends { player, friends } => {
+            let .Some(p) = w.told(player) else { return }
+            for (friend, world) in friends { w.players[p].write(.UpdateFriend { name: friend, node: std.num.clamp(world, 0, 255).to_i32() }) }
+            w.players[p].write(.FriendListLoaded { status: 2 })
+        }
+        .Ignored { player, names } => {
+            let .Some(p) = w.told(player) else { return }
+            w.players[p].write(.IgnoreList { names: names.clone() })
+        }
+        .PrivateMessage { from, target, staff_level, pm_id, chat } => {
+            let .Some(p) = w.told(target) else { return }
+            let packed = rsio.Packet.new()
+            rscache.pack_words(mut packed, d.words.filter(chat), std.num.max(d.config.node.max_message_length, 0).to_u64())
+            w.players[p].write(.MessagePrivate { from, id: std.num.clamp(pm_id, 0, std.i32.MAX.to_i64()).to_i32(), staff_level: std.num.clamp(staff_level, 0, 255).to_i32(), text: packed.written().to_vec() })
+        }
+        .Mute { username, until } => {
+            if w.named(username) is .Some(p) { w.players[p].muted_until = if until is .Some(t) { t.ns / 1_000_000 } else { 0 } }
+        }
+        .Kick { username } => {
+            let .Some(p) = w.named(username) else { return }
+            std.sys.Stdio.eprintln("[LOGOUT DEBUG] RELAY_KICK received for $username from friends server")
+            w.players[p].logging_out = true
+            w.players[p].hang_up()
+        }
+        .Broadcast { message } => w.broadcast(d, message)
+        .Shutdown { duration } => w.reboot_timer(std.num.clamp(duration, 0, MAX_REBOOT_TICKS).to_i32())
+        .Track { username, on } => if w.named(username) is .Some(p) { w.players[p].input.active = on }
+        .Reload => {
+            w.reload_wanted = true
+            w.reload_keeps_invs = true
+        }
+        .ClearLogins => w.logins_dropped = true
+        .ClearLogouts => w.logouts.clear()
+        .QueueScript { script, username } => {
+            let .Some(p) = w.named(username) else { return }
+            if d.scripts.by_name("[queue,$script]") is .Some(s) { w.players[p].enqueue(s, .Normal, 0, []) }
+        }
+    }
+}
+
+/// A week. Longer ones would only overflow the tick they end on.
+priv const MAX_REBOOT_TICKS: i64 = 1_512_000
+
+priv fn World.named(w: World, username: str) -> Option<u64> { w.player_by_name(rsio.to_base37(username)) }
+
+/// The player that news is for, who may have left meanwhile.
+priv fn World.told(w: World, name: i64) -> Option<u64> needs { std.sys.Stdio } {
+    let p = w.player_by_name(name)
+    if p.is_none() { std.sys.Stdio.eprintln("FriendThread: player ${rsio.from_base37(name)} not found") }
+    p
+}

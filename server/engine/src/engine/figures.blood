@@ -1,0 +1,119 @@
+// How long the parts of each tick took, for the metrics page and the load report.
+
+namespace engine
+
+/// A part of a tick, or something counted during it, by its place in `Figures.now`.
+namespace engine.phase
+
+pub const CYCLE: u64 = 0
+pub const WORLD: u64 = 1
+pub const CLIENT_IN: u64 = 2
+pub const NPC: u64 = 3
+pub const PLAYER: u64 = 4
+pub const LOGOUT: u64 = 5
+pub const LOGIN: u64 = 6
+pub const ZONE: u64 = 7
+pub const CLIENT_OUT: u64 = 8
+pub const CLEANUP: u64 = 9
+pub const BYTES_IN: u64 = 10
+pub const BYTES_OUT: u64 = 11
+/// The time since the tick before began.
+pub const INTERVAL: u64 = 12
+
+namespace engine
+
+priv const PHASE_NAMES: [str; 13] = [
+    "cycle", "world", "clientIn", "npc", "player", "logout", "login", "zone", "clientOut", "cleanup", "bandwidthIn", "bandwidthOut",
+    "interval",
+]
+
+/// How many ticks the load report looks back.
+priv const TICK_HISTORY: u64 = 300
+
+pub struct Figures {
+    /// This tick's: milliseconds, and bytes for the two counts.
+    pub now: [i64; 13] = [0; 13]
+    priv rows: std.VecDeque<[i64; 13]> = std.VecDeque.new()
+    /// When the last tick began, in nanoseconds of the monotonic clock.
+    priv last_start: u64 = 0
+    pub metrics: Metrics
+}
+
+pub fn Figures.new() -> Figures { Figures { metrics: Metrics.new() } }
+
+priv fn elapsed_ms(since: u64) -> i64 needs { std.sys.Clock } { (std.u64.saturating_sub(std.sys.Clock.now(), since) / 1_000_000).to_i64() }
+
+/// Notes how long a part took that began at `since`, and returns when the next one begins.
+pub fn Figures.end_phase(mut f: Figures, phase: u64, since: u64) -> u64 needs { std.sys.Clock } {
+    f.now[phase] = elapsed_ms(since)
+    std.sys.Clock.now()
+}
+
+/// Notes a whole tick that began at `start`.
+pub fn Figures.end_tick(mut f: Figures, start: u64) needs { std.sys.Clock } {
+    f.now[engine.phase.CYCLE] = elapsed_ms(start)
+    f.now[engine.phase.INTERVAL] = if f.last_start == 0 { 0 } else { (std.u64.saturating_sub(start, f.last_start) / 1_000_000).to_i64() }
+    f.last_start = start
+    f.rows.push_back(f.now)
+    if f.rows.len() > TICK_HISTORY { let _ = f.rows.pop_front() }
+}
+
+/// Counts the tick towards the metrics.
+pub fn Figures.publish(mut f: Figures, players: i32, npcs: i32) {
+    f.metrics.players = players.to_i64()
+    f.metrics.npcs = npcs.to_i64()
+    f.metrics.cycle.observe(f.now[engine.phase.CYCLE])
+    f.metrics.world.observe(f.now[engine.phase.WORLD])
+    f.metrics.client_in.observe(f.now[engine.phase.CLIENT_IN])
+    f.metrics.client_out.observe(f.now[engine.phase.CLIENT_OUT])
+    f.metrics.npc.observe(f.now[engine.phase.NPC])
+    f.metrics.player.observe(f.now[engine.phase.PLAYER])
+    f.metrics.zone.observe(f.now[engine.phase.ZONE])
+    f.metrics.login.observe(f.now[engine.phase.LOGIN])
+    f.metrics.logout.observe(f.now[engine.phase.LOGOUT])
+    f.metrics.bytes_in += f.now[engine.phase.BYTES_IN]
+    f.metrics.bytes_out += f.now[engine.phase.BYTES_OUT]
+}
+
+/// The load of the last ticks as a JSON object: averages, peaks, and the last tick by itself.
+pub fn World.tick_stats(w: World) -> str {
+    let f = w.figures
+    let n = f.rows.len()
+    let sum: [i64; 13] = [0; 13]
+    let most: [i64; 13] = [0; 13]
+    let over: i64 = 0
+    for i in 0..n {
+        let .Some(row) = f.rows.get(i) else { break }
+        for j in 0..13u64 {
+            sum[j] += row[j]
+            most[j] = std.num.max(most[j], row[j])
+        }
+        if row[engine.phase.CYCLE] > w.tick_ms.to_i64() { over += 1 }
+    }
+    let average = std.json.object()
+    let peak = std.json.object()
+    let last = std.json.object()
+    for j in 0..13u64 {
+        // To one decimal.
+        let tenths = if n == 0 { 0.0 } else { std.f64.floor(sum[j].to_f64() / n.to_f64() * 10.0 + 0.5) }
+        average.push(PHASE_NAMES[j], std.json.Value.from_f64(tenths / 10.0))
+        peak.push(PHASE_NAMES[j], std.json.Value.from_i64(most[j]))
+        if j < engine.phase.INTERVAL { last.push(PHASE_NAMES[j], std.json.Value.from_i64(f.now[j])) }
+    }
+    let o = std.json.object()
+    let counts: [(str, i64); 8] = [
+        ("tick", w.tick.to_i64()),
+        ("tickRate", w.tick_ms.to_i64()),
+        ("players", w.player_count().to_i64()),
+        ("pendingLogins", w.arrivals.len().to_i64()),
+        ("npcs", w.npc_count().to_i64()),
+        ("zonesTracking", w.ground.tracked_zones().len().to_i64()),
+        ("window", n.to_i64()),
+        ("overBudget", over),
+    ]
+    for (name, count) in counts { o.push(name, std.json.Value.from_i64(count)) }
+    o.push("avg", (move average).finish())
+    o.push("peak", (move peak).finish())
+    o.push("last", (move last).finish())
+    std.json.encode((move o).finish())
+}
