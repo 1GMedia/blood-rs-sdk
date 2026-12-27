@@ -28,16 +28,11 @@ pub fn LedgerReader.open(path: str, items: [accounts.MarketItem]) -> LedgerReade
     LedgerReader { inner: std.sync.Shared.new(LedgerState { store: std.sync.Mutex.new(move store), goods: std.sync.Mutex.new(Goods.of(items)) }) }
 }
 
-/// Replaces the items the exchange trades, after the packed data was read again.
-pub fn LedgerReader.renew(r: LedgerReader, items: [accounts.MarketItem]) {
-    let fresh = Goods.of(items)
-    r.inner.with { s => std.sync.Mutex.with(s.goods) { mut goods => std.mem.swap(mut goods, mut fresh) } }
-}
-
 pub fn LedgerReader.release(move r: LedgerReader) needs { std.sys.Fs } {
     let LedgerReader { inner } = move r
     inner.release_with { move state =>
-        let LedgerState { store, .. } = move state
+        let LedgerState { store, goods } = move state
+        let _ = std.sync.Mutex.into_inner(move goods)
         accounts.MarketStore.close(std.sync.Mutex.into_inner(move store))
     }
 }
@@ -66,6 +61,10 @@ pub layer Market.Ledger(r: LedgerReader): Market needs { std.sys.Fs, std.sys.Clo
             let .Ok(steps) = (try store.history(id, from, to, interval)) else { return .None }
             .Some(steps)
         } }
+    }
+    fn renew(items: [accounts.MarketItem]) {
+        let fresh = Goods.of(items)
+        r.inner.with { s => std.sync.Mutex.with(s.goods) { mut goods => std.mem.swap(mut goods, mut fresh) } }
     }
 }
 

@@ -120,17 +120,46 @@ priv fn run_game(config: WorldConfig) -> u8 needs { AppServices } {
     defer board.release()
     let site = web_config(config).with_env()
     let side = side_servers(config)
+    let ledger_path = accounts.market_database_path()
     provide {
         http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), web.Sockets.On(board)
-        web.World.None, web.Market.None, web.SpritePainter.None, web.Site.Live(site), web.Mounts.None
+        web.World.None, web.SpritePainter.None, web.Mounts.None
     } {
-        scope {
-            let game = fork { provide { ExchangeLedger.Closed } { run_world(config, side, bell) } }
-            // The web server needs this thread, and ends when the world does.
-            run_web(site)
-            game.join_ok()
+        if !accounts.market_store_wanted(ledger_path, config.extra.exchange) {
+            return provide { web.Market.None, web.Site.Live(site) } { run_threads(config, side, bell, site, .None) }
         }
+        let book = ExchangeBook.open(ledger_path) catch { e => {
+            std.sys.Stdio.eprintln("Cannot open $ledger_path: $e")
+            return 1
+        } }
+        // The world tells it what there is to trade once it has read the packed data.
+        let pages = web.LedgerReader.open(ledger_path, []) catch { e => {
+            std.sys.Stdio.eprintln("Cannot open $ledger_path: $e")
+            book.release()
+            return 1
+        } }
+        defer pages.release()
+        provide { web.Market.Ledger(pages), web.Site.Live(site) } { run_threads(config, side, bell, site, .Some(move book)) }
     }
+}
+
+/// Runs the world, and the web server beside it. `book` is the exchange's ledger, for a world that
+/// has an exchange or once had one.
+priv fn run_threads(config: WorldConfig, side: SideServers, bell: i32, site: web.Config, move book: Option<ExchangeBook>) -> u8
+    needs { AppServices, web.Sockets, web.Site, web.World, web.Market, web.Mounts, http.Client } {
+    let code = scope {
+        let game = fork {
+            match book {
+                .Some(b) => provide { ExchangeLedger.Open(b) } { run_world(config, side, bell) }
+                .None => provide { ExchangeLedger.Closed } { run_world(config, side, bell) }
+            }
+        }
+        // The web server needs this thread, and ends when the world does.
+        run_web(site)
+        game.join_ok()
+    }
+    if move book is .Some(b) { b.release() }
+    code
 }
 
 priv fn web_config(c: WorldConfig) -> web.Config {
@@ -147,7 +176,7 @@ priv fn web_config(c: WorldConfig) -> web.Config {
 }
 
 /// Runs the world and everything that helps it, and returns the exit code of the server.
-priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 needs { GameServices, ExchangeLedger, web.Sockets, web.Site } {
+priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 needs { GameServices, ExchangeLedger, web.Sockets, web.Site, web.Market } {
     let login_orders: std.sync.Channel<accounts.LoginOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move login_orders)
     let login_answers: std.sync.Channel<accounts.LoginAnswer> = std.sync.Channel.unbounded()
@@ -186,6 +215,7 @@ priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 ne
         }
         std.sys.Stdio.eprintln("Starting world")
         let d = GameData.load(config, PACK_DIR, Scripts.new()) catch { e => return stop_start(e.why) }
+        web.Market.renew(web.exchange_items(d.cache.objs))
         let w = World.new(d)
         w.load_maps(d) catch { e => return stop_start(e.why) }
 
@@ -269,7 +299,7 @@ priv fn run_ticks(
     friend_orders: std.sync.Channel<accounts.FriendOrder>, friend_news: std.sync.Channel<accounts.FriendNews>, logger_orders: std.sync.Channel<accounts.LoggerOrder>,
     pack_requests: std.sync.Channel<()>, pack_news: std.sync.Channel<PackNews>
 ) -> u8
-    needs { CycleServices } {
+    needs { CycleServices, web.Market } {
     let started = std.sys.Clock.now() / 1_000_000
     let announced = false
     let next = started + w.tick_ms.to_u64()
@@ -287,6 +317,7 @@ priv fn run_ticks(
         if w.reload_wanted {
             w.reload(mut d)
             web.Site.reload_cache()
+            web.Market.renew(web.exchange_items(d.cache.objs))
         }
         if w.rebuild_wanted {
             w.rebuild_wanted = false
