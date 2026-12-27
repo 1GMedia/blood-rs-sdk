@@ -155,3 +155,11 @@ reference output. Print reference values from the original code and put them in 
   JavaScript engine has. `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
 - `web` packs each WebSocket message by itself with its own encoder. The packed bytes differ from the
   original's; the messages are the same.
+- `client` draws the cross of a bot's walk or use of an object on the square it means. The original swapped
+  the arguments, so most of these crosses did not show, and an object's place on the screen was wrong
+  for the anti-cheat packet that depends on it.
+- `client` shows the bot panels again at every login, and has no button to shrink them, which nothing used.
+  Its packet panel has the names of the packets and keeps a bounded number of lines.
+- `client` gives the number a count dialog asks for in the next frame. The original looked every 50 ms.
+- `client` answers a malformed action from the gateway as an unknown action, and a message without an
+  action too. The original tried it with missing values, or did not answer.

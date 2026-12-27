@@ -61,6 +61,15 @@ priv fn Gateway.send(mut g: Gateway, message: sdk.BotClientMessage) { if g.conne
 
 priv fn Gateway.note(mut g: Gateway, what: str, detail: str) { if g.watched { g.news.push(News { what: what.clone(), detail: detail.clone() }) } }
 
+/// Gives the number the current action waits to give, if the server has asked for it.
+priv fn Gateway.try_count<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W, now: i64) {
+    let .Some(n) = std.mem.take(mut g.counting) else { return }
+    match p.give_count(w, n.value, n.message, now - n.since) {
+        .Some(r) => g.finish(mut p, w, n.id, r)
+        .None => { g.counting = .Some(n) }
+    }
+}
+
 /// Introduces the client on a new connection. `id` has to be unlike earlier ones.
 pub fn Gateway.on_connected(mut g: Gateway, username: str, password: str, id: str, chat_limit: u64) {
     g.connected = true
@@ -166,16 +175,17 @@ pub fn Gateway.on_cycle<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W, now: i6
         }
         return
     }
-    if std.mem.take(mut g.counting) is .Some(n) {
-        match p.give_count(w, n.value, n.message, now - n.since) {
-            .Some(r) => g.finish(mut p, w, n.id, r)
-            .None => { g.counting = .Some(n) }
-        }
+    if g.counting is .Some(_) {
+        g.try_count(mut p, w, now)
         return
     }
     let .Some(next) = g.queue.start_next() else { return }
     match p.do_action(w, next.action) {
-        .NeedsCount { value, message } => { g.counting = .Some(Counting { id: next.id, value, message, since: now }) }
+        .NeedsCount { value, message } => {
+            g.counting = .Some(Counting { id: next.id, value, message, since: now })
+            // The server may have asked already.
+            g.try_count(mut p, w, now)
+        }
         .Done { result } => {
             if next.action is .Wait { ticks, .. } && result.success {
                 g.wait_left = wait_ticks(ticks)
