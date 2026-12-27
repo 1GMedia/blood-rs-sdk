@@ -1,0 +1,191 @@
+namespace client
+
+/// A full-colour sprite. Colour 0 is transparent.
+pub struct Pix32 {
+    pub px: Vec<i32> = []
+    pub w: i32 = 0
+    pub h: i32 = 0
+    /// Where the stored pixels sit inside the full image.
+    pub xof: i32 = 0
+    pub yof: i32 = 0
+    pub full_w: i32 = 0
+    pub full_h: i32 = 0
+}
+
+pub fn Pix32.new(w: i32, h: i32) -> Pix32 {
+    Pix32 { px: Vec.filled(w.to_u64() * h.to_u64(), 0), w, h, full_w: w, full_h: h }
+}
+
+/// Black in the palette becomes 1, so only index 0 is transparent.
+pub fn Pix32.read(jag: rsio.Jagfile, name: str, sprite: u64 = 0) -> Pix32 fails { BadSprite } {
+    let p = Pix8.read(jag, name, sprite)?
+    for i in 1..p.pal.len() { if p.pal[i] == 0 { p.pal[i] = 1 } }
+    let px: Vec<i32> = Vec.with_capacity(p.data.len())
+    for i in 0..p.data.len() { px.push(p.rgb(i)) }
+    Pix32 { px: move px, w: p.w, h: p.h, xof: p.xof, yof: p.yof, full_w: p.full_w, full_h: p.full_h }
+}
+
+/// A picture the page decoded: RGBA bytes, `w` pixels to a row.
+pub fn Pix32.of_rgba(bytes: [u8], w: i32, h: i32) -> Pix32 {
+    let p = Pix32.new(w, h)
+    for i in 0..std.num.min(p.px.len(), bytes.len() / 4) {
+        let at = i * 4
+        p.px[i] = bytes[at].to_i32() << 16 | bytes[at + 1].to_i32() << 8 | bytes[at + 2].to_i32() | bytes[at + 3].to_i32() << 24
+    }
+    p
+}
+
+/// Moves the sprite's pixels into a canvas to draw on; `Pix32.of_canvas` turns them back.
+pub fn Pix32.into_canvas(move p: Pix32) -> Canvas {
+    Canvas { px: move p.px, width: p.w, height: p.h, max_x: p.w, max_y: p.h }
+}
+
+pub fn Pix32.of_canvas(move c: Canvas) -> Pix32 {
+    let w = c.width
+    let h = c.height
+    Pix32 { px: move c.px, w, h, full_w: w, full_h: h }
+}
+
+pub fn Pix32.tint(mut p: Pix32, r: i32, g: i32, b: i32) {
+    for rgb in mut p.px { if rgb != 0 { rgb = shift_rgb(rgb, r, g, b, 1) } }
+}
+
+/// Grows the stored pixels to the full image.
+pub fn Pix32.trim(mut p: Pix32) {
+    let full = Pix32.new(p.full_w, p.full_h)
+    let from: u64 = 0
+    for y in p.yof..p.yof + p.h {
+        for x in p.xof..p.xof + p.w {
+            let to = (y * p.full_w + x).to_u64()
+            if to < full.px.len() { full.px[to] = p.px[from] }
+            from += 1
+        }
+    }
+    p = move full
+}
+
+pub fn Pix32.hflip(mut p: Pix32) { mirror_rows(mut p.px, p.w.to_u64()) }
+
+pub fn Pix32.vflip(mut p: Pix32) { flip_rows(mut p.px, p.w.to_u64()) }
+
+/// Copies every pixel, transparent ones included.
+@overflow(wrap)
+pub fn Pix32.stamp(p: Pix32, mut c: Canvas, x: i32, y: i32) {
+    let .Some(b) = blit(c, x + p.xof, y + p.yof, p.w, p.h, 0) else { return }
+    let to = b.to
+    let from = b.from
+    for _ in 0..b.h {
+        for i in 0..b.w { c.px[to + i] = p.px[from + i] }
+        to += c.width.to_u64()
+        from += p.w.to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn Pix32.plot(p: Pix32, mut c: Canvas, x: i32, y: i32) {
+    let .Some(b) = blit(c, x + p.xof, y + p.yof, p.w, p.h, 0) else { return }
+    let to = b.to
+    let from = b.from
+    for _ in 0..b.h {
+        for i in 0..b.w {
+            let rgb = p.px[from + i]
+            if rgb != 0 { c.px[to + i] = rgb }
+        }
+        to += c.width.to_u64()
+        from += p.w.to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn Pix32.plot_trans(p: Pix32, mut c: Canvas, x: i32, y: i32, alpha: i32) {
+    let .Some(b) = blit(c, x + p.xof, y + p.yof, p.w, p.h, 0) else { return }
+    let to = b.to
+    let from = b.from
+    for _ in 0..b.h {
+        for i in 0..b.w {
+            let rgb = p.px[from + i]
+            if rgb != 0 { c.px[to + i] = blend(rgb, c.px[to + i], alpha) }
+        }
+        to += c.width.to_u64()
+        from += p.w.to_u64()
+    }
+}
+
+/// Draws only where `mask`, which covers the canvas, is 0.
+@overflow(wrap)
+pub fn Pix32.plot_masked(p: Pix32, mut c: Canvas, mask: Pix8, x: i32, y: i32) {
+    let .Some(b) = blit(c, x + p.xof, y + p.yof, p.w, p.h, 0) else { return }
+    let to = b.to
+    let from = b.from
+    for _ in 0..b.h {
+        for i in 0..b.w {
+            let rgb = p.px[from + i]
+            if rgb != 0 && to + i < mask.data.len() && mask.data[to + i] == 0 { c.px[to + i] = rgb }
+        }
+        to += c.width.to_u64()
+        from += p.w.to_u64()
+    }
+}
+
+/// A walk over a sprite turned about an anchor: 16.16 source steps for one pixel right and down.
+@derive(Copy)
+priv struct Turn { x: i32, y: i32, sin: i32, cos: i32 }
+
+/// `angle` is in radians and `zoom` is 256 for life size.
+@overflow(wrap)
+priv fn turn(w: i32, h: i32, anchor_x: i32, anchor_y: i32, angle: f64, zoom: i32) -> Turn {
+    let mid_x = -w / 2
+    let mid_y = -h / 2
+    let sin = ((std.f64.sin(angle) * 65536.0).to_i32() * zoom) >> 8
+    let cos = ((std.f64.cos(angle) * 65536.0).to_i32() * zoom) >> 8
+    Turn {
+        x: (anchor_x << 16) + mid_y * sin + mid_x * cos
+        y: (anchor_y << 16) + mid_y * cos - mid_x * sin
+        sin
+        cos
+    }
+}
+
+/// Fills rows `starts[i]..+widths[i]` of a `w` by `h` box with the turned sprite, opaque throughout.
+@overflow(wrap)
+pub fn Pix32.plot_turned_rows(p: Pix32, mut c: Canvas, x: i32, y: i32, w: i32, h: i32, anchor_x: i32, anchor_y: i32, angle: i32, zoom: i32, starts: [i32], widths: [i32]) {
+    let t = turn(w, h, anchor_x, anchor_y, angle.to_f64() / 326.11, zoom)
+    let line = x + y * c.width
+    for i in 0..h {
+        let from = cell(starts, i)
+        let at = line + from
+        let sx = t.x + t.cos * from
+        let sy = t.y - t.sin * from
+        for _ in 0..max(cell(widths, i), 0) {
+            let to = at.to_u64()
+            if to < c.px.len() { c.px[to] = cell(p.px, (sx >> 16) + (sy >> 16) * p.w) }
+            at += 1
+            sx += t.cos
+            sy -= t.sin
+        }
+        t.x += t.sin
+        t.y += t.cos
+        line += c.width
+    }
+}
+
+/// Draws a `w` by `h` box of the turned sprite.
+@overflow(wrap)
+pub fn Pix32.plot_turned(p: Pix32, mut c: Canvas, x: i32, y: i32, w: i32, h: i32, anchor_x: i32, anchor_y: i32, angle: f64, zoom: i32) {
+    let t = turn(w, h, anchor_x, anchor_y, angle, zoom)
+    let line = x + y * c.width
+    for _ in 0..h {
+        let sx = t.x
+        let sy = t.y
+        for i in 0..w {
+            let to = (line + i).to_u64()
+            let rgb = cell(p.px, (sx >> 16) + (sy >> 16) * p.full_w)
+            if rgb != 0 && to < c.px.len() { c.px[to] = rgb }
+            sx += t.cos
+            sy -= t.sin
+        }
+        t.x += t.sin
+        t.y += t.cos
+        line += c.width
+    }
+}

@@ -1,0 +1,153 @@
+namespace client
+
+/// The points two models have in common, by a number for each pair of models.
+priv struct Seams {
+    tick: i32 = 0
+    a: Vec<i32> = []
+    b: Vec<i32> = []
+}
+
+/// Lights the models that were left for it, blending the light where neighbours touch.
+@overflow(wrap)
+pub fn World.share_light(mut w: World, ambient: i32, contrast: i32, x: i32, y: i32, z: i32) {
+    let scale = (contrast * root((x * x + y * y + z * z).to_f64())) >> 8
+    let seams = Seams {}
+    for level in 0..LEVELS {
+        for tx in 0..w.size_x {
+            for tz in 0..w.size_z {
+                let .Some(s) = w.square(level, tx, tz) else { continue }
+                if w.pool[s].wall >= 0 {
+                    let id = w.pool[s].wall.to_u64()
+                    if take_unlit(mut w.walls.items[id].shape1) is .Some(m) {
+                        w.blend_around(mut seams, level, tx, tz, 1, 1, mut m)
+                        if take_unlit(mut w.walls.items[id].shape2) is .Some(n) {
+                            w.blend_around(mut seams, level, tx, tz, 1, 1, mut n)
+                            seams.blend(mut m, mut n, 0, 0, 0, false)
+                            n.finish_light(ambient, scale, x, y, z)
+                            w.walls.items[id].shape2 = .Still(move n)
+                        }
+                        m.finish_light(ambient, scale, x, y, z)
+                        w.walls.items[id].shape1 = .Still(move m)
+                    }
+                }
+                for i in 0..w.pool[s].prop_count {
+                    let id = w.pool[s].props[i].to_u64()
+                    if take_unlit(mut w.props.items[id].shape) is .Some(m) {
+                        let width = w.props.items[id].max_x + 1 - w.props.items[id].min_x
+                        let length = w.props.items[id].max_z + 1 - w.props.items[id].min_z
+                        w.blend_around(mut seams, level, tx, tz, width, length, mut m)
+                        m.finish_light(ambient, scale, x, y, z)
+                        w.props.items[id].shape = .Still(move m)
+                    }
+                }
+                if w.pool[s].ground_decor >= 0 {
+                    let id = w.pool[s].ground_decor.to_u64()
+                    if take_unlit(mut w.ground_decors.items[id].shape) is .Some(m) {
+                        for side in 0..4 {
+                            let dx: i32 = if side == 1 { 0 } else { 1 }
+                            let dz: i32 = if side == 0 { 0 } else if side == 3 { -1 } else { 1 }
+                            let .Some(other) = w.ground_decor(level, tx + dx, tz + dz) else { continue }
+                            seams.blend_shape(mut m, mut w.ground_decors.items[other].shape, dx * 128, 0, dz * 128, true)
+                        }
+                        m.finish_light(ambient, scale, x, y, z)
+                        w.ground_decors.items[id].shape = .Still(move m)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Takes the model out of `shape` if it still waits for its light.
+priv fn take_unlit(mut shape: Shape) -> Option<Model> {
+    let unlit = match shape {
+        .Still(m) => !m.normals.is_empty()
+        _ => false
+    }
+    if !unlit { return .None }
+    match move std.mem.replace(mut shape, .None) {
+        .Still(m) => .Some(move m)
+        _ => .None
+    }
+}
+
+/// Blends `m`, which stands on (`tx`, `tz`) and is `width` by `length` squares, with the walls and
+/// props around it on its own level and the next.
+@overflow(wrap)
+priv fn World.blend_around(mut w: World, mut seams: Seams, level: i32, tx: i32, tz: i32, width: i32, length: i32, mut m: Model) {
+    let base = w.mean_height(level, tx, tz)
+    for l in level..min(level + 2, LEVELS) {
+        let own = l == level
+        for x in tx - (if own { 0 } else { 1 })..tx + width + 1 {
+            for z in tz - 1..tz + length + 1 {
+                if own && x < tx + width && z < tz + length && (z >= tz || x == tx) { continue }
+                let .Some(s) = w.square(l, x, z) else { continue }
+                let dx = (x - tx) * 128 + (1 - width) * 64
+                let dz = (z - tz) * 128 + (1 - length) * 64
+                let dy = w.mean_height(l, x, z) - base
+                if w.pool[s].wall >= 0 {
+                    let id = w.pool[s].wall.to_u64()
+                    seams.blend_shape(mut m, mut w.walls.items[id].shape1, dx, dy, dz, own)
+                    seams.blend_shape(mut m, mut w.walls.items[id].shape2, dx, dy, dz, own)
+                }
+                for i in 0..w.pool[s].prop_count {
+                    let id = w.pool[s].props[i].to_u64()
+                    let (min_x, min_z) = (w.props.items[id].min_x, w.props.items[id].min_z)
+                    let across = w.props.items[id].max_x + 1 - min_x
+                    let along = w.props.items[id].max_z + 1 - min_z
+                    seams.blend_shape(mut m, mut w.props.items[id].shape, (min_x - tx) * 128 + (across - width) * 64, dy, (min_z - tz) * 128 + (along - length) * 64, own)
+                }
+            }
+        }
+    }
+}
+
+priv fn World.mean_height(w: World, level: i32, x: i32, z: i32) -> i32 {
+    (w.height(level, x, z) + w.height(level, x + 1, z) + w.height(level, x, z + 1) + w.height(level, x + 1, z + 1)) / 4
+}
+
+priv fn Seams.blend_shape(mut seams: Seams, mut a: Model, mut b: Shape, x: i32, y: i32, z: i32, hide: bool) {
+    if take_unlit(mut b) is .Some(n) {
+        seams.blend(mut a, mut n, x, y, z, hide)
+        b = .Still(move n)
+    }
+}
+
+/// Adds each model's normals to the other's where their points meet, `b` being at (`x`, `y`, `z`)
+/// from `a`. With `hide`, faces whose three points all meet are hidden: they are inside.
+@overflow(wrap)
+priv fn Seams.blend(mut seams: Seams, mut a: Model, mut b: Model, x: i32, y: i32, z: i32, hide: bool) {
+    seams.tick += 1
+    while seams.a.len() < a.points.len() { seams.a.push(0) }
+    while seams.b.len() < b.points.len() { seams.b.push(0) }
+    if a.own_normals.len() < a.points.len() || b.own_normals.len() < b.points.len() { return }
+    let met: i32 = 0
+    for i in 0..a.points.len() {
+        let own = a.own_normals[i]
+        if own.w == 0 { continue }
+        let p = Point { x: a.points[i].x - x, y: a.points[i].y - y, z: a.points[i].z - z }
+        if p.y > b.max_y || p.x < b.min_x || p.x > b.max_x || p.z < b.min_z || p.z > b.max_z { continue }
+        for j in 0..b.points.len() {
+            let q = b.points[j]
+            if p.x != q.x || p.z != q.z || p.y != q.y || b.own_normals[j].w == 0 { continue }
+            a.normals[i].merge(b.own_normals[j])
+            b.normals[j].merge(own)
+            met += 1
+            seams.a[i] = seams.tick
+            seams.b[j] = seams.tick
+        }
+    }
+    if met < 3 || !hide { return }
+    a.hide_faces(seams.a, seams.tick)
+    b.hide_faces(seams.b, seams.tick)
+}
+
+@inline
+@overflow(wrap)
+priv fn Normal.merge(mut n: Normal, by: Normal) { n = Normal { x: n.x + by.x, y: n.y + by.y, z: n.z + by.z, w: n.w + by.w } }
+
+priv fn Model.hide_faces(mut m: Model, marks: [i32], mark: i32) {
+    for f in mut m.faces {
+        if marks[f.a.to_u64()] == mark && marks[f.b.to_u64()] == mark && marks[f.c.to_u64()] == mark { f.kind = HIDDEN }
+    }
+}
