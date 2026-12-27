@@ -114,6 +114,7 @@ export async function start(url, args = '', canvas = document.getElementById('ca
         host_info(p, n) {
             const name = str(p, n);
             const touch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+            if (name === 'zone') return keep(utf8.encode(String(new Date().getTimezoneOffset())));
             const flags = { touch, hidden: document.hidden, fullscreen: document.fullscreenElement };
             return keep(utf8.encode(name === 'agent' ? navigator.userAgent : name in flags ? flags[name] ? '1' : '' : location[name]));
         },

@@ -171,6 +171,24 @@ pub fn execute<C: Avatar<W>, W>(mut c: C, w: W, mut watch: Watch, action: sdk.Ac
     }
 }
 
+/// Limits how often the log says that something has no route. Nothing else says so, and a bot that
+/// keeps trying looks busy.
+@derive(Default)
+pub struct Warnings { priv given: Map<str, i64> = Map.new() }
+
+pub fn Warnings.new() -> Warnings { Warnings {} }
+
+/// How long to stay quiet about a target after a warning, in milliseconds.
+priv const WARN_MS: i64 = 10_000
+
+/// What to log about `target`, if it is time to.
+pub fn Warnings.unreachable(mut w: Warnings, target: str, now: i64) -> Option<str> {
+    if w.given.get_cloned(target) is .Some(at) && now - at < WARN_MS { return .None }
+    if w.given.len() > 64 { w.given.retain({ _, at => now - at < WARN_MS }) }
+    w.given.insert(target.clone(), now)
+    .Some("[bot] cant_reach: $target - no route. The server decides whether it is in range. Prefer a target whose `reachable` flag is true.")
+}
+
 pub fn wait_ticks(ticks: Option<i32>) -> i32 {
     let n = ticks ?? 1
     if n == 0 { 1 } else { n }

@@ -101,7 +101,7 @@ pub struct Client {
     /// Why the session has to end, once it does.
     pub broken: Option<str> = .None
     /// When each target without a route was last warned about.
-    priv warned: Map<str, i32> = Map.new()
+    priv warnings: bridge.Warnings
     /// Lines for the log that nobody has printed yet.
     pub notes: Vec<str> = []
 
@@ -116,7 +116,7 @@ pub struct Client {
 pub fn Client.new(username: str, seed: u64) -> Client {
     let random = std.rand.seeded(seed)
     let prefix = "${random.next()}"
-    Client { username: username.clone(), watch: bridge.Watch.new(prefix), random: move random }
+    Client { username: username.clone(), watch: bridge.Watch.new(prefix), warnings: bridge.Warnings.new(), random: move random }
 }
 
 /// Handles the packets that have arrived, stopping after one that ends a game tick so the caller can
@@ -216,14 +216,4 @@ pub fn Client.execute(mut c: Client, game: Game, action: sdk.Action) -> bridge.O
     outcome
 }
 
-/// How long to stay quiet about a target after a warning, in cycles.
-priv const WARN_CYCLES: i32 = 500
-
-/// Nothing else says that a target had no route, and a bot that keeps trying looks busy.
-pub fn Client.note_unreachable(mut c: Client, target: str) {
-    if c.warned.get_cloned(target) is .Some(at) && c.cycle - at < WARN_CYCLES { return }
-    let cycle = c.cycle
-    if c.warned.len() > 64 { c.warned.retain({ _, at => cycle - at < WARN_CYCLES }) }
-    c.warned.insert(target.clone(), cycle)
-    c.notes.push("[bot] cant_reach: $target - no route. The server decides whether it is in range. Prefer a target whose `reachable` flag is true.")
-}
+pub fn Client.note_unreachable(mut c: Client, target: str) { if c.warnings.unreachable(target, c.cycle.to_i64() * 20) is .Some(line) { c.notes.push(line) } }

@@ -40,6 +40,8 @@ pub struct News { pub what: str, pub detail: str }
 /// What a message asks for that the caller has to do.
 pub enum Request {
     Nothing
+    /// An action was added to the queue.
+    Queued
     Unreadable
     /// Answer with [[Gateway.show]].
     Screenshot { id: Option<str> }
@@ -86,8 +88,7 @@ pub fn Gateway.on_message(mut g: Gateway, text: str, now: i64) -> Request {
     let m: sdk.SyncToBotMessage = std.json.decode(text) catch { std.json.Bad { .. } => return .Unreadable }
     match m.kind {
         "action" => {
-            g.on_action(m, now)
-            .Nothing
+            if g.on_action(m, now) { .Queued } else { .Nothing }
         }
         "screenshot_request" => .Screenshot { id: m.screenshot_id.clone() }
         "save_and_disconnect" => {
@@ -105,14 +106,14 @@ pub fn Gateway.show(mut g: Gateway, id: Option<str>, picture: str) {
     g.send(sdk.BotClientMessage { kind: "screenshot_response", data_url: .Some(picture.clone()), screenshot_id: id.clone() })
 }
 
-priv fn Gateway.on_action(mut g: Gateway, m: sdk.SyncToBotMessage, now: i64) {
+priv fn Gateway.on_action(mut g: Gateway, m: sdk.SyncToBotMessage, now: i64) -> bool {
     let id: Option<str> = if m.action_id is .Some(id) && !id.is_empty() { .Some(id.clone()) } else { .None }
     let action: sdk.Action = std.json.decode(m.action) catch {
         std.json.Bad { .. } => {
             let failure = result(false, "Unknown action type: ${tag_of(m.action)}")
             g.answer(id, failure)
             g.note("failed", failure.message)
-            return
+            return false
         }
     }
     let ttl = if m.action_timeout_ms is .Some(ms) { ms.saturating_sub(ANSWER_MARGIN_MS) } else { ACTION_TTL_MS }
@@ -120,9 +121,10 @@ priv fn Gateway.on_action(mut g: Gateway, m: sdk.SyncToBotMessage, now: i64) {
     if g.watched { news = News { what: action_type(action), detail: describe(action) } }
     if g.queue.enqueue(move action, id.clone(), now, ttl) is .None {
         g.refuse(id, "Action queue is full", .Validation, "busy")
-        return
+        return false
     }
     if g.watched { g.news.push(move news) }
+    true
 }
 
 priv fn Gateway.refuse(mut g: Gateway, id: Option<str>, message: str, phase: sdk.Phase, reason: str) {
