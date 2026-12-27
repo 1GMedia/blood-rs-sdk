@@ -57,3 +57,7 @@ reference output. Print reference values from the original code and put them in 
 - `rscache` filters each chat message when asked. The original kept the last answer, because it
   filtered once per listener; callers now filter once per message.
 - `rscache.unpack_sprites` compresses PNG files differently. The pixels are the same.
+- `routefinder` leaves out the route-blocker flags of the WASM build (`breakroutefinding`). The
+  engine's own copy had dropped them, and the SDK always passed false. The bots' long search
+  matches the WASM build, and everything else matches the engine's copy.
+- `routefinder` takes the random direction of a naive path as a number, so the caller owns the dice.
