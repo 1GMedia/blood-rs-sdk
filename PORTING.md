@@ -172,6 +172,10 @@ reference output. Print reference values from the original code and put them in 
   guessed its speed from the last ten turns.
 - `mapview.Viewer` draws at brightness 0.8. The original added up to 0.015 more or less at every start, so
   its pictures were never quite the same twice. It always unpacks models on first use.
+- `web.painter` answers a request for an item that does not exist with 404. The original read such an item
+  for ever, so one bad address stopped its worker, and no sprite was drawn again until the next start.
+- `web.painter` leaves out a body part that does not exist, and draws a colour past the end of its palette as
+  the first one. The original answered 404 and drew black. No page of the site asks for either.
 - `web.painter` draws on the thread that answers the request. The original kept a worker for it. The first
   picture still waits for the models to load.
 - The page at `/mapview` starts `/client/mapview.wasm` through `/client/host.js`. A build puts both in
