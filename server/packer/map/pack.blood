@@ -98,10 +98,15 @@ pub fn Store.spawns(s: Store, name: str, counted: bool) -> Vec<Spawn> {
 
 /// Reads back the records of a type that has a client half too.
 pub fn load_split<T: rscache.Config>(b: Build, kind: str) -> rscache.Configs<T> needs { std.sys.Fs } fails { PackError } {
-    let path = b.out("client/config")
+    load_split_from(b.settings.out, kind)?
+}
+
+/// The same, for the build in `dir`.
+pub fn load_split_from<T: rscache.Config>(dir: str, kind: str) -> rscache.Configs<T> needs { std.sys.Fs } fails { PackError } {
+    let path = "$dir/client/config"
     let jag = read_jag(path)?
     let client = rscache.read_jag(jag, "$kind.dat") catch { e => fail cache_error(path, e) }
-    let server_path = b.out("server/$kind.dat")
+    let server_path = "$dir/server/$kind.dat"
     let server = rsio.Packet.from_vec(read_bytes(server_path)?)
     rscache.parse_split_configs<T>(move server, move client) catch { e => fail cache_error(server_path, e) }
 }
