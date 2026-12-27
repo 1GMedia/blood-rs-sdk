@@ -36,3 +36,15 @@ test "players are found by their shown name or their login name" {
     }
     assert best_player(players, Pattern.new("acct-7")) is .None
 }
+
+test "a lookup can leave out what is out of reach" {
+    let state = r#"{"nearbyNpcs":[{"index":1,"name":"Man","reachable":false},{"index":2,"name":"Woman"}],"nearbyPlayers":[{"index":1,"name":"Ann","reachable":false}],"nearbyLocs":[{"id":1,"name":"Gate","reachable":false,"optionsWithIndex":[{"text":"Open","opIndex":1}]}],"groundItems":[{"id":995,"name":"Coins","reachable":false}]}"#
+    let b = Bot.new(Config { username: "t" })
+    b.state = std.json.decode<WorldState>(state)?
+    assert b.npc("^man$$") is .Some(_) && b.npc("^man$$", true) is .None
+    // Without word of it, there may be a way.
+    assert b.npc("man", true).map({ move n => n.index }) == .Some(2)
+    assert b.player("ann") is .Some(_) && b.player("ann", true) is .None
+    assert b.loc("gate", "open") is .Some(_) && b.loc("gate", "open", true) is .None && b.loc("gate", "", true) is .None
+    assert b.ground_item("coins") is .Some(_) && b.ground_item("coins", true) is .None
+}

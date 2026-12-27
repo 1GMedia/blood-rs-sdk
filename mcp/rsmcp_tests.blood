@@ -331,18 +331,51 @@ test "the lock file of a program names only what the program needs" {
     assert cut_lock("$head    LockedDep {\n") == "$head    LockedDep {\n"
 }
 
+test "servers of one repository don't build in the same folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-mcp-claims-${std.os.current_pid()}"
+        defer { let _ = (try std.sys.Fs.remove_tree(base)) }
+        let env = std.sys.EnvMap.from([("XDG_CACHE_HOME", base.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let first = Claim.take("/home/me/rs sdk")
+            let second = Claim.take("/home/me/rs sdk")
+            assert first.folder == "$base/rs-mcp/-home-me-rs-sdk-0" && second.folder == "$base/rs-mcp/-home-me-rs-sdk-1"
+            first.release()
+            // It is free for the next one.
+            let third = Claim.take("/home/me/rs sdk")
+            assert third.folder.ends_with("-0")
+            third.release()
+            second.release()
+        }
+        let nowhere = std.sys.EnvMap.from([("PATH", "/bin")])?
+        provide { std.sys.Env.Fixed(move nowhere) } {
+            let none = Claim.take("/x")
+            assert none.folder.is_empty()
+            none.release()
+        }
+    }
+}
+
+test "one build at a time" {
+    let desk = Desk.new()
+    assert desk.begin_build() && !desk.begin_build()
+    desk.end_build()
+    assert desk.begin_build()
+    desk.release()
+}
+
 test "a workspace holds the code, and a program's folder without its tests" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let base = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-mcp-test-${std.os.current_pid()}"
         defer { let _ = (try std.sys.Fs.remove_tree(base)) }
-        let shop = Workshop { root: "$base/repo", folder: "$base/shop", compiler: "blood" }
+        let shop = Workshop { root: "$base/repo", folder: "$base/shop", workspace: "$base/build", compiler: "blood" }
         for part in PARTS { std.sys.Fs.make_dir_all("${shop.root}/$part")? }
         std.sys.Fs.write("${shop.root}/package.lock", std.bytes.of_str("Lock {}\n"))?
         std.sys.Fs.write("${shop.root}/sdk/bot.blood", std.bytes.of_str("namespace sdk\n"))?
         std.sys.Fs.write("${shop.root}/sdk/bot_tests.blood", std.bytes.of_str("namespace sdk\n"))?
 
-        assert shop.lay_out("Me", .Code { text: "log(1)" })? == "job.main"
-        let place = shop.place("me")
+        assert shop.lay_out(.Code { text: "log(1)" })? == "job.main"
+        let place = shop.workspace.clone()
         let code = std.sys.Fs.read_text("$place/job/code.blood")?
         assert code.contains("\nlog(1)\n")
         assert std.sys.Fs.exists("$place/sdk/bot.blood")? && !std.sys.Fs.exists("$place/sdk/bot_tests.blood")?
@@ -351,9 +384,9 @@ test "a workspace holds the code, and a program's folder without its tests" {
         std.sys.Fs.write("${shop.root}/bots/me/chop.blood", std.bytes.of_str("namespace bots.me\n\npub fn main() {}\n"))?
         std.sys.Fs.write("${shop.root}/bots/me/bare.blood", std.bytes.of_str("pub fn main() {}\n"))?
         std.sys.Fs.write("${shop.root}/bots/me/bot.env", std.bytes.of_str("PASSWORD=x\n"))?
-        assert shop.lay_out("me", .Script { path: "bots/me/chop.blood" })? == "bots.me.main"
+        assert shop.lay_out(.Script { path: "bots/me/chop.blood" })? == "bots.me.main"
         assert std.sys.Fs.exists("$place/job/chop.blood")? && !std.sys.Fs.exists("$place/job/code.blood")? && !std.sys.Fs.exists("$place/job/bot.env")?
-        assert (try shop.lay_out("me", .Script { path: "bots/me/bare.blood" })) is .Err(Trouble { kind: .InvalidInput, .. })
-        assert (try shop.lay_out("me", .Script { path: "bots/me/gone.blood" })) is .Err(Trouble { kind: .InvalidInput, .. })
+        assert (try shop.lay_out(.Script { path: "bots/me/bare.blood" })) is .Err(Trouble { kind: .InvalidInput, .. })
+        assert (try shop.lay_out(.Script { path: "bots/me/gone.blood" })) is .Err(Trouble { kind: .InvalidInput, .. })
     }
 }

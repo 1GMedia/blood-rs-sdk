@@ -143,6 +143,17 @@ test "serving trades skips strangers and stops after enough of them" {
     }
 }
 
+test "an asker is found by login name, and only by the whole of it" {
+    let around = r#","nearbyPlayers":[{"index":4,"name":"Acct 74e9ad2","distance":1},{"index":6,"name":"Acct 74e9ad","distance":2}]"#
+    let ask = r#","gameMessages":[{"type":4,"tick":2,"observationId":2,"sender":"acct_74e9ad","text":"wishes to trade with you."}]"#
+    provide { Link.Fake([rule_start(holding(1, "", around))], "") } {
+        let b = connect(test_config())?
+        FakeCtl.say([says_state(holding(2, "", "$around$ask"))])
+        let _ = b.serve_trades(ServePlan { timeout_ms: 5_000 })?
+        assert FakeCtl.sent().filter({ m => m.contains("interactPlayer") }).map({ m => m.contains("\"playerIndex\":6") }) == [true]
+    }
+}
+
 priv fn ask_from(name: str, tick: i32) -> str {
     "$COOK,\"gameMessages\":[{\"type\":4,\"tick\":$tick,\"observationId\":$tick,\"sender\":\"$name\",\"text\":\"wishes to trade with you.\"}]"
 }

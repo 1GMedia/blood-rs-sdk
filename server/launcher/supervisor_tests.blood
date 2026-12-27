@@ -1,0 +1,32 @@
+/// The loop in `server/Dockerfile` that starts the gateway again after it ended.
+namespace launcher
+
+test "the container starts a failed gateway again although its shell stops at errors" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let server = find_server() ?? "no repository"
+        let file = std.sys.Fs.read_text("$server/Dockerfile")?
+        let from = std.text.find(file, "    while true; do\n")?
+        let rest = file[from..file.len()].clone()
+        let end = std.text.find(rest, "\n    done")? + 9
+        let whole = rest[0..end].clone()
+        let loop_text = whole.replace("/opt/bin/gateway", "gateway").clone()
+        // The first gateway fails and the second ends the test.
+        let cmd = std.sys.command("bash")
+        cmd.args = ["-e", "-c", """
+            starts=0
+            gateway() {
+                starts=$$((starts + 1))
+                echo "start $$starts"
+                if [ "$$starts" -eq 1 ]; then return 7; fi
+                exit 0
+            }
+            sleep() { :; }
+            $loop_text
+            """]
+        cmd.timeout_ns = 20_000_000_000
+        let out = std.sys.Process.run(cmd)?
+        assert out.status is .Code { code: 0 }
+        assert std.text.from_utf8_lossy(out.stdout) == "start 1\nstart 2\n"
+        assert std.text.from_utf8_lossy(out.stderr).contains("Gateway exited (code 7), restarting in 2s")
+    }
+}
