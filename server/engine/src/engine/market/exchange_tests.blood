@@ -33,6 +33,24 @@ test "the table and the teller stand in Varrock's west bank, and can be reached"
     }
 }
 
+/// The flags that `sdk/collision-data.json` has for a tile of the ground floor, 0 when it has none.
+priv fn sdk_flags(map: str, x: i32, z: i32) -> i64 {
+    let row = "[0,$x,$z,"
+    let at = std.text.find(map, row) ?? return 0
+    let from = at + row.len()
+    let to = std.text.find(map[from..], "]") ?? 0
+    std.num.parse_i64(map[from..from + to]) ?? 0
+}
+
+test "programs find their way round the exchange's table, and through where it once was" {
+    provide { std.sys.SystemFs } {
+        let map = std.sys.Fs.read_text("${engine_dir()}/../../sdk/collision-data.json")?
+        let loc = routefinder.flag.LOC.to_i64()
+        for z in [3443i32, 3444] { assert sdk_flags(map, 3180, z) & loc != 0 }
+        for (x, z) in [(3180i32, 3439i32), (3181, 3439), (3180, 3440), (3181, 3440)] { assert sdk_flags(map, x, z) & loc == 0 }
+    }
+}
+
 test "the exchange is used from beside the table or the teller, inside the bank" {
     assert at_exchange(Coord { level: 0, x: 3181, z: 3444 }, 3180, 3443) && at_exchange(Coord { level: 0, x: 3182, z: 3445 }, 3181, 3445)
     assert !at_exchange(Coord { level: 0, x: 3200, z: 3443 }, 3181, 3445)
