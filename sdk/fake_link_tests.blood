@@ -76,10 +76,10 @@ priv fn fake_drop(move slot: std.sync.Mutex<FakeState>) { let _ = std.sync.Mutex
 priv fn fake_send(mut s: FakeState, text: str) -> bool {
     if !s.open { return false }
     s.sent.push(text.clone())
-    let id = try {
-        let m = std.json.decode<SdkMessage>(text)?
-        m.action_id.clone() ?? m.screenshot_id.clone() ?? ""
-    } catch { std.json.Bad { .. } => "" }
+    let id = match try std.json.decode<SdkMessage>(text) {
+        .Ok(m) => m.action_id.clone() ?? m.screenshot_id.clone() ?? "",
+        .Err(_) => "",
+    }
     for i in 0..s.rules.len() {
         if !text.contains(s.rules[i].on) { continue }
         for line in s.rules[i].say.clone() { s.queue.push(line.replace("$$ID", id)) }
@@ -95,7 +95,7 @@ priv fn fake_receive(mut s: FakeState, deadline: u64) -> LinkEvent {
         let line = try { s.queue.remove(0)? } catch { std.NotFound { .. } => break }
         if line == "!close" { s.open = false; return .Closed { why: "gone" } }
         if line.starts_with("!wait ") {
-            let ms = try { line[6..line.len()].parse_u64()? } catch { _ => 0 }
+            let ms = line[6..line.len()].parse_u64() ?? 0
             // A pause that outlasts the deadline goes on during the next call.
             if s.now + ms > deadline {
                 let _ = try s.queue.insert(0, "!wait ${s.now + ms - deadline}")

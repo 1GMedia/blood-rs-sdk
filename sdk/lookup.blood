@@ -1,0 +1,103 @@
+namespace sdk
+
+// Reading the state. None of these wait. A name is a `Pattern`: a regular expression that ignores case.
+
+/// How many of the items whose name matches there are, counting whole stacks.
+pub fn count_matching(items: [InventoryItem], pattern: Pattern) -> i32 {
+    let total: i32 = 0
+    for item in items { if pattern.matches(item.name) { total = total.saturating_add(item.count) } }
+    total
+}
+
+/// How many of item `id` there are, counting whole stacks.
+pub fn count_id(items: [InventoryItem], id: i32) -> i32 {
+    let total: i32 = 0
+    for item in items { if item.id == id { total = total.saturating_add(item.count) } }
+    total
+}
+
+pub fn Bot.item(b: Bot, name: str) -> Option<InventoryItem> { best_match(b.state.inventory, Pattern.new(name)) }
+
+pub fn Bot.item_at(b: Bot, slot: i32) -> Option<InventoryItem> {
+    for item in b.state.inventory { if item.slot == slot { return .Some(item.clone()) } }
+    .None
+}
+
+/// How many matching items the inventory holds, counting whole stacks.
+pub fn Bot.count(b: Bot, name: str) -> i32 { count_matching(b.state.inventory, Pattern.new(name)) }
+
+/// Whether all 28 slots are taken.
+pub fn Bot.is_full(b: Bot) -> bool { b.state.inventory.len() >= 28 }
+
+pub fn Bot.worn(b: Bot, name: str) -> Option<InventoryItem> { best_match(b.state.equipment, Pattern.new(name)) }
+
+/// An item in the bank, which has to be open.
+pub fn Bot.banked(b: Bot, name: str) -> Option<BankItem> {
+    if b.state.bank.is_open { best_match(b.state.bank.items, Pattern.new(name)) } else { .None }
+}
+
+pub fn Bot.npc(b: Bot, name: str) -> Option<NearbyNpc> { best_match(b.state.nearby_npcs, Pattern.new(name)) }
+
+/// A player by shown name or login name.
+pub fn Bot.player(b: Bot, name: str) -> Option<NearbyPlayer> { best_player(b.state.nearby_players, Pattern.new(name)) }
+
+/// A piece of scenery. With `option`, only one that offers a matching option: some objects stand on
+/// top of a twin that does nothing.
+pub fn Bot.loc(b: Bot, name: str, option: str = "") -> Option<NearbyLoc> {
+    if option.is_empty() { return best_match(b.state.nearby_locs, Pattern.new(name)) }
+    let wanted = Pattern.new(option)
+    best_match(b.state.nearby_locs.filter({ l => find_option(l.options_with_index, wanted) is .Some { .. } }), Pattern.new(name))
+}
+
+pub fn Bot.ground_item(b: Bot, name: str) -> Option<GroundItem> { best_match(b.state.ground_items, Pattern.new(name)) }
+
+/// The first option whose text matches.
+pub fn find_option(options: [MenuOption], pattern: Pattern) -> Option<MenuOption> {
+    for o in options { if pattern.matches(o.text) { return .Some(o.clone()) } }
+    .None
+}
+
+pub fn Bot.is_praying(b: Bot, prayer: Prayer) -> bool {
+    match b.state.prayers.active_prayers.get_cloned(prayer.index().to_u64()) { .Some(on) => on, .None => false }
+}
+
+/// What a chat call looks for.
+pub struct ChatFilter {
+    /// Part of the sender's shown or login name. Empty means anyone.
+    pub from: str = ""
+    /// A `Pattern` for the text. Empty means any.
+    pub text: str = ""
+    /// `GameMessage.kind` values. Empty means whatever players say, public or private.
+    pub kinds: Vec<i32> = []
+    pub include_self: bool = false
+}
+
+/// Whether a message passes the filter. `text` is `Pattern.new(f.text)`, so that a loop makes it once.
+pub fn ChatFilter.accepts(f: ChatFilter, m: GameMessage, text: Pattern) -> bool {
+    let kind_ok = if f.kinds.is_empty() { is_player_chat(m.kind) } else { f.kinds.contains(m.kind) }
+    kind_ok && (f.include_self || !m.from_self) && (f.from.is_empty() || matches_player_name(f.from, m.sender))
+        && (f.text.is_empty() || text.matches(m.text))
+}
+
+/// The last `limit` messages that pass the filter, oldest first. With 0, all that are kept.
+pub fn Bot.recent_chat(b: Bot, filter: ChatFilter, limit: u64 = 20) -> Vec<GameMessage> {
+    let text = Pattern.new(filter.text)
+    let found = b.chat.all()
+    found.retain({ m => filter.accepts(m, text) })
+    if limit > 0 && found.len() > limit { found.drop_front(found.len() - limit) }
+    found
+}
+
+/// Waits for a message that arrives from now on and passes the filter. `.None` if none came in time.
+pub fn Bot.wait_for_chat(mut b: Bot, filter: ChatFilter, timeout_ms: u64 = 30_000) -> Option<GameMessage>
+    needs { Link } fails { Halt } {
+    let text = Pattern.new(filter.text)
+    let end = Link.now().saturating_add(timeout_ms)
+    let seen = b.chat.seen()
+    loop {
+        let now = Link.now()
+        if now >= end || !b.wait_for_change(end - now, { _ => true })? { return .None }
+        for m in b.chat.since(seen) { if filter.accepts(m, text) { return .Some(m.clone()) } }
+        seen = b.chat.seen()
+    }
+}
