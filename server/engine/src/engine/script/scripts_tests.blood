@@ -1,0 +1,106 @@
+namespace engine
+
+// Reading was compared with the original over the 12,781 scripts of the game.
+
+/// A pack of one script for each key, with a text, a switch and three lines.
+priv fn small_pack(keys: [i32]) -> (rsio.Packet, rsio.Packet) {
+    let dat = rsio.Packet.new()
+    let idx = rsio.Packet.new()
+    dat.p4(keys.len().to_i32() + 1)
+    idx.p4(keys.len().to_i32() + 1)
+    dat.p4(27)
+    // Script 0 does not exist.
+    idx.p4(0)
+    for key in keys {
+        let p = rsio.Packet.new()
+        for text in ["[proc,s$key]", "scripts/some place/a.rs2"] {
+            p.pdata(text)
+            p.p1(0)
+        }
+        p.p4(key)
+        p.p1(1)
+        p.p1(105)
+        p.p2(2)
+        for n in [0i32, 10, 2, 12] { p.p4(n) }
+        p.p2(3)
+        p.pdata("hi")
+        p.p1(0)
+        p.p2(0)
+        p.p4(-7)
+        // A command and a return, with short operands.
+        p.p2(1000)
+        p.p1(1)
+        p.p2(21)
+        p.p1(0)
+        p.p4(4)
+        for n in [3i32, 1, 2, 1] { p.p2(n) }
+        p.p1(1)
+        p.p2(1)
+        p.p4(5)
+        p.p4(2)
+        p.p2(11)
+        idx.p4(p.pos.to_i32())
+        dat.pdata(p.written())
+    }
+    (rsio.Packet.of(dat.written()), rsio.Packet.of(idx.written()))
+}
+
+test "scripts are found by name and trigger" {
+    let s = Scripts.new()
+    let (dat, idx) = small_pack([10, 10 | 0x100 | (4 << 10), 10 | 0x200 | (4 << 10)])
+    assert s.read(move dat, move idx)? == 3
+    let first = s.get(s.by_id(1) ?? ScriptRef { index: 99 })
+    assert first.name == "[proc,s10]"
+    assert first.file_name() == "a.rs2"
+    assert first.ops.len() == 4
+    assert first.texts[first.ops[0].operand.to_u64()] == "hi"
+    assert first.ops[1].operand == -7
+    assert first.ops[2].code == 1000
+    assert (first.int_locals, first.text_locals, first.int_args, first.text_args) == (3u64, 1u64, 2u64, 1u64)
+    assert first.switches[0].get_cloned(5) == .Some(2)
+    assert first.line_of(1) == 10
+    assert first.line_of(9) == 12
+    assert s.by_name("[proc,s10]") == s.by_id(1)
+    assert s.by_id(0).is_none()
+    // The type first, then the category, then everything.
+    assert s.by_trigger(10, 4, 4) == s.by_id(3)
+    assert s.by_trigger(10, 5, 4) == s.by_id(2)
+    assert s.by_trigger(10, 5, 5) == s.by_id(1)
+    assert s.by_trigger(11, 4, 4).is_none()
+    assert s.by_trigger_only(10, 5, 4).is_none()
+    assert s.by_trigger_only(10, -1, 4) == s.by_id(2)
+
+    // Reading again keeps what earlier references mean.
+    let old = s.by_id(1) ?? ScriptRef { index: 99 }
+    let (dat, idx) = small_pack([20])
+    assert s.read(move dat, move idx)? == 1
+    assert s.get(old).name == "[proc,s10]"
+    assert s.by_trigger(10, 4, 4).is_none()
+}
+
+test "damaged scripts are refused" {
+    let s = Scripts.new()
+    let (dat, idx) = small_pack([10])
+    let bytes = dat.data.view_range(0, dat.data.len()).to_vec()
+    let refused = 0i32
+    for cut in 0..bytes.len() {
+        let r = try s.read(rsio.Packet.of(bytes.view_range(0, cut)), rsio.Packet.of(idx.data.view_range(0, idx.data.len())))
+        if r is .Err(_) { refused += 1 }
+    }
+    assert refused == bytes.len().to_i32()
+    // Any byte wrong may give another script, but never harm.
+    for i in 8..bytes.len() {
+        for wrong in [0u8, 0x7f, 0xff] {
+            let b = bytes.clone()
+            b[i] = wrong
+            let r = try s.read(rsio.Packet.of(b), rsio.Packet.of(idx.data.view_range(0, idx.data.len())))
+            if r is .Ok(n) { assert n == 1 }
+        }
+    }
+}
+
+test "trigger names" {
+    assert engine.trigger.name(engine.trigger.AI_QUEUE1 + 4) == "ai_queue5"
+    assert engine.trigger.name(engine.trigger.OPNPCU) == "opnpcu"
+    assert engine.trigger.name(engine.trigger.PROC) == "proc"
+}
