@@ -212,6 +212,9 @@ pub fn Gateway.set_time(mut g: Gateway, now: i64, clock: u64) {
 
 pub fn Gateway.say_log(mut g: Gateway, text: str) { g.log.push(LogLine { text: "[Gateway] $text", is_error: false }) }
 
+/// A line about why a client was logged out, for searching the logs.
+priv fn Gateway.trace_logout(mut g: Gateway, text: str) { g.log.push(LogLine { text: "[LOGOUT DEBUG] $text", is_error: true }) }
+
 pub fn Gateway.say_error(mut g: Gateway, text: str) { g.log.push(LogLine { text: "[Gateway] $text", is_error: true }) }
 
 /// Six random letters and digits.
@@ -693,6 +696,7 @@ priv fn Gateway.bot_checked(mut g: Gateway, move c: BotConnect, move error: Opti
     // The old client saves and leaves first. The new one connects once it's gone.
     g.say_log("Requesting graceful disconnect for existing session: ${g.bots[b].client_id}")
     g.say_log("New session ${c.client_id} will wait for old session to close")
+    g.trace_logout("Gateway sending save_and_disconnect to ${c.name} (session takeover by ${c.client_id})")
     g.send_bot(b, sdk.SyncToBotMessage { kind: "save_and_disconnect", reason: .Some("New session connecting") })
     let timer = g.timers.add(g.clock + TAKEOVER_TIMEOUT_MS, .TakeoverTimeout { bot: b })
     next.timer = timer
@@ -946,6 +950,7 @@ priv fn Gateway.run_job(mut g: Gateway, move job: Job) {
         }
         .LookupTimeout { link } => g.looked_up(link, .None)
         .TakeoverTimeout { bot } => {
+            g.trace_logout("Gateway takeover timeout (5s) for ${g.bots[bot].name} - force closing old session")
             g.say_log("Takeover timeout for ${g.bots[bot].name}, force closing old session")
             if g.bots[bot].link is .Some(old) { g.close(old, http.WS_CLOSE_NORMAL, "") }
         }
