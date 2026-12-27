@@ -118,6 +118,10 @@ pub struct World {
     pub checkpoint_due: bool = false
     /// Clients whose player has another one or is gone, to be sent the last of their bytes.
     pub leaving: Vec<Client> = []
+    /// Whose log is to say when a connection that the world hung up on ends, by connection.
+    pub partings: Map<u64, Parting> = Map.new()
+    /// The place in `arrivals` of the player who sits in slot 0 for now.
+    pub seated: Option<u64> = .None
 
     /// Players by uid. The last uid given out.
     pub uids: Map<i32, PlayerRef> = Map.new()
@@ -179,6 +183,22 @@ pub fn World.player_by_name(w: World, name: i64) -> Option<u64> {
     for group in w.turns { for p in group { if w.players[p].name37 == name { return .Some(p) } } }
     .None
 }
+
+/// The same, or one who waits to be let in, who sits in slot 0 until `unseat`.
+pub fn World.find_player(mut w: World, name: i64) -> Option<u64> {
+    if w.player_by_name(name) is .Some(p) { return .Some(p) }
+    w.unseat()
+    let i = w.arrivals.find_index({ p => p.name37 == name })?
+    std.mem.swap(mut w.arrivals[i], mut w.players[0])
+    w.seated = .Some(i)
+    .Some(0)
+}
+
+/// Sends who was found among those who wait back there.
+pub fn World.unseat(mut w: World) { if w.seated.take() is .Some(i) { std.mem.swap(mut w.arrivals[i], mut w.players[0]) } }
+
+/// Whether a player is in the world or waits to be let in.
+pub fn World.has_player(w: World, name: i64) -> bool { w.player_by_name(name) is .Some(_) || w.arrivals.any({ p => p.name37 == name }) }
 
 /// The npc with an id that a client sent.
 pub fn World.npc_at(w: World, nid: i32) -> Option<u64> {

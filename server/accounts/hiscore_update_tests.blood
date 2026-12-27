@@ -129,6 +129,25 @@ test "saves: older versions count their ticks at the old speed" {
     assert older.playtime_ms == 3_000_000 && older.level_playtime_ms[MINING] == 0
 }
 
+test "saves: a variable that an old version saved as 0 stays 0" {
+    let game = sample_game()
+    let p = SavedPlayer.fresh()
+    p.vars = [(1, 5), (2, 6)]
+    let bytes = write_save(p)
+    // Up to version 6 the values of the first variables stand there without their ids. Two pairs of
+    // an id and a small number take six bytes, so one value and half of another fit in their place.
+    let start = 2 + 2 + 5 + 7 + 5 + 1 + 2 + 4 + 21 * 5
+    assert bytes[start..start + 8] == [0, 2, 0, 1, 5, 0, 2, 6]
+    let old = bytes[..start].to_vec()
+    old.push_bytes([0, 2, 0, 0, 0, 0, 0, 0, 0, 9])
+    old.push_bytes(bytes[start + 8..])
+    seal(mut old, 6)
+    let back = read_save(old, game.invs, game.varps)?
+    assert back.vars == [(0, 0), (1, 9)]
+    // It is not written again.
+    assert read_save(write_save(back), game.invs, game.varps)?.vars == [(1, 9)]
+}
+
 test "saves: a playtime that cannot be is refused, and a boosted level loads as the base level" {
     let game = sample_game()
     for ms in [-1i64, 9_007_199_254_740_992] {
