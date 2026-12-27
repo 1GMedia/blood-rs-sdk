@@ -207,9 +207,9 @@ priv fn frame_text(frame: [u8]) -> str fails { packer.PackError } {
     let from: u64 = if short == 126 { 4 } else if short == 127 { 10 } else { 2 }
     let body = frame[from..]
     if frame[0] & 0x40 == 0 { return std.text.from_utf8_lossy(body) }
-    // The sender leaves off the end mark of an empty block.
+    // The sender leaves off the end mark of an empty block (RFC 7692). A final block after it ends the stream.
     let stream: Vec<u8> = body.to_vec()
-    stream.push_bytes([0, 0, 0xff, 0xff])
+    stream.push_bytes([0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff])
     std.text.from_utf8_lossy(std.compress.deflate.inflate_raw(stream, 16_777_216) catch { e => fail refused("a frame does not unpack: $e") })
 }
 
