@@ -1,0 +1,119 @@
+namespace routefinder
+
+// The digests come from running the same queries on the TypeScript implementation this package
+// replaced.
+
+@derive(Copy)
+priv struct Dice { seed: u32 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, n: u32) -> i32 {
+    d.seed = d.seed * 1103515245 + 12345
+    ((d.seed >> 9) % n).to_i32()
+}
+
+@derive(Copy)
+priv struct Digest { crc: u32 = 0 }
+
+priv fn Digest.put(mut d: Digest, v: i32) { d.crc = std.hash.crc32_from(d.crc, [(v & 255).to_u8(), ((v >> 8) & 255).to_u8()]) }
+
+priv fn Digest.flag(mut d: Digest, b: bool) { d.put(if b { 1 } else { 0 }) }
+
+priv fn Digest.tiles(mut d: Digest, tiles: Vec<Tile>) {
+    d.put(tiles.len().to_i32())
+    for t in tiles {
+        d.put(t.x)
+        d.put(t.z)
+    }
+}
+
+/// A square of 48 tiles from 3200, 3200 on level 1, full of random things.
+priv fn clutter(mut d: Dice) -> Collision {
+    let c = Collision.new()
+    for z in 0i32..6 { for x in 0i32..6 { if d.roll(20) > 0 { c.allocate(3200 + x * 8, 3200 + z * 8, 1) } } }
+    for _ in 0..350 {
+        let kind = d.roll(5)
+        let x = 3200 + d.roll(48)
+        let z = 3200 + d.roll(48)
+        let a = d.roll(4)
+        let b = d.roll(4)
+        let sight = d.roll(2) == 1
+        let edit: Edit = if d.roll(8) > 0 { .Add } else { .Remove }
+        match kind {
+            0 | 1 => c.change_wall(x, z, 1, a, b, sight, edit)
+            2 => c.change_loc(x, z, 1, a, b, sight, edit)
+            3 => c.change(x, z, 1, [routefinder.flag.FLOOR, routefinder.flag.NPC, routefinder.flag.PLAYER, routefinder.flag.ROOF][a.to_u64()], edit)
+            _ => c.change_area(x, z, 1, 12, 1, routefinder.flag.ROOF, edit)
+        }
+    }
+    c
+}
+
+test "every kind of query matches on a cluttered map" {
+    let d = Dice { seed: 1 }
+    let c = clutter(mut d)
+    let finder = PathFinder.new()
+    let path = Digest {}
+    let reach = Digest {}
+    let step = Digest {}
+    let line = Digest {}
+    let naive = Digest {}
+    for i in 0u64..1500 {
+        let x = 3200 + d.roll(48)
+        let z = 3200 + d.roll(48)
+        let to_x = x + d.roll(15) - 7
+        let to_z = z + d.roll(15) - 7
+        let size = 1 + d.roll(3)
+        let width = 1 + d.roll(3)
+        let height = 1 + d.roll(3)
+        let angle = d.roll(4)
+        let shape = d.roll(25) - 2
+        let terrain = [Terrain.Normal, Terrain.Blocked, Terrain.Indoors, Terrain.Outdoors, Terrain.Sight][d.roll(5).to_u64()]
+        let extra = [routefinder.flag.OPEN, routefinder.flag.NPC, routefinder.flag.PLAYER][d.roll(3).to_u64()]
+        let target = Target { x: to_x, z: to_z, width, height, angle, shape, closed_sides: d.roll(16) }
+        let from = Area { x, z, width: size, height: size }
+        let to = Area { x: to_x, z: to_z, width, height }
+        path.tiles(finder.find(c, 1, x, z, size, target, i % 2 == 0, 1 + i % 4 * 8, terrain))
+        reach.flag(c.reaches(1, x, z, size, target))
+        step.flag(c.can_step(1, x, z, d.roll(3) - 1, d.roll(3) - 1, size, extra, terrain))
+        line.flag(c.has_sight(1, from, to, extra))
+        line.tiles(c.sight_line(1, from, to, extra))
+        line.flag(c.has_walk(1, from, to, extra))
+        line.tiles(c.walk_tiles(1, from, to, extra))
+        if (x - to_x).unsigned_abs() > 5 { naive.tiles([c.naive_path(1, from, to, extra, terrain, i)]) }
+    }
+    assert path.crc == 1592342352
+    assert reach.crc == 3546511417
+    assert step.crc == 3557504948
+    assert line.crc == 3153142411
+    assert naive.crc == 3851603381
+}
+
+test "the long search goes round a wall that the near one cannot see past" {
+    let c = Collision.new()
+    for x in 0i32..60 { for z in 0i32..40 { c.allocate(x * 8, z * 8, 0) } }
+    // A wall across the whole map with one gap, 200 tiles east of the walker.
+    for x in 0i32..480 { if x != 300 { c.change(x, 100, 0, routefinder.flag.FLOOR, .Add) } }
+    let target = Target { x: 100, z: 110 }
+    let near = PathFinder.new()
+    let far = PathFinder.long()
+    assert near.find(c, 0, 100, 90, 1, target, false, 25, .Normal).is_empty()
+    let way = far.find(c, 0, 100, 90, 1, target, false, 25, .Normal)
+    assert way.len() > 1
+    assert way[way.len() - 1] == (Tile { x: 100, z: 110 })
+}
+
+test "coordinates from outside the world are answered, not trapped" {
+    let c = Collision.new()
+    let finder = PathFinder.new()
+    let edge = [-2147483648i32, -1, 0, 16383, 16384, 2147483647]
+    for x in edge {
+        for z in edge {
+            c.allocate(x, z, -7)
+            assert c.is_allocated(x, z, 1)
+            let there = Target { x, z, width: 255, height: 255, shape: 10 }
+            let _ = finder.find(c, 1, 5, 5, 1, there, true, 0, .Normal)
+            let _ = finder.find(c, 1, x, z, 3, Target { x: 5, z: 5 }, true, 9, .Normal)
+        }
+    }
+}

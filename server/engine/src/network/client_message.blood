@@ -1,0 +1,257 @@
+namespace engine
+
+/// How long a packet's body is: fixed, or given by a length of one or two bytes before it.
+@derive(Copy, Eq, Show)
+pub enum PacketSize { Fixed(u64), Byte, Short }
+
+/// Which budget a client packet counts against. A tick stops reading a client's packets once one
+/// budget is spent, and goes on from there on the next tick.
+@derive(Copy, Eq, Show)
+pub enum ClientCategory { Client, User, Restricted }
+
+pub fn ClientCategory.limit(c: ClientCategory) -> u64 {
+    match c {
+        .Client => 20
+        .User => 5
+        .Restricted => 2
+    }
+}
+
+/// The body size of the client packet `opcode`, or `.None` when clients have no such packet.
+pub fn client_packet_size(opcode: u8) -> Option<PacketSize> {
+    let size: u64 = match opcode {
+        // Text or moves of any length: market search, mouse moves, two anti-cheat probes, the three
+        // walks, private and public messages, commands.
+        243 | 229 | 130 | 154 | 67 | 236 | 107 | 34 | 156 | 234 => return .Some(.Byte)
+        // No timeout, idle, two anti-cheat probes, closing the main window, map built.
+        181 | 145 | 85 | 232 | 93 | 214 => 0
+        // Focus, four anti-cheat probes, two more, tutorial tab.
+        149 | 49 | 46 | 168 | 125 | 137 | 255 | 146 => 1
+        // Two anti-cheat probes, npc options, player options, buttons.
+        81 | 73 | 252 | 21 | 178 | 30 | 247 | 220 | 51 | 13 | 189 | 69 | 86 | 166 => 2
+        // An anti-cheat probe, the chat modes.
+        88 | 161 => 3
+        // Mouse clicks, the camera, anti-cheat probes, spells on npcs and players, a typed number.
+        224 | 193 | 195 | 122 | 133 | 108 | 138 | 180 => 4
+        // Options on ground items, locs, held items and window items.
+        97 | 4 | 110 | 147 | 22 | 10 | 45 | 196 | 53 | 126 | 76 | 177 | 40 | 191 | 79 | 44 | 111 | 124 | 248 | 227 => 6
+        253 => 7
+        // Spells on ground items, locs and held items, items on npcs and players, the friend lists.
+        241 | 218 | 112 | 160 | 16 | 251 | 192 | 203 | 235 => 8
+        94 => 10
+        // Items on ground items, locs and held items.
+        55 | 184 | 200 => 12
+        27 => 13
+        _ => return .None
+    }
+    .Some(.Fixed(size))
+}
+
+/// The item a player uses on something: its id, and the slot and component it lies in.
+@derive(Copy, Eq, Show)
+pub struct HeldItem {
+    pub obj: i32
+    pub slot: i32
+    pub com: i32
+}
+
+/// What a client asks for. An `op` is the option chosen, from 1 to 5.
+@derive(Eq, Show)
+pub enum ClientMessage {
+    ChatSetMode { public_chat: i32, private_chat: i32, trade_duel: i32 }
+    Cheat { input: str }
+    CloseModal
+    AppletFocus { focus: i32 }
+    CameraPosition { pitch: i32, yaw: i32 }
+    MouseClick { info: u32 }
+    MouseMove { data: Vec<u8> }
+    FriendAdd { name: i64 }
+    FriendDel { name: i64 }
+    IgnoreAdd { name: i64 }
+    IgnoreDel { name: i64 }
+    /// A body part of -1 is not worn.
+    SaveDesign { gender: i32, idkit: Vec<i32>, colour: Vec<i32> }
+    IdleTimer
+    IfButton { com: i32 }
+    InvButton { op: i32, item: HeldItem }
+    InvButtonD { com: i32, slot: i32, target_slot: i32, mode: i32 }
+    MarketSearch { query: str, item: i32 }
+    /// `input` is packed text.
+    MessagePrivate { name: i64, input: Vec<u8> }
+    MessagePublic { input: Vec<u8>, colour: i32, effect: i32 }
+    /// The first step is where the walk starts. `op_click` walks belong to a click on something.
+    MoveClick { path: Vec<routefinder.Tile>, ctrl_held: i32, op_click: bool }
+    OpHeld { op: i32, item: HeldItem }
+    OpHeldT { item: HeldItem, spell_com: i32 }
+    OpHeldU { item: HeldItem, used: HeldItem }
+    OpLoc { op: i32, x: i32, z: i32, loc: i32 }
+    OpLocT { x: i32, z: i32, loc: i32, spell_com: i32 }
+    OpLocU { x: i32, z: i32, loc: i32, used: HeldItem }
+    OpNpc { op: i32, slot: i32 }
+    OpNpcT { slot: i32, spell_com: i32 }
+    OpNpcU { slot: i32, used: HeldItem }
+    OpObj { op: i32, x: i32, z: i32, obj: i32 }
+    OpObjT { x: i32, z: i32, obj: i32, spell_com: i32 }
+    OpObjU { x: i32, z: i32, obj: i32, used: HeldItem }
+    OpPlayer { op: i32, slot: i32 }
+    OpPlayerT { slot: i32, spell_com: i32 }
+    OpPlayerU { slot: i32, used: HeldItem }
+    ReportAbuse { offender: i64, reason: i32, moderator_mute: bool }
+    ResumeCountDialog { input: i32 }
+    ResumePauseButton
+    TutClickSide { tab: i32 }
+}
+
+pub fn ClientMessage.category(m: ClientMessage) -> ClientCategory {
+    match m {
+        .AppletFocus { .. } | .CameraPosition { .. } | .MouseClick { .. } | .MouseMove { .. } | .IdleTimer => .Client
+        _ => .User
+    }
+}
+
+/// The option numbers of the opcodes in `ops`, which list options 1 to 5.
+priv fn option_of(opcode: u8, ops: [u8; 5]) -> i32 {
+    for i in 0..ops.len { if ops[i] == opcode { return i.to_i32() + 1 } }
+    0
+}
+
+priv fn held(mut p: rsio.Packet) -> HeldItem {
+    let obj = p.g2()
+    let slot = p.g2()
+    HeldItem { obj, slot, com: p.g2() }
+}
+
+/// Reads the body of the client packet `opcode`, or gives `.None` for a packet the server ignores.
+/// Fields missing from a short body read as zero.
+pub fn ClientMessage.decode(opcode: u8, move body: Vec<u8>) -> Option<ClientMessage> {
+    let p = rsio.Packet.from_vec(move body)
+    let message: ClientMessage = match opcode {
+        161 => {
+            let public_chat = p.g1()
+            let private_chat = p.g1()
+            .ChatSetMode { public_chat, private_chat, trade_duel: p.g1() }
+        }
+        34 => .Cheat { input: p.gjstr() }
+        93 => .CloseModal
+        149 => .AppletFocus { focus: p.g1() }
+        193 => {
+            let pitch = p.g2()
+            .CameraPosition { pitch, yaw: p.g2() }
+        }
+        224 => .MouseClick { info: p.g4() }
+        229 => .MouseMove { data: rest(mut p) }
+        235 => .FriendAdd { name: p.g8() }
+        203 => .FriendDel { name: p.g8() }
+        192 => .IgnoreAdd { name: p.g8() }
+        251 => .IgnoreDel { name: p.g8() }
+        27 => {
+            let gender = p.g1()
+            let idkit: Vec<i32> = []
+            for _ in 0..7 {
+                let kit = p.g1()
+                idkit.push(if kit == 255 { -1 } else { kit })
+            }
+            let colour: Vec<i32> = []
+            for _ in 0..5 { colour.push(p.g1()) }
+            .SaveDesign { gender, idkit, colour }
+        }
+        145 => .IdleTimer
+        86 => .IfButton { com: p.g2() }
+        44 | 111 | 124 | 248 | 227 => .InvButton { op: option_of(opcode, [44, 111, 124, 248, 227]), item: held(mut p) }
+        253 => {
+            let com = p.g2()
+            let slot = p.g2()
+            let target_slot = p.g2()
+            .InvButtonD { com, slot, target_slot, mode: p.g1() }
+        }
+        243 => {
+            let query = p.gjstr()
+            .MarketSearch { query, item: p.g2() }
+        }
+        107 => {
+            let name = p.g8()
+            .MessagePrivate { name, input: rest(mut p) }
+        }
+        156 => {
+            let colour = p.g1()
+            let effect = p.g1()
+            .MessagePublic { input: rest(mut p), colour, effect }
+        }
+        234 | 67 | 236 => move_click(opcode, mut p)
+        76 | 177 | 40 | 191 | 79 => .OpHeld { op: option_of(opcode, [76, 177, 40, 191, 79]), item: held(mut p) }
+        112 => {
+            let item = held(mut p)
+            .OpHeldT { item, spell_com: p.g2() }
+        }
+        200 => {
+            let item = held(mut p)
+            .OpHeldU { item, used: held(mut p) }
+        }
+        220 | 51 | 13 | 189 | 69 => .OpPlayer { op: option_of(opcode, [220, 51, 13, 189, 69]), slot: p.g2() }
+        138 => {
+            let slot = p.g2()
+            .OpPlayerT { slot, spell_com: p.g2() }
+        }
+        16 => {
+            let slot = p.g2()
+            .OpPlayerU { slot, used: held(mut p) }
+        }
+        252 | 21 | 178 | 30 | 247 => .OpNpc { op: option_of(opcode, [252, 21, 178, 30, 247]), slot: p.g2() }
+        108 => {
+            let slot = p.g2()
+            .OpNpcT { slot, spell_com: p.g2() }
+        }
+        160 => {
+            let slot = p.g2()
+            .OpNpcU { slot, used: held(mut p) }
+        }
+        10 | 45 | 196 | 53 | 126 | 218 | 184 | 97 | 4 | 110 | 147 | 22 | 241 | 55 => at_tile(opcode, mut p)
+        94 => {
+            let offender = p.g8()
+            let reason = p.g1()
+            .ReportAbuse { offender, reason, moderator_mute: p.gbool() }
+        }
+        180 => {
+            let input = p.g4s()
+            .ResumeCountDialog { input: if input < 0 { 0 } else { input } }
+        }
+        166 => .ResumePauseButton
+        146 => .TutClickSide { tab: p.g1() }
+        _ => return .None
+    }
+    .Some(message)
+}
+
+priv fn rest(mut p: rsio.Packet) -> Vec<u8> {
+    let n = p.available()
+    p.gdata(n)
+}
+
+/// Options, spells and items on locs and ground items, whose bodies all start with the tile and id.
+priv fn at_tile(opcode: u8, mut p: rsio.Packet) -> ClientMessage {
+    let x = p.g2()
+    let z = p.g2()
+    let id = p.g2()
+    match opcode {
+        218 => .OpLocT { x, z, loc: id, spell_com: p.g2() }
+        184 => .OpLocU { x, z, loc: id, used: held(mut p) }
+        241 => .OpObjT { x, z, obj: id, spell_com: p.g2() }
+        55 => .OpObjU { x, z, obj: id, used: held(mut p) }
+        97 | 4 | 110 | 147 | 22 => .OpObj { op: option_of(opcode, [97, 4, 110, 147, 22]), x, z, obj: id }
+        _ => .OpLoc { op: option_of(opcode, [10, 45, 196, 53, 126]), x, z, loc: id }
+    }
+}
+
+priv fn move_click(opcode: u8, mut p: rsio.Packet) -> ClientMessage {
+    let ctrl_held = p.g1()
+    let x = p.g2()
+    let z = p.g2()
+    // A click on the minimap ends with 14 bytes about the camera and the click.
+    let tail: u64 = if opcode == 236 { 14 } else { 0 }
+    let path: Vec<routefinder.Tile> = [routefinder.Tile { x, z }]
+    while path.len() < 25 && p.available() >= tail + 2 {
+        let dx = p.g1b()
+        path.push(routefinder.Tile { x: x + dx, z: z + p.g1b() })
+    }
+    .MoveClick { path, ctrl_held, op_click: opcode == 67 }
+}

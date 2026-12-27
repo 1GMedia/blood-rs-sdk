@@ -1,0 +1,59 @@
+namespace routefinder
+
+/// Whether something `size` tiles wide with its south-west corner at `x`, `z` can take one step.
+///
+/// `extra` holds flags that stop it besides walls and locs, such as `flag.NPC`. A step of nothing
+/// or of more than one tile is never possible.
+@overflow(wrap)
+pub fn Collision.can_step(c: Collision, level: i32, x: i32, z: i32, dx: i32, dz: i32, size: i32, extra: u32, terrain: Terrain) -> bool {
+    if dx < -1 || dx > 1 || dz < -1 || dz > 1 || (dx == 0 && dz == 0) { return false }
+    let w = Walker { terrain, level, extra }
+    if size == 1 {
+        if !open(c, w, x + dx, z + dz, ENTER[place(dx, dz)]) { return false }
+        // A diagonal step also squeezes past both tiles beside it.
+        return dx == 0 || dz == 0 || (open(c, w, x + dx, z, ENTER[place(dx, 0)]) && open(c, w, x, z + dz, ENTER[place(0, dz)]))
+    }
+    // The column and row that the step moves into, just outside the edge it crosses.
+    let column = if dx > 0 { x + size } else { x - 1 }
+    let row = if dz > 0 { z + size } else { z - 1 }
+    if dx == 0 {
+        for i in 1..size - 1 { if !open(c, w, x + i, row, SWEEP[place(0, dz)]) { return false } }
+        return open(c, w, x, row, ENTER[place(-1, dz)]) && open(c, w, x + size - 1, row, ENTER[place(1, dz)])
+    }
+    if dz == 0 {
+        for i in 1..size - 1 { if !open(c, w, column, z + i, SWEEP[place(dx, 0)]) { return false } }
+        return open(c, w, column, z, ENTER[place(dx, -1)]) && open(c, w, column, z + size - 1, ENTER[place(dx, 1)])
+    }
+    if !open(c, w, column, row, ENTER[place(dx, dz)]) { return false }
+    let from_x = if dx > 0 { x + 1 } else { x }
+    let from_z = if dz > 0 { z + 1 } else { z }
+    for i in 0..size - 1 {
+        if !open(c, w, column, from_z + i, SWEEP[place(dx, 0)]) || !open(c, w, from_x + i, row, SWEEP[place(0, dz)]) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Walker {
+    terrain: Terrain
+    level: i32
+    extra: u32
+}
+
+priv fn open(c: Collision, w: Walker, x: i32, z: i32, block: u32) -> bool { w.terrain.can_enter(c.get(x, z, w.level), block | w.extra) }
+
+/// The place of a direction in the tables below, which run from the south west by rows.
+priv fn place(dx: i32, dz: i32) -> u64 { ((dz + 1) * 3 + dx + 1).to_u64() }
+
+/// What stops a one-tile walker, or a corner of a larger one, entering a tile in each direction.
+priv const ENTER: [u32; 9] = [
+    routefinder.flag.BLOCK_SOUTH_WEST, routefinder.flag.BLOCK_SOUTH, routefinder.flag.BLOCK_SOUTH_EAST,
+    routefinder.flag.BLOCK_WEST, 0, routefinder.flag.BLOCK_EAST,
+    routefinder.flag.BLOCK_NORTH_WEST, routefinder.flag.BLOCK_NORTH, routefinder.flag.BLOCK_NORTH_EAST,
+]
+/// What stops the rest of a larger walker's edge, which slides along the tile as well.
+priv const SWEEP: [u32; 9] = [
+    0, routefinder.flag.BLOCK_NORTH_EAST_AND_WEST, 0,
+    routefinder.flag.BLOCK_NORTH_AND_SOUTH_EAST, 0, routefinder.flag.BLOCK_NORTH_AND_SOUTH_WEST,
+    0, routefinder.flag.BLOCK_SOUTH_EAST_AND_WEST, 0,
+]

@@ -1,0 +1,100 @@
+namespace routefinder
+
+@derive(Copy, Eq, Show)
+pub struct Tile {
+    pub x: i32
+    pub z: i32
+}
+
+/// A tile as paths hold it, wrapped to the 16384 by 16384 world.
+priv fn tile_at(x: i32, z: i32) -> Tile { Tile { x: x & 0x3fff, z: z & 0x3fff } }
+
+/// The tiles something stands on: its south-west corner and its size.
+@derive(Copy)
+pub struct Area {
+    pub x: i32
+    pub z: i32
+    pub width: i32 = 1
+    pub height: i32 = 1
+}
+
+/// Whether a missile can fly from `from` to `to`. `extra` holds more flags that stop it.
+pub fn Collision.has_sight(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> bool {
+    walk_line(c, level, from, to, extra, true) { _ => {} }
+}
+
+/// Whether something can walk in a straight line from `from` to `to`.
+pub fn Collision.has_walk(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> bool {
+    walk_line(c, level, from, to, extra, false) { _ => {} }
+}
+
+/// The tiles a missile crosses from `from` to `to`, without the first. Empty when something stops it.
+pub fn Collision.sight_line(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> Vec<Tile> {
+    line_tiles(c, level, from, to, extra, true)
+}
+
+/// The tiles of a straight walk from `from` to `to`, without the first. Empty when it is blocked.
+pub fn Collision.walk_tiles(c: Collision, level: i32, from: Area, to: Area, extra: u32) -> Vec<Tile> {
+    line_tiles(c, level, from, to, extra, false)
+}
+
+priv fn line_tiles(c: Collision, level: i32, from: Area, to: Area, extra: u32, sight: bool) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    if walk_line(c, level, from, to, extra, sight, { t => out.push(t) }) { out } else { [] }
+}
+
+/// The place in `a..a + size` nearest to `b`.
+@overflow(wrap)
+priv fn nearest(a: i32, b: i32, size: i32) -> i32 {
+    if a >= b { a } else if a + size - 1 <= b { a + size - 1 } else { b }
+}
+
+/// Steps along the longer axis of the line, with the other in 16.16 fixed point, and visits each
+/// tile it enters. False as soon as one is blocked.
+@overflow(wrap)
+priv fn walk_line(c: Collision, level: i32, from: Area, to: Area, extra: u32, sight: bool, visit: |Tile| -> ()) -> bool {
+    let start_x = nearest(from.x, to.x, from.width)
+    let start_z = nearest(from.z, to.z, from.height)
+    let end_x = nearest(to.x, from.x, to.width)
+    let end_z = nearest(to.z, from.z, to.height)
+    if start_x == end_x && start_z == end_z { return true }
+    if sight && c.is_flagged(start_x, start_z, level, routefinder.flag.LOC | extra) { return false }
+
+    let delta_x = end_x - start_x
+    let delta_z = end_z - start_z
+    let base = extra | if sight { routefinder.flag.LOC_SIGHT } else { routefinder.flag.WALK_BLOCKED }
+    let shift: u32 = if sight { 9 } else { 0 }
+    let x_mask = base | (if delta_x >= 0 { routefinder.flag.WALL_WEST } else { routefinder.flag.WALL_EAST }) << shift
+    let z_mask = base | (if delta_z >= 0 { routefinder.flag.WALL_SOUTH } else { routefinder.flag.WALL_NORTH }) << shift
+    // A missile may enter the tile it is aimed at even when a loc fills it.
+    let forgiven = if sight { routefinder.flag.LOC_SIGHT | extra } else { 0 }
+
+    let along_x = delta_x.unsigned_abs() > delta_z.unsigned_abs()
+    let main = if along_x { start_x } else { start_z }
+    let main_end = if along_x { end_x } else { end_z }
+    let side_end = if along_x { end_z } else { end_x }
+    let main_delta = if along_x { delta_x } else { delta_z }
+    let side_delta = if along_x { delta_z } else { delta_x }
+    let main_mask = if along_x { x_mask } else { z_mask }
+    let side_mask = if along_x { z_mask } else { x_mask }
+    let step: i32 = if main_delta >= 0 { 1 } else { -1 }
+    let slope = (side_delta << 16) / (main_delta * step)
+    let scaled = ((if along_x { start_z } else { start_x }) << 16) + 0x8000 - (if side_delta >= 0 { 0 } else { 1 })
+    while main != main_end {
+        main += step
+        let side = scaled >> 16
+        scaled += slope
+        let next = scaled >> 16
+        let tile = if along_x { (main, side) } else { (side, main) }
+        let last = main == main_end && side == side_end
+        if last { main_mask = main_mask & ~forgiven }
+        if c.is_flagged(tile.0, tile.1, level, main_mask) { return false }
+        visit(tile_at(tile.0, tile.1))
+        if next == side { continue }
+        let turn = if along_x { (main, next) } else { (next, main) }
+        if main == main_end && next == side_end { side_mask = side_mask & ~forgiven }
+        if c.is_flagged(turn.0, turn.1, level, side_mask) { return false }
+        visit(tile_at(turn.0, turn.1))
+    }
+    true
+}
