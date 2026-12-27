@@ -255,7 +255,8 @@ variables and messages.
 
 - `web` runs the public site, the live connections and the management port in one process. The original
   passed everything through a worker thread over loopback, which it called "WebTransport". That was HTTP
-  and WebSocket, never HTTP/3, and no client opens a browser WebTransport session, so nothing is lost.
+  and WebSocket, never HTTP/3, and no client opens a browser WebTransport session, so nothing is lost. The
+  variable `WEB_TRANSPORT_WORKER`, which turned the worker off, does nothing now.
 - `web` draws `/market` on the server. An item or list is chosen by query (`?item=1511&range=30`), not by
   `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, and shows
   times in UTC, since only a script can tell the reader's own zone. A chart gives the figures of the nearest
@@ -367,6 +368,8 @@ variables and messages.
   original's. The messages are the same.
 - `gateway` records the address of IPv4 clients only.
 - `gateway` memory samples have no JavaScript heap, thread or worker fields.
+- `gateway` starts in the root of the repository, so its `.env` is the one there. The original started in
+  `server/gateway`.
 - `gateway` needs an `http://` address in `ENGINE_MANAGEMENT_URL`. It waits for the name server when it
   looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
 - `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always

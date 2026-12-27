@@ -128,7 +128,7 @@ The interactive menu provides options to:
 | `blood run app.game.main -- pack` | Pack the content that changed |
 | `blood run app.services.main -- login` | Start one server of its own: `login`, `friend`, `logger` or `hiscores` |
 | `blood run packer.main -- build` | Pack game content |
-| `blood run packer.main -- clean` | Clean build artifacts |
+| `blood run packer.main -- clean` | Delete the packed game, and the files in `data/symbols` that editors use. `git checkout data/symbols` brings those back |
 | `blood run setup.main` | Configure server environment |
 | `blood run packer.admin.main` | List what an operator can do to players, databases and keys |
 
