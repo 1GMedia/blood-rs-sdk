@@ -1,0 +1,76 @@
+/// Splitting chat so that the client never cuts a message short.
+namespace sdk
+
+/// Chat packets start with a one-byte length, so the packed text can't pass this many half bytes.
+/// Text full of digits reaches it well before the server's character limit.
+const MAX_PACKED_NIBBLES: u64 = 480
+
+/// The room some text takes in a chat packet.
+@derive(Copy)
+struct ChatCost {
+    /// UTF-16 units, which is how the client counts characters.
+    chars: u64 = 0
+    nibbles: u64 = 0
+}
+
+priv fn ChatCost.with(a: ChatCost, c: u32) -> ChatCost {
+    // The 13 letters the client packs in half a byte. Everything else takes a whole one.
+    let common = c < 128 && " etaoihnsrdluETAOIHNSRDLU".contains(std.text.from_scalar(c))
+    ChatCost {
+        chars: a.chars + (if c > 0xffff { 2 } else { 1 })
+        nibbles: a.nibbles + (if common { 1 } else { 2 })
+    }
+}
+
+priv fn ChatCost.fits(a: ChatCost, max_length: u64) -> bool {
+    a.chars <= max_length && a.nibbles <= sdk.MAX_PACKED_NIBBLES
+}
+
+/// Splits `text` between words into messages that each fit in one chat packet of at most
+/// `max_length` characters. A word too long for one message is cut. Nothing is dropped.
+pub fn chunk_message(text: str, max_length: u64) -> Vec<str> {
+    let chunks: Vec<str> = []
+    let current = ""
+    let cost = ChatCost {}
+    let word = ""
+    let word_cost = ChatCost {}
+    // True once part of the current word has been sent on its own.
+    let cut = false
+    for c in "$text ".chars() {
+        if std.text.is_whitespace(std.text.Char(c)) {
+            if word.is_empty() { continue }
+            let joined = ChatCost {
+                chars: cost.chars + 1 + word_cost.chars
+                nibbles: cost.nibbles + 1 + word_cost.nibbles
+            }
+            if !cut && !current.is_empty() && joined.fits(max_length) {
+                current.push(" ")
+                current.push(word)
+                cost = joined
+            } else {
+                if !current.is_empty() { chunks.push(current) }
+                current = word
+                cost = word_cost
+                // The rest of a cut word stands alone, so the next word starts a new message.
+                if cut { chunks.push(current); current = ""; cost = ChatCost {} }
+            }
+            word = ""
+            word_cost = ChatCost {}
+            cut = false
+            continue
+        }
+        let longer = word_cost.with(c)
+        if !longer.fits(max_length) && !word.is_empty() {
+            if !current.is_empty() { chunks.push(current); current = ""; cost = ChatCost {} }
+            chunks.push(word)
+            word = ""
+            word_cost = ChatCost.with(ChatCost {}, c)
+            cut = true
+        } else {
+            word_cost = longer
+        }
+        word.push_scalar(c)
+    }
+    if !current.is_empty() { chunks.push(current) }
+    chunks
+}

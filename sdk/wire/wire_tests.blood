@@ -1,0 +1,116 @@
+/// The JSON here was captured from the TypeScript client, gateway and engine.
+namespace sdk
+
+/// Checks that each text decodes as a `T` that encodes back to the same bytes.
+priv fn round_trip<T: std.Json>(texts: Vec<str>) fails { std.json.Bad } {
+    for text in texts { assert std.json.encode(std.json.decode<T>(text)?) == text }
+}
+
+test "a state from before login" {
+    let s = std.json.decode<WorldState>(r#"{"tick":0,"player":null,"inGame":false,"ge":null}"#)?
+    assert s.player.is_none() && !s.in_game && s.interface.interface_id == -1 && s.trade.is_none()
+}
+
+test "unknown fields are skipped and wrong types refused" {
+    assert std.json.decode<WorldState>(r#"{"tick":3,"later":{"a":[1]}}"#)?.tick == 3
+    for bad in [r#"{"tick":"3"}"#, r#"{"tick":1.5}"#, r#"{"tick":99999999999}"#, r#"{"inventory":null}"#, "[]", "{"] {
+        assert (try { std.json.decode<WorldState>(bad)?; false } catch { std.json.Bad {..} => true })
+    }
+}
+
+test "player and scene JSON is unchanged" {
+    round_trip<PlayerState>([
+        r#"{"name":"Wire1","combatLevel":3,"hp":10,"maxHp":10,"x":6976,"z":6464,"worldX":3094,"worldZ":3106,"level":0,"runEnergy":100,"runWeight":0,"animId":-1,"spotanimId":-1,"combat":{"inCombat":false,"targetIndex":-1,"targetType":"none","lastDamageTick":-1},"isDead":false,"lifeId":1,"respawnCount":0,"lastDeathTick":null}"#,
+    ])?
+    round_trip<NearbyNpc>([
+        r#"{"kind":"npc","id":945,"index":4294,"name":"RuneScape Guide","combatLevel":0,"x":3094,"z":3107,"tileX":3094,"tileZ":3107,"size":1,"distance":1,"hp":null,"maxHp":null,"healthPercent":null,"targetIndex":-1,"inCombat":false,"lastCombatTick":null,"animId":-1,"spotanimId":-1,"optionsWithIndex":[{"text":"Talk-to","opIndex":1}],"options":["Talk-to"],"reachable":true}"#,
+    ])?
+    round_trip<NearbyPlayer>([
+        r#"{"kind":"player","index":2,"name":"Bob","combatLevel":3,"x":3,"z":4,"distance":1,"combatTargetType":"none","combatTargetIndex":-1,"inCombat":false,"animId":-1,"spotanimId":-1,"weaponId":null,"weaponName":"Unarmed","headicons":0,"hp":null,"maxHp":null}"#,
+    ])?
+    round_trip<GroundItem>([
+        r#"{"id":995,"name":"Coins","count":25,"x":3222,"z":3218,"distance":2,"reachable":false}"#,
+    ])?
+    round_trip<GameMessage>([
+        r#"{"type":0,"text":"Welcome to RuneScape.","sender":"","tick":1,"observationId":2,"fromSelf":false}"#,
+    ])?
+    round_trip<CombatEvent>([
+        r#"{"tick":9,"type":"damage_taken","damage":1,"sourceType":"npc","sourceIndex":40,"targetType":"player","targetIndex":-1}"#,
+        r#"{"tick":9,"observationId":4,"type":"damage_dealt","damage":2,"sourceType":"player","sourceIndex":-1,"targetType":"other_player","targetIndex":7}"#,
+    ])?
+}
+
+test "interface JSON is unchanged" {
+    round_trip<DialogState>([
+        r#"{"isOpen":false,"options":[],"isWaiting":false,"allComponents":[]}"#,
+        r#"{"isOpen":true,"options":[{"index":1,"text":"Yes","componentId":2461,"buttonType":1}],"isWaiting":false,"pageId":"2459:1","allComponents":[{"id":1,"type":4,"buttonType":1,"option":"Ok","text":"Yes"}]}"#,
+    ])?
+    round_trip<ShopState>([
+        r#"{"isOpen":true,"title":"General Store","shopItems":[{"slot":0,"id":1931,"name":"Pot","count":5,"baseCost":1,"buyPrice":1,"sellPrice":0}],"playerItems":[],"shopConfig":{"buyMultiplier":400,"sellMultiplier":1300,"haggle":10}}"#,
+    ])?
+    round_trip<TradeState>([
+        r#"{"isOpen":false,"screen":null,"partner":null,"myOffer":[],"theirOffer":[],"myAccepted":false,"partnerAccepted":false}"#,
+        r#"{"isOpen":true,"screen":"confirm","partner":"Bob","myOffer":[{"slot":0,"id":995,"name":"Coins","count":5}],"theirOffer":[],"myAccepted":true,"partnerAccepted":false}"#,
+    ])?
+    round_trip<GeState>([
+        r#"{"isOpen":true,"session":1,"revision":2,"actionRevision":3,"screen":"offer","offers":[{"id":8,"slot":0,"item":1511,"name":"Logs","side":"sell","quantity":10,"price":4,"remaining":4,"filled":6,"state":"open","items":0,"coins":24,"gross":24,"tax":0}],"selectedOffer":8,"draft":null,"search":null,"input":"price","controls":{"collect":30401},"notice":"","error":null,"receipt":{"token":5,"kind":"place","offerId":8}}"#,
+    ])?
+}
+
+test "action JSON is unchanged" {
+    round_trip<Action>([
+        r#"{"type":"none","reason":"SDK"}"#,
+        r#"{"type":"wait","reason":"SDK","ticks":2}"#,
+        r#"{"type":"interactPlayer","playerIndex":2,"optionIndex":2,"approach":false,"reason":"SDK"}"#,
+        r#"{"type":"clickDialogOption","optionIndex":0,"reason":"SDK"}"#,
+        r#"{"type":"clickDialogOption","optionIndex":1,"reason":"SDK","guard":{"pageId":"2459:1","componentId":2461}}"#,
+        r#"{"type":"useInventoryItem","slot":3,"optionIndex":1,"reason":"SDK"}"#,
+        r#"{"type":"setSpecialAttack","on":true,"reason":"SDK"}"#,
+        r#"{"type":"searchGE","query":"logs","reason":"SDK"}"#,
+        r#"{"type":"walkTo","x":3222,"z":3218,"running":true,"reason":"SDK"}"#,
+        r#"{"type":"scanNearbyLocs","reason":"SDK"}"#,
+        r#"{"type":"spellOnGroundItem","x":1,"z":2,"itemId":3,"spellComponent":4,"reason":"SDK"}"#,
+    ])?
+    assert (try { std.json.decode<Action>(r#"{"type":"formatDisk"}"#)?; false } catch { std.json.Bad {..} => true })
+}
+
+test "action results carry any data" {
+    round_trip<ActionResult>([
+        r#"{"success":true,"message":"Said: Hi","data":{"sent":true,"finalText":"Hi"}}"#,
+        r#"{"success":true,"message":"Character design accepted","phase":"dispatch"}"#,
+        r#"{"success":false,"message":"Failed to interact with NPC: target_not_found","reason":"target_not_found","phase":"validation"}"#,
+    ])?
+}
+
+test "messages pass the state on unread" {
+    let text = r#"{"type":"state","state":{"tick":1,"future":[1, 2.5]}}"#
+    let m = std.json.decode<BotClientMessage>(text)?
+    assert m.state == r#"{"tick":1,"future":[1, 2.5]}"# && sdk.has_json(m.state)
+    assert std.json.encode(SyncToSdkMessage { kind: "sdk_state", state: m.state, state_received_at: .Some(5) })
+        == r#"{"type":"sdk_state","state":{"tick":1,"future":[1, 2.5]},"stateReceivedAt":5}"#
+    assert !sdk.has_json(std.json.decode<BotClientMessage>(r#"{"type":"state","state":null}"#)?.state)
+    assert !sdk.has_json(std.json.decode<BotClientMessage>(r#"{"type":"state"}"#)?.state)
+}
+
+test "gateway messages are unchanged" {
+    round_trip<SyncToSdkMessage>([
+        r#"{"type":"sdk_connected","success":true,"mode":"control","otherControllers":0,"maxMessageLength":400}"#,
+        r#"{"type":"sdk_action_result","actionId":"a1","result":{"success":true,"message":"ok","phase":"dispatch"}}"#,
+        r#"{"type":"sdk_error","error":"Bot not connected"}"#,
+    ])?
+    round_trip<SdkMessage>([
+        r#"{"type":"sdk_connect","username":"wire1","password":"p","clientId":"c","mode":"observe"}"#,
+        r#"{"type":"sdk_action","username":"wire1","actionId":"a1","action":{"type":"closeModal","reason":"SDK"},"actionTimeoutMs":5000}"#,
+    ])?
+    round_trip<BotStatus>([
+        r#"{"status":"active","inGame":true,"stateAge":75,"maxMessageLength":400,"controllers":[],"observers":["x"],"player":{"name":"Wire1","worldX":3094,"worldZ":3106}}"#,
+        r#"{"status":"dead","inGame":false,"stateAge":null,"maxMessageLength":null,"controllers":[],"observers":[],"player":null}"#,
+    ])?
+}
+
+test "prayers by name" {
+    assert Prayer.from_name("Protect from melee") == .Some(.ProtectFromMelee)
+    assert Prayer.from_name("fly").is_none()
+    assert Prayer.ThickSkin.level() == 1 && Prayer.ProtectFromMagic.level() == 37 && Prayer.ProtectFromMelee.level() == 43
+    for i in 0..sdk.PRAYERS.len() { assert sdk.PRAYERS[i].index() == i.to_i32() }
+}

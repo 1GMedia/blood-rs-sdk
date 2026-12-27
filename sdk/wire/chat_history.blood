@@ -1,0 +1,60 @@
+namespace sdk
+
+/// How many messages a `ChatHistory` keeps unless told otherwise.
+pub const CHAT_HISTORY_LIMIT: u64 = 500
+
+/// The chat seen so far.
+///
+/// Each state holds only the last 50 messages, which a busy scene replaces in under a minute. This
+/// merges the states into one list without duplicates.
+pub struct ChatHistory {
+    priv messages: Vec<GameMessage> = []
+    priv recorded: u64 = 0
+    priv limit: u64 = sdk.CHAT_HISTORY_LIMIT
+}
+
+/// A history that keeps the last `limit` messages.
+pub fn ChatHistory.new(limit: u64 = sdk.CHAT_HISTORY_LIMIT) -> ChatHistory { ChatHistory { limit } }
+
+/// Orders messages by the state that first showed them, or by tick for clients that don't say.
+priv fn chat_cursor(m: GameMessage) -> i64 { m.observation_id ?? m.tick.to_i64() }
+
+/// How many messages were ever recorded, including those no longer kept. `since` takes it.
+pub fn ChatHistory.seen(h: ChatHistory) -> u64 { h.recorded }
+
+/// Merges the messages of one state, oldest first, and returns the new ones.
+pub fn ChatHistory.record(mut h: ChatHistory, snapshot: Vec<GameMessage>) -> Vec<GameMessage> {
+    if snapshot.is_empty() { return [] }
+    let fresh: Vec<GameMessage> = []
+    let newest = h.messages.get_view(h.messages.len().saturating_sub(1)).map({ move m => chat_cursor(m) })
+    match newest {
+        // A lower cursor means that the client restarted, so nothing overlaps.
+        .Some(last) if chat_cursor(snapshot[snapshot.len() - 1]) >= last => {
+            // Several messages can share the last cursor. Skip as many as are already here.
+            let held: u64 = 0
+            let i = h.messages.len()
+            while i > 0 && chat_cursor(h.messages[i - 1]) == last { held += 1; i -= 1 }
+            for m in snapshot {
+                let cursor = chat_cursor(m)
+                if cursor < last { continue }
+                if cursor == last && held > 0 { held -= 1; continue }
+                fresh.push(m.clone())
+            }
+        }
+        _ => { fresh = snapshot.clone() }
+    }
+    h.recorded += fresh.len()
+    h.messages.append_cloned(fresh)
+    if h.messages.len() > h.limit { h.messages.drop_front(h.messages.len() - h.limit) }
+    fresh
+}
+
+/// Every message kept, oldest first.
+pub fn ChatHistory.all(h: ChatHistory) -> Vec<GameMessage> { h.messages.clone() }
+
+/// The messages recorded after `cursor`, which came from `seen`. Those no longer kept are missing.
+pub fn ChatHistory.since(h: ChatHistory, cursor: u64) -> Vec<GameMessage> {
+    let len = h.messages.len()
+    let missed = if cursor >= h.recorded { 0 } else { h.recorded - cursor }
+    h.messages.slice(if missed >= len { 0 } else { len - missed }, len)
+}
