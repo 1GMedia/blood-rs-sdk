@@ -280,6 +280,19 @@ priv fn Client.finish_social(mut c: Client) {
     }
 }
 
+/// The frame rate that `text` starts with: 50 without a number, and 0, which is as fast as it goes, for
+/// a negative one.
+priv fn wanted_fps(text: str) -> i32 {
+    let said = std.bytes.of_str(text.trim())
+    let negative = said.len() > 0 && said[0] == '-'
+    let fps: i32 = 0
+    for i in (if negative || said.len() > 0 && said[0] == '+' { 1u64 } else { 0u64 })..said.len() {
+        if said[i] < '0' || said[i] > '9' { break }
+        fps = min(fps * 10 + (said[i] - '0').to_i32(), 50)
+    }
+    if fps == 0 { 50 } else if negative { 0 } else { fps }
+}
+
 /// Sends a line typed into the chat box, or does what it commands.
 priv fn Client.submit_chat(mut c: Client, text: str) -> bool needs { webhost.Browser } {
     if c.staff_level == 2 {
@@ -288,15 +301,23 @@ priv fn Client.submit_chat(mut c: Client, text: str) -> bool needs { webhost.Bro
             return false
         }
         if text == "::prefetchmusic" { for i in 0..c.demand.count(2) { c.demand.prefetch_priority(MIDIS, i, 1) } }
-        if text == "::lag" { webhost.log("loop-cycle:${c.cast.cycle} draw-cycle:${c.draw_cycle} ptype:${c.ptype} psize:${c.psize} fps:${c.shell.fps}") }
+        if text == "::lag" {
+            webhost.log("============")
+            webhost.log("flame-cycle:${c.flames.cycle}")
+            webhost.log("od-cycle:${c.demand.cycle}")
+            webhost.log("loop-cycle:${c.cast.cycle}")
+            webhost.log("draw-cycle:${c.draw_cycle}")
+            webhost.log("ptype:${c.ptype}")
+            webhost.log("psize:${c.psize}")
+            c.shell.debug = true
+        }
     }
     if text == "::fpson" {
         c.show_fps = true
     } else if text == "::fpsoff" {
         c.show_fps = false
     } else if text.starts_with("::fps ") {
-        let fps = std.num.parse_u64(text[6..].trim()) ?? 50
-        c.shell.target_fps = if fps == 0 || fps > 50 { 50 } else { fps.to_i32() }
+        c.shell.target_fps = wanted_fps(text[6..])
     } else if text.starts_with("::") {
         c.send(OUT_CLIENT_CHEAT)
         c.out.p1(text.len().to_i32() - 1)

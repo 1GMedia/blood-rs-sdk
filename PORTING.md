@@ -68,6 +68,10 @@ reference output. Print reference values from the original code and put them in 
   JavaScript and gives it no access to the page, so this file lends it canvas, input, sockets, storage and
   audio. It holds no game logic. It replaces two workers of the original: files now download on the page's
   own thread, and one worker only keeps time.
+  No Blood test can run it, so its timer was checked by hand in Chromium, in place of `WorkerTimer.test.ts`.
+  Behind another tab, with nothing set against throttling, the game's timer kept waking about 100 times a
+  second while the page's own `setTimeout` fell to one. Without `Worker`, under a policy that forbids the
+  worker, and after the worker failed, waits still ended, on `setTimeout`.
 - `rscache` refuses a varp, varbit, varn or vars record with an unknown opcode. The original printed
   a line and read on from the wrong place.
 - `rscache` filters each chat message when asked. The original kept the last answer, because it
@@ -191,6 +195,8 @@ reference output. Print reference values from the original code and put them in 
   maps and no copies in `out/` itself, and it needs no minifier.
 - `client` reads a damaged cache file or packet as far as it goes. The original threw, and an error in a
   packet logged the player out. A packet about players or npcs that does not add up still logs out.
+- `::fpson` shows the module's memory as `Mem:` in every browser. The original showed the page's JavaScript
+  heap, which only Chrome tells and which does not hold the game any more.
 - `client` draws an item note's picture without a note inside it. No shipped item asks for that, and the
   original would never have returned.
 - `accounts` uses SQLite only: Blood has no MySQL client, so `DB_BACKEND=mysql` and the `db:*` and

@@ -32,7 +32,9 @@ pub fn Files.entry(f: Files, archive: i32, id: i32) -> Option<Vec<u8>> {
 /// Everything the client knows about things, with the models still to come.
 pub fn Files.library(f: Files, mut random: client.JavaRandom) -> client.Library needs { std.sys.Fs } fails { BadFiles } {
     let versions = f.jag("versionlist")?.read("model_version") catch { _ => fail BadFiles { why: "the version list has no models" } }
-    let lib = client.Library { kinds: client.Kinds.read(f.jag("config")?, true, mut random), files: client.ModelFiles.new(versions.data.len() / 2) }
+    let config = f.jag("config")?
+    let kinds = client.Kinds.read(config, true, mut random) catch { client.MissingFile { name } => fail BadFiles { why: "the config archive has no $name" } }
+    let lib = client.Library { kinds: move kinds, files: client.ModelFiles.new(versions.data.len() / 2) }
     let all = f.jag("versionlist")?.read("anim_version") catch { _ => fail BadFiles { why: "the version list has no animations" } }
     for id in 0..(all.data.len() / 2).to_i32() { if f.entry(2, id) is .Some(frames) { lib.frames.add(frames) } }
     lib
