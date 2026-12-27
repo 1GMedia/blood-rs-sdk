@@ -16,6 +16,8 @@ pub enum Halt {
     NotConnected { why: str }
     /// The time that `Bot.limit_time` or the script runner allowed is over.
     OutOfTime
+    /// The script itself gave up. `sdk` never raises this one.
+    Stopped { why: str }
 }
 
 /// One RuneScape character under control of this program.
@@ -44,6 +46,8 @@ pub struct Bot {
     priv authenticated: bool = false
     priv may_reconnect: bool = true
     priv reconnect_at: u64 = 0
+    /// When the connection was lost, as `Link.now`. `.None` while there is one.
+    priv lost_at: Option<u64> = .None
     priv handshake_end: u64 = 0
     priv last_error: str = ""
     priv next_id: u64 = 0
@@ -94,6 +98,8 @@ pub fn Bot.connect(mut b: Bot) needs { Link } fails { Halt } {
     if b.is_connected() { return }
     b.check_time()?
     b.may_reconnect = true
+    b.reconnect_attempt = 0
+    b.lost_at = .None
     b.connection = .Connecting
     if b.should_launch() {
         Link.log("[Bot] Opening the game in a browser...")
@@ -169,6 +175,7 @@ priv fn Bot.lost(mut b: Bot, why: str) needs { Link } {
         return
     }
     b.connection = .Reconnecting
+    if b.lost_at is .None { b.lost_at = .Some(Link.now()) }
     b.reconnect_attempt = b.reconnect_attempt.saturating_add(1)
     let doublings = std.num.min(b.reconnect_attempt - 1, 20)
     let delay = std.num.min(b.config.reconnect_base_delay.saturating_mul(1u64 << doublings), b.config.reconnect_max_delay)
@@ -181,6 +188,7 @@ pub fn Bot.disconnect(mut b: Bot) needs { Link } {
     b.may_reconnect = false
     b.authenticated = false
     b.reconnect_attempt = 0
+    b.lost_at = .None
     b.connection = .Disconnected
     Link.close()
 }
@@ -216,10 +224,26 @@ pub fn Bot.check_time(b: Bot) needs { Link } fails { Halt } {
 
 // --- Reading ---
 
+/// When to stop reconnecting, as `Link.now`.
+priv fn Bot.give_up_at(b: Bot) -> Option<u64> {
+    if !(b.connection is .Reconnecting) { return .None }
+    .Some(b.lost_at?.saturating_add(b.config.reconnect_limit?))
+}
+
 /// Reads one message, or waits until `end` for it. Keeps the connection going meanwhile.
 priv fn Bot.step(mut b: Bot, end: u64) -> Step needs { Link } fails { Halt } {
     b.check_time()?
     let until = std.num.min(end, b.time_limit ?? end)
+    let give_up = b.give_up_at()
+    if give_up is .Some(at) {
+        if Link.now() >= at {
+            Link.close()
+            b.authenticated = false
+            b.connection = .Disconnected
+            Link.log("[Bot] No connection again within ${b.config.reconnect_limit ?? 0}ms, giving up")
+        }
+        until = std.num.min(until, at)
+    }
     if b.connection is .Disconnected { fail .NotConnected { why: b.last_error.clone() } }
     if b.connection is .Reconnecting && !Link.is_open() {
         let now = Link.now()
@@ -227,7 +251,7 @@ priv fn Bot.step(mut b: Bot, end: u64) -> Step needs { Link } fails { Halt } {
             Link.sleep(std.num.min(b.reconnect_at, until).saturating_sub(now))
             return .Quiet
         }
-        b.dial(now + b.config.connect_timeout)
+        b.dial(std.num.min(now + b.config.connect_timeout, give_up ?? now + b.config.connect_timeout))
         return .Other
     }
     let waiting = !b.authenticated
@@ -256,6 +280,7 @@ priv fn Bot.take(mut b: Bot, text: str) -> Step needs { Link } {
                 b.authenticated = true
                 b.connection = .Connected
                 b.reconnect_attempt = 0
+                b.lost_at = .None
                 b.last_error = ""
             }
         }

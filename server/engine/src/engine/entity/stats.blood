@@ -1,0 +1,114 @@
+/// The skills, as `Player.stats` holds them.
+namespace engine.stat
+
+pub const ATTACK: u64 = 0
+pub const DEFENCE: u64 = 1
+pub const STRENGTH: u64 = 2
+pub const HITPOINTS: u64 = 3
+pub const RANGED: u64 = 4
+pub const PRAYER: u64 = 5
+pub const MAGIC: u64 = 6
+pub const AGILITY: u64 = 16
+pub const SLAYER: u64 = 18
+
+pub const NAMES: [str; 21] = [
+    "attack", "defence", "strength", "hitpoints", "ranged", "prayer", "magic", "cooking", "woodcutting", "fletching",
+    "fishing", "firemaking", "crafting", "smithing", "mining", "herblore", "agility", "thieving", "slayer", "stat19",
+    "runecraft",
+]
+
+/// Whether players can train it.
+pub fn is_enabled(stat: u64) -> bool { stat != 19 }
+
+/// Whether they can without being members.
+pub fn is_free(stat: u64) -> bool { stat < 9 || stat > 9 && stat < 15 || stat == 20 }
+
+namespace engine
+
+/// 2 billion tenths.
+priv const MOST_XP: i64 = 2_000_000_000
+
+/// Every so many levels in total are worth a line in the adventure log.
+priv const TOTAL_MILESTONE: i32 = 250
+
+/// The least experience, in tenths, for a level from 1 to 99.
+pub fn xp_of_level(level: i32) -> i32 { if level <= 1 { 0 } else { accounts.xp_of_level(std.num.min(level, 99)) } }
+
+pub fn Player.work_out_combat_level(p: Player) -> i32 {
+    let b = p.base_levels
+    let base = 0.25 * (b[engine.stat.DEFENCE] + b[engine.stat.HITPOINTS] + b[engine.stat.PRAYER] / 2).to_f64()
+    let melee = 0.325 * (b[engine.stat.ATTACK] + b[engine.stat.STRENGTH]).to_f64()
+    let ranged = 0.325 * (b[engine.stat.RANGED] / 2 + b[engine.stat.RANGED]).to_f64()
+    let magic = 0.325 * (b[engine.stat.MAGIC] / 2 + b[engine.stat.MAGIC]).to_f64()
+    std.f64.to_i32_sat(std.f64.floor(base + std.f64.max(melee, std.f64.max(ranged, magic))))
+}
+
+/// Shows others the player's combat level after a base level changed.
+priv fn Player.update_combat_level(mut p: Player) {
+    let level = p.work_out_combat_level()
+    if p.combat_level == level { return }
+    p.combat_level = level
+    p.build_appearance(p.appearance_inv)
+}
+
+/// Gives a player experience, in tenths, multiplied by the world's rate unless `multi` is false.
+/// Experience cannot be taken away.
+pub fn World.add_xp(mut w: World, d: GameData, p: u64, stat: u64, xp: i32, multi: bool) {
+    if stat >= STAT_COUNT || xp <= 0 { return }
+    let rate: i32 = if !multi { 1 } else if stat == engine.stat.SLAYER { d.config.node.slayer_xp_rate } else { d.config.node.xp_rate }
+    let total = std.num.clamp(w.players[p].stats[stat].to_i64() + xp.to_i64() * rate.to_i64(), 0, MOST_XP).to_i32()
+    let level = accounts.level_of_xp(total)
+    let before = w.players[p].base_levels[stat]
+    w.players[p].stats[stat] = total
+    // A boost or a drain stays as it is.
+    if w.players[p].levels[stat] == before { w.players[p].levels[stat] = level }
+    w.players[p].base_levels[stat] = level
+    if level > before { w.level_up(d, p, stat, before) }
+    w.players[p].update_combat_level()
+}
+
+priv fn World.level_up(mut w: World, d: GameData, p: u64, stat: u64, before: i32) {
+    let level = w.players[p].base_levels[stat]
+    w.players[p].level_playtime[stat] = w.players[p].playtime
+    w.players[p].level_playtime_ms[stat] = w.players[p].playtime_ms
+    w.players[p].level_relogs[stat] = w.players[p].relogs
+    if w.players[p].levels[stat] < before { w.players[p].levels[stat] += level - before }
+    w.players[p].change_stat(d.scripts, stat)
+
+    w.log_session(p, .Adventure, "Levelled up ${engine.stat.NAMES[stat]} from $before to $level")
+    let total = 0i32
+    let free_total = 0i32
+    for i in 0..STAT_COUNT {
+        if !engine.stat.is_enabled(i) { continue }
+        total += w.players[p].base_levels[i]
+        if engine.stat.is_free(i) { free_total += w.players[p].base_levels[i] }
+    }
+    let reached = total / TOTAL_MILESTONE
+    if reached > (total - (level - before)) / TOTAL_MILESTONE { w.log_session(p, .Adventure, "Reached total level ${reached * TOTAL_MILESTONE}") }
+    if total == 1980 { w.log_session(p, .Adventure, "Reached total level 1980 - you beat p2p!") }
+    if free_total == 1485 { w.log_session(p, .Adventure, "Reached total level 1485 - you beat f2p!") }
+
+    if d.scripts.by_trigger_only(engine.trigger.ADVANCESTAT, stat.to_i32(), -1) is .Some(script) { w.players[p].enqueue(script, .Engine, 0, []) }
+}
+
+/// Lets scripts know that a level is not what it was.
+pub fn Player.change_stat(mut p: Player, scripts: Scripts, stat: u64) {
+    if scripts.by_trigger(engine.trigger.CHANGESTAT, stat.to_i32(), -1) is .Some(script) { p.enqueue(script, .Engine, 0, []) }
+}
+
+/// Sets a skill to a level from 1 to 99, with the least experience for it.
+pub fn Player.set_level(mut p: Player, stat: u64, level: i32) {
+    if stat >= STAT_COUNT { return }
+    let n = std.num.clamp(level, 1, 99)
+    p.base_levels[stat] = n
+    p.levels[stat] = n
+    p.stats[stat] = xp_of_level(n)
+    p.update_combat_level()
+}
+
+/// Counts a tick of `ms` milliseconds as played.
+@overflow(wrap)
+pub fn Player.advance_playtime(mut p: Player, ms: i32) {
+    p.playtime += 1
+    p.playtime_ms += ms.to_i64()
+}

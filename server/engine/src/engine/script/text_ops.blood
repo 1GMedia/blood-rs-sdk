@@ -1,0 +1,158 @@
+// Script text counts in UTF-16 units, as the client does. Nearly all of it is ASCII, where a unit is
+// a byte.
+
+namespace engine
+
+priv fn units(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c: u32 in text.chars() {
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            out.push((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+/// The text of `units`, with U+FFFD for half a character.
+priv fn text_of_units(units: [u16]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < units.len() {
+        let c = units[i].to_u32()
+        i += 1
+        if c >= 0xd800 && c < 0xdc00 && i < units.len() && units[i].to_u32() & 0xfc00 == 0xdc00 {
+            let _ = out.push_scalar(0x10000 + ((c - 0xd800) << 10) + (units[i].to_u32() - 0xdc00))
+            i += 1
+        } else if c & 0xf800 == 0xd800 {
+            let _ = out.push_scalar(0xfffd)
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn text_length(text: str) -> i32 { if std.text.is_ascii(text) { text.len().to_i32() } else { units(text).len().to_i32() } }
+
+/// Negative, 0 or positive, as `a` sorts before, with or after `b`: the difference of the first
+/// units that differ, else that of the lengths.
+priv fn compare_text(a: str, b: str) -> i32 {
+    let x = units(a)
+    let y = units(b)
+    for i in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return x[i].to_i32() - y[i].to_i32() } }
+    x.len().to_i32() - y.len().to_i32()
+}
+
+/// The units from `from` to `to`, whichever way round, as far as there are any.
+priv fn text_between(text: str, from: i32, to: i32) -> str {
+    let all = units(text)
+    let a = std.num.min(std.num.max(from, 0).to_u64(), all.len())
+    let b = std.num.min(std.num.max(to, 0).to_u64(), all.len())
+    text_of_units(all.view_of()[std.num.min(a, b)..std.num.max(a, b)])
+}
+
+/// Where `part` first starts in `text`, or -1.
+priv fn index_of_text(text: str, part: str) -> i32 {
+    let .Some(at) = (try std.text.find(text, part)).ok() else { return -1 }
+    text_length(text[0..at])
+}
+
+/// Splits text into the pages of a chat window. It may start with `<p,NAME>`, the animation of the
+/// head beside it.
+priv fn split_pages(cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let (width, lines_per_page, font_id) = s.pop3()
+    let text = s.pop_text()
+    if font_id < 0 || font_id.to_u64() >= cache.fonts.len() { fail bad_type("Font", font_id) }
+    if lines_per_page <= 0 { fail ScriptFault { why: "A page needs at least one line. Input was $lines_per_page." } }
+    s.page_anim = -1
+    if text.starts_with("<p,") && (try std.text.find(text, ">")).ok() is .Some(end) {
+        s.page_anim = cache.mesanims.id_of(text[3..end])
+        text = text[end + 1..text.len()].clone()
+    }
+    s.pages.clear()
+    for line in cache.fonts[font_id.to_u64()].split(text, width) {
+        if s.pages.is_empty() || s.pages[s.pages.len() - 1].len() >= lines_per_page.to_u64() { s.pages.push([]) }
+        s.pages[s.pages.len() - 1].push(line.clone())
+    }
+}
+
+/// How many lines `page` has.
+priv fn ScriptState.lines_on(s: ScriptState, page: i32) -> i32 fails { ScriptFault } {
+    if page < 0 || page.to_u64() >= s.pages.len() { fail ScriptFault { why: "There is no page $page, only ${s.pages.len()}." } }
+    s.pages[page.to_u64()].len().to_i32()
+}
+
+/// Runs the text command `op`. False when it is none.
+priv fn run_text_op(cache: rscache.Cache, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    match op {
+        engine.op.APPEND_NUM => {
+            let text = s.pop_text()
+            s.push_text("$text${s.pop_int()}")
+        }
+        engine.op.APPEND => {
+            let (a, b) = s.pop_text2()
+            s.push_text("$a$b")
+        }
+        engine.op.APPEND_SIGNNUM => {
+            let text = s.pop_text()
+            let n = s.pop_int()
+            s.push_text(if n >= 0 { "$text+$n" } else { "$text$n" })
+        }
+        engine.op.LOWERCASE => s.push_text(std.text.lower(s.pop_text()))
+        engine.op.TOSTRING => s.push_text("${s.pop_int()}")
+        engine.op.COMPARE => {
+            let (a, b) = s.pop_text2()
+            s.push_int(compare_text(a, b))
+        }
+        engine.op.TEXT_SWITCH => {
+            let (a, b) = s.pop_text2()
+            s.push_text(if s.pop_int() == 1 { move a } else { move b })
+        }
+        engine.op.APPEND_CHAR => {
+            let text = s.pop_text()
+            let unit: [u16; 1] = [(s.pop_int() & 0xffff).to_u16()]
+            s.push_text("$text${text_of_units(unit)}")
+        }
+        engine.op.STRING_LENGTH => s.push_int(text_length(s.pop_text()))
+        engine.op.SUBSTRING => {
+            let text = s.pop_text()
+            let (from, to) = s.pop2()
+            s.push_text(text_between(text, from, to))
+        }
+        engine.op.STRING_INDEXOF_CHAR => {
+            let text = s.pop_text()
+            let unit: [u16; 1] = [(s.pop_int() & 0xffff).to_u16()]
+            s.push_int(index_of_text(text, text_of_units(unit)))
+        }
+        engine.op.STRING_INDEXOF_STRING => {
+            let text = s.pop_text()
+            s.push_int(index_of_text(text, s.pop_text()))
+        }
+        engine.op.SPLIT_INIT => split_pages(cache, mut s)?
+        engine.op.SPLIT_GET => {
+            let (page, line) = s.pop2()
+            let count = s.lines_on(page)?
+            s.push_text(if line < 0 || line >= count { "" } else { s.pages[page.to_u64()][line.to_u64()].clone() })
+        }
+        engine.op.SPLIT_PAGECOUNT => s.push_int(s.pages.len().to_i32())
+        engine.op.SPLIT_LINECOUNT => {
+            let count = s.lines_on(s.pop_int())?
+            s.push_int(count)
+        }
+        engine.op.SPLIT_GETANIM => {
+            let page = s.pop_int()
+            if s.page_anim == -1 {
+                s.push_int(-1)
+            } else {
+                let anim = check_type(cache.mesanims, s.page_anim, "Mesanim")?
+                let last = s.lines_on(page)? - 1
+                s.push_int(if last >= 0 && last < 4 { anim.len[last.to_u64()] } else { 0 })
+            }
+        }
+        _ => return false
+    }
+    true
+}

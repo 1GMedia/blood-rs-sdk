@@ -1,0 +1,375 @@
+namespace sdk
+
+// Trading on the Grand Exchange. Every call goes through the game's own windows and waits until the
+// server confirms each step. A step that was sent is never sent again by itself, because it may have
+// worked: see `GeOutcome.is_unknown`.
+
+/// What a Grand Exchange action did.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct GeOutcome {
+    pub success: bool = false
+    pub message: str = ""
+    /// One word to test for, such as `ge_unavailable`, `no_interface`, `no_slot` or `timeout`.
+    pub reason: str = ""
+    /// The last step was sent, but its result was not seen. Look at `Bot.ge` before trying again.
+    pub is_unknown: bool = false
+    /// The offer placed or cancelled. It may not be filled yet.
+    pub offer: Option<GeOffer> = .None
+    /// How many items and coins arrived in the backpack.
+    pub items: i64 = 0
+    pub coins: i64 = 0
+}
+
+/// An offer to place. `item` is an unnoted item id, and `price` is for one of them.
+@derive(Copy)
+pub struct GeRequest {
+    pub item: i32
+    pub side: GeSide
+    pub quantity: i64
+    pub price: i64
+    /// Counts from 0. Without it, the first empty slot.
+    pub slot: Option<i32> = .None
+}
+
+/// How many offers a player can have.
+pub const GE_SLOTS: i32 = 12
+priv const MAX_COINS: i64 = 2_147_483_647
+/// Beside the exchange table in the west bank of Varrock.
+priv const GE_X: i32 = 3181
+priv const GE_Z: i32 = 3443
+
+priv enum GeProblem {
+    Broken { why: str, reason: str, is_unknown: bool }
+}
+
+priv fn broken(reason: str, why: str) -> GeProblem { .Broken { why: why.clone(), reason: reason.clone(), is_unknown: false } }
+priv fn uncertain(reason: str, why: str) -> GeProblem { .Broken { why: why.clone(), reason: reason.clone(), is_unknown: true } }
+
+/// Your offers and the exchange's screen, or `.None` while no exchange is open.
+pub fn Bot.ge(b: Bot) -> Option<GeState> { if b.state.modal_open { b.state.ge.clone() } else { .None } }
+
+pub fn is_ge_query(query: str) -> bool {
+    if query.len() > 48 { return false }
+    for c in query.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || " '()*-".contains("${std.text.from_scalar(c)}")) { return false }
+    }
+    true
+}
+
+// --- Steps ---
+
+/// What a step waits for.
+priv enum Goal {
+    Home
+    View(i64)
+    Catalog(GeSide)
+    Query(str)
+    Input(GeInput)
+    Item(i32)
+    Quantity(i64)
+    Price(i64)
+    /// An offer that is not among these.
+    Placed(Vec<i64>)
+    Cancelled(i64)
+    Collected(Option<i64>)
+}
+
+priv fn is_reached(s: GeState, goal: Goal) -> bool {
+    let quiet = s.input is .None
+    match goal {
+        .Home => s.screen is .Home && quiet,
+        .View(id) => s.screen is .Offer && s.selected_offer == .Some(id),
+        .Catalog(side) => s.screen is .Catalog && s.search is .Some(q) && q.side == side,
+        .Query(text) => s.search is .Some(q) && q.query == text,
+        .Input(kind) => s.input == .Some(kind),
+        .Item(id) => quiet && s.draft is .Some(d) && d.item == id,
+        .Quantity(n) => quiet && s.draft is .Some(d) && d.quantity == n,
+        .Price(n) => quiet && s.draft is .Some(d) && d.price == n,
+        .Placed(known) => s.receipt is .Some(r) && r.kind is .Place && r.offer_id is .Some(id) && id != 0 && !known.contains(id),
+        .Cancelled(id) => s.receipt is .Some(r) && r.kind is .Cancel && r.offer_id == .Some(id),
+        .Collected(id) => s.receipt is .Some(r) && r.kind is .Collect && r.offer_id == id,
+    }
+}
+
+/// Whether the server has answered: it closed the exchange, refused, or reached the goal. A state that
+/// only repeats the old answer, as when an offer fills meanwhile, is none.
+priv fn is_answered(w: WorldState, before: GeState, goal: Goal) -> bool {
+    let s = match w.ge { .Some(s) => s, .None => return true }
+    if !w.modal_open || s.session != before.session { return true }
+    if s.revision <= before.revision || s.action_revision <= before.action_revision { return false }
+    if s.error is .Some { .. } { return true }
+    let repeats = s.receipt is .Some(now) && before.receipt is .Some(old) && now.token == old.token
+    !repeats && is_reached(s, goal)
+}
+
+/// The open exchange, if its state is fresh enough to act on.
+priv fn Bot.ge_now(b: Bot) -> GeState needs { Link } fails { GeProblem } {
+    if !b.is_connected() || b.state_age() > 5_000 {
+        fail broken("stale_state", "No fresh game connection. Reconnect and inspect the GE before acting.")
+    }
+    b.ge() ?? fail broken("no_interface", "Open the Grand Exchange at its table or teller first. Older clients need an update for GE state.")
+}
+
+/// Sends one action and waits for the answer until `end`.
+priv fn Bot.ge_step(mut b: Bot, action: Action, goal: Goal, end: u64) -> GeState needs { Link } fails { GeProblem, Halt } {
+    let before = b.ge_now()?
+    if Link.now() >= end { fail broken("timeout", "GE action deadline reached before dispatch.") }
+    let lost = "The connection ended before the GE result was observed. The action may have applied; inspect the GE before retrying."
+    let sent = try { b.send_action(action)? } catch {
+        Halt.NotConnected { .. } => fail uncertain("disconnected", lost),
+        Halt.OutOfTime => fail Halt.OutOfTime,
+        Halt.Stopped { why } => fail Halt.Stopped { why },
+    }
+    if !sent.success {
+        let reason = sent.reason.clone() ?? "dispatch_failed"
+        fail .Broken { why: sent.message, reason: reason.clone(), is_unknown: reason == "timeout" || reason == "disconnected" }
+    }
+    let left = std.num.max(1, end.saturating_sub(Link.now()))
+    let seen = try { b.wait_until(left, { w => is_answered(w, before, goal) })? } catch {
+        Halt.NotConnected { .. } => fail uncertain("disconnected", lost),
+        Halt.OutOfTime => fail Halt.OutOfTime,
+        Halt.Stopped { why } => fail Halt.Stopped { why },
+    }
+    if !seen { fail uncertain("timeout", "GE result was not observed. The action may have applied; inspect the GE state before retrying.") }
+    let s = b.ge() ?? fail uncertain("session_changed", "The exchange session closed or changed; inspect offers before retrying.")
+    if s.session != before.session { fail uncertain("session_changed", "The exchange session closed or changed; inspect offers before retrying.") }
+    match s.error {
+        .Some(why) => {
+            // The server can refuse the rest after some of it has arrived.
+            let some = s.receipt is .Some(r) && r.kind is .Collect && ((r.items ?? 0) > 0 || (r.coins ?? 0) > 0)
+            fail .Broken { why: why.clone(), reason: "server_rejected", is_unknown: some }
+        }
+        .None => (),
+    }
+    s
+}
+
+/// Clicks a button of the current screen by its name.
+priv fn Bot.ge_click(mut b: Bot, name: str, goal: Goal, end: u64) -> GeState needs { Link } fails { GeProblem, Halt } {
+    let id = b.ge_now()?.controls.get_cloned(name) ?? fail broken("no_control", "GE control $name is unavailable on this screen.")
+    b.ge_step(.ClickComponent { component_id: id }, goal, end)?
+}
+
+/// Shows one offer.
+priv fn Bot.ge_select(mut b: Bot, offer_id: i64, end: u64) -> GeOffer needs { Link } fails { GeProblem, Halt } {
+    let home = b.ge_click("home", .Home, end)?
+    let offer = home.offers.find({ o => o.id == offer_id }) ?? fail broken("offer_not_found", "That offer is no longer in your occupied slots.")
+    let shown = b.ge_click("view${offer.slot}", .View(offer_id), end)?
+    shown.offers.find({ o => o.id == offer_id }) ?? fail broken("offer_not_found", "That offer is no longer in your occupied slots.")
+}
+
+priv fn free_slot(s: GeState) -> Option<i32> {
+    for i in 0i32..GE_SLOTS { if s.offers.find({ o => o.slot == i }) is .None { return .Some(i) } }
+    .None
+}
+
+priv fn side_name(side: GeSide) -> str { match side { .Buy => "buy", .Sell => "sell" } }
+
+// --- Opening ---
+
+/// Opens the exchange from a table or teller in reach, without travelling. `.None` if there is none.
+/// One that doesn't open leaves the other to try.
+priv fn Bot.open_ge_here(mut b: Bot, end: u64) -> Option<GeOutcome> needs { Link } fails { Halt } {
+    let failure: Option<GeOutcome> = .None
+    for kind in ["table", "teller"] {
+        let name = "^Grand Exchange $kind$$"
+        let how: Option<Outcome> = if kind == "table" {
+            match b.loc(name) { .Some(l) if l.reachable != .Some(false) => .Some(b.interact_loc(l, "exchange")?), _ => .None }
+        } else {
+            match b.npc(name) { .Some(n) if n.reachable != .Some(false) => .Some(b.interact_npc(n, "exchange")?), _ => .None }
+        }
+        let clicked = match how { .Some(o) => o, .None => continue }
+        if !clicked.success {
+            let reason = if clicked.reason.is_empty() { "cant_reach" } else { clicked.reason }
+            failure = .Some(GeOutcome { message: "Could not reach the Grand Exchange $kind: ${clicked.message}", reason })
+            continue
+        }
+        // A slow table still leaves the teller a chance.
+        let left = std.num.max(3_000, end.saturating_sub(Link.now()))
+        if b.wait_until(left, { w => w.modal_open && w.ge is .Some { .. } })? {
+            return .Some(GeOutcome { success: true, message: "Grand Exchange opened at the Varrock west bank $kind." })
+        }
+        failure = .Some(GeOutcome { message: "The $kind did not open a structured exchange. Update the client/server and inspect the interface.", reason: "timeout" })
+    }
+    failure
+}
+
+/// The outcome if this server can't trade. Asked before walking or advising anything.
+pub fn Bot.refuse_ge(b: Bot) -> Option<GeOutcome> needs { Link } {
+    let how = try { b.market()?.status()? } catch {
+        MarketError.Unavailable { why } => return .Some(GeOutcome { message: why, reason: "ge_unavailable" }),
+        // No answer doesn't mean that there is no exchange.
+        MarketError.Failed { why, .. } => return .Some(GeOutcome { message: why, reason: "error" }),
+    }
+    if how.enabled { return .None }
+    .Some(GeOutcome { message: how.message ?? NO_EXCHANGE, reason: "ge_unavailable" })
+}
+
+/// Walks to the Grand Exchange in the west bank of Varrock and opens it.
+pub fn Bot.open_ge(mut b: Bot, timeout_ms: u64 = 15_000) -> GeOutcome needs { Link } fails { Halt } {
+    if b.ge() is .Some { .. } { return GeOutcome { success: true, message: "Grand Exchange is open." } }
+    match b.refuse_ge() { .Some(o) => return o, .None => () }
+    match b.open_ge_here(Link.now().saturating_add(timeout_ms))? { .Some(o) if o.success => return o, _ => () }
+    // Someone may stand on the best tile, so anywhere near the table will do.
+    let walk = b.walk_to(GE_X, GE_Z, 3)?
+    match b.open_ge_here(Link.now().saturating_add(timeout_ms))? { .Some(o) => return o, .None => () }
+    if walk.success {
+        GeOutcome { message: "No reachable Grand Exchange table or teller at Varrock west bank. Check the server content version.", reason: "no_target" }
+    } else {
+        GeOutcome { message: "Could not walk to the Grand Exchange: ${walk.message}", reason: "cant_reach" }
+    }
+}
+
+/// Prepares for a command. If a dialog closed the exchange meanwhile, this opens it again from here.
+/// Whether that worked shows in the command itself.
+priv fn Bot.ready_ge(mut b: Bot) -> Option<GeOutcome> needs { Link } fails { Halt } {
+    if b.ge() is .Some { .. } { return .None }
+    match b.refuse_ge() { .Some(o) => return .Some(o), .None => () }
+    let _ = b.open_ge_here(Link.now() + 15_000)?
+    .None
+}
+
+// --- Commands ---
+
+/// Searches the catalogue in a free slot. The matches are then in `b.ge()`, under `search`. The side
+/// `.Sell` finds only items in the backpack.
+pub fn Bot.search_ge(mut b: Bot, query: str, side: GeSide = .Buy, timeout_ms: u64 = 15_000) -> GeOutcome needs { Link } fails { Halt } {
+    match b.ready_ge()? { .Some(o) => return o, .None => () }
+    try { b.ge_search(query, side, timeout_ms)? } catch {
+        GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
+        Halt.NotConnected { why } => fail .NotConnected { why },
+        Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
+    }
+}
+
+priv fn Bot.ge_search(mut b: Bot, query: str, side: GeSide, timeout_ms: u64) -> GeOutcome needs { Link } fails { GeProblem, Halt } {
+    if !is_ge_query(query) { fail broken("invalid_argument", "Invalid GE side or search query (maximum 48 ASCII characters).") }
+    let end = Link.now().saturating_add(timeout_ms)
+    let home = b.ge_click("home", .Home, end)?
+    let slot = free_slot(home) ?? fail broken("no_slot", "All offer slots are occupied. Collect finished offers to free a slot.")
+    let _ = b.ge_click("${side_name(side)}$slot", .Catalog(side), end)?
+    let s = b.ge_step(.SearchGe { query: query.clone() }, .Query(query.clone()), end)?
+    GeOutcome { success: true, message: "${s.search.map_or(0, { move q => q.total })} matching items." }
+}
+
+/// Places an offer with what the backpack holds, and returns it as the server accepted it.
+pub fn Bot.place_offer(mut b: Bot, request: GeRequest, timeout_ms: u64 = 30_000) -> GeOutcome needs { Link } fails { Halt } {
+    match b.ready_ge()? { .Some(o) => return o, .None => () }
+    try { b.ge_place(request, timeout_ms)? } catch {
+        GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
+        Halt.NotConnected { why } => fail .NotConnected { why },
+        Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
+    }
+}
+
+priv fn is_amount(n: i64) -> bool { n > 0 && n <= MAX_COINS }
+
+priv fn is_as_asked(o: GeOffer, r: GeRequest, slot: i32) -> bool {
+    o.item == r.item && o.side == r.side && o.quantity == r.quantity && o.price == r.price && o.slot == slot
+}
+
+priv fn Bot.ge_place(mut b: Bot, r: GeRequest, timeout_ms: u64) -> GeOutcome needs { Link } fails { GeProblem, Halt } {
+    let in_range = r.slot.map_or(true, { move s => s >= 0 && s < GE_SLOTS })
+    if r.item <= 0 || !is_amount(r.quantity) || !is_amount(r.price) || r.quantity * r.price > MAX_COINS || !in_range {
+        fail broken("invalid_argument", "Use a canonical item ID, buy/sell, positive integer quantity/price, total at most 2,147,483,647 gp and slot 0-${GE_SLOTS - 1}.")
+    }
+    let end = Link.now().saturating_add(timeout_ms)
+    let home = b.ge_click("home", .Home, end)?
+    let full = "Requested slot is occupied, or all offer slots are full. Collect finished offers first."
+    let slot = r.slot ?? free_slot(home) ?? fail broken("no_slot", full)
+    if home.offers.find({ o => o.slot == slot }) is .Some { .. } { fail broken("no_slot", full) }
+    let _ = b.ge_click("${side_name(r.side)}$slot", .Catalog(r.side), end)?
+    let _ = b.ge_click("find", .Input(.Item), end)?
+    let s = b.ge_step(.SubmitCountDialog { value: r.item }, .Item(r.item), end)?
+    if !(s.draft is .Some(d) && d.quantity == r.quantity) {
+        let _ = b.ge_click("quantity", .Input(.Quantity), end)?
+        s = b.ge_step(.SubmitCountDialog { value: r.quantity.to_i32() }, .Quantity(r.quantity), end)?
+    }
+    if !(s.draft is .Some(d) && d.price == r.price) {
+        let _ = b.ge_click("price", .Input(.Price), end)?
+        s = b.ge_step(.SubmitCountDialog { value: r.price.to_i32() }, .Price(r.price), end)?
+    }
+    let ready = b.ge_now()?
+    let as_asked = ready.draft is .Some(d)
+        && d.item == r.item && d.side == r.side && d.quantity == r.quantity && d.price == r.price && d.slot == .Some(slot)
+    if !as_asked { fail broken("draft_changed", "GE draft changed before confirmation. No confirmation sent.") }
+    let done = b.ge_click("confirm", .Placed(ready.offers.map({ o => o.id })), end)?
+    let id = done.receipt.and_then({ move r => r.offer_id }) ?? 0
+    let offer = done.offers.find({ o => o.id == id })
+    match offer {
+        .Some(o) if is_as_asked(o, r, slot) => GeOutcome {
+            success: true,
+            message: "Placed ${side_name(r.side)} offer #${o.id}; ${o.filled}/${o.quantity} filled.",
+            offer: .Some(o),
+        },
+        _ => fail uncertain("unexpected_offer", "Placement receipt does not match the requested offer. Inspect offers before retrying."),
+    }
+}
+
+/// Cancels what is left of an offer, by its id and not its slot. What comes back waits for `collect_offer`.
+pub fn Bot.cancel_offer(mut b: Bot, offer_id: i64, timeout_ms: u64 = 15_000) -> GeOutcome needs { Link } fails { Halt } {
+    match b.ready_ge()? { .Some(o) => return o, .None => () }
+    try { b.ge_cancel(offer_id, timeout_ms)? } catch {
+        GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
+        Halt.NotConnected { why } => fail .NotConnected { why },
+        Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
+    }
+}
+
+priv fn Bot.ge_cancel(mut b: Bot, offer_id: i64, timeout_ms: u64) -> GeOutcome needs { Link } fails { GeProblem, Halt } {
+    if !is_amount(offer_id) { fail broken("invalid_argument", "Invalid offer ID.") }
+    let end = Link.now().saturating_add(timeout_ms)
+    let offer = b.ge_select(offer_id, end)?
+    if !(offer.state is .Open) {
+        return GeOutcome { success: true, message: "Offer has no open remainder. Collect its claims to free the slot.", offer: .Some(offer) }
+    }
+    let s = b.ge_click("cancel", .Cancelled(offer_id), end)?
+    GeOutcome {
+        success: true,
+        message: "Unfilled remainder cancelled; assets are ready for collection.",
+        offer: s.offers.find({ o => o.id == offer_id }),
+    }
+}
+
+/// Collects what one offer has earned so far, items as notes if `notes` is set. What doesn't fit stays in
+/// the exchange.
+pub fn Bot.collect_offer(mut b: Bot, offer_id: i64, notes: bool = true, timeout_ms: u64 = 15_000) -> GeOutcome needs { Link } fails { Halt } {
+    b.collect_claims(.Some(offer_id), notes, timeout_ms)?
+}
+
+/// Collects from all offers, as notes and coins.
+pub fn Bot.collect_all(mut b: Bot, timeout_ms: u64 = 15_000) -> GeOutcome needs { Link } fails { Halt } {
+    b.collect_claims(.None, true, timeout_ms)?
+}
+
+priv fn Bot.collect_claims(mut b: Bot, offer_id: Option<i64>, notes: bool, timeout_ms: u64) -> GeOutcome needs { Link } fails { Halt } {
+    match b.ready_ge()? { .Some(o) => return o, .None => () }
+    try { b.ge_collect(offer_id, notes, timeout_ms)? } catch {
+        GeProblem.Broken { why, reason, is_unknown } => GeOutcome { message: why, reason, is_unknown },
+        Halt.NotConnected { why } => fail .NotConnected { why },
+        Halt.OutOfTime => fail .OutOfTime,
+        Halt.Stopped { why } => fail .Stopped { why },
+    }
+}
+
+priv fn Bot.ge_collect(mut b: Bot, offer_id: Option<i64>, notes: bool, timeout_ms: u64) -> GeOutcome needs { Link } fails { GeProblem, Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    let button = "collectAll"
+    match offer_id {
+        .Some(id) => {
+            if !is_amount(id) { fail broken("invalid_argument", "Invalid offer ID.") }
+            let _ = b.ge_select(id, end)?
+            // The second button is there only if something can be noted.
+            button = if notes && b.ge_now()?.controls.contains("collectNotes") { "collectNotes" } else { "collect" }
+        }
+        .None => (),
+    }
+    let s = b.ge_click(button, .Collected(offer_id), end)?
+    let items = s.receipt.and_then({ move r => r.items }) ?? 0
+    let coins = s.receipt.and_then({ move r => r.coins }) ?? 0
+    GeOutcome { success: true, message: "Collected $items items and $coins gp. Any overflow remains in the exchange.", items, coins }
+}

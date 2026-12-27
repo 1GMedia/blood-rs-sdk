@@ -1,0 +1,93 @@
+namespace engine
+
+@overflow(wrap)
+priv fn toss(mut seed: i32, n: i32) -> i32 {
+    seed = (seed * 1103515245 + 12345) & 0x7fff_ffff
+    (seed >> 8) % n
+}
+
+@overflow(wrap)
+priv fn stir(mut h: i32, n: i32) { h = h * 31 + n }
+
+/// Fourteen npcs of every way to walk, some of them large, stray and follow each other through a
+/// field of random walls. Compared with the original after every hundred ticks.
+test "npcs walk, follow and teleport" {
+    let kinds = [rscache.NpcType.blank(i) for i in 0i32..7]
+    for i in 0..kinds.len() { kinds[i].moverestrict = i.to_i32() }
+    let g = Ground.new(GroundRules {})
+    let finder = routefinder.PathFinder.new()
+    let dice = Dice.new()
+    let seed = 3i32
+    for x in 0i32..6 { for z in 0i32..6 { g.collision.allocate(3192 + x * 8, 3192 + z * 8, 0) } }
+    let flags: [u32; 7] = [0x100, 0x20100, 0x200000, 0x8000_0000, 0x8000_0000, 0x80, 0x10082]
+    for _ in 0..260 {
+        let x = 3200 + toss(mut seed, 32)
+        let z = 3200 + toss(mut seed, 32)
+        g.collision.set(x, z, 0, flags[toss(mut seed, 7).to_u64()])
+    }
+    let npcs: Vec<Npc> = []
+    for i in 0i32..14 {
+        let size = 1 + (if i % 5 == 4 { toss(mut seed, 3) } else { 0 })
+        let x = 3202 + toss(mut seed, 26)
+        let z = 3202 + toss(mut seed, 26)
+        let n = Npc.blank()
+        let blocks: [BlockWalk; 4] = [.Npc, .None, .All, .Npc]
+        n.mob = Mob.new(Coord { level: 0, x, z }, blocks[(i % 4).to_u64()], if i % 3 == 2 { .Smart } else { .Naive })
+        n.mob.size = size
+        n.mob.face_mask = engine.npc_mask.FACE_COORD
+        n.mob.active = true
+        n.kind = i % 7
+        n.nid = i
+        g.enter_npc(n.mob.at, i)
+        npcs.push(move n)
+    }
+    let h = 0i32
+    let seen: Vec<i32> = []
+    for t in 0i32..400 {
+        for i in 0..npcs.len() {
+            let gait = npcs[i].gait(kinds[npcs[i].kind.to_u64()])
+            let op = toss(mut seed, 8)
+            npcs[i].mob.speed = [MoveSpeed.Walk, .Run, .Crawl, .Run][toss(mut seed, 4).to_u64()]
+            if op == 0 {
+                let x = 3200 + toss(mut seed, 32)
+                npcs[i].mob.queue_waypoint(x, 3200 + toss(mut seed, 32))
+            } else if op < 3 {
+                let other = toss(mut seed, 14).to_u64()
+                let spot = Spot { area: npcs[other].mob.footprint(), level: 0, moves: true }
+                if npcs[i].mob.footprint().intersects(spot.area) {
+                    npcs[i].mob.target = .None
+                } else {
+                    npcs[i].mob.target = .Npc(NpcRef { slot: other, serial: 0 })
+                    provide { std.sys.Random.Live } { g.path_to(mut finder, mut dice, mut npcs[i].mob, gait, spot) }
+                    stir(mut h, if g.is_operable(npcs[i].mob, spot) { 1 } else { 0 })
+                    stir(mut h, if g.is_approachable(npcs[i].mob, 5, spot, true) { 1 } else { 0 })
+                }
+            } else if op == 3 && toss(mut seed, 6) == 0 {
+                let x = 3196 + toss(mut seed, 60)
+                let _ = g.teleport(mut npcs[i].mob, Coord { level: 0, x, z: 3200 + toss(mut seed, 32) }, .Npc(i.to_i32()), false)
+            }
+            stir(mut h, if g.walk(mut npcs[i].mob, gait, .Npc(i.to_i32())) { 1 } else { 0 })
+            let spot: Option<Spot> = .None
+            if npcs[i].mob.target is .Npc(r) { spot = .Some(Spot { area: npcs[r.slot].mob.footprint(), level: 0, moves: true }) }
+            npcs[i].mob.face_moving(spot)
+            npcs[i].mob.jump_if_far()
+            npcs[i].mob.set_face_entity()
+            let m = npcs[i].mob
+            for v in [m.at.x, m.at.z, m.walk_dir, m.run_dir, m.waypoint, m.facing_x, m.facing_z, m.steps_taken, m.last_step_x, m.last_step_z] { stir(mut h, v) }
+            for v in [m.jump, m.tele] { stir(mut h, if v { 1 } else { 0 }) }
+            stir(mut h, m.face_entity)
+            stir(mut h, m.masks.to_i32())
+            npcs[i].mob.end_tick(.Walk)
+        }
+        if t % 100 == 99 { seen.push(h) }
+    }
+    assert seen == [2033251345, 1805168465, 1708031254, -95250706]
+    let q = 0i32
+    for x in 3192i32..3240 { for z in 3192i32..3240 { stir(mut q, g.collision.get(x, z, 0).to_i32()) } }
+    assert q == -268798474
+    let order: Vec<i32> = []
+    for x in 0i32..6 { for z in 0i32..6 {
+        if g.zone(zone_index(Coord { level: 0, x: 3192 + x * 8, z: 3192 + z * 8 })) is .Some(zone) { for nid in zone.npcs { order.push(nid) } }
+    } }
+    assert order == [12, 10, 1, 13, 7, 6, 4, 2, 8, 9, 11, 0, 5, 3]
+}
