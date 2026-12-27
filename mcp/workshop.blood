@@ -20,9 +20,8 @@ pub struct Trouble { pub kind: ErrorKind, pub message: str }
 pub fn Workshop.open(root: str) -> Workshop needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
     let temp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
     let folder = "$temp/rs-mcp-${std.os.current_pid()}"
-    try {
-        std.sys.Fs.remove_tree(folder)?
-    } catch { _ => () }
+    // An earlier process with the same number may have left it. If it stays, it can't be made anew.
+    let _ = try std.sys.Fs.remove_tree(folder)
     std.sys.Fs.create_dir_mode(folder, 0o700) catch { err => fail Trouble { kind: .Exception, message: "$folder: $err" } }
     let environment: Vec<(str, str)> = []
     for e in std.sys.Env.vars_bytes() {
@@ -31,9 +30,8 @@ pub fn Workshop.open(root: str) -> Workshop needs { std.sys.Env, std.sys.Fs } fa
     Workshop { root: root.clone(), folder, compiler: find_compiler(), environment }
 }
 
-pub fn Workshop.close(w: Workshop) needs { std.sys.Fs } {
-    // What stays behind is in the folder for temporary files.
-    try { std.sys.Fs.remove_tree(w.folder)? } catch { _ => () }
+pub fn Workshop.close(w: Workshop) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(w.folder)? } catch { err => std.sys.Stdio.eprintln("[MCP Server] Could not clean up: $err") }
 }
 
 /// `BLOOD` names the compiler to use. Otherwise it is where Blood installs itself, or on the `PATH`.
