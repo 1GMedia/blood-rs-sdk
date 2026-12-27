@@ -1,0 +1,364 @@
+/// Reads and writes player saves, `data/players/<profile>/<name>.sav`.
+///
+/// Integers are big-endian. Fields were added over ten versions, so what a save holds depends on its
+/// version; a CRC-32 of all the rest ends it. Blocks after the version 10 fields start with a tag,
+/// which lets older servers skip them.
+namespace accounts
+
+priv const MAGIC: i32 = 0x2004
+priv const VERSION: i32 = 10
+priv const IRON_TAG: i32 = 0x49524f4e
+priv const RELOG_TAG: i32 = 0x524c4f47
+/// What a tick lasted when saves counted ticks alone. The game's speed has changed since; this must not.
+pub const LEGACY_TICK_MS: i64 = 300
+pub const STATS: u64 = 21
+pub const HITPOINTS: u64 = 3
+priv const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991
+
+/// The experience, in tenths, that each level from 2 up needs.
+priv const LEVEL_XP: [i32; 98] = [
+    800, 1670, 2600, 3590, 4670, 5820, 7050, 8380, 9800, 11320, 12960, 14710, 16590, 18600, 20760, 23070, 25550,
+    28200, 31050, 34100, 37360, 40860, 44610, 48630, 52940, 57550, 62490, 67780, 73450, 79520, 86030, 93000, 100470,
+    108470, 117040, 126220, 136060, 146600, 157890, 169990, 182960, 196840, 211720, 227670, 244750, 263050, 282660,
+    303670, 326190, 350310, 376160, 403860, 433540, 465340, 499420, 535930, 575060, 616990, 661930, 710080, 761670,
+    816970, 876220, 939710, 1007750, 1080670, 1158810, 1242560, 1332300, 1428470, 1531540, 1642000, 1760370, 1887220,
+    2023170, 2168870, 2325010, 2492350, 2671690, 2863890, 3069870, 3290630, 3527210, 3780770, 4052510, 4343740,
+    4655860, 4990370, 5348880, 5733100, 6144890, 6586220, 7059210, 7566130, 8109430, 8691700, 9315750, 9984580,
+]
+
+/// The level that `xp` tenths of experience give, 1 to 99.
+pub fn level_of_xp(xp: i32) -> i32 {
+    let level: i32 = 1
+    for need in LEVEL_XP { if xp >= need { level += 1 } }
+    level
+}
+
+/// The least experience, in tenths, for a level from 2 to 99.
+pub fn xp_of_level(level: i32) -> i32 requires level >= 2 && level <= 99 { LEVEL_XP[(level - 2).to_u64()] }
+
+@derive(Copy, Eq, Show)
+pub struct SavedObj {
+    pub id: i32
+    pub count: i32
+}
+
+pub struct SavedInv {
+    pub type_id: i32
+    pub slots: Vec<Option<SavedObj>>
+}
+
+/// Why an account lost its iron man standing.
+@derive(Copy, Eq, Show)
+pub enum IronLoss {
+    None, Legacy, Trade, GrandExchange, DuelStake, GroundPickup, PvpLoot, PartyRoom, ShopUnstocked,
+    ShopPriceManipulation, PvpXp, Unknown(i32)
+}
+
+pub fn IronLoss.of(code: i32) -> IronLoss {
+    match code {
+        0 => .None
+        1 => .Legacy
+        2 => .Trade
+        3 => .GrandExchange
+        4 => .DuelStake
+        5 => .GroundPickup
+        6 => .PvpLoot
+        7 => .PartyRoom
+        8 => .ShopUnstocked
+        9 => .ShopPriceManipulation
+        10 => .PvpXp
+        _ => .Unknown(code)
+    }
+}
+
+pub fn IronLoss.code(r: IronLoss) -> i32 {
+    match r {
+        .None => 0
+        .Legacy => 1
+        .Trade => 2
+        .GrandExchange => 3
+        .DuelStake => 4
+        .GroundPickup => 5
+        .PvpLoot => 6
+        .PartyRoom => 7
+        .ShopUnstocked => 8
+        .ShopPriceManipulation => 9
+        .PvpXp => 10
+        .Unknown(code) => code
+    }
+}
+
+/// The name the database and the web pages use.
+pub fn IronLoss.name(r: IronLoss) -> str {
+    match r {
+        .None => "none"
+        .Legacy => "legacy"
+        .Trade => "trade"
+        .GrandExchange => "grand_exchange"
+        .DuelStake => "duel_stake"
+        .GroundPickup => "ground_pickup"
+        .PvpLoot => "pvp_loot"
+        .PartyRoom => "party_room"
+        .ShopUnstocked => "shop_unstocked"
+        .ShopPriceManipulation => "shop_price_manipulation"
+        .PvpXp => "pvp_xp"
+        .Unknown(code) => "unknown_$code"
+    }
+}
+
+/// Everything a save holds. The defaults are those of a new character.
+pub struct SavedPlayer {
+    pub x: i32 = 0
+    pub z: i32 = 0
+    pub level: i32 = 0
+    /// Identity kits, -1 where the body part is hidden.
+    pub body: Vec<i32> = [0, 10, 18, 26, 33, 36, 42]
+    pub colors: Vec<i32> = [0, 0, 0, 0, 0]
+    pub gender: i32 = 0
+    pub run_energy: i32 = 10000
+    pub playtime: i32 = 0
+    pub playtime_ms: i64 = 0
+    /// Experience in tenths.
+    pub xp: Vec<i32> = std.Vec.filled(STATS, 0)
+    /// Levels as they stand now, drained or not.
+    pub levels: Vec<i32> = std.Vec.filled(STATS, 1)
+    pub base_levels: Vec<i32> = std.Vec.filled(STATS, 1)
+    /// The player variables that are not zero, by id.
+    pub vars: Vec<(i32, i32)> = []
+    pub invs: Vec<SavedInv> = []
+    pub afk_zones: Vec<i32> = []
+    pub last_afk_zone: i32 = 0
+    pub public_chat: i32 = 0
+    pub private_chat: i32 = 0
+    pub trade_chat: i32 = 0
+    pub last_login: i64 = 0
+    /// Items that were in a trade, a duel or the like, to be given back.
+    pub recovery: Vec<SavedObj> = []
+    /// The playtime in ticks at which each level was reached; 0 when that is not known.
+    pub level_playtime: Vec<i32> = std.Vec.filled(STATS, 0)
+    pub level_playtime_ms: Vec<i64> = std.Vec.filled(STATS, 0)
+    pub ironman: bool = true
+    pub iron_loss: IronLoss = .None
+    pub pvp_xp: i32 = 0
+    pub shop_advantage: i32 = 0
+    /// Logins after the first, and how many there had been when each level was reached.
+    pub relogs: i32 = 0
+    pub level_relogs: Vec<i32> = std.Vec.filled(STATS, 0)
+}
+
+/// A character that never played.
+pub fn SavedPlayer.fresh() -> SavedPlayer {
+    let p = SavedPlayer {}
+    p.xp[HITPOINTS] = xp_of_level(10)
+    p.levels[HITPOINTS] = 10
+    p.base_levels[HITPOINTS] = 10
+    p
+}
+
+pub fn SavedPlayer.var(p: SavedPlayer, id: i32) -> i32 {
+    for (key, value) in p.vars { if key == id { return value } }
+    0
+}
+
+pub fn SavedPlayer.set_var(mut p: SavedPlayer, id: i32, value: i32) {
+    p.vars.retain({ v => v.0 != id })
+    if value != 0 { p.vars.push((id, value)) }
+}
+
+@derive(Eq, Show)
+pub enum SaveError {
+    NotASave
+    TooNew { version: i32 }
+    BadChecksum
+    /// The fields run past the end, or name something the game does not have.
+    Malformed { why: str }
+}
+
+priv fn open_save(bytes: [u8]) -> i32 fails { SaveError } {
+    if bytes.len() < 8 { fail SaveError.NotASave }
+    let head = rsio.Packet.of(bytes[0..4])
+    if head.g2() != MAGIC { fail SaveError.NotASave }
+    let version = head.g2()
+    if version > VERSION { fail SaveError.TooNew { version } }
+    let end = bytes.len() - 4
+    if std.bytes.load_u32_be(bytes, end) != std.hash.crc32(bytes[0..end]) { fail SaveError.BadChecksum }
+    version
+}
+
+/// Whether `bytes` is a whole save of a version this server reads.
+pub fn save_is_valid(bytes: [u8]) -> bool { (try open_save(bytes)) is .Ok(_) }
+
+/// Reads a save. Fewer than two bytes make a new character. Only inventories the game keeps between
+/// sessions are read; items past an inventory's present size are dropped.
+pub fn read_save(bytes: [u8], invs: rscache.Configs<rscache.InvType>, varps: rscache.Configs<rscache.VarPlayerType>) -> SavedPlayer fails { SaveError } {
+    if bytes.len() < 2 { return SavedPlayer.fresh() }
+    let version = open_save(bytes)?
+    let dat = rsio.Packet.of(bytes[4..bytes.len() - 4])
+    let p = SavedPlayer {}
+    p.x = dat.g2()
+    p.z = dat.g2()
+    p.level = dat.g1()
+    for i in 0u64..7 {
+        let kit = dat.g1()
+        p.body[i] = if kit == 255 { -1 } else { kit }
+    }
+    for i in 0u64..5 { p.colors[i] = dat.g1() }
+    p.gender = dat.g1()
+    p.run_energy = dat.g2()
+    p.playtime = if version >= 2 { dat.g4s() } else { dat.g2() }
+    for i in 0..STATS {
+        p.xp[i] = dat.g4s()
+        p.base_levels[i] = level_of_xp(p.xp[i])
+        p.levels[i] = std.num.min(dat.g1(), p.base_levels[i])
+    }
+
+    let var_count = dat.g2()
+    for i in 0..var_count {
+        let id = if version >= 7 { dat.g2() } else { i }
+        let value = if version >= 7 { dat.gvarint().to_i32() } else { dat.g4s() }
+        if id < varps.count() { p.set_var(id, value) }
+        if dat.overrun { break }
+    }
+    move_death_mark(mut p, varps)
+
+    for _ in 0..dat.g1() {
+        let type_id = dat.g2()
+        let kind = invs.get(type_id) ?? fail SaveError.Malformed { why: "no inventory $type_id" }
+        let size = if version >= 5 { dat.g2() } else { kind.size }
+        let slots: Vec<Option<SavedObj>> = [.None for _ in 0..kind.size]
+        for slot in 0..size {
+            let id = dat.g2() - 1
+            if id == -1 { continue }
+            let count = dat.g1()
+            if count == 255 { count = dat.g4s() }
+            if slot < kind.size { slots[slot.to_u64()] = .Some(SavedObj { id, count }) }
+            if dat.overrun { break }
+        }
+        if kind.scope == rscache.SCOPE_PERM { p.invs.push(SavedInv { type_id, slots }) }
+    }
+
+    if version >= 3 {
+        p.afk_zones = [dat.g4s() for _ in 0..dat.g1()]
+        p.last_afk_zone = dat.g2()
+    }
+    if version >= 4 {
+        let modes = dat.g1()
+        p.public_chat = (modes >> 4) & 3
+        p.private_chat = (modes >> 2) & 3
+        p.trade_chat = modes & 3
+    }
+    if version >= 6 { p.last_login = dat.g8() }
+    if version >= 8 {
+        for _ in 0..dat.g2() {
+            if dat.overrun { break }
+            p.recovery.push(SavedObj { id: dat.g2(), count: dat.g4s() })
+        }
+    }
+    if version >= 9 { for i in 0..STATS { p.level_playtime[i] = dat.g4s() } }
+    if version >= 10 {
+        p.playtime_ms = duration(mut dat)?
+        for i in 0..STATS { p.level_playtime_ms[i] = duration(mut dat)? }
+    } else {
+        p.playtime_ms = p.playtime.to_i64() * LEGACY_TICK_MS
+        for i in 0..STATS { p.level_playtime_ms[i] = p.level_playtime[i].to_i64() * LEGACY_TICK_MS }
+    }
+    if dat.overrun { fail SaveError.Malformed { why: "too short" } }
+
+    // Saves from before iron men were tracked cannot prove that their player was one.
+    p.ironman = false
+    p.iron_loss = .Legacy
+    if version >= 10 && dat.available() >= 14 && dat.g4s() == IRON_TAG {
+        p.ironman = dat.g1() == 1
+        p.iron_loss = IronLoss.of(dat.g1())
+        p.pvp_xp = dat.g4s()
+        p.shop_advantage = dat.g4s()
+        if dat.available() >= 8 + 4 * STATS && dat.g4s() == RELOG_TAG {
+            p.relogs = dat.g4s()
+            for i in 0..STATS { p.level_relogs[i] = dat.g4s() }
+        }
+    }
+    p
+}
+
+priv fn duration(mut dat: rsio.Packet) -> i64 fails { SaveError } {
+    let ms = dat.g8()
+    if ms < 0 || ms > MAX_SAFE_INTEGER { fail SaveError.Malformed { why: "bad playtime" } }
+    ms
+}
+
+/// The mark that a player died to another used to be variable 358. That id now belongs to a
+/// variable that is never saved, so a value there is an old mark: it moves to the mark's new id.
+priv fn move_death_mark(mut p: SavedPlayer, varps: rscache.Configs<rscache.VarPlayerType>) {
+    let mark = varps.id_of("pvp_death_mark")
+    let old = p.var(358)
+    if mark == -1 || mark == 358 || old == 0 { return }
+    if varps.get(358) is .Some(v) && v.scope == rscache.SCOPE_PERM { return }
+    p.set_var(mark, old)
+    p.set_var(358, 0)
+}
+
+/// The save of the newest version for `p`. All of `p.vars` and `p.invs` are written, so the caller
+/// leaves out what the game does not keep.
+pub fn write_save(p: SavedPlayer) -> Vec<u8> {
+    let sav = rsio.Packet.new()
+    sav.p2(MAGIC)
+    sav.p2(VERSION)
+    sav.p2(p.x)
+    sav.p2(p.z)
+    sav.p1(p.level)
+    for kit in p.body { sav.p1(kit) }
+    for color in p.colors { sav.p1(color) }
+    sav.p1(p.gender)
+    sav.p2(p.run_energy)
+    sav.p4(p.playtime)
+    for i in 0..STATS {
+        sav.p4(p.xp[i])
+        sav.p1(p.levels[i])
+    }
+    sav.p2(p.vars.len().to_i32())
+    for (id, value) in p.vars {
+        sav.p2(id)
+        sav.pvarint(value.to_u32())
+    }
+    sav.p1(p.invs.len().to_i32())
+    for inv in p.invs {
+        sav.p2(inv.type_id)
+        sav.p2(inv.slots.len().to_i32())
+        for slot in inv.slots {
+            let obj = slot ?? {
+                sav.p2(0)
+                continue
+            }
+            sav.p2(obj.id + 1)
+            if obj.count >= 255 {
+                sav.p1(255)
+                sav.p4(obj.count)
+            } else {
+                sav.p1(obj.count)
+            }
+        }
+    }
+    sav.p1(p.afk_zones.len().to_i32())
+    for zone in p.afk_zones { sav.p4(zone) }
+    sav.p2(p.last_afk_zone)
+    sav.p1(p.public_chat << 4 | p.private_chat << 2 | p.trade_chat)
+    sav.p8(p.last_login)
+    sav.p2(p.recovery.len().to_i32())
+    for obj in p.recovery {
+        sav.p2(obj.id)
+        sav.p4(obj.count)
+    }
+    for ticks in p.level_playtime { sav.p4(ticks) }
+    sav.p8(p.playtime_ms)
+    for ms in p.level_playtime_ms { sav.p8(ms) }
+    sav.p4(IRON_TAG)
+    sav.p1(if p.ironman { 1 } else { 0 })
+    sav.p1(p.iron_loss.code())
+    sav.p4(p.pvp_xp)
+    sav.p4(p.shop_advantage)
+    sav.p4(RELOG_TAG)
+    sav.p4(p.relogs)
+    for count in p.level_relogs { sav.p4(count) }
+    sav.p4(std.hash.crc32(sav.written()).to_i32())
+    sav.written().to_vec()
+}

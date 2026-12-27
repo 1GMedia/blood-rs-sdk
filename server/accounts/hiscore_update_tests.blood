@@ -1,0 +1,260 @@
+namespace accounts
+
+priv const WOODCUTTING: u64 = 8
+priv const FISHING: u64 = 10
+priv const MINING: u64 = 14
+priv const DAY_MS: i64 = 86_400_000
+
+/// Configs with the ids the sample save uses: a 28-slot backpack, worn items and a stacking bank.
+pub fn sample_game() -> GameData {
+    let invs: rscache.Configs<rscache.InvType> = rscache.Configs.new()
+    for id in 0i32..96 {
+        let (name, size): (str, i32) = match id {
+            93 => ("inv", 28)
+            94 => ("worn", 14)
+            95 => ("bank", 576)
+            _ => ("", 1)
+        }
+        invs.push(rscache.InvType { id, debugname: name, size, scope: rscache.SCOPE_PERM, stackall: id == 95 })
+    }
+    let objs: rscache.Configs<rscache.ObjType> = rscache.Configs.new()
+    for id in 0i32..1600 {
+        let (name, cost, pos2, pos3): (str, i32, i32, i32) = match id {
+            882 => ("Bronze arrow", 1, -1, -1)
+            995 => ("Coins", 1, -1, -1)
+            1042 => ("Blue partyhat", 1, -1, -1)
+            1127 => ("Rune platebody", 65000, 6, -1)
+            1163 => ("Rune full helm", 35200, 8, 11)
+            1319 => ("Rune 2h sword", 64000, 5, -1)
+            1333 => ("Rune scimitar", 25600, -1, -1)
+            1511 => ("Logs", 4, -1, -1)
+            _ => ("Junk", 1, -1, -1)
+        }
+        let obj = rscache.ObjType { id, name: .Some(name), cost, wearpos2: pos2, wearpos3: pos3, stackable: id == 995 || id == 882 }
+        objs.push(move obj)
+    }
+    let varps: rscache.Configs<rscache.VarPlayerType> = rscache.Configs.new()
+    for id in 0i32..1003 {
+        let name = match id {
+            101 => "qp"
+            1000 => "pvp_death_mark"
+            _ => ""
+        }
+        varps.push(rscache.VarPlayerType { id, debugname: name, scope: if id == 358 { rscache.SCOPE_TEMP } else { rscache.SCOPE_PERM } })
+    }
+    GameData { invs, objs, varps }
+}
+
+/// A save the TypeScript server wrote.
+priv const SAMPLE: str = "H4sIAAAAAAACA1NgYeDimcYziVH3v4Wts5s/IxMzCyuj/G4GBuEOBmLBjGkNyRCW0LV2FwbSATcDS//////rGTghFC+EEoBQMhDKAUKlqjJshbAugilGYQiVD6aYGWIZZJif/GdgYLnE+oIRgkh2TxwDH0sPWBurBiNLBoYBzMVACxi/MMQzOQDtKjedwsD64gSrGRPDKBgFo2AU0B2Aih5WIGZjYJcEFk0LjgTkAAVZXwKFNJgfA8kUwmYwv4DQ7BdIsViiUIo6XmCZ/ACFz7Uugdqh5Bnk7wcOJl8gjgjy8XcHeZsEA4hW+yzZ/TUA5nQzY1wHAAA="
+
+pub fn sample_save() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let packed = std.enc.base64_decode_vec(SAMPLE, .Standard)?
+    std.compress.gzip.decompress(packed, 100_000)?
+}
+
+test "saves: one written by the TypeScript server reads and writes back the same" {
+    let game = sample_game()
+    let bytes = sample_save()?
+    assert bytes.len() == 1884 && save_is_valid(bytes)
+    let p = read_save(bytes, game.invs, game.varps)?
+    assert (p.x, p.z, p.level) == (3222, 3218, 1)
+    assert (p.gender, p.run_energy) == (1, 8123)
+    assert p.body == [45, -1, 56, 61, 67, 70, 79]
+    assert p.playtime == 5000 && p.playtime_ms == 9_000_000_000
+    assert p.base_levels[WOODCUTTING] == level_of_xp(p.xp[WOODCUTTING]) && p.level_playtime[WOODCUTTING] == 1000
+    assert p.level_playtime_ms[FISHING] == 700_000 && p.level_relogs[FISHING] == 3
+    assert p.var(101) == 37
+    assert p.last_login == 1_790_000_000_000
+    assert (p.public_chat, p.private_chat, p.trade_chat) == (1, 2, 1)
+    assert p.afk_zones == [5, 6] && p.last_afk_zone == 7
+    assert !p.ironman && p.iron_loss == .GroundPickup && p.pvp_xp == 77 && p.shop_advantage == 88
+    assert p.recovery.contains(SavedObj { id: 1513, count: 40 })
+    assert write_save(p) == bytes
+    assert outfit_look(game, p) == "{\"gender\":1,\"colors\":[1,2,3,4,5],\"slots\":[1675,0,0,1831,1639,0,0,326,0,323,335,0]}"
+    // The backpack holds a pile of coins and three logs, so 24 of the 40 items fit.
+    let bank = bank_of(game, p)
+    assert bank.contains(.Some(SavedObj { id: 1513, count: 16 }))
+    assert bank.contains(.Some(SavedObj { id: 995, count: 2_000_000_000 }))
+}
+
+test "saves: damaged and shortened ones are refused, never trap" {
+    let game = sample_game()
+    let bytes = sample_save()?
+    for cut in 0..bytes.len() {
+        let part = bytes[0..cut].to_vec()
+        if cut >= 2 { assert (try read_save(part, game.invs, game.varps)) is .Err(_) }
+        // With a right checksum the fields themselves have to be found missing.
+        if cut >= 8 && cut < 1700 {
+            sign(mut part)
+            assert save_is_valid(part)
+            assert (try read_save(part, game.invs, game.varps)) is .Err(_)
+        }
+    }
+    assert read_save([], game.invs, game.varps)?.base_levels[HITPOINTS] == 10
+}
+
+/// Writes the checksum over the last four bytes.
+priv fn sign(mut bytes: Vec<u8>) {
+    let end = bytes.len() - 4
+    let sum = std.hash.crc32(bytes[0..end])
+    bytes.truncate(end)
+    for shift in [24u32, 16, 8, 0] { bytes.push((sum >> shift).to_u8()) }
+}
+
+priv fn seal(mut bytes: Vec<u8>, version: u8) {
+    bytes[3] = version
+    sign(mut bytes)
+}
+
+test "saves: older versions count their ticks at the old speed" {
+    let game = sample_game()
+    let p = SavedPlayer.fresh()
+    p.playtime = 10000
+    p.level_playtime[MINING] = 6000
+    p.vars = [(358, 9)]
+    let old = write_save(p)
+    // Version 9 had neither durations nor the tagged blocks.
+    old.truncate(old.len() - 22 * 8 - 14 - 92)
+    seal(mut old, 9)
+    let back = read_save(old, game.invs, game.varps)?
+    assert back.playtime_ms == 3_000_000 && back.level_playtime_ms[MINING] == 1_800_000
+    assert !back.ironman && back.iron_loss == .Legacy
+    assert back.var(358) == 0 && back.var(1000) == 9
+    back.playtime_ms = 100 * DAY_MS
+    assert read_save(write_save(back), game.invs, game.varps)?.playtime_ms == 100 * DAY_MS
+    old.truncate(old.len() - 21 * 4)
+    seal(mut old, 8)
+    let older = read_save(old, game.invs, game.varps)?
+    assert older.playtime_ms == 3_000_000 && older.level_playtime_ms[MINING] == 0
+}
+
+priv fn gain(mut p: SavedPlayer, stat: u64, xp: i32) {
+    p.xp[stat] += xp
+    let level = level_of_xp(p.xp[stat])
+    if level > p.base_levels[stat] {
+        p.level_playtime[stat] = p.playtime
+        p.level_playtime_ms[stat] = p.playtime_ms
+        p.level_relogs[stat] = p.relogs
+    }
+    p.base_levels[stat] = level
+}
+
+priv fn score(mut db: bsqlite.Database, table: str, id: i64, kind: i64) -> (i64, i64, i64, i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut db, "SELECT level, playtime, playtime_ms, relogs FROM $table WHERE account_id = ? AND type = ?", [.Int(id), .Int(kind)])?
+    (cell_int(rows, 0, 0), cell_int(rows, 0, 1), cell_int(rows, 0, 2), cell_int(rows, 0, 3))
+}
+
+test "boards: a level counts from when it was reached, not from the logout" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("boards")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = open_account_db(seeded_accounts(temp.path(), ["a", "b", "c", "d"])?)?
+        defer bsqlite.Database.close(move db)
+        let game = sample_game()
+        let one = ScoreAccount { id: 1 }
+        let p = SavedPlayer.fresh()
+        p.playtime = 1000
+        p.playtime_ms = 300_000
+        gain(mut p, WOODCUTTING, 10_000_000)
+        p.playtime = 1500
+        p.playtime_ms = 500_000
+        gain(mut p, FISHING, 10_000_000)
+        p.playtime = 9999
+        p.playtime_ms = 3_899_600
+        update_hiscores(mut db, game, one, p, "main")?
+        assert score(mut db, "hiscore", 1, 9)? == (99, 1000, 300_000, 0)
+        assert score(mut db, "hiscore", 1, 11)? == (99, 1500, 500_000, 0)
+        let (_, ticks, ms, _) = score(mut db, "hiscore_large", 1, 0)?
+        assert (ticks, ms) == (1500, 500_000)
+
+        // More experience at the same level keeps the stamps.
+        p.playtime = 20000
+        gain(mut p, WOODCUTTING, 1)
+        update_hiscores(mut db, game, one, p, "main")?
+        assert score(mut db, "hiscore", 1, 9)? == (99, 1000, 300_000, 0)
+        assert cell_int(db_query(mut db, "SELECT value FROM hiscore WHERE account_id = 1 AND type = 9", [])?, 0, 0) == 10_000_001
+
+        // Relogs are stamped with the level they were spent on; those from before saves counted
+        // them are added only when a new level is recorded.
+        let two = ScoreAccount { id: 2 }
+        let r = SavedPlayer.fresh()
+        r.playtime = 100
+        gain(mut r, WOODCUTTING, 5_000_000)
+        r.relogs = 5
+        r.playtime = 200
+        gain(mut r, FISHING, 10_000_000)
+        r.relogs = 9
+        r.playtime = 300
+        update_hiscores(mut db, game, two, r, "main")?
+        assert score(mut db, "hiscore", 2, 9)?.3 == 0
+        assert score(mut db, "hiscore", 2, 11)?.3 == 5
+        assert score(mut db, "hiscore_large", 2, 0)?.3 == 5
+        db_script(mut db, "INSERT INTO account_relogs (account_id, profile, relogs) VALUES (2, 'main', 1000)")?
+        gain(mut r, WOODCUTTING, 1)
+        gain(mut r, MINING, 10_000_000)
+        update_hiscores(mut db, game, two, r, "main")?
+        assert score(mut db, "hiscore", 2, 9)?.3 == 0
+        assert score(mut db, "hiscore", 2, 15)?.3 == 1009
+        assert score(mut db, "hiscore_large", 2, 0)?.3 == 1009
+
+        // A level without a stamp falls back to the playtime at logout.
+        let old = SavedPlayer.fresh()
+        old.base_levels[MINING] = 20
+        old.playtime = 4242
+        update_hiscores(mut db, game, ScoreAccount { id: 3 }, old, "main")?
+        assert score(mut db, "hiscore", 3, 15)?.1 == 4242
+        assert score(mut db, "hiscore_large", 3, 0)?.1 == 4242
+
+        // Moderators and banned players are left out.
+        let later = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 1_000_000_000_000 }
+        update_hiscores(mut db, game, ScoreAccount { id: 4, staff_level: 2 }, p, "main")?
+        update_hiscores(mut db, game, ScoreAccount { id: 4, banned_until: .Some(later) }, p, "main")?
+        assert cell_int(db_query(mut db, "SELECT count(*) FROM hiscore_large WHERE account_id = 4", [])?, 0, 0) == 0
+    }
+}
+
+priv fn bank_row(mut db: bsqlite.Database, profile: str) -> (i64, str, str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows = db_query(mut db, "SELECT value, items, date FROM hiscore_bank WHERE account_id = 1 AND profile = ?", [sql_text(profile)])?
+    (cell_int(rows, 0, 0), cell_text(rows, 0, 1), cell_text(rows, 0, 2))
+}
+
+test "boards: an emptied bank replaces the old row, and equal rows are left alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("boards")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let db = open_account_db(seeded_accounts(temp.path(), ["a", "b"])?)?
+        defer bsqlite.Database.close(move db)
+        let game = sample_game()
+        let hats = "[{\"id\":1042,\"name\":\"Blue partyhat\",\"value\":2,\"count\":2}]"
+        for profile in ["main", "iron"] {
+            let _ = db_run(mut db, "INSERT INTO hiscore_bank (account_id, profile, value, items, date) VALUES (1, ?, 2, ?, 'old')", [sql_text(profile), sql_text(hats)])?
+        }
+        let one = ScoreAccount { id: 1 }
+        let p = SavedPlayer.fresh()
+        update_extras(mut db, game, one, p, "main")?
+        let (value, items, _) = bank_row(mut db, "main")?
+        assert value == 0 && items == "[]"
+        assert bank_row(mut db, "iron")? == (2, hats.clone(), "old")
+        db_script(mut db, "UPDATE hiscore_bank SET date = 'unchanged' WHERE profile = 'main'")?
+        update_extras(mut db, game, one, p, "main")?
+        assert bank_row(mut db, "main")? == (0, "[]", "unchanged")
+
+        let slots: Vec<Option<SavedObj>> = [.None for _ in 0i32..576]
+        slots[3] = .Some(SavedObj { id: 1042, count: 2 })
+        p.invs = [SavedInv { type_id: 95, slots }]
+        update_extras(mut db, game, one, p, "main")?
+        assert bank_row(mut db, "main")?.1 == hats
+        update_extras(mut db, game, ScoreAccount { id: 2 }, SavedPlayer.fresh(), "main")?
+        assert cell_int(db_query(mut db, "SELECT count(*) FROM hiscore_bank WHERE account_id = 2", [])?, 0, 0) == 0
+
+        // The sample's boards: worth sorted high to low, the arrows left out, quest points and standing.
+        let q = read_save(sample_save()?, game.invs, game.varps)?
+        update_extras(mut db, game, ScoreAccount { id: 2 }, q, "main")?
+        let outfit = db_query(mut db, "SELECT value, items FROM hiscore_outfit WHERE account_id = 2", [])?
+        assert cell_int(outfit, 0, 0) == 35200 + 64000 + 65000
+        assert cell_text(outfit, 0, 1).starts_with("[{\"id\":1163,\"name\":\"Rune full helm\",\"value\":35200},{\"id\":1319")
+        assert cell_int(db_query(mut db, "SELECT level FROM hiscore WHERE account_id = 2 AND type = 100", [])?, 0, 0) == 37
+        assert cell_text(db_query(mut db, "SELECT disqualified_reason FROM account_ironman WHERE account_id = 2", [])?, 0, 0) == "ground_pickup"
+    }
+}
