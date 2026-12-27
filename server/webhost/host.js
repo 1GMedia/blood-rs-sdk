@@ -282,13 +282,13 @@ export async function start(url, args = '', canvas = document.getElementById('ca
             });
         },
         host_dom_keys(p, n) {
-            const el = byId(p, n);
-            for (const [name, kind] of [['keydown', KEY_DOWN], ['keyup', KEY_UP]]) el?.addEventListener(name, key(kind));
-            // Android names no keys while typing; it reports the text instead.
-            el?.addEventListener('input', ev => {
-                if (navigator.userAgent.includes('Android') && ev.inputType === 'insertText' && ev.data) {
-                    for (const kind of [KEY_DOWN, KEY_UP]) send(kind, 0, 0, 0, utf8.encode(ev.data));
-                }
+            // Android names few keys while typing; it reports the text instead.
+            const el = byId(p, n), android = navigator.userAgent.includes('Android');
+            for (const [name, kind] of [['keydown', KEY_DOWN], ['keyup', KEY_UP]]) {
+                el?.addEventListener(name, ev => { if (!android || ev.key === 'Enter' || ev.key === 'Backspace') send(kind, 0, 0, 0, utf8.encode(ev.key)); });
+            }
+            if (android) el?.addEventListener('input', ev => {
+                if (ev.inputType === 'insertText' && ev.data) for (const kind of [KEY_DOWN, KEY_UP]) send(kind, 0, 0, 0, utf8.encode(ev.data));
             });
         },
         host_page_call: (p, n, value) => { window[str(p, n)]?.(value); },
