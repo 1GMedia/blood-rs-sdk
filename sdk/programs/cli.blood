@@ -1,0 +1,215 @@
+/// Shows what a bot's character sees, without taking control of it.
+namespace sdk.cli
+
+priv const USAGE: str = """
+    SDK CLI - Bot state inspection
+
+    Usage:
+      blood run sdk.cli.main -- <botname>                    # One-shot state dump
+      blood run sdk.cli.main -- <botname> state              # Same as above
+      blood run sdk.cli.main -- <botname> state --json       # Raw JSON state
+
+    Options:
+      --server <host>   Server hostname (default: from bot.env or rs-sdk.maxbittker.com)
+      --timeout <ms>    Budget for connecting, and for the first state to arrive (default: 5000)
+      --json            Output raw JSON (for state subcommand)
+      --help            Show this help
+
+    Examples:
+      blood run sdk.cli.main -- mybot
+      blood run sdk.cli.main -- mybot state --json
+
+    To execute code on a bot, use the MCP execute_code tool instead.
+    """
+
+pub fn main() -> u8 {
+    provide { sdk.Online, http.ClientFetch(sdk.programs.WEB_POLICY) } { run(std.os.args()) }
+}
+
+/// What the command line asks for.
+priv struct Order {
+    names: Vec<str> = []
+    server: str = ""
+    timeout_ms: u64 = 5_000
+    json: bool = false
+    help: bool = false
+}
+
+priv fn read_order(args: Vec<str>) -> Order {
+    let o = Order { help: args.is_empty() }
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--help" | "-h" => { o.help = true }
+            "--json" => { o.json = true }
+            "--server" | "-s" => { i += 1; o.server = args.get_cloned(i) ?? "" }
+            "--timeout" | "-t" => { i += 1; o.timeout_ms = sdk.programs.count_or(args.get_cloned(i) ?? "", 5_000) }
+            word => { if !word.starts_with("-") { o.names.push(word.clone()) } }
+        }
+        i += 1
+    }
+    o
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { sdk.Link, http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let o = read_order(args)
+    if o.help { sdk.Link.log(USAGE.trim_end()); return 0 }
+    if o.names.is_empty() {
+        complain("Error: Bot name required")
+        sdk.Link.log(USAGE.trim_end())
+        return 1
+    }
+    let second = o.names.get_cloned(1) ?? "state"
+    match second {
+        "exec" => {
+            complain("Error: The \"exec\" subcommand has been removed.\nUse the MCP execute_code tool instead.")
+            return 1
+        }
+        "stop" => {
+            complain("Error: The \"stop\" subcommand has been removed (daemon no longer exists).")
+            return 1
+        }
+        _ => (),
+    }
+    let config: Option<sdk.Config> = if second == "state" { find_login(o) } else {
+        let server = if o.server.is_empty() { sdk.PUBLIC_SERVER } else { o.server.clone() }
+        .Some(observer(o.names[0], second, sdk.derive_gateway_url(server, std.sys.Env.var("GATEWAY_URL") ?? ""), o.timeout_ms))
+    }
+    let login = config ?? {
+        complain("Error: Password required for remote servers")
+        return 1
+    }
+    let seen = if second == "state" { ask_gateway(login, o.timeout_ms) } else { Answer.Old }
+    let shown = match seen {
+        .Seen(v) => v,
+        .Nothing => return 1,
+        .Old => watch_once(login) ?? return 1,
+    }
+    show(login.username, shown, o.json)
+    0
+}
+
+priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// A state, its JSON as it came, and its age in milliseconds.
+priv struct Seen {
+    state: sdk.WorldState
+    json: str
+    age_ms: i64
+}
+
+priv enum Answer {
+    Seen(Seen)
+    /// It has no state, or can't be reached. The reason was shown.
+    Nothing
+    /// It is too old for this question.
+    Old
+}
+
+/// Only watches: another controller would end the program that plays the bot.
+priv fn observer(username: str, password: str, gateway_url: str, timeout_ms: u64) -> sdk.Config {
+    sdk.Config {
+        username: username.clone(), password: password.clone(), gateway_url: gateway_url.clone(),
+        mode: .Observe, auto_reconnect: false, launch_browser: .Never, ready_timeout: 0, connect_timeout: timeout_ms,
+    }
+}
+
+/// The login from the bot's file or the environment. `.None` if it lacks a password and needs one.
+priv fn find_login(o: Order) -> Option<sdk.Config> needs { std.sys.Env, std.sys.Fs } {
+    let name = o.names[0].clone()
+    let from_env = std.sys.Env.var("SERVER") ?? ""
+    let server = if o.server.is_empty() { from_env } else { o.server.clone() }
+    let gateway = std.sys.Env.var("GATEWAY_URL") ?? ""
+    let username = name.clone()
+    let password = std.sys.Env.var("PASSWORD") ?? ""
+    // An empty SERVER in the file means the local server, not that none was named.
+    let is_local_bot = false
+    match sdk.BotEnv.find(name) {
+        .Some(env) if !env.get("BOT_USERNAME").is_empty() && !env.get("PASSWORD").is_empty() => {
+            username = env.get("BOT_USERNAME")
+            password = env.get("PASSWORD")
+            if server.is_empty() { server = env.get("SERVER"); is_local_bot = server.is_empty() && env.names("SERVER") }
+            if gateway.is_empty() { gateway = env.get("GATEWAY_URL") }
+        }
+        _ => (),
+    }
+    if server.is_empty() && !is_local_bot { server = sdk.PUBLIC_SERVER }
+    let is_local = server.is_empty() || server == "localhost" || server.starts_with("localhost:") || server.starts_with("127.")
+    if password.is_empty() && !is_local { return .None }
+    .Some(observer(username, password, sdk.derive_gateway_url(server, gateway), o.timeout_ms))
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StateAnswer {
+    @std.Json(raw: true)
+    state: str = ""
+    state_age: f64 = 0.0
+    error: str = ""
+}
+
+/// One request instead of a socket: that is quicker and survives a bad connection.
+priv fn ask_gateway(login: sdk.Config, timeout_ms: u64) -> Answer needs { sdk.Link, http.Client, std.sys.Stdio } {
+    let url = "${sdk.programs.gateway_web(login.gateway_url)}/state/"
+    std.url.encode_component(mut url, login.username)
+    let place = url.clone()
+    if !login.password.is_empty() {
+        url.push("?password=")
+        std.url.encode_component(mut url, login.password)
+    }
+    let answer = sdk.programs.ask_web(url, .None, timeout_ms) catch {
+        sdk.LinkError { why } => {
+            complain("Error: Failed to reach gateway at $place\n  $why")
+            return .Nothing
+        }
+    }
+    if !answer.is_json { return .Old }
+    let body: Option<StateAnswer> = try std.json.decode<StateAnswer>(answer.body)
+    let found = body ?? StateAnswer {}
+    let state: Option<sdk.WorldState> = try std.json.decode<sdk.WorldState>(found.state)
+    match state {
+        .Some(s) if answer.status != 404 => .Seen(Seen { state: s, json: found.state.clone(), age_ms: found.state_age.to_i64() }),
+        _ => {
+            complain(sdk.programs.no_state_text(login.username))
+            if answer.status != 404 && !found.error.is_empty() { complain("  ${found.error}") }
+            .Nothing
+        }
+    }
+}
+
+/// Asks a gateway without that page: it connects as an observer and waits for the first state.
+priv fn watch_once(login: sdk.Config) -> Option<Seen> needs { sdk.Link, std.sys.Stdio } {
+    let b = sdk.Bot.new(login)
+    match try b.connect() {
+        .Ok(_) => (),
+        .Err(err) => {
+            complain("Error: Failed to connect to ${login.gateway_url}\n  ${sdk.why_halted(err)}")
+            return .None
+        }
+    }
+    let came = try b.wait_until(login.connect_timeout, { _ => true })
+    let seen: Option<Seen> = if b.has_state {
+        .Some(Seen { state: b.state.clone(), json: std.json.encode(b.state), age_ms: b.state_age() })
+    } else { .None }
+    if seen is .None {
+        complain(if came is .Ok(_) { sdk.programs.no_state_text(login.username) } else {
+            "Error: No state received for '${login.username}'\n  Lost the gateway connection before any state arrived."
+        })
+    }
+    b.disconnect()
+    seen
+}
+
+priv fn show(username: str, seen: Seen, as_json: bool) needs { sdk.Link } {
+    if as_json {
+        let pretty: Option<str> = try std.json.format_pretty(seen.json)
+        return sdk.Link.log(pretty ?? seen.json.clone())
+    }
+    if seen.age_ms > 5_000 {
+        sdk.Link.log("⚠ STALE DATA: State is ${(seen.age_ms + 500) / 1000}s old (bot may not be actively connected)\n")
+    }
+    if !seen.state.in_game {
+        sdk.Link.log("Note: Bot '$username' is not in-game (tick: ${seen.state.tick})\nLast known state:\n")
+    }
+    sdk.Link.log(sdk.format_state(seen.state, sdk.FormatOptions { age_ms: .Some(seen.age_ms) }))
+}
