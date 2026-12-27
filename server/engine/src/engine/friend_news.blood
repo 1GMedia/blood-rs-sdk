@@ -3,6 +3,11 @@
 namespace engine
 
 pub fn World.take_friend_news(mut w: World, d: GameData, news: accounts.FriendNews) needs { std.sys.Stdio } {
+    w.apply_friend_news(d, news)
+    w.unseat()
+}
+
+priv fn World.apply_friend_news(mut w: World, d: GameData, news: accounts.FriendNews) needs { std.sys.Stdio } {
     match news {
         .Friends { player, friends } => {
             let .Some(p) = w.subject_of(player) else { return }
@@ -17,7 +22,7 @@ pub fn World.take_friend_news(mut w: World, d: GameData, news: accounts.FriendNe
             let .Some(p) = w.subject_of(target) else { return }
             let packed = rsio.Packet.new()
             rscache.pack_words(mut packed, d.words.filter(chat), std.num.max(d.config.node.max_message_length, 0).to_u64())
-            w.players[p].write(.MessagePrivate { from, id: std.num.clamp(pm_id, 0, std.i32.MAX.to_i64()).to_i32(), staff_level: std.num.clamp(staff_level, 0, 255).to_i32(), text: packed.written().to_vec() })
+            w.players[p].write(.MessagePrivate { from, id: pm_id.to_i32(), staff_level: std.num.clamp(staff_level, 0, 255).to_i32(), text: packed.written().to_vec() })
         }
         .Mute { username, until } => {
             if w.named(username) is .Some(p) { w.players[p].muted_until = if until is .Some(t) { t.ns / 1_000_000 } else { 0 } }
@@ -47,11 +52,11 @@ pub fn World.take_friend_news(mut w: World, d: GameData, news: accounts.FriendNe
 /// A week. Longer ones would only overflow the tick they end on.
 priv const MAX_REBOOT_TICKS: i64 = 1_512_000
 
-priv fn World.named(w: World, username: str) -> Option<u64> { w.player_by_name(rsio.to_base37(username)) }
+priv fn World.named(mut w: World, username: str) -> Option<u64> { w.find_player(rsio.to_base37(username)) }
 
 /// The player that news is for, who may have left meanwhile.
-priv fn World.subject_of(w: World, name: i64) -> Option<u64> needs { std.sys.Stdio } {
-    let p = w.player_by_name(name)
+priv fn World.subject_of(mut w: World, name: i64) -> Option<u64> needs { std.sys.Stdio } {
+    let p = w.find_player(name)
     if p.is_none() { std.sys.Stdio.eprintln("FriendThread: player ${rsio.from_base37(name)} not found") }
     p
 }

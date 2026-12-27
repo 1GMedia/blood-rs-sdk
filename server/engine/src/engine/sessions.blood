@@ -78,7 +78,7 @@ pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { ExchangeLe
 
     std.sys.Stdio.eprintln("[LOGOUT DEBUG] Server removePlayer() called for $username")
     w.players[p].hang_up()
-    w.detach_client(p)
+    w.detach_client(p, w.players[p].session, false)
     let at = w.players[p].mob.at
     w.infos.remove_player(w.players[p].slot)
     w.ground.leave_player(at, w.players[p].slot)
@@ -107,8 +107,14 @@ pub fn World.remove_player(mut w: World, d: GameData, p: u64) needs { ExchangeLe
     w.ground.population = w.player_count()
 }
 
-/// Leaves a player without a client. What the client is still to get will be sent.
-priv fn World.detach_client(mut w: World, p: u64) { if w.players[p].client.take() is .Some(c) { w.leaving.push(c) } }
+/// Leaves a player without a client. What the client is still to get will be sent. How its connection
+/// ends goes in the log of `session`.
+priv fn World.detach_client(mut w: World, p: u64, session: str, replaced: bool) {
+    if w.players[p].client.take() is .Some(c) {
+        w.partings.insert(c.socket, Parting { session: session.clone(), at: w.players[p].mob.at, replaced })
+        w.leaving.push(c)
+    }
+}
 
 /// Answers a client that comes in and hangs up.
 priv fn World.turn_away(mut w: World, move p: Player, code: u8) {
@@ -117,6 +123,7 @@ priv fn World.turn_away(mut w: World, move p: Player, code: u8) {
         let client = move c
         client.out.push(code)
         client.closing = true
+        w.partings.insert(client.socket, Parting { session: arrival.session.clone(), at: arrival.mob.at })
         w.leaving.push(move client)
     }
 }
@@ -374,7 +381,17 @@ priv fn World.swap_client(mut w: World, d: GameData, p: u64, mut newcomer: Playe
     w.send_autosave(d, p)
     w.checkpoint_due = true
     w.players[p].hang_up()
-    w.detach_client(p)
+    // One that the world hung up on a moment ago is no longer the player's either.
+    let old = w.players[p].session.clone()
+    for socket in w.partings.keys() {
+        let _ = w.partings.modify(socket) { mut parting =>
+            if parting.session == old {
+                parting.session = newcomer.session.clone()
+                parting.replaced = true
+            }
+        }
+    }
+    w.detach_client(p, newcomer.session, true)
     w.players[p].client = newcomer.client.take()
     w.players[p].address = newcomer.address.clone()
     w.players[p].session = newcomer.session.clone()
