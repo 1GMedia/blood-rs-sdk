@@ -1,0 +1,163 @@
+// What the tests of the exchange share: players at the table in Varrock's west bank, what they do
+// there, and what their clients are told.
+
+namespace engine
+
+/// A message a client was sent, as far as the exchange sends any. `text` is what a text or a line in
+/// the chat box says, and `shown` whether a component was shown rather than hidden.
+pub struct Told {
+    opcode: i32
+    com: i32 = -1
+    text: str = ""
+    shown: bool = true
+}
+
+priv const SAYS_TEXT: i32 = 59
+priv const SHOWS: i32 = 138
+priv const SAYS_LINE: i32 = 196
+priv const OPENS_WITH_SIDE: i32 = 55
+
+/// Everything a player's client was sent since the last call.
+pub fn Play.told(mut g: Play, p: u64) -> Vec<Told> {
+    let bytes: Vec<u8> = if g.w.players[p].client is .Some(c) { c.out.clone() } else { [] }
+    g.connect(p)
+    let isaac = rsio.Isaac.new([0, 0, 0, 0])
+    let b = rsio.Packet.of(bytes)
+    let out: Vec<Told> = []
+    while b.available() > 0 {
+        let opcode = (b.g1() - (isaac.next() & 255)) & 255
+        let size = match opcode {
+            // Texts and whole inventories, and lines in the chat box, say how long they are.
+            59 | 107 => b.g2()
+            196 => b.g1()
+            55 | 160 => 4
+            18 | 79 => 6
+            138 => 3
+            28 => 2
+            23 | 35 => 0
+            _ => -1
+        }
+        must(size >= 0, "the exchange sent a message it never sends: $opcode")
+        let end = b.pos + std.num.max(size, 0).to_u64()
+        let t = Told { opcode }
+        if size >= 2 && opcode != SAYS_LINE { t.com = b.g2() }
+        if opcode == SAYS_TEXT || opcode == SAYS_LINE { t.text = b.gjstr() }
+        if opcode == SHOWS { t.shown = b.g1() == 0 }
+        b.pos = end
+        out.push(move t)
+    }
+    out
+}
+
+/// What the client was last told that a component says.
+pub fn Play.last_text(g: Play, told: [Told], name: str) -> str {
+    let com = g.com("grand_exchange:$name")
+    let said = ""
+    for t in told { if t.opcode == SAYS_TEXT && t.com == com { said = t.text.clone() } }
+    said
+}
+
+/// Whether a component was last shown to the client, rather than hidden.
+pub fn Play.is_shown(g: Play, told: [Told], name: str) -> bool {
+    let com = g.com("grand_exchange:$name")
+    let shown = true
+    for t in told { if t.opcode == SHOWS && t.com == com { shown = t.shown } }
+    shown
+}
+
+/// What programs were last told about the exchange.
+pub fn Play.state(g: Play, told: [Told]) -> sdk.GeState {
+    let text = g.last_text(told, "agent_state")
+    let state: Option<sdk.GeState> = try std.json.decode<sdk.GeState>(text)
+    must(state.is_some(), "no state of the exchange: $text")
+    state ?? sdk.GeState {}
+}
+
+/// Puts a player with these goods, and a client, at the table.
+pub fn Play.trader(mut g: Play, name: str, goods: [(str, i32)]) -> u64 {
+    let p = g.join(name, 3181, 3443)
+    for (item, count) in goods { g.give(p, item, count) }
+    g.connect(p)
+    p
+}
+
+pub fn Play.open(mut g: Play, p: u64) needs { ScriptServices } { g.w.open_exchange(g.d, p, 3180, 3443) }
+
+/// Clicks a button of the exchange, which must take it.
+pub fn Play.tap(mut g: Play, p: u64, name: str) needs { ScriptServices } {
+    let com = g.com("grand_exchange:$name")
+    must(g.w.handle(g.d, p, .IfButton { com }), "$name takes no click")
+}
+
+/// Whether the exchange takes a click on a button.
+pub fn Play.can_tap(mut g: Play, p: u64, name: str) -> bool needs { ScriptServices } {
+    let com = g.com("grand_exchange:$name")
+    g.w.handle(g.d, p, .IfButton { com })
+}
+
+/// Sends what a player types in the search field, or with an item, the result they choose.
+pub fn Play.seek(mut g: Play, p: u64, query: str, item: i32) -> bool needs { ScriptServices } {
+    g.w.handle(g.d, p, .MarketSearch { query: query.clone(), item })
+}
+
+pub fn Play.number(mut g: Play, p: u64, n: i32) -> bool needs { ScriptServices } { g.w.handle(g.d, p, .ResumeCountDialog { input: n }) }
+
+/// Clicks the first of an item in the backpack beside the exchange.
+pub fn Play.tap_item(mut g: Play, p: u64, name: str) -> bool needs { ScriptServices } {
+    let obj = g.obj(name)
+    let slot = 0i32
+    for i in 0i32..28 { if g.item_in(p, "inv", i) == obj { slot = i; break } }
+    let com = g.com("grand_exchange_side:inv")
+    g.w.handle(g.d, p, .InvButton { op: 1, item: HeldItem { obj, slot, com } })
+}
+
+/// Makes an offer for logs from the first screen, in a slot of its own.
+pub fn Play.offer_logs(mut g: Play, p: u64, side: str, slot: i32, quantity: i32, price: i32) needs { ScriptServices } {
+    g.tap(p, "home")
+    g.tap(p, "slot${slot}_$side")
+    let logs = g.obj("logs")
+    assert g.seek(p, "logs", 0)
+    assert g.seek(p, "logs", logs)
+    g.tap(p, "offer_quantity")
+    assert g.number(p, quantity)
+    g.tap(p, "offer_price")
+    assert g.number(p, price)
+    g.tap(p, "offer_confirm")
+}
+
+/// Whether nobody can walk on a tile.
+pub fn Play.is_blocked(g: Play, x: i32, z: i32) -> bool { g.w.ground.collision.is_flagged(x, z, 0, routefinder.flag.WALK_BLOCKED) }
+
+/// How many of an item a player who is not in the world has in an inventory.
+pub fn Play.saved_count(g: Play, p: Player, inv: str, item: str) -> i32 {
+    let .Some(i) = p.inv_index(g.d.cache.invs.id_of(inv)) else { return 0 }
+    p.invs[i].count(g.obj(item))
+}
+
+/// Takes items out of an inventory, and returns how many were there to take.
+pub fn Play.take_in(mut g: Play, p: u64, inv: str, item: str, count: i32) -> i32 {
+    let id = g.d.cache.invs.id_of(inv)
+    let obj = g.obj(item)
+    let (.Some(at), .Some(kind)) = (g.w.find_inv(g.d, p, id), g.d.cache.invs.get(id)) else { return 0 }
+    g.w.change_inv(p, at, { v => v.remove(kind, obj, count, -1) })
+}
+
+/// A player who came back, in the place in the world that an earlier one had.
+pub fn Play.seated(g: Play, p: u64, move back: Player) -> Player {
+    let me = move back
+    me.slot = g.w.players[p].slot
+    me.uid = g.w.players[p].uid
+    me.serial = g.w.players[p].serial
+    me
+}
+
+/// Runs SQL on the ledger, behind its back.
+pub fn ExchangeBook.sql(b: ExchangeBook, sql: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let done: Result<(), bsqlite.Error> = b.store.with { held => std.sync.Mutex.with(held) { mut store => try accounts.db_script(mut store.db, sql) } }
+    done?
+}
+
+pub fn ExchangeBook.number(b: ExchangeBook, sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rows: Result<bsqlite.RowSet, bsqlite.Error> = b.store.with { held => std.sync.Mutex.with(held) { mut store => try accounts.db_query(mut store.db, sql, []) } }
+    accounts.cell_int(rows?, 0, 0)
+}

@@ -9,21 +9,21 @@ pub struct Scene {
     /// Packed locs that replace the world's, by layer and world tile. 0 for one the server removed.
     priv overlay: Map<u32, i32> = Map.new()
     /// One map per level, or none before the first build area arrives.
-    priv levels: Vec<CollisionMap> = []
+    priv levels: Vec<bridge.CollisionMap> = []
     /// Loc changes have arrived that the collision maps don't show yet.
     pub stale: bool = false
 }
 
 priv fn overlay_key(layer: u64, level: i32, x: i32, z: i32) -> u32 { layer.to_u32() << 30 | pack_coord(level, x, z).to_u32() }
 
-priv fn Scene.covers(s: Scene, x: i32, z: i32) -> bool { in_scene(x - s.base_x, z - s.base_z) }
+priv fn Scene.covers(s: Scene, x: i32, z: i32) -> bool { bridge.in_scene(x - s.base_x, z - s.base_z) }
 
 /// Moves the build area and rebuilds its collision maps. Changes outside the new area are forgotten,
 /// because the server sends them again when the player comes back.
 pub fn Scene.set_base(mut s: Scene, game: Game, x: i32, z: i32) {
     s.base_x = x
     s.base_z = z
-    s.overlay.retain({ key, _ => in_scene(((key >> 14) & 0x3fff).to_i32() - x, (key & 0x3fff).to_i32() - z) })
+    s.overlay.retain({ key, _ => bridge.in_scene(((key >> 14) & 0x3fff).to_i32() - x, (key & 0x3fff).to_i32() - z) })
     s.build(game)
 }
 
@@ -73,24 +73,24 @@ pub fn Scene.reset_zone(mut s: Scene, level: i32, x: i32, z: i32) {
 /// too. Rebuilding is slow, so it waits until something needs a route.
 pub fn Scene.refresh(mut s: Scene, game: Game) { if s.stale { s.build(game) } }
 
-pub fn Scene.collision(s: Scene, level: i32) -> Option<view CollisionMap> {
+pub fn Scene.collision(s: Scene, level: i32) -> Option<view bridge.CollisionMap> {
     if level < 0 { .None } else { s.levels.get_view(level.to_u64()) }
 }
 
 priv fn Scene.build(mut s: Scene, game: Game) {
     s.stale = false
-    if s.levels.is_empty() { s.levels = [CollisionMap.new() for _ in 0..SCENE_LEVELS] }
+    if s.levels.is_empty() { s.levels = [bridge.CollisionMap.new() for _ in 0..bridge.SCENE_LEVELS] }
     for map in mut s.levels { map.reset() }
     for level in 0i32..4 {
-        for x in 0..SCENE_SIZE {
-            for z in 0..SCENE_SIZE {
+        for x in 0..bridge.SCENE_SIZE {
+            for z in 0..bridge.SCENE_SIZE {
                 if game.world.terrain(level, s.base_x + x, s.base_z + z) & MAP_BLOCK == 0 { continue }
                 if s.ground_level(game, level, x, z) is .Some(at) { s.levels[at].block_ground(x, z) }
             }
         }
         // The outer ring is already blocked, and locs on it are left out.
-        for x in 1..SCENE_SIZE - 1 {
-            for z in 1..SCENE_SIZE - 1 {
+        for x in 1..bridge.SCENE_SIZE - 1 {
+            for z in 1..bridge.SCENE_SIZE - 1 {
                 for layer in 0u64..4 {
                     let .Some(place) = s.loc_at(game, layer, level, x, z) else { continue }
                     if s.ground_level(game, level, x, z) is .Some(at) { block_loc(mut s.levels[at], game, x, z, place) }
@@ -107,13 +107,13 @@ priv fn Scene.ground_level(s: Scene, game: Game, level: i32, x: i32, z: i32) -> 
     if level == 0 { .None } else { .Some((level - 1).to_u64()) }
 }
 
-priv fn block_loc(mut map: CollisionMap, game: Game, x: i32, z: i32, place: LocPlace) {
+priv fn block_loc(mut map: bridge.CollisionMap, game: Game, x: i32, z: i32, place: LocPlace) {
     let .Some(loc) = game.locs.get(place.id) else { return }
     if !loc.blockwalk { return }
     match place.shape {
-        GROUND_DECOR => if loc.active == 1 { map.block_ground(x, z) }
-        WALL_STRAIGHT | WALL_DIAGONAL_CORNER | WALL_L | WALL_SQUARE_CORNER => map.add_wall(x, z, place.shape, place.angle, loc.blockrange)
-        _ if place.shape >= WALL_DIAGONAL => map.add_loc(x, z, loc.width, loc.length, place.angle, loc.blockrange)
+        bridge.GROUND_DECOR => if loc.active == 1 { map.block_ground(x, z) }
+        bridge.WALL_STRAIGHT | bridge.WALL_DIAGONAL_CORNER | bridge.WALL_L | bridge.WALL_SQUARE_CORNER => map.add_wall(x, z, place.shape, place.angle, loc.blockrange)
+        _ if place.shape >= bridge.WALL_DIAGONAL => map.add_loc(x, z, loc.width, loc.length, place.angle, loc.blockrange)
         // Wall decorations never block.
         _ => {}
     }
@@ -121,20 +121,20 @@ priv fn block_loc(mut map: CollisionMap, game: Game, x: i32, z: i32, place: LocP
 
 /// Where to stand to use a loc: beside its footprint, or on the right side of a wall. A loc that is
 /// not where the caller says is taken for an unturned piece of scenery.
-pub fn Scene.loc_goal(s: Scene, game: Game, level: i32, x: i32, z: i32, id: i32) -> Goal {
-    let place = s.find_loc(game, level, x, z, id) ?? LocPlace { id, shape: CENTREPIECE_STRAIGHT, angle: 0 }
+pub fn Scene.loc_goal(s: Scene, game: Game, level: i32, x: i32, z: i32, id: i32) -> bridge.Goal {
+    let place = s.find_loc(game, level, x, z, id) ?? LocPlace { id, shape: bridge.CENTREPIECE_STRAIGHT, angle: 0 }
     loc_goal(game, x, z, place)
 }
 
-pub fn loc_goal(game: Game, x: i32, z: i32, place: LocPlace) -> Goal {
+pub fn loc_goal(game: Game, x: i32, z: i32, place: LocPlace) -> bridge.Goal {
     match place.shape {
-        CENTREPIECE_STRAIGHT | CENTREPIECE_DIAGONAL | GROUND_DECOR => {
-            let .Some(loc) = game.locs.get(place.id) else { return Goal { x, z } }
+        bridge.CENTREPIECE_STRAIGHT | bridge.CENTREPIECE_DIAGONAL | bridge.GROUND_DECOR => {
+            let .Some(loc) = game.locs.get(place.id) else { return bridge.Goal { x, z } }
             let turned = place.angle & 1 == 1
             // The sides turn with the loc.
             let sides = ((loc.forceapproach << place.angle) & 0xf) + (loc.forceapproach >> (4 - place.angle))
-            Goal { x, z, width: if turned { loc.length } else { loc.width }, length: if turned { loc.width } else { loc.length }, blocked_sides: sides }
+            bridge.Goal { x, z, width: if turned { loc.length } else { loc.width }, length: if turned { loc.width } else { loc.length }, blocked_sides: sides }
         }
-        _ => Goal { x, z, wall: place.shape + 1, angle: place.angle }
+        _ => bridge.Goal { x, z, wall: place.shape + 1, angle: place.angle }
     }
 }

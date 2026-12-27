@@ -1,0 +1,305 @@
+namespace bridge
+
+/// A game client that SDK programs can play. `W` is what a client's functions need besides the client,
+/// such as game files that several clients share, or `()`.
+///
+/// Tiles are given in the build area unless they are called world tiles. Everything a client says
+/// about itself can come from a damaged packet, so ids and indexes may be of things that don't exist.
+pub trait Avatar<W> {
+    // What the client knows.
+
+    /// Client cycles of 20 ms.
+    fn cycle(c: Self) -> i32
+    fn in_game(c: Self) -> bool
+    fn place(c: Self) -> Place
+    /// The player, once the server has described them.
+    fn me(c: Self, w: W) -> Option<Person>
+    /// The other players in view, in the server's order.
+    fn people(c: Self, w: W) -> Vec<Person>
+    fn npcs(c: Self, w: W) -> Vec<Npc>
+    /// The locs on a tile: scenery, wall, wall decoration and ground decoration.
+    fn locs_at(c: Self, w: W, x: i32, z: i32) -> Vec<Loc>
+    /// The objects lying on a tile, the first on top.
+    fn objects_at(c: Self, x: i32, z: i32) -> Vec<Object>
+    /// What blocks the player's level.
+    fn collision(mut c: Self, w: W) -> Option<CollisionMap>
+    fn vitals(c: Self) -> Vitals
+    /// One of the variables the server keeps settings in, or 0.
+    fn setting(c: Self, id: i32) -> i32
+    /// The `n`th newest line of chat.
+    fn line(c: Self, n: u64) -> Option<Line>
+    fn menu(c: Self) -> Vec<sdk.MenuAction>
+    fn screens(c: Self) -> Screens
+    fn part(c: Self, w: W, id: i32) -> Option<Part>
+    fn text(c: Self, w: W, id: i32) -> str
+    fn hidden(c: Self, w: W, id: i32) -> bool
+    /// The value of a component's script, which its text shows as `%1` and up.
+    fn script(c: Self, w: W, id: i32, n: u64) -> i32
+    fn slots(c: Self, id: i32) -> Vec<Slot>
+    fn item(c: Self, w: W, id: i32) -> Option<Item>
+    /// The prayer book's buttons in order, each with the variable that says it is on.
+    fn prayers(c: Self, w: W) -> Vec<(i32, i32)>
+    fn shop_open(c: Self) -> bool
+    fn bank_open(c: Self) -> bool
+    /// What a bank calls an item that has no name.
+    fn bank_name(c: Self, id: i32) -> str
+    /// The parts of the open dialog, for people who look for what is wrong.
+    fn dialog_parts(c: Self, w: W) -> Vec<sdk.DialogComponent>
+    /// And the open interface, a line for each part.
+    fn interface_lines(c: Self, w: W) -> Vec<str>
+    fn interface_options(c: Self, w: W) -> Vec<sdk.InterfaceOption>
+    /// The server asks for a number.
+    fn count_open(c: Self) -> bool
+    fn chat_limit(c: Self) -> u64
+
+    // What it can do. World tiles from here on, and options count from 1.
+
+    fn walk_to(mut c: Self, w: W, x: i32, z: i32, run: bool) -> Walk
+    fn use_npc(mut c: Self, w: W, index: i32, option: i32) -> Sent
+    fn use_player(mut c: Self, w: W, index: i32, option: i32, approach: bool) -> Sent
+    fn use_loc(mut c: Self, w: W, x: i32, z: i32, id: i32, option: i32) -> Sent
+    fn use_object(mut c: Self, w: W, x: i32, z: i32, id: i32, option: i32) -> Sent
+    fn use_item(mut c: Self, slot: i32, option: i32, inventory: i32) -> bool
+    fn use_equipment(mut c: Self, slot: i32, option: i32) -> bool
+    fn use_item_on_item(mut c: Self, source: i32, target: i32) -> bool
+    fn use_item_on_npc(mut c: Self, w: W, slot: i32, index: i32) -> Sent
+    fn use_item_on_loc(mut c: Self, w: W, slot: i32, x: i32, z: i32, id: i32) -> Sent
+    fn cast_on_npc(mut c: Self, w: W, index: i32, spell: i32) -> Sent
+    fn cast_on_player(mut c: Self, w: W, index: i32, spell: i32) -> Sent
+    fn cast_on_loc(mut c: Self, w: W, x: i32, z: i32, id: i32, spell: i32) -> Sent
+    fn cast_on_object(mut c: Self, w: W, x: i32, z: i32, id: i32, spell: i32) -> Sent
+    fn cast_on_item(mut c: Self, slot: i32, spell: i32) -> bool
+    fn press(mut c: Self, w: W, component: i32) -> bool
+    fn press_slot(mut c: Self, component: i32, option: i32, slot: i32) -> bool
+    /// Picks an option of the open dialog, or continues it with 0.
+    fn click_dialog(mut c: Self, w: W, option: i32) -> bool
+    fn search_exchange(mut c: Self, w: W, query: str) -> bool
+    fn buy(mut c: Self, slot: i32, amount: i32) -> bool
+    fn sell(mut c: Self, slot: i32, amount: i32) -> bool
+    fn close_shop(mut c: Self) -> bool
+    fn close_modal(mut c: Self) -> bool
+    fn deposit(mut c: Self, slot: i32, amount: i32) -> bool
+    fn withdraw(mut c: Self, slot: i32, amount: i32) -> bool
+    fn submit_count(mut c: Self, value: i32) -> bool
+    fn set_combat_style(mut c: Self, w: W, style: i32) -> bool
+    fn set_tab(mut c: Self, tab: i32) -> bool
+    fn accept_design(mut c: Self, w: W) -> bool
+    fn randomize_design(mut c: Self)
+    fn say(mut c: Self, w: W, message: str) -> Said
+    fn tell(mut c: Self, w: W, name: str, message: str) -> Said
+    /// Notes in the log that a target had no route. Not every time, as bots keep trying.
+    fn warn_unreachable(mut c: Self, target: str)
+}
+
+/// Where the build area is in the world, and which of its levels the player is on.
+@derive(Copy)
+pub struct Place {
+    pub base_x: i32
+    pub base_z: i32
+    pub level: i32
+}
+
+/// What players and npcs have in common.
+pub struct Body {
+    /// The newest tile the server sent.
+    pub tile_x: i32 = 0
+    pub tile_z: i32 = 0
+    /// Where it is drawn, 128 units to a tile.
+    pub x: i32 = 0
+    pub z: i32 = 0
+    /// Below this cycle it is in combat.
+    pub combat_until: i32 = -1000
+    pub health: i32 = 0
+    pub max_health: i32 = 0
+    /// The last few hits, and the cycle at which each may be replaced.
+    pub hit_damage: [i32; 4] = [0; 4]
+    pub hit_until: [i32; 4] = [0; 4]
+    /// The npc index it faces, a player index plus 32768, or -1.
+    pub facing: i32 = -1
+    /// The current animations, or -1.
+    pub anim: i32 = -1
+    pub spotanim: i32 = -1
+}
+
+pub struct Person {
+    pub index: i32 = -1
+    pub body: Body = Body {}
+    /// Empty until the server describes the player.
+    pub name: str = ""
+    pub combat_level: i32 = 0
+    pub headicons: i32 = 0
+    /// The item in the right hand, or -1.
+    pub weapon: i32 = -1
+}
+
+pub struct Npc {
+    pub index: i32
+    pub body: Body
+    /// Its own type has an "Attack" option, whatever it looks like now.
+    pub can_attack: bool = false
+    /// How the player sees it, or nothing while it is hidden.
+    pub look: Option<NpcLook> = .None
+}
+
+pub struct NpcLook {
+    pub id: i32
+    pub name: str
+    pub combat_level: i32
+    pub size: i32
+    pub options: Vec<sdk.MenuOption>
+}
+
+pub struct Loc {
+    pub id: i32
+    /// Empty for one that players can't use.
+    pub name: str
+    pub options: Vec<sdk.MenuOption>
+    /// Where to stand to use it, or nothing if that is unknown.
+    pub goal: Option<Goal>
+    /// Scenery, as opposed to walls and decorations.
+    pub scenery: bool
+}
+
+/// Some of an item.
+@derive(Copy, std.Eq, std.Show)
+pub struct Object {
+    pub id: i32
+    pub count: i32
+}
+
+/// One slot of an inventory on screen.
+@derive(Copy, std.Eq, std.Show, Default)
+pub struct Slot {
+    /// One more than the item's id, or 0 when the slot is empty.
+    pub item: i32 = 0
+    pub count: i32 = 0
+}
+
+pub struct Item {
+    pub name: str = "Unknown"
+    pub cost: i32 = 1
+    /// What the backpack offers for it.
+    pub options: Vec<sdk.MenuOption> = []
+}
+
+/// Skills by their number, and the other numbers a player has.
+pub struct Vitals {
+    pub levels: Vec<i32> = []
+    pub base_levels: Vec<i32> = []
+    pub xp: Vec<i32> = []
+    pub run_energy: i32 = 0
+    pub run_weight: i32 = 0
+    /// How often the server cleared the map flag. See `sdk.OpFeedbackState`.
+    pub map_flags_cleared: i32 = 0
+}
+
+pub struct Line {
+    /// Tells two lines apart, even when they say the same.
+    pub key: i64
+    pub kind: i32
+    pub text: str
+    pub sender: str
+}
+
+/// The open interfaces, or -1.
+@derive(Copy)
+pub struct Screens {
+    pub main: i32 = -1
+    pub chat: i32 = -1
+    /// The one behind the combat tab.
+    pub combat: i32 = -1
+    /// The dialog was continued and no new one has come.
+    pub waiting: bool = false
+}
+
+/// A component of an interface.
+pub struct Part {
+    pub id: i32
+    pub kind: i32
+    pub button: i32
+    /// What its button says it does.
+    pub label: str = ""
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub client_code: i32 = 0
+    /// What the first thing it tests is compared to.
+    pub operand: Option<i32> = .None
+    pub children: Vec<i32> = []
+}
+
+/// The kinds of components and of buttons the bridge looks for.
+pub const LAYER: i32 = 0
+pub const TEXT: i32 = 4
+pub const BUTTON_OK: i32 = 1
+pub const BUTTON_TARGET: i32 = 2
+pub const BUTTON_SELECT: i32 = 5
+pub const BUTTON_PAUSE: i32 = 6
+
+/// Components the server names by fixed ids.
+pub const BACKPACK: i32 = 3214
+pub const EQUIPMENT: i32 = 1688
+pub const BANK: i32 = 5292
+pub const BANK_ITEMS: i32 = 5382
+pub const BANK_BACKPACK: i32 = 2006
+pub const SHOP: i32 = 3824
+pub const SHOP_ITEMS: i32 = 3900
+pub const SHOP_BACKPACK: i32 = 3823
+
+/// The kinds of chat line a client shows.
+pub const CHAT_GAME: i32 = 0
+pub const CHAT_STAFF: i32 = 1
+pub const CHAT_PUBLIC: i32 = 2
+pub const CHAT_PRIVATE_IN: i32 = 3
+pub const CHAT_TRADE_REQUEST: i32 = 4
+pub const CHAT_PRIVATE_OUT: i32 = 6
+pub const CHAT_PRIVATE_STAFF: i32 = 7
+pub const CHAT_DUEL_REQUEST: i32 = 8
+
+/// How an action on something in the world went. Reasons are ones SDK programs know.
+@derive(std.Eq, std.Show)
+pub enum Sent {
+    Sent
+    /// Sent although no route was found. The server decides whether it is in range.
+    Unrouted
+    Refused { reason: str }
+}
+
+pub fn routed(ok: bool) -> Sent { if ok { .Sent } else { .Unrouted } }
+
+@derive(Copy)
+pub struct Walk {
+    pub moved: bool = false
+    /// The target is outside the build area, so this walk only leads towards it.
+    pub out_of_range: bool = false
+}
+
+/// What became of a chat message.
+pub struct Said {
+    pub ok: bool = false
+    pub truncated: bool = false
+    pub filtered: bool = false
+    /// The message as others see it.
+    pub text: str = ""
+}
+
+/// Everything there is of something, as an amount to bank.
+pub const ALL: i32 = 2147483647
+
+/// The option of a shop's slot that buys or sells an amount: 1, 5 or 10.
+pub fn shop_option(amount: i32) -> i32 { if amount == 5 { 3 } else if amount >= 10 { 4 } else { 2 } }
+
+/// The option of a bank's slot that moves an amount. The last one makes the server ask how many.
+pub fn bank_option(amount: i32) -> i32 {
+    match amount {
+        1 => 1
+        5 => 2
+        10 => 3
+        -1 | ALL => 4
+        _ => 5
+    }
+}
+
+pub fn needs_count(amount: i32) -> bool { bank_option(amount) == 5 }
+
+/// What the server is sent as `n`: 1 to 5, or nothing.
+pub fn option_ok(option: i32) -> bool { option >= 1 && option <= 5 }

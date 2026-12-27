@@ -1,0 +1,368 @@
+// The exchange from the table to the ledger, with the real content.
+
+namespace engine
+
+/// What these tests run with: the packed data's files and an exchange's ledger in memory.
+priv bundle Bench = { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture }
+
+priv const LEDGER_PATH: str = "/data/market.sqlite"
+
+test "the table and the teller stand in Varrock's west bank, and can be reached" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let table = id_in(g.d.cache.locs, "grand_exchange_booth")
+        let .Some(key) = g.w.ground.find_loc(Coord { level: 0, x: 3180, z: 3443 }, table) else { assert false; return }
+        let .Some(l) = g.w.ground.loc(key) else { assert false; return }
+        assert l.width == 2 && l.length == 1 && l.look.angle == 1
+        let (.Some(ours), .Some(plain)) = (g.d.cache.locs.get(table), g.d.cache.locs.get(id_in(g.d.cache.locs, "banktable"))) else { assert false; return }
+        assert ours.models == plain.models
+        assert g.w.ground.find_loc(Coord { level: 0, x: 3180, z: 3439 }, table).is_none()
+
+        let kind = id_in(g.d.cache.npcs, "grand_exchange_teller")
+        let teller: Option<Coord> = .None
+        for n in g.w.npcs { if n.kind == kind { teller = .Some(n.mob.at) } }
+        assert teller == .Some(Coord { level: 0, x: 3181, z: 3445 })
+        assert g.d.cache.locs.get(id_in(g.d.cache.locs, "bankbooth")) is .Some(booth) && !booth.op.contains(.Some("Grand-Exchange"))
+
+        for (x, z) in [(3180i32, 3443i32), (3180, 3444)] { assert g.is_blocked(x, z) }
+        for (x, z) in [(3180i32, 3439i32), (3181, 3439), (3180, 3440), (3181, 3440), (3181, 3443), (3181, 3445)] { assert !g.is_blocked(x, z) }
+        for at in [Coord { level: 0, x: 3181, z: 3443 }, Coord { level: 0, x: 3182, z: 3445 }] {
+            let way = g.w.path_between(0, 3183, 3437, at.x, at.z)
+            assert !way.is_empty() && way[way.len() - 1].x == at.x && way[way.len() - 1].z == at.z
+        }
+    }
+}
+
+/// The flags that `sdk/collision-data.json` has for a tile of the ground floor, 0 when it has none.
+priv fn sdk_flags(map: str, x: i32, z: i32) -> i64 {
+    let row = "[0,$x,$z,"
+    let at = std.text.find(map, row) ?? return 0
+    let from = at + row.len()
+    let to = std.text.find(map[from..], "]") ?? 0
+    std.num.parse_i64(map[from..from + to]) ?? 0
+}
+
+test "programs find their way round the exchange's table, and through where it once was" {
+    provide { std.sys.SystemFs } {
+        let map = std.sys.Fs.read_text("${engine_dir()}/../../sdk/collision-data.json")?
+        let loc = routefinder.flag.LOC.to_i64()
+        for z in [3443i32, 3444] { assert sdk_flags(map, 3180, z) & loc != 0 }
+        for (x, z) in [(3180i32, 3439i32), (3181, 3439), (3180, 3440), (3181, 3440)] { assert sdk_flags(map, x, z) & loc == 0 }
+    }
+}
+
+test "the exchange is used from beside the table or the teller, inside the bank" {
+    assert at_exchange(Coord { level: 0, x: 3181, z: 3444 }, 3180, 3443) && at_exchange(Coord { level: 0, x: 3182, z: 3445 }, 3181, 3445)
+    assert !at_exchange(Coord { level: 0, x: 3200, z: 3443 }, 3181, 3445)
+    assert !at_exchange(Coord { level: 0, x: 3185, z: 3436 }, 3186, 3436)
+    assert !at_exchange(Coord { level: 1, x: 3181, z: 3443 }, 3180, 3443)
+    assert !at_exchange(Coord { level: 0, x: 3182, z: 3439 }, 3180, 3439)
+}
+
+test "an interface packed before programs were told of the exchange still opens" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let p = g.trader("old", [])
+                let _ = g.d.cache.components.ids.remove("grand_exchange:agent_state")
+                g.open(p)
+                assert g.w.players[p].modal_main == g.window_of("grand_exchange:home")
+                let told = g.told(p)
+                assert !told.is_empty() && !told.any({ t => t.com == 65535 })
+            }
+        }
+    }
+}
+
+test "goods in the backpack are offered with a click, and found by a search" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let p = g.trader("geseller", [("cert_logs", 8), ("logs", 2)])
+                let other = g.trader("gebuyer", [("coins", 200)])
+                let logs = g.obj("logs")
+                let coins = g.obj("coins")
+                let bag = g.com("grand_exchange_side:inv")
+
+                let booth = g.loc("grand_exchange_booth", 3180, 3443)
+                g.run_ref(p, g.trigger(engine.trigger.OPLOC1, id_in(g.d.cache.locs, "grand_exchange_booth"), -1), .Loc(booth), [])
+                assert g.w.players[p].modal_main == g.window_of("grand_exchange:home")
+                assert g.w.players[p].modal_side == g.window_of("grand_exchange_side:inv")
+                assert g.w.players[p].inv_listeners.any({ l => l.com == bag })
+                let _ = g.told(p)
+
+                assert g.tap_item(p, "cert_logs")
+                let s = g.state(g.told(p))
+                assert s.draft is .Some(o) && o.item == logs && o.side == .Sell && o.quantity == 10 && o.slot == .Some(0)
+                assert ExchangeLedger.offers("geseller")?.is_empty()
+                assert g.count(p, "cert_logs") == 8
+
+                // Another click takes the place of the question for a number.
+                g.tap(p, "offer_price")
+                assert g.state(g.told(p)).input == .Some(.Price)
+                assert g.tap_item(p, "logs")
+                let told = g.told(p)
+                assert g.state(told).input.is_none()
+                assert told.any({ t => t.opcode == OPENS_WITH_SIDE })
+                assert !g.number(p, 999)
+                assert !g.w.handle(g.d, p, .InvButton { op: 1, item: HeldItem { obj: logs, slot: 0, com: bag } })
+
+                g.tap(p, "home")
+                g.tap(p, "slot4_buy")
+                assert g.seek(p, "rune", 0)
+                assert g.tap_item(p, "cert_logs")
+                let s = g.state(g.told(p))
+                assert s.draft is .Some(o) && o.slot == .Some(4) && o.side == .Sell
+
+                g.tap(p, "home")
+                g.tap(p, "slot4_sell")
+                let s = g.state(g.told(p))
+                assert s.search is .Some(found) && found.query == "" && found.results.any({ r => r.item == logs })
+                assert g.seek(p, "log", 0)
+                // Neither an item that was not found nor an old query chooses anything.
+                assert g.seek(p, "log", coins) && g.seek(p, "old query", logs)
+                assert g.w.players[p].exchange is .Some(v) && v.screen == .Catalog
+                assert !g.seek(p, "x".repeat(49), 0) && !g.seek(p, "<script>", 0)
+                assert g.seek(p, "log", logs)
+                assert !g.seek(p, "logs", 0)
+
+                g.tap(p, "offer_qty_all")
+                g.tap(p, "offer_quantity_plus")
+                assert g.state(g.told(p)).draft is .Some(o) && o.quantity == 10
+                g.tap(p, "offer_quantity")
+                assert g.number(p, 11)
+                let s = g.state(g.told(p))
+                assert (s.error ?? "").contains("only have 10") && s.draft is .Some(o) && o.quantity == 10
+                g.tap(p, "offer_quantity_minus")
+                assert g.state(g.told(p)).draft is .Some(o) && o.quantity == 9
+                g.tap(p, "offer_qty_all")
+                g.tap(p, "offer_price")
+                assert g.number(p, 10)
+                g.tap(p, "offer_confirm")
+                assert g.count(p, "cert_logs") == 0 && g.count(p, "logs") == 0
+                let offers = ExchangeLedger.offers("geseller")?
+                assert offers.len() == 1 && offers[0].remaining == 10 && offers[0].slot == 4
+                assert ExchangeLedger.saved("gebuyer")?.is_some()
+                assert g.count(other, "coins") == 200
+
+                g.tap(p, "home")
+                g.tap(p, "slot0_sell")
+                let told = g.told(p)
+                assert g.state(told).search is .Some(found) && found.total == 0
+                assert g.last_text(told, "subtitle").contains("nothing in your inventory that you can sell")
+                g.close(p)
+                assert !g.w.players[p].inv_listeners.any({ l => l.com == bag })
+                assert !g.tap_item(p, "cert_logs")
+            }
+        }
+    }
+}
+
+test "an offer is filled while the other side watches, taxed, and collected once" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let seller = g.trader("geseller", [("cert_logs", 8), ("logs", 2)])
+                let buyer = g.trader("gebuyer", [("coins", 200)])
+                let logs = g.obj("logs")
+                let before = g.w.players[seller].save_bytes(g.d.cache)
+                g.open(seller)
+                g.offer_logs(seller, "sell", 4, 10, 10)
+
+                g.w.players[buyer].mob.at = Coord { level: 0, x: 3182, z: 3445 }
+                let kind = id_in(g.d.cache.npcs, "grand_exchange_teller")
+                let teller = g.npc("grand_exchange_teller", 3181, 3445)
+                for option in [engine.trigger.OPNPC1, engine.trigger.OPNPC1 + 1] {
+                    g.close(buyer)
+                    g.run_ref(buyer, g.trigger(option, kind, -1), .Npc(teller), [])
+                    assert g.w.players[buyer].modal_main == g.window_of("grand_exchange:home")
+                }
+                let _ = g.told(seller)
+                g.tap(buyer, "slot2_buy")
+                assert g.seek(buyer, "logss", 0) && g.seek(buyer, "logss", logs)
+                let _ = g.told(buyer)
+                g.tap(buyer, "offer_quantity")
+                assert g.number(buyer, 2)
+                g.tap(buyer, "offer_qty_all")
+                let told = g.told(buyer)
+                assert g.last_text(told, "offer_quantity") == "2" && !g.is_shown(told, "offer_sell_quantity")
+                g.tap(buyer, "offer_quantity")
+                assert g.number(buyer, 10)
+                g.tap(buyer, "offer_price")
+                assert g.number(buyer, 20)
+                g.tap(buyer, "offer_price_higher")
+                g.tap(buyer, "offer_price_lower")
+                g.tap(buyer, "offer_confirm")
+                assert g.count(buyer, "coins") == 0
+
+                g.w.tick_exchange(g.d, seller)
+                assert g.last_text(g.told(seller), "view_progress") == "You have sold a total of 10 so far for a total price of 100 gp."
+                g.w.tick_exchange(g.d, seller)
+                assert g.told(seller).is_empty()
+
+                g.tap(buyer, "view_notes")
+                assert g.count(buyer, "cert_logs") == 10 && g.count(buyer, "coins") == 100
+                g.tap(seller, "view_collect")
+                assert g.count(seller, "coins") == 95
+                g.tap(buyer, "view_notes")
+                assert g.count(buyer, "cert_logs") == 10 && g.count(buyer, "coins") == 100
+
+                let _ = g.told(buyer)
+                g.offer_logs(buyer, "buy", 2, 1, 20)
+                assert g.count(buyer, "coins") == 80
+                assert !g.is_shown(g.told(buyer), "view_claim_controls")
+                g.tap(buyer, "view_cancel")
+                assert !g.is_shown(g.told(buyer), "view_cancel_controls")
+                g.tap(buyer, "view_collect")
+                assert g.count(buyer, "coins") == 100
+
+                // The save from before the trade is not what the seller comes back with.
+                let back = g.w.load_save(g.d, "geseller", before)?
+                assert g.saved_count(back, "inv", "cert_logs") == 0 && g.saved_count(back, "inv", "coins") == 95
+            }
+        }
+    }
+}
+
+test "nothing is done for a player who walked off" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let logs = g.obj("logs")
+                for what in ["confirm", "cancel", "collect", "number", "search", "bag", "upstairs"] {
+                    let p = g.trader("far$what", [("coins", 1000), ("cert_logs", 20)])
+                    g.open(p)
+                    match what {
+                        "confirm" | "number" => {
+                            g.tap(p, "slot0_buy")
+                            g.tap(p, "find")
+                            assert g.number(p, logs)
+                            if what == "number" { g.tap(p, "offer_quantity") }
+                        }
+                        "cancel" => g.offer_logs(p, "buy", 0, 1, 1)
+                        "search" => g.tap(p, "slot0_buy")
+                        _ => {}
+                    }
+                    let offers = ExchangeLedger.offers("far$what")?
+                    let coins = g.count(p, "coins")
+                    g.w.players[p].mob.at = if what == "upstairs" { Coord { level: 1, x: 3181, z: 3443 } } else { Coord { level: 0, x: 3200, z: 3443 } }
+                    let _ = match what {
+                        "confirm" => g.can_tap(p, "offer_confirm")
+                        "cancel" => g.can_tap(p, "row5")
+                        "number" => g.number(p, 200)
+                        "search" => g.seek(p, "logs", 0)
+                        "bag" => g.tap_item(p, "cert_logs")
+                        _ => g.can_tap(p, "collect")
+                    }
+                    assert ExchangeLedger.offers("far$what")? == offers
+                    assert g.count(p, "coins") == coins && g.count(p, "cert_logs") == 20
+                    assert g.w.players[p].modal_main == -1
+                    // The window is gone, and with it its buttons.
+                    assert !g.can_tap(p, "buy") && !g.can_tap(p, "row5") && !g.seek(p, "logs", 0)
+                }
+            }
+        }
+    }
+}
+
+test "programs follow every step in the state they are sent" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let buyer = g.trader("sdkbuyer", [("coins", 1000), ("cert_logs", 20)])
+                let seller = g.trader("sdkseller", [("coins", 1000), ("cert_logs", 20)])
+                g.open(buyer)
+                g.open(seller)
+                let _ = g.told(seller)
+                g.offer_logs(seller, "sell", 4, 5, 10)
+                let sold = g.state(g.told(seller))
+                assert sold.offers.len() == 1 && sold.offers[0].slot == 4 && sold.receipt is .Some(r) && r.kind == .Place && r.offer_id == .Some(sold.offers[0].id)
+                assert g.count(seller, "cert_logs") == 15
+
+                g.offer_logs(buyer, "buy", 0, 5, 20)
+                let told = g.told(buyer)
+                assert !g.last_text(told, "agent_state").contains("\"owner\"")
+                let bought = g.state(told)
+                assert bought.screen == .Offer && bought.offers[0].filled == 5 && bought.offers[0].coins == 50
+                g.tap(buyer, "view_notes")
+                let got = g.state(g.told(buyer))
+                assert got.receipt is .Some(r) && r.kind == .Collect && r.items == .Some(5) && r.coins == .Some(50)
+                assert got.session == bought.session && got.action_revision == bought.action_revision + 1 && got.revision > bought.revision
+                g.tap(seller, "collect")
+                assert g.state(g.told(seller)).receipt is .Some(r) && r.items == .Some(0) && r.coins == .Some(48)
+
+                g.offer_logs(buyer, "buy", 0, 3, 1)
+                g.tap(buyer, "view_cancel")
+                let s = g.state(g.told(buyer))
+                assert s.receipt is .Some(r) && r.kind == .Cancel
+                assert s.offers[0].state == .Cancelled && s.offers[0].coins == 3
+                g.tap(buyer, "collect")
+                assert g.state(g.told(buyer)).receipt is .Some(r) && r.coins == .Some(3)
+
+                g.offer_logs(buyer, "buy", 0, 100, 100)
+                let s = g.state(g.told(buyer))
+                assert s.error == .Some("You don't have enough coins.") && s.offers.is_empty() && s.receipt.is_none()
+
+                let slots = accounts.OFFER_SLOTS.to_i32()
+                for slot in 0..slots { g.offer_logs(buyer, "buy", slot, 1, 1) }
+                let _ = g.told(buyer)
+                let full = ExchangeLedger.offers("sdkbuyer")?
+                assert full.len() == slots.to_u64()
+                g.tap(buyer, "home")
+                assert g.tap_item(buyer, "cert_logs")
+                let told = g.told(buyer)
+                assert (g.state(told).error ?? "").contains("slots are full")
+                assert ExchangeLedger.offers("sdkbuyer")? == full
+                // The client's buffer for a message holds 5000 bytes, with its opcode and length.
+                assert g.last_text(told, "agent_state").len() + 3 < 4997
+
+                g.close(seller)
+                g.open(seller)
+                assert g.tap_item(seller, "coins")
+                let s = g.state(g.told(seller))
+                assert (s.error ?? "").contains("cannot be traded") && s.screen == .Home
+                assert s.session != sold.session
+            }
+        }
+    }
+}
+
+test "only an offer that is really made costs the ironman" {
+    provide { Bench } {
+        let g = Play.bare()?
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                let p = g.trader("ge_im", [])
+                g.w.players[p].mob.at = Coord { level: 0, x: 3182, z: 3445 }
+                g.w.open_exchange(g.d, p, 3181, 3445)
+                assert g.w.players[p].ironman.eligible
+                let logs = g.obj("logs")
+                g.tap(p, "slot0_buy")
+                assert g.seek(p, "logs", 0) && g.seek(p, "logs", logs)
+                g.tap(p, "offer_confirm")
+                assert g.w.players[p].ironman.eligible
+                g.give(p, "coins", 10_000)
+                g.tap(p, "offer_confirm")
+                assert !g.w.players[p].ironman.eligible
+                assert g.w.players[p].ironman.reason == engine.ironman_reason.GRAND_EXCHANGE
+            }
+        }
+    }
+}

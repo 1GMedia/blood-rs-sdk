@@ -87,7 +87,7 @@ test "a writer hides opcodes and remembers the last length" {
 }
 
 test "the game port hands out connections" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, SocketNames } {
         let port = GamePort.open(0)?
         let number = (try port.number()).ok() ?? 0
         let local = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), number)
@@ -97,12 +97,15 @@ test "the game port hands out connections" {
             .Err(_) => {}
         }
         let taken: std.sync.Atomic<i32> = std.sync.Atomic.new(0)
+        let known: std.sync.Atomic<i32> = std.sync.Atomic.new(0)
         // Without a client there is nothing to wait for.
-        port.serve({ => client < 0 || taken.load(.SeqCst) > 0 }) { raw =>
+        port.serve({ => client < 0 || taken.load(.SeqCst) > 0 }) { raw, address =>
+            if address == "127.0.0.1" { let _ = known.fetch_add(1, .SeqCst) }
             let _ = taken.fetch_add(1, .SeqCst)
             std.sys.Net.close_quiet(std.os.from_raw(raw))
         }?
         if client >= 0 { std.sys.Net.close_quiet(std.os.from_raw(client)) }
         assert taken.load(.SeqCst) == 1
+        assert known.load(.SeqCst) == 1
     }
 }

@@ -1,0 +1,180 @@
+namespace bridge
+
+/// Tiles along one side of the build area: the part of the world a client holds at a time.
+pub const SCENE_SIZE: i32 = 104
+pub const SCENE_LEVELS: u64 = 4
+
+/// Which walls and objects block a tile. The `W_` bits stop walking across one side or corner. The
+/// same bits nine places higher stop sight.
+pub const W_NW: i32 = 0x1
+pub const W_N: i32 = 0x2
+pub const W_NE: i32 = 0x4
+pub const W_E: i32 = 0x8
+pub const W_SE: i32 = 0x10
+pub const W_S: i32 = 0x20
+pub const W_SW: i32 = 0x40
+pub const W_W: i32 = 0x80
+pub const WALK_SCENERY: i32 = 0x100
+pub const VIS_SCENERY: i32 = 0x20000
+pub const BLOCKED_GROUND: i32 = 0x200000
+
+/// What a tile must not have for a player to stand on it: scenery, another entity or blocked ground.
+pub const SQ_BLOCKED: i32 = 0x280100
+
+priv const VIS_SHIFT: i32 = 9
+/// The edge of the build area, which nothing can walk onto.
+priv const BOUNDS: i32 = 0xff_ffff
+
+/// Loc shapes with rules of their own.
+pub const WALL_STRAIGHT: i32 = 0
+pub const WALL_DIAGONAL_CORNER: i32 = 1
+pub const WALL_L: i32 = 2
+pub const WALL_SQUARE_CORNER: i32 = 3
+pub const WALLDECOR_STRAIGHT_OFFSET: i32 = 5
+pub const WALLDECOR_DIAGONAL_OFFSET: i32 = 6
+pub const WALLDECOR_DIAGONAL_NOOFFSET: i32 = 7
+pub const WALLDECOR_DIAGONAL_BOTH: i32 = 8
+pub const WALL_DIAGONAL: i32 = 9
+pub const CENTREPIECE_STRAIGHT: i32 = 10
+pub const CENTREPIECE_DIAGONAL: i32 = 11
+pub const ROOF_STRAIGHT: i32 = 12
+pub const GROUND_DECOR: i32 = 22
+
+/// What blocks each tile of one level of the build area.
+pub struct CollisionMap {
+    pub flags: Vec<i32>
+}
+
+/// The position of a tile in `flags`. The tile must be inside the build area.
+pub fn tile_index(x: i32, z: i32) -> u64 { (x * SCENE_SIZE + z).to_u64() }
+
+pub fn in_scene(x: i32, z: i32) -> bool { x >= 0 && z >= 0 && x < SCENE_SIZE && z < SCENE_SIZE }
+
+pub fn CollisionMap.new() -> CollisionMap {
+    let m = CollisionMap { flags: Vec.filled<i32>((SCENE_SIZE * SCENE_SIZE).to_u64(), 0) }
+    m.reset()
+    m
+}
+
+pub fn CollisionMap.reset(mut m: CollisionMap) {
+    let last = SCENE_SIZE - 1
+    for x in 0..SCENE_SIZE {
+        for z in 0..SCENE_SIZE {
+            let edge = x == 0 || z == 0 || x == last || z == last
+            m.flags[tile_index(x, z)] = if edge { BOUNDS } else { 0 }
+        }
+    }
+}
+
+/// The flags of a tile, or 0 outside the build area.
+pub fn CollisionMap.at(m: CollisionMap, x: i32, z: i32) -> i32 {
+    if in_scene(x, z) { m.flags[tile_index(x, z)] } else { 0 }
+}
+
+/// Adds `flags` to a tile. A tile outside the build area is ignored.
+pub fn CollisionMap.add(mut m: CollisionMap, x: i32, z: i32, flags: i32) {
+    if in_scene(x, z) { m.flags[tile_index(x, z)] |= flags }
+}
+
+pub fn CollisionMap.block_ground(mut m: CollisionMap, x: i32, z: i32) { m.add(x, z, BLOCKED_GROUND) }
+
+/// Blocks a loc's footprint. `width` and `length` are for angle 0.
+pub fn CollisionMap.add_loc(mut m: CollisionMap, x: i32, z: i32, width: i32, length: i32, angle: i32, block_sight: bool) {
+    let flags = if block_sight { WALK_SCENERY | VIS_SCENERY } else { WALK_SCENERY }
+    let turned = angle % 2 == 1
+    let size_x = if turned { length } else { width }
+    let size_z = if turned { width } else { length }
+    for tx in x..x + size_x {
+        for tz in z..z + size_z { m.add(tx, tz, flags) }
+    }
+}
+
+/// The step to the tile on each side. Sides count clockwise from west, as loc angles do.
+priv const SIDE_X: [i32; 4] = [-1, 0, 1, 0]
+priv const SIDE_Z: [i32; 4] = [0, 1, 0, -1]
+/// The flag for a wall along each side of a tile.
+priv const SIDE_WALL: [i32; 4] = [W_W, W_N, W_E, W_S]
+/// The step to the tile at each corner, clockwise from the north-west.
+priv const CORNER_X: [i32; 4] = [-1, 1, 1, -1]
+priv const CORNER_Z: [i32; 4] = [1, 1, -1, -1]
+priv const CORNER_WALL: [i32; 4] = [W_NW, W_NE, W_SE, W_SW]
+
+/// Blocks both sides of a wall. Shapes that are not walls are ignored.
+pub fn CollisionMap.add_wall(mut m: CollisionMap, x: i32, z: i32, shape: i32, angle: i32, block_sight: bool) {
+    match shape {
+        WALL_STRAIGHT => m.add_side(x, z, angle, block_sight)
+        WALL_DIAGONAL_CORNER | WALL_SQUARE_CORNER => {
+            let at = (angle & 3).to_u64()
+            m.add_edge(x, z, CORNER_WALL[at], block_sight)
+            m.add_edge(x + CORNER_X[at], z + CORNER_Z[at], CORNER_WALL[(at + 2) % 4], block_sight)
+        }
+        WALL_L => {
+            m.add_side(x, z, angle, block_sight)
+            m.add_side(x, z, angle + 1, block_sight)
+        }
+        _ => {}
+    }
+}
+
+/// A wall along one side of a tile, seen from that tile and from the tile beyond.
+priv fn CollisionMap.add_side(mut m: CollisionMap, x: i32, z: i32, side: i32, block_sight: bool) {
+    let at = (side & 3).to_u64()
+    m.add_edge(x, z, SIDE_WALL[at], block_sight)
+    m.add_edge(x + SIDE_X[at], z + SIDE_Z[at], SIDE_WALL[(at + 2) % 4], block_sight)
+}
+
+priv fn CollisionMap.add_edge(mut m: CollisionMap, x: i32, z: i32, wall: i32, block_sight: bool) {
+    m.add(x, z, if block_sight { wall | wall << VIS_SHIFT } else { wall })
+}
+
+/// Which side of `(dx, dz)` the tile next to it at `(x, z)` is on.
+priv fn side_of(x: i32, z: i32, dx: i32, dz: i32) -> Option<i32> {
+    for side in 0..SIDE_X.len() {
+        if x == dx + SIDE_X[side] && z == dz + SIDE_Z[side] { return .Some(side.to_i32()) }
+    }
+    .None
+}
+
+/// Whether a player at `(x, z)` can use a wall at `(dx, dz)`.
+pub fn CollisionMap.reaches_wall(m: CollisionMap, x: i32, z: i32, dx: i32, dz: i32, shape: i32, angle: i32) -> bool {
+    if x == dx && z == dz { return true }
+    let .Some(side) = side_of(x, z, dx, dz) else { return false }
+    // The wall that would stand between the player and the target tile.
+    let between = SIDE_WALL[((side + 2) & 3).to_u64()]
+    let open = m.at(x, z) & (SQ_BLOCKED | between) == 0
+    match shape {
+        WALL_STRAIGHT => side == angle || (side != (angle + 2) & 3 && open)
+        WALL_L => side == angle || side == (angle + 1) & 3 || open
+        WALL_DIAGONAL => m.at(x, z) & between == 0
+        _ => false
+    }
+}
+
+/// Whether a player at `(x, z)` can use a wall decoration at `(dx, dz)`.
+pub fn CollisionMap.reaches_decor(m: CollisionMap, x: i32, z: i32, dx: i32, dz: i32, shape: i32, angle: i32) -> bool {
+    if x == dx && z == dz { return true }
+    let .Some(side) = side_of(x, z, dx, dz) else { return false }
+    let open = m.at(x, z) & SIDE_WALL[((side + 2) & 3).to_u64()] == 0
+    let facing = if shape == WALLDECOR_DIAGONAL_NOOFFSET { angle + 2 } else { angle }
+    match shape {
+        WALLDECOR_DIAGONAL_OFFSET | WALLDECOR_DIAGONAL_NOOFFSET => open && (side == (facing + 2) & 3 || side == (facing + 3) & 3)
+        WALLDECOR_DIAGONAL_BOTH => open
+        _ => false
+    }
+}
+
+/// Whether a player at `(x, z)` can use a loc or entity whose south-west tile is `(dx, dz)`.
+/// `blocked_sides` holds the sides it cannot be used from: 1 north, 2 east, 4 south, 8 west.
+pub fn CollisionMap.reaches_area(m: CollisionMap, x: i32, z: i32, dx: i32, dz: i32, width: i32, length: i32, blocked_sides: i32) -> bool {
+    let max_x = dx + width - 1
+    let max_z = dz + length - 1
+    let along_x = x >= dx && x <= max_x
+    let along_z = z >= dz && z <= max_z
+    if along_x && along_z { return true }
+    let flags = m.at(x, z)
+    if along_z && x == dx - 1 { return flags & W_E == 0 && blocked_sides & 8 == 0 }
+    if along_z && x == max_x + 1 { return flags & W_W == 0 && blocked_sides & 2 == 0 }
+    if along_x && z == dz - 1 { return flags & W_N == 0 && blocked_sides & 4 == 0 }
+    if along_x && z == max_z + 1 { return flags & W_S == 0 && blocked_sides & 1 == 0 }
+    false
+}

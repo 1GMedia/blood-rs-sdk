@@ -1,0 +1,75 @@
+/// The items on the hiscore boards: reading what is stored, and searching the banks.
+namespace web
+
+pub struct BankItem {
+    pub id: Option<i64>
+    pub name: str
+    pub value: f64
+    pub count: f64
+}
+
+pub struct Bank {
+    pub username: str
+    pub value: f64
+    pub items: Vec<BankItem>
+}
+
+priv fn number_of(v: std.json.Value, key: str) -> Option<f64> { v.get_view(key)?.as_f64() }
+
+/// The items in a stored list of them. None when there is anything else in it.
+priv fn stored_items(json: str) -> Option<Vec<BankItem>> {
+    let .Ok(v) = (try std.json.Value.parse(json)) else { return .None }
+    let .List { items: entries } = v else { return .None }
+    let out: Vec<BankItem> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let name = e.get_view("name")?.as_str()?
+        out.push(BankItem { id: whole_id(e), name: name.clone(), value: number_of(e, "value")?, count: number_of(e, "count") ?? 1.0 })
+    }
+    .Some(out)
+}
+
+priv fn whole_id(v: std.json.Value) -> Option<i64> { v.get_view("id")?.as_i64() }
+
+/// Every bank, without the items that are damaged. A damaged bank is left out.
+priv fn stored_banks(rows: [accounts.WealthRow]) -> Vec<Bank> {
+    let out: Vec<Bank> = []
+    for r in rows {
+        let .Ok(v) = (try std.json.Value.parse(r.items)) else { continue }
+        let .List { items: entries } = v else { continue }
+        let items: Vec<BankItem> = []
+        for i in 0..entries.len() {
+        let e = entries[i]
+            let (value, count) = (number_of(e, "value") ?? -1.0, number_of(e, "count") ?? 0.0)
+            if value < 0.0 || count <= 0.0 { continue }
+            let .Some(name) = e.get_view("name") else { continue }
+            if name.as_str() is .Some(text) { items.push(BankItem { id: whole_id(e), name: text.clone(), value, count }) }
+        }
+        out.push(Bank { username: r.username.clone(), value: r.value.to_f64(), items })
+    }
+    out
+}
+
+/// The 50 banks with the most value in items whose names hold `text`, each with those items only,
+/// the most valuable first. An item's value is that of the whole stack.
+priv fn matching_banks(banks: [Bank], text: str) -> Vec<Bank> {
+    let needle = text.trim().lower()
+    let out: Vec<Bank> = []
+    for b in banks {
+        let items: Vec<BankItem> = []
+        let value = 0.0
+        for item in b.items {
+            if !item.name.lower().contains(needle) { continue }
+            value += item.value
+            items.push(item.clone())
+        }
+        if items.is_empty() { continue }
+        items.sort_by { a, b => compare_down(a.value, b.value) }
+        out.push(Bank { username: b.username.clone(), value, items })
+    }
+    out.sort_by { a, b => if a.value != b.value { compare_down(a.value, b.value) } else { accounts.compare_names(a.username, b.username) } }
+    out.truncate(50)
+    out
+}
+
+priv fn compare_down(a: f64, b: f64) -> std.Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }

@@ -48,11 +48,15 @@ priv fn World.report_fault(mut w: World, d: GameData, s: ScriptState, report: Sc
         w.players[p].message_wrapped(d.cache, "stack backtrace:")
         for line in report.trace { w.players[p].message_wrapped(d.cache, line) }
         if d.config.node.production {
-            w.players[p].write(.Logout)
+            std.sys.Stdio.eprintln("[LOGOUT DEBUG] Script error caused logout for ${w.players[p].username} - script: ${d.scripts.get(s.script).name}")
+            w.players[p].send_logout()
             w.players[p].logging_out = true
         }
     }
-    if s.on is .Npc(r) && w.npc(r) is .Some(n) { std.sys.Stdio.eprintln("NPC script error - nid:${w.npcs[n].nid} type:${w.npcs[n].kind}") }
+    if s.on is .Npc(r) && w.npc(r) is .Some(n) {
+        std.sys.Stdio.eprintln("NPC script error - nid:${w.npcs[n].nid} type:${w.npcs[n].kind}")
+        if d.config.node.production { w.remove_npc(d, n, 0) }
+    }
     std.sys.Stdio.eprintln("script error: ${report.why}")
     std.sys.Stdio.eprintln("file: ${report.file}")
     std.sys.Stdio.eprintln("")
@@ -176,10 +180,16 @@ priv fn World.interpret(mut w: World, d: GameData, mut s: ScriptState) needs { S
                 _ => {
                     let known = match at.code / 100 {
                         40 | 41 | 42 | 44 | 47 => run_config_op(d.cache, at.code, mut s)?
-                        45 => run_text_op(d.cache, at.code, mut s)?
+                        10 => w.run_server_op(d, at.code, mut s)?
+                        20 | 21 => w.run_player_op(d, at.code, mut s)? || w.run_server_op(d, at.code, mut s)?
+                        25 => w.run_npc_op(d, at.code, mut s)? || w.run_server_op(d, at.code, mut s)?
+                        30 => w.run_loc_op(d.cache, at.code, mut s)?
+                        35 => w.run_obj_op(d, at.code, mut s)?
+                        43 => w.run_inv_op(d, at.code, mut s)?
+                        45 => run_text_op(d.cache, at.code, mut s)? || w.run_player_op(d, at.code, mut s)?
                         46 => run_number_op(mut w.dice, at.code, mut s)
                         75 => run_db_op(d.cache, at.code, mut s)?
-                        100 => w.run_debug_op(d, at.code, mut s)?
+                        100 => w.run_debug_op(d, at.code, mut s)? || w.run_server_op(d, at.code, mut s)?
                         _ => false
                     }
                     if !known { fail unhandled_command(at.code) }

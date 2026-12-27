@@ -26,6 +26,7 @@ priv layer FakeMarket: Market {
     fn history(_id: i64, _from: i64, to: i64, _interval: i64) -> Option<Vec<accounts.MarketCandle>> {
         .Some([accounts.MarketCandle { time: to - 2 * DAY_MS, volume: 1, gross: 300, tax: 0, low: 300, high: 300, vwap: 300.0, trades: 1 }, accounts.MarketCandle { time: to - DAY_MS, volume: 2, gross: 901, tax: 0, low: 450, high: 451, vwap: 450.5, trades: 1 }])
     }
+    fn renew(_items: [accounts.MarketItem]) {}
 }
 
 priv fn market_get(query: str, path: str = "/api/market/items") -> http.Response needs { Site, Market, std.sys.Clock, std.sys.Stdio } {
@@ -90,7 +91,14 @@ test "market requests that make no sense are refused" {
         assert market_get("", "/api/market/items/453/history").status == 200
         assert (market_reply(Config {}, Ask { method: .Post, path: "/api/market/items" }) ?? http.Response.empty(0)).status == 405
         let closed = Config { ge_enabled: false }
-        assert (market_reply(closed, Ask { path: "/market" }) ?? http.Response.empty(0)).status == 503
+        for path in ["/market", "/market/", "/api/market/items", "/api/market/items/1511", "/api/market/items/1511/history", "/api/market/offers"] {
+            for method in [http.Method.Get, .Post] {
+                let reply = market_reply(closed, Ask { method, path: path.clone() }) ?? http.Response.empty(0)
+                assert reply.status == 503 && reply.headers.contains("Cache-Control: no-store")
+                assert body_of(reply).contains("\"reason\":\"ge_unavailable\"")
+            }
+        }
+        assert market_reply(closed, Ask { path: "/" }).is_none()
         assert body_of(market_reply(closed, Ask { path: "/api/market/status" }) ?? http.Response.empty(0)) == "{\"enabled\":false,\"message\":\"Grand Exchange is not available on this server.\"}"
     }
 }

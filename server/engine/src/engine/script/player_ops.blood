@@ -1,0 +1,808 @@
+// Commands about players.
+
+namespace engine
+
+/// Runs the player command `op`. False when it is none.
+pub fn World.run_player_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    if run_queue_op(mut w, d, op, mut s)? { return true }
+    if w.run_interface_op(d, op, mut s)? { return true }
+    if w.run_player_state_op(d, op, mut s)? { return true }
+    w.run_player_action_op(d, op, mut s)?
+}
+
+// ---- queues and timers ----
+
+/// Takes a list of arguments for another script from the stack. Their types are on top as text, a
+/// letter each, `s` for text.
+priv fn ScriptState.pop_args(mut s: ScriptState) -> Vec<ScriptArg> {
+    let types = s.pop_text()
+    let kinds: Vec<bool> = [c == 's' for c in types.chars()]
+    kinds.reverse()
+    let args: Vec<ScriptArg> = []
+    for is_text in kinds { args.push(if is_text { .Text(s.pop_text()) } else { .Int(s.pop_int()) }) }
+    args.reverse()
+    args
+}
+
+priv fn need_script(scripts: Scripts, id: i32, what: str) -> ScriptRef fails { ScriptFault } {
+    let .Some(script) = scripts.by_id(id) else { fail ScriptFault { why: "Unable to find $what script: $id" } }
+    script
+}
+
+/// Runs a command that queues scripts for a player or sets timers. False when it is none.
+priv fn run_queue_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    match op {
+        engine.op.QUEUE => w.queue_with(d.scripts, mut s, .Normal)?
+        engine.op.STRONGQUEUE => w.queue_with(d.scripts, mut s, .Strong)?
+        engine.op.WEAKQUEUE => w.queue_with(d.scripts, mut s, .Weak)?
+        engine.op.QUEUEVARARG => w.queue_with_args(d.scripts, mut s, .Normal)?
+        engine.op.STRONGQUEUEVARARG => w.queue_with_args(d.scripts, mut s, .Strong)?
+        engine.op.WEAKQUEUEVARARG => w.queue_with_args(d.scripts, mut s, .Weak)?
+        engine.op.LONGQUEUE => {
+            let (id, delay, arg, at_logout) = s.pop4()
+            let script = need_script(d.scripts, id, "queue")?
+            w.players[w.active_player(s)?].enqueue(script, .Long, delay, [.Int(at_logout), .Int(arg)])
+        }
+        engine.op.LONGQUEUEVARARG => {
+            let args = s.pop_args()
+            let (id, delay, at_logout) = s.pop3()
+            let script = need_script(d.scripts, id, "queue")?
+            let all: Vec<ScriptArg> = [.Int(at_logout)]
+            all.append_move(move args)
+            w.players[w.active_player(s)?].enqueue(script, .Long, delay, move all)
+        }
+        engine.op.GETQUEUE => {
+            let id = s.pop_int()
+            let p = w.active_player(s)?
+            let n = 0i32
+            for q in w.players[p].queue { if d.scripts.get(q.script).id == id { n += 1 } }
+            for q in w.players[p].weak_queue { if d.scripts.get(q.script).id == id { n += 1 } }
+            s.push_int(n)
+        }
+        engine.op.CLEARQUEUE => {
+            let id = s.pop_int()
+            w.players[w.active_player(s)?].unqueue(d.scripts, id, false)
+        }
+        engine.op.SETTIMER | engine.op.SOFTTIMER => {
+            let args = s.pop_args()
+            let (id, interval) = s.pop2()
+            let script = need_script(d.scripts, id, "timer")?
+            w.set_timer(d, w.active_player(s)?, ScriptTimer { soft: op == engine.op.SOFTTIMER, script, args, interval, clock: w.tick })
+        }
+        engine.op.CLEARTIMER | engine.op.CLEARSOFTTIMER => {
+            let id = s.pop_int()
+            w.players[w.active_player(s)?].clear_timer(d.scripts, id)
+        }
+        engine.op.GETTIMER => {
+            let id = s.pop_int()
+            let _ = need_script(d.scripts, id, "timer")?
+            let p = w.active_player(s)?
+            let at = w.players[p].timers.find_index({ t => d.scripts.get(t.script).id == id })
+            s.push_int(if at is .Some(i) { w.players[p].timers[i].clock } else { -1 })
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn World.queue_with(mut w: World, scripts: Scripts, mut s: ScriptState, kind: QueueKind) fails { ScriptFault } {
+    let (id, delay, arg) = s.pop3()
+    let script = need_script(scripts, id, "queue")?
+    w.players[w.active_player(s)?].enqueue(script, kind, delay, [.Int(arg)])
+}
+
+priv fn World.queue_with_args(mut w: World, scripts: Scripts, mut s: ScriptState, kind: QueueKind) fails { ScriptFault } {
+    let args = s.pop_args()
+    let (id, delay) = s.pop2()
+    let script = need_script(scripts, id, "queue")?
+    w.players[w.active_player(s)?].enqueue(script, kind, delay, move args)
+}
+
+// ---- what a player's client shows ----
+
+/// Runs a command that changes what a player's client shows. False when it is none.
+priv fn World.run_interface_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    match op {
+        engine.op.CAM_LOOKAT | engine.op.CAM_MOVETO => {
+            let (coord, height, speed, multiplier) = s.pop4()
+            let at = check_coord(coord)?
+            w.players[w.active_player(s)?].camera_cues.push(CameraCue { look: op == engine.op.CAM_LOOKAT, x: at.x, z: at.z, height, speed, multiplier })
+        }
+        engine.op.CAM_SHAKE => {
+            let (axis, random, amplitude, rate) = s.pop4()
+            w.tell(s, .CamShake { axis, random, amplitude, rate })?
+        }
+        engine.op.CAM_RESET => w.tell(s, .CamReset)?
+        engine.op.IF_CLOSE => w.close_modal(d, w.active_player(s)?, true)
+        engine.op.IF_OPENCHAT => {
+            let com = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].open_chat_modal(com)
+        }
+        engine.op.IF_OPENMAIN => {
+            let com = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].open_main_modal(com)
+        }
+        engine.op.IF_OPENSIDE => {
+            let com = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].open_side_modal(com)
+        }
+        engine.op.IF_OPENMAIN_SIDE => {
+            let (main, side) = s.pop2()
+            let _ = check_not_null(main)?
+            let _ = check_not_null(side)?
+            w.players[w.active_player(s)?].open_main_side_modal(main, side)
+        }
+        engine.op.IF_OPENOVERLAY => {
+            let com = s.pop_int()
+            w.open_main_overlay(d, w.active_player(s)?, com)
+        }
+        engine.op.TUT_OPEN => {
+            let com = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].open_tutorial(com)
+        }
+        engine.op.TUT_CLOSE => w.close_tutorial(d, w.active_player(s)?)
+        engine.op.TUT_FLASH => w.tell(s, .TutFlash { tab: check_not_null(s.pop_int())? })?
+        engine.op.IF_SETTAB => {
+            let (com, tab) = s.pop2()
+            let _ = check_not_null(tab)?
+            w.players[w.active_player(s)?].set_tab(com, tab)
+        }
+        engine.op.IF_SETTABACTIVE => w.tell(s, .IfSetTabActive { tab: check_not_null(s.pop_int())? })?
+        engine.op.IF_ADDRESUMEBUTTON => {
+            let com = s.pop_int()
+            w.players[w.active_player(s)?].resume_buttons.push(com)
+        }
+        engine.op.IF_SETCOLOUR => {
+            let (com, rgb) = s.pop2()
+            let _ = check_not_null(com)?
+            let _ = check_not_null(rgb)?
+            w.tell(s, .IfSetColour { com, colour: (rgb >> 19 & 0x1f) << 10 | (rgb >> 11 & 0x1f) << 5 | rgb >> 3 & 0x1f })?
+        }
+        engine.op.IF_SETHIDE => {
+            let (com, hide) = s.pop2()
+            let _ = check_not_null(com)?
+            let _ = check_not_null(hide)?
+            w.tell(s, .IfSetHide { com, hidden: hide == 1 })?
+        }
+        engine.op.IF_SETOBJECT => {
+            let (com, obj, scale) = s.pop3()
+            let _ = check_not_null(com)?
+            let _ = check_obj(d.cache, obj)?
+            let _ = check_not_null(scale)?
+            w.tell(s, .IfSetObject { com, obj, scale })?
+        }
+        engine.op.IF_SETMODEL => {
+            let (com, model) = s.pop2()
+            let _ = check_not_null(com)?
+            let _ = check_not_null(model)?
+            w.tell(s, .IfSetModel { com, model })?
+        }
+        engine.op.IF_SETANIM => {
+            let (com, seq) = s.pop2()
+            let _ = check_not_null(com)?
+            w.tell(s, .IfSetAnim { com, seq })?
+        }
+        engine.op.IF_SETPLAYERHEAD => w.tell(s, .IfSetPlayerHead { com: check_not_null(s.pop_int())? })?
+        engine.op.IF_SETNPCHEAD => {
+            let (com, npc) = s.pop2()
+            let _ = check_not_null(com)?
+            let _ = check_npc(d.cache, npc)?
+            w.tell(s, .IfSetNpcHead { com, npc })?
+        }
+        engine.op.IF_SETTEXT => {
+            let text = s.pop_text()
+            let com = check_not_null(s.pop_int())?
+            w.tell(s, .IfSetText { com, text: carry_colours(text) })?
+        }
+        engine.op.IF_SETPOSITION => {
+            let (com, x, y) = s.pop3()
+            let _ = check_not_null(com)?
+            w.tell(s, .IfSetPosition { com, x, y })?
+        }
+        engine.op.IF_SETSCROLLPOS => {
+            let (com, y) = s.pop2()
+            let _ = check_not_null(com)?
+            w.tell(s, .IfSetScrollPos { com, y })?
+        }
+        engine.op.MES => {
+            let text = s.pop_text()
+            w.players[w.active_player(s)?].message_game(move text)
+        }
+        engine.op.SOUND_SYNTH => {
+            let (synth, loops, delay) = s.pop3()
+            let _ = check_not_null(synth)?
+            if !w.players[w.active_player(s)?].low_memory { w.tell(s, .SynthSound { synth, loops, delay })? }
+        }
+        engine.op.MIDI_SONG => {
+            let id = s.pop_int()
+            let p = w.active_player(s)?
+            if !w.players[p].low_memory { w.players[p].play_song(id) }
+        }
+        engine.op.MIDI_JINGLE => {
+            let id = s.pop_int()
+            let p = w.active_player(s)?
+            if !w.players[p].low_memory { w.players[p].play_jingle(d.cache, id) }
+        }
+        engine.op.MINIMAP_TOGGLE => {
+            let kind = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].minimap_state = kind
+            w.tell(s, .MinimapToggle { kind })?
+        }
+        engine.op.HINT_COORD => {
+            let (position, coord, height) = s.pop3()
+            let at = check_coord(coord)?
+            w.players[w.active_player(s)?].hint_tile(position, at.x, at.z, height)
+        }
+        engine.op.HINT_NPC => {
+            let p = w.active_player(s)?
+            w.players[p].hint_npc(w.npcs[w.active_npc(s)?].nid)
+        }
+        engine.op.HINT_PL => {
+            let p = w.active_player(s)?
+            w.players[p].hint_player(w.players[w.active_player2(s)?].slot)
+        }
+        engine.op.HINT_STOP => w.players[w.active_player(s)?].stop_hint()
+        engine.op.LAST_LOGIN_INFO => w.last_login_info(d, w.active_player(s)?)
+        engine.op.SET_PLAYER_OP => {
+            let text = s.pop_text()
+            let (i, primary) = s.pop2()
+            let _ = check_range(i, 1, 8, "PlayerOpIndex")?
+            let _ = check_range(primary, 0, 7, "PlayerOpState")?
+            let p = w.active_player(s)?
+            while w.players[p].player_ops.len() <= i.to_u64() { w.players[p].player_ops.push(.None) }
+            w.players[p].player_ops[i.to_u64()] = .Some(PlayerOp { text: text.clone(), primary })
+            w.tell(s, .SetPlayerOp { op: i, text, primary })?
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Sends the active player's client a message.
+priv fn World.tell(mut w: World, s: ScriptState, message: ServerMessage) fails { ScriptFault } { w.players[w.active_player(s)?].write(message) }
+
+/// Lets each line of a component's text go on in the colour of the line before, which the client by
+/// itself does not. `@str@` strikes text out, which no colour outlasts.
+priv fn carry_colours(text: str) -> str {
+    if !text.contains("\\n") || !text.contains("@") { return text.clone() }
+    let lines: Vec<str> = []
+    let colour = ""
+    for raw in text.split("\\n") {
+        let line = raw.clone()
+        if !colour.is_empty() && !line.is_empty() {
+            if (try line.find("@str@")).ok() is .Some(at) {
+                if !line[at + 5..].starts_with("@bla@") { line = "${line[..at + 5]}@bla@${line[at + 5..]}" }
+                colour = ""
+            } else {
+                line = "$colour$line"
+            }
+        }
+        let bytes = std.bytes.of_str(line)
+        let i = 0u64
+        while i + 4 < bytes.len() {
+            if bytes[i] != 0x40 || bytes[i + 4] != 0x40 {
+                i += 1
+                continue
+            }
+            let tag = line[i..i + 5]
+            i += 5
+            if tag != "@str@" {
+                colour = tag.clone()
+            } else {
+                colour = ""
+                if line[i..].starts_with("@bla@") { i += 5 }
+            }
+        }
+        lines.push(move line)
+    }
+    std.text.join(lines, "\\n")
+}
+
+// ---- what a player is ----
+
+/// What a script asked for a skill to become, as a share of a level and a number on top.
+priv fn share(constant: i32, level: i32, percent: i32) -> i64 { to_int32(constant.to_f64() + level.to_f64() * percent.to_f64() / 100.0).to_i64() }
+
+/// The skill, the constant and the percentage that a skill command takes.
+priv fn pop_stat_change(mut s: ScriptState) -> (u64, i32, i32) fails { ScriptFault } {
+    let (stat, constant, percent) = s.pop3()
+    let skill = check_stat(stat)?
+    (skill, check_not_null(constant)?, check_not_null(percent)?)
+}
+
+priv fn check_stat(stat: i32) -> u64 fails { ScriptFault } { check_range(stat, 0, 20, "PlayerStat")?.to_u64() }
+
+/// Runs a command that raises or lowers a skill of a player for a while. False when it is none.
+priv fn World.run_stat_op(mut w: World, scripts: Scripts, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    match op {
+        engine.op.STAT_ADD | engine.op.STAT_SUB | engine.op.STAT_BOOST | engine.op.STAT_DRAIN | engine.op.STAT_HEAL => ()
+        _ => return false
+    }
+    let (stat, constant, percent) = pop_stat_change(mut s)?
+    let p = w.active_player(s)?
+    let base = w.players[p].base_levels[stat].to_i64()
+    let now = w.players[p].levels[stat].to_i64()
+    let by = share(constant, if op == engine.op.STAT_DRAIN { now.to_i32() } else { base.to_i32() }, percent)
+    // What the skill would be, which decides whether it counts as changed, and what it can be.
+    let (wanted, new) = match op {
+        engine.op.STAT_ADD => (now + by, std.num.min(now + by, 255))
+        engine.op.STAT_SUB | engine.op.STAT_DRAIN => (now - by, std.num.max(now - by, 0))
+        engine.op.STAT_BOOST => {
+            let boosted = std.num.max(std.num.min(now + by, base + by), now)
+            (boosted, std.num.min(boosted, 255))
+        }
+        _ => (now + by, std.num.max(std.num.min(now + by, base), now))
+    }
+    // Levels have eight bits.
+    w.players[p].levels[stat] = (new & 0xff).to_i32()
+    let raises = op != engine.op.STAT_SUB && op != engine.op.STAT_DRAIN
+    if raises && stat == engine.stat.HITPOINTS && w.players[p].levels[stat].to_i64() >= base { w.players[p].hero_points.clear() }
+    if wanted != now { w.players[p].change_stat(scripts, stat) }
+    true
+}
+
+/// A roll that a level helps with. The chances out of 256 are `low` at level 1 and `high` at 99.
+pub fn World.roll_stat(mut w: World, level: i32, low: i32, high: i32) -> bool needs { std.sys.Random } {
+    let l = std.num.min(level, 99).to_f64()
+    let value = std.f64.floor(low.to_f64() * (99.0 - l) / 98.0) + std.f64.floor(high.to_f64() * (l - 1.0) / 98.0) + 1.0
+    value > w.dice.below(256).to_f64()
+}
+
+/// The part of a woman's body for each of a man's from 0 on, and of a man's for each of a woman's from
+/// `FIRST_WOMENS` on. -1 for none.
+priv const WOMENS: [i32; 45] = [
+    45, 47, 48, 49, 50, 51, 52, 53, 54, 55, -1, -1, -1, -1, -1, -1, -1, -1, 56, 56, 56, 56, 56, 56, 56, 56,
+    61, 63, 62, 65, 64, 63, 66, 67, 68, 69, 70, 71, 72, 76, 75, 78, 79, 80, 81,
+]
+priv const FIRST_WOMENS: i32 = 45
+priv const MENS: [i32; 37] = [
+    0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 18, 18, 18, 18, 18, 26, 27, 28, 29, 29, 32, 33, 34, 35, 36, 37, 38, 36, 36,
+    40, 39, 36, 41, 42, 43, 44,
+]
+
+/// The beard that a woman gets when she becomes a man.
+priv const NO_BEARD: i32 = 14
+
+priv fn Player.set_gender(mut p: Player, gender: i32) {
+    for i in 0..7u64 {
+        let part = p.body[i]
+        p.body[i] = if gender == 1 {
+            if part >= 0 && part < 45 { WOMENS[part.to_u64()] } else { -1 }
+        } else if i == 1 {
+            NO_BEARD
+        } else if part >= FIRST_WOMENS && part < FIRST_WOMENS + 37 {
+            MENS[(part - FIRST_WOMENS).to_u64()]
+        } else {
+            -1
+        }
+    }
+    p.gender = gender
+}
+
+/// Gives a player a body part, and the colour that goes with it.
+priv fn Player.set_body_part(mut p: Player, kit: rscache.IdkType, colour: i32) {
+    let slot = if p.gender == 1 { kit.body_part - 7 } else { kit.body_part }
+    if slot < 0 || slot >= 7 { return }
+    p.body[slot.to_u64()] = kit.id
+    // Hair and beard, body and arms, legs, and boots have a colour each. Hands have none.
+    match slot {
+        0 | 1 => p.colors[0] = colour
+        2 | 3 => p.colors[1] = colour
+        5 => p.colors[2] = colour
+        6 => p.colors[3] = colour
+        _ => ()
+    }
+}
+
+/// Fails unless the script's trigger is one of those that set what the command reads.
+priv fn check_trigger(allowed: bool) fails { ScriptFault } {
+    if !allowed { fail ScriptFault { why: "is not safe to use in this trigger" } }
+}
+
+/// Whether the trigger is one for an item used on something.
+priv fn is_item_use(trigger: i32) -> bool {
+    match trigger {
+        engine.trigger.OPHELDU | engine.trigger.APOBJU | engine.trigger.APLOCU | engine.trigger.APNPCU | engine.trigger.APPLAYERU => true
+        engine.trigger.OPOBJU | engine.trigger.OPLOCU | engine.trigger.OPNPCU | engine.trigger.OPPLAYERU => true
+        _ => false
+    }
+}
+
+/// Whether the trigger is one for an option of an item in an inventory, or for a spell or item on it.
+priv fn is_item_option(trigger: i32) -> bool {
+    trigger >= engine.trigger.OPHELD1 && trigger <= engine.trigger.OPHELDT || trigger >= engine.trigger.INV_BUTTON1 && trigger < engine.trigger.INV_BUTTOND
+}
+
+/// Runs a command that tells or changes what a player is. False when it is none.
+priv fn World.run_player_state_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    if w.run_stat_op(d.scripts, op, mut s)? { return true }
+    match op {
+        engine.op.COORD => s.push_int(w.players[w.active_player(s)?].mob.at.pack())
+        engine.op.UID => s.push_int(w.players[w.active_player(s)?].uid)
+        engine.op.NAME => s.push_text(w.players[w.active_player(s)?].username.clone())
+        engine.op.DISPLAYNAME => s.push_text(w.players[w.active_player(s)?].display_name.clone())
+        engine.op.STAFFMODLEVEL => s.push_int(w.players[w.active_player(s)?].staff_level)
+        engine.op.PLAYERMEMBER => s.push_bool(w.players[w.active_player(s)?].members)
+        engine.op.LOWMEM => s.push_bool(w.players[w.active_player(s)?].low_memory)
+        engine.op.GENDER => s.push_int(w.players[w.active_player(s)?].gender)
+        engine.op.TEXT_GENDER => {
+            let (male, female) = s.pop_text2()
+            s.push_text(if w.players[w.active_player(s)?].gender == 0 { male } else { female })
+        }
+        engine.op.BUSY => {
+            let p = w.active_player(s)?
+            s.push_bool(w.players[p].is_busy() || w.players[p].logging_out)
+        }
+        engine.op.BUSY2 => {
+            let p = w.active_player(s)?
+            s.push_bool(w.players[p].has_interaction() || w.players[p].mob.has_waypoints())
+        }
+        engine.op.LAST_COM => s.push_int(w.players[w.active_player(s)?].last_com)
+        engine.op.LAST_INT => s.push_int(s.last_int)
+        engine.op.LAST_ITEM => {
+            check_trigger(is_item_option(s.trigger))?
+            s.push_int(w.players[w.active_player(s)?].last_item)
+        }
+        engine.op.LAST_SLOT => {
+            check_trigger(is_item_option(s.trigger) || s.trigger == engine.trigger.INV_BUTTOND)?
+            s.push_int(w.players[w.active_player(s)?].last_slot)
+        }
+        engine.op.LAST_TARGETSLOT => {
+            check_trigger(s.trigger == engine.trigger.INV_BUTTOND)?
+            s.push_int(w.players[w.active_player(s)?].last_target_slot)
+        }
+        engine.op.LAST_USEITEM => {
+            check_trigger(is_item_use(s.trigger))?
+            s.push_int(w.players[w.active_player(s)?].last_use_item)
+        }
+        engine.op.LAST_USESLOT => {
+            check_trigger(is_item_use(s.trigger))?
+            s.push_int(w.players[w.active_player(s)?].last_use_slot)
+        }
+
+        engine.op.STAT => {
+            let stat = check_stat(s.pop_int())?
+            s.push_int(w.players[w.active_player(s)?].levels[stat])
+        }
+        engine.op.STAT_BASE => {
+            let stat = check_stat(s.pop_int())?
+            s.push_int(w.players[w.active_player(s)?].base_levels[stat])
+        }
+        engine.op.STAT_TOTAL => {
+            let total = 0i32
+            for level in w.players[w.active_player(s)?].base_levels { total += level }
+            s.push_int(total)
+        }
+        engine.op.STAT_RANDOM => {
+            let (stat, low, high) = s.pop3()
+            let p = w.active_player(s)?
+            let is_stat = stat >= 0 && stat.to_u64() < w.players[p].levels.len()
+            let won = w.roll_stat(if is_stat { w.players[p].levels[stat.to_u64()] } else { 0 }, low, high)
+            s.push_bool(is_stat && won)
+        }
+        engine.op.STAT_ADVANCE => {
+            let (stat, xp) = s.pop2()
+            let _ = check_not_null(stat)?
+            let _ = check_not_null(xp)?
+            let p = w.active_player(s)?
+            if xp < 0 { fail ScriptFault { why: "Invalid xp parameter for addXp call: Stat was: $stat, Exp was: $xp" } }
+            if stat >= 0 && stat.to_u64() < w.players[p].levels.len() { w.add_xp(d, p, stat.to_u64(), xp, true) }
+        }
+        engine.op.RUNENERGY => s.push_int(w.players[w.active_player(s)?].run_energy)
+        engine.op.HEALENERGY => {
+            let amount = check_not_null(s.pop_int())?
+            let p = w.active_player(s)?
+            w.players[p].run_energy = std.num.clamp(w.players[p].run_energy.saturating_add(amount), 0, 10000)
+        }
+        engine.op.WEIGHT => s.push_int(w.players[w.active_player(s)?].run_weight)
+
+        engine.op.READYANIM | engine.op.TURNANIM | engine.op.WALKANIM | engine.op.WALKANIM_B | engine.op.WALKANIM_L | engine.op.WALKANIM_R => {
+            let seq = check_seq(d.cache, s.pop_int())?.id
+            let p = w.active_player(s)?
+            match op {
+                engine.op.READYANIM => w.players[p].ready_anim = seq
+                engine.op.TURNANIM => w.players[p].turn_anim = seq
+                engine.op.WALKANIM => w.players[p].walk_anim = seq
+                engine.op.WALKANIM_B => w.players[p].walk_anim_back = seq
+                engine.op.WALKANIM_L => w.players[p].walk_anim_left = seq
+                _ => w.players[p].walk_anim_right = seq
+            }
+        }
+        engine.op.RUNANIM => {
+            let seq = s.pop_int()
+            let p = w.active_player(s)?
+            w.players[p].run_anim = if seq == -1 { -1 } else { check_seq(d.cache, seq)?.id }
+        }
+        engine.op.HEADICONS_GET => s.push_int(w.players[w.active_player(s)?].head_icons)
+        engine.op.HEADICONS_SET => {
+            let icons = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].head_icons = icons
+        }
+        engine.op.SET_SKILL_LEVEL => {
+            let level = check_not_null(s.pop_int())?
+            w.players[w.active_player(s)?].skill_level = level
+        }
+        engine.op.SETIDKIT => {
+            let (id, colour) = s.pop2()
+            let kit = check_type(d.cache.idks, id, "Idk")?
+            w.players[w.active_player(s)?].set_body_part(kit, colour)
+        }
+        engine.op.SETIDKCOLOUR => {
+            let (slot, colour) = s.pop2()
+            let p = w.active_player(s)?
+            if slot < 0 || slot.to_u64() >= w.players[p].colors.len() { fail ScriptFault { why: "Invalid idk slot: $slot" } }
+            w.players[p].colors[slot.to_u64()] = colour
+        }
+        engine.op.SETGENDER => {
+            let gender = check_range(s.pop_int(), 0, 1, "Gender")?
+            w.players[w.active_player(s)?].set_gender(gender)
+        }
+        engine.op.BUILDAPPEARANCE => {
+            let inv = check_inv(d.cache, s.pop_int())?.id
+            w.players[w.active_player(s)?].build_appearance(inv)
+        }
+        engine.op.ALLOWDESIGN => {
+            let allowed = check_not_null(s.pop_int())? == 1
+            w.players[w.active_player(s)?].allow_design = allowed
+        }
+        engine.op.AFK_EVENT => {
+            let p = w.active_player(s)?
+            s.push_bool((d.config.node.debug || w.players[p].staff_level < 2) && w.players[p].afk_event_ready)
+            w.players[p].afk_event_ready = false
+        }
+        engine.op.SESSION_LOG => {
+            let kind: LogKind = match s.pop_int() {
+                -1 => .Wealth
+                0 => .Moderator
+                1 => .Adventure
+                _ => .Engine
+            }
+            let text = s.pop_text()
+            w.log_session(w.active_player(s)?, kind, move text)
+        }
+        engine.op.WEALTH_EVENT => {
+            let name = s.pop_text()
+            let (kind, count, value) = s.pop3()
+            let id = d.cache.objs.id_of(name)
+            let item = accounts.WealthItem { id: if id == -1 { .None } else { .Some(id) }, name: .Some(name), count: count.to_i64() }
+            w.log_wealth(d, w.active_player(s)?, wealth_of(kind, [item], value.to_i64()))
+        }
+        _ => return false
+    }
+    true
+}
+
+// ---- what a player does ----
+
+/// Runs a command that makes a player do something or finds one. False when it is none.
+priv fn World.run_player_action_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) -> bool needs { ScriptServices } fails { ScriptFault } {
+    match op {
+        engine.op.FINDUID => {
+            let found = w.player_by_uid(s.pop_int())
+            if found is .Some(p) { s.hold_player(w.player_ref(p)) }
+            s.push_bool(found.is_some())
+        }
+        engine.op.P_FINDUID => {
+            let uid = s.pop_int()
+            let is_own = s.is_protected(s.side()) && w.players[w.active_player(s)?].uid == uid
+            if is_own {
+                s.push_int(1)
+                return true
+            }
+            let found = w.player_by_uid(uid)
+            let free = if found is .Some(p) { w.can_access(p) } else { false }
+            if found is .Some(p) && free {
+                s.hold_player(w.player_ref(p))
+                s.pointers |= engine.pointer.PROTECTED_PLAYER << s.side().to_u32()
+            }
+            s.push_bool(free)
+        }
+        engine.op.HUNTALL => {
+            let (coord, range, vis) = s.pop3()
+            let at = check_coord(coord)?
+            let _ = check_not_null(range)?
+            s.player_search = .Some(w.search_near(at, range, check_vis(vis)?))
+        }
+        engine.op.HUNTNEXT => {
+            let found = w.go_on(d.cache, mut s.player_search, .Player)?
+            if found is .Some(.Player(r)) { s.hold_player(r) }
+            s.push_bool(found.is_some())
+        }
+        engine.op.FINDHERO => {
+            let name = w.players[w.active_player(s)?].hero_points.best()
+            let hero: Option<u64> = if name == NOBODY { .None } else { w.player_by_name(name) }
+            if hero is .Some(p) {
+                s.players[1] = .Some(w.player_ref(p))
+                s.pointers |= engine.pointer.PLAYER2
+            }
+            s.push_bool(hero.is_some())
+        }
+        engine.op.BOTH_HEROPOINTS => {
+            let damage = check_not_null(s.pop_int())?
+            let from = w.held_player(s, s.side())
+            let to = w.held_player(s, 1 - s.side())
+            let (.Some(a), .Some(b)) = (from, to) else { fail ScriptFault { why: "player is null" } }
+            w.players[b].hero_points.add(w.players[a].name37, damage)
+        }
+
+        engine.op.ANIM => {
+            let (seq, delay) = s.pop2()
+            w.players[w.active_player(s)?].play_animation(d.cache, seq, delay)
+        }
+        engine.op.P_ANIMPROTECT => {
+            let protect = check_not_null(s.pop_int())? != 0
+            w.players[w.active_player(s)?].anim_protect = protect
+        }
+        engine.op.SPOTANIM_PL => {
+            let delay = check_not_null(s.pop_int())?
+            let (spotanim, height) = s.pop2()
+            w.players[w.active_player(s)?].spotanim(spotanim, height, delay)
+        }
+        engine.op.SAY => {
+            let text = s.pop_text()
+            w.players[w.active_player(s)?].say(move text)
+        }
+        engine.op.FACESQUARE => {
+            let at = check_coord(s.pop_int())?
+            w.players[w.active_player(s)?].face_square(at.x, at.z)
+        }
+        engine.op.DAMAGE => {
+            let amount = check_not_null(s.pop_int())?
+            let kind = check_hit(s.pop_int())?
+            let uid = check_not_null(s.pop_int())?
+            if w.player_by_uid(uid) is .Some(p) { w.players[p].apply_damage(amount, kind) }
+        }
+        engine.op.WALKTRIGGER => {
+            let script = s.pop_int()
+            w.players[w.active_player(s)?].mob.walktrigger = script
+        }
+        engine.op.GETWALKTRIGGER => s.push_int(w.players[w.active_player(s)?].mob.walktrigger)
+
+        engine.op.P_APRANGE => {
+            let range = check_not_null(s.pop_int())?
+            let p = w.active_player(s)?
+            w.players[p].mob.ap_range = range
+            w.players[p].mob.ap_range_called = true
+        }
+        engine.op.P_ARRIVEDELAY => {
+            let p = w.active_player(s)?
+            if w.players[p].mob.last_movement >= w.tick { w.delay_player(p, mut s, 0) }
+        }
+        engine.op.P_DELAY => {
+            let p = w.active_player(s)?
+            let ticks = check_not_null(s.pop_int())?
+            w.delay_player(p, mut s, ticks)
+        }
+        engine.op.P_COUNTDIALOG => {
+            w.tell(s, .CountDialog)?
+            s.execution = .CountDialog
+        }
+        engine.op.P_PAUSEBUTTON => s.execution = .PauseButton
+        engine.op.P_STOPACTION => w.stop_action(d, w.active_player(s)?)
+        engine.op.P_CLEARPENDINGACTION => w.clear_pending_action(d, w.active_player(s)?)
+        engine.op.P_LOGOUT => {
+            let p = w.active_player(s)?
+            std.sys.Stdio.eprintln("[LOGOUT DEBUG] P_LOGOUT script opcode called for ${w.players[p].username}")
+            w.players[p].request_logout = true
+        }
+        engine.op.P_PREVENTLOGOUT => {
+            let p = w.active_player(s)?
+            let message = s.pop_text()
+            if message.is_empty() { fail ScriptFault { why: "An input string was null(-1)." } }
+            w.players[p].prevent_logout_message = .Some(move message)
+            w.players[p].prevent_logout_until = w.tick.saturating_add(check_not_null(s.pop_int())?)
+        }
+        engine.op.P_TELEPORT => {
+            let to = check_coord(s.pop_int())?
+            w.teleport(w.active_player(s)?, to)
+        }
+        engine.op.P_TELEJUMP => {
+            let to = check_coord(s.pop_int())?
+            w.tele_jump(w.active_player(s)?, to)
+        }
+        engine.op.P_EXACTMOVE => {
+            let a = s.pop_ints(5)
+            let from = check_coord(a[0])?
+            let to = check_coord(a[1])?
+            let p = w.active_player(s)?
+            w.players[p].unset_map_flag()
+            w.exact_move(p, ExactMove { start_x: from.x, start_z: from.z, end_x: to.x, end_z: to.z, begin: a[2], finish: a[3], dir: a[4] })
+        }
+        engine.op.P_WALK => {
+            let to = check_coord(s.pop_int())?
+            let p = w.active_player(s)?
+            let at = w.players[p].mob.at
+            let path = w.path_between(at.level, at.x, at.z, to.x, to.z)
+            w.players[p].mob.queue_path(path)
+        }
+        engine.op.P_RUN => {
+            let run = s.pop_int()
+            let p = w.active_player(s)?
+            w.players[p].run = run != 0
+            w.players[p].set_var(d.cache, d.cache.run_varp, run)
+        }
+        engine.op.P_TEMPRUN => w.players[w.active_player(s)?].temp_run = true
+        engine.op.P_TRANSMOGRIFY => {
+            let npc = s.pop_int()
+            if npc != -1 && d.cache.npcs.get(npc) is .None { fail ScriptFault { why: "Invalid npc." } }
+            w.players[w.active_player(s)?].npc_kind = npc
+        }
+        engine.op.P_LOCMERGE => {
+            let (start_cycle, end_cycle, se, nw) = s.pop4()
+            let south_east = check_coord(se)?
+            let north_west = check_coord(nw)?
+            let key = w.active_loc(s)?.key
+            let player_slot = w.players[w.active_player(s)?].slot
+            w.ground.merge_loc(key, Merge { player_slot, start_cycle, end_cycle, south: south_east.z, east: south_east.x, north: north_west.z, west: north_west.x })
+        }
+        engine.op.P_OPHELD => fail ScriptFault { why: "unimplemented" }
+        engine.op.P_OPLOC => {
+            let option = pop_option(mut s, "oploc")?
+            let held = w.active_loc(s)?
+            let can = if d.cache.locs.get(held.last.look.kind) is .Some(kind) { is_offered(kind.op, option) } else { false }
+            if !can { return true }
+            let p = w.active_player(s)?
+            w.stop_action(d, p)
+            if !w.in_operable_distance(d, p, .Loc(held.key)) { w.players[p].mob.queue_waypoint(held.last.at.x, held.last.at.z) }
+            let _ = w.set_interaction(d, p, .Loc(held.key), engine.trigger.APLOC1 + option - 1, -1)
+        }
+        engine.op.P_OPNPC => {
+            let option = pop_option(mut s, "opnpc")?
+            let n = w.active_npc(s)?
+            if has_npc_op(d.cache, w.npcs[n].kind, option) { w.player_goes_for(d, s, .Npc(w.npc_ref(n)), engine.trigger.APNPC1 + option - 1, -1)? }
+        }
+        engine.op.P_OPNPCT => {
+            let spell = check_not_null(s.pop_int())?
+            let n = w.active_npc(s)?
+            w.player_goes_for(d, s, .Npc(w.npc_ref(n)), engine.trigger.APNPCT, spell)?
+        }
+        engine.op.P_OPOBJ => {
+            let option = pop_option(mut s, "opobj")?
+            let held = w.active_obj(s)?
+            let can = if d.cache.objs.get(held.last.kind) is .Some(kind) { is_offered(kind.op, option) } else { false }
+            if !can { return true }
+            let p = w.active_player(s)?
+            w.stop_action(d, p)
+            w.players[p].mob.queue_waypoint(held.last.at.x, held.last.at.z)
+            if held.key is .Some(key) { let _ = w.set_interaction(d, p, .Obj(key), engine.trigger.APOBJ1 + option - 1, -1) }
+        }
+        engine.op.P_OPPLAYER => {
+            let option = pop_option(mut s, "opplayer")?
+            if w.held_player(s, 1) is .Some(t) { w.player_goes_for(d, s, .Player(w.player_ref(t)), engine.trigger.APPLAYER1 + option - 1, -1)? }
+        }
+        engine.op.P_OPPLAYERT => {
+            let spell = check_not_null(s.pop_int())?
+            if w.held_player(s, 1) is .Some(t) { w.player_goes_for(d, s, .Player(w.player_ref(t)), engine.trigger.APPLAYERT, spell)? }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Makes the script wait until its player may act again, `ticks` after the next tick.
+priv fn World.delay_player(mut w: World, p: u64, mut s: ScriptState, ticks: i32) {
+    w.players[p].mob.delayed = true
+    w.players[p].mob.delayed_until = (w.tick + 1).saturating_add(ticks)
+    s.execution = .Suspended
+}
+
+/// The menu option, from 1 to 5, that a script wants a player to choose.
+priv fn pop_option(mut s: ScriptState, what: str) -> i32 fails { ScriptFault } {
+    let option = check_not_null(s.pop_int())?
+    if option < 1 || option > 5 { fail ScriptFault { why: "Invalid $what: $option" } }
+    option
+}
+
+/// Whether a menu has an option, the first of which is 1. Scripts may choose those that players do
+/// not see.
+priv fn is_offered(options: [Option<str>], option: i32) -> bool {
+    if option < 1 || option.to_u64() > options.len() { return false }
+    if options[(option - 1).to_u64()] is .Some(text) { !text.is_empty() } else { false }
+}
+
+/// Lets the active player drop what it does and go for something.
+priv fn World.player_goes_for(mut w: World, d: GameData, s: ScriptState, target: Target, op: i32, com: i32) needs { ScriptServices } fails { ScriptFault } {
+    let p = w.active_player(s)?
+    w.stop_action(d, p)
+    let _ = w.set_interaction(d, p, target, op, com)
+}

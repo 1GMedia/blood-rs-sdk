@@ -177,7 +177,7 @@ priv fn World.fill<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, mut a: 
 
 /// Draws one thing at a place in the world.
 @inline
-priv fn show<A: Actors>(shape: Shape, mut r: Raster, mut s: Stage, mut a: A, v: View, yaw: i32, x: i32, y: i32, z: i32, code: i32) {
+priv fn draw_shape<A: Actors>(shape: Shape, mut r: Raster, mut s: Stage, mut a: A, v: View, yaw: i32, x: i32, y: i32, z: i32, code: i32) {
     match shape {
         .None => {}
         .Still(m) => m.draw_at(mut r, mut s, v.cam, yaw, x - v.x, y - v.y, z - v.z, code)
@@ -204,11 +204,11 @@ priv fn World.draw_front<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, m
         let _ = w.draw_floor(mut r, under, 0, x, z)
         if w.pool[under].wall >= 0 {
             let l: view Wall = w.walls.items[w.pool[under].wall.to_u64()]
-            show(l.shape1, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
+            draw_shape(l.shape1, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
         }
         for i in 0..w.pool[under].prop_count {
             let p: view Prop = w.props.items[w.pool[under].props[i].to_u64()]
-            show(p.shape, mut r, mut s, mut a, w.view, p.yaw, p.x, p.y, p.z, p.code)
+            draw_shape(p.shape, mut r, mut s, mut a, w.view, p.yaw, p.x, p.y, p.z, p.code)
         }
     }
     let floor = w.draw_floor(mut r, at, level, x, z)
@@ -247,7 +247,7 @@ priv fn World.draw_front<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, m
     if floor {
         if w.pool[at].ground_decor >= 0 {
             let d: view GroundDecor = w.ground_decors.items[w.pool[at].ground_decor.to_u64()]
-            show(d.shape, mut r, mut s, mut a, w.view, 0, d.x, d.y, d.z, d.code)
+            draw_shape(d.shape, mut r, mut s, mut a, w.view, 0, d.x, d.y, d.z, d.code)
         }
         if w.pool[at].objects >= 0 { w.draw_objects(mut r, mut s, mut a, at, false) }
     }
@@ -256,9 +256,9 @@ priv fn World.draw_front<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, m
 priv fn World.draw_wall<A: Actors>(w: World, mut r: Raster, mut s: Stage, mut a: A, id: u64, second: bool) {
     let l: view Wall = w.walls.items[id]
     if second {
-        show(l.shape2, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
+        draw_shape(l.shape2, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
     } else {
-        show(l.shape1, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
+        draw_shape(l.shape1, mut r, mut s, mut a, w.view, 0, l.x, l.y, l.z, l.code)
     }
 }
 
@@ -270,16 +270,16 @@ priv fn World.draw_decor<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, m
     if w.hidden(w.pool[at].made_for, w.pool[at].x, w.pool[at].z, high) { return }
     let d: view Decor = w.decors.items[id]
     if d.sides & sides != 0 {
-        show(d.shape, mut r, mut s, mut a, w.view, d.angle, d.x, d.y, d.z, d.code)
+        draw_shape(d.shape, mut r, mut s, mut a, w.view, d.angle, d.x, d.y, d.z, d.code)
     } else if d.sides & 0x300 != 0 {
         let angle = (d.angle & 3).to_u64()
         let near_x = if d.angle == 1 || d.angle == 2 { w.view.x - d.x } else { d.x - w.view.x }
         let near_z = if d.angle == 2 || d.angle == 3 { w.view.z - d.z } else { d.z - w.view.z }
         if d.sides & 0x100 != 0 && (if back { near_z >= near_x } else { near_z < near_x }) {
-            show(d.shape, mut r, mut s, mut a, w.view, d.angle * 512 + 256, d.x + DECOR_X[angle], d.y, d.z + DECOR_Z[angle], d.code)
+            draw_shape(d.shape, mut r, mut s, mut a, w.view, d.angle * 512 + 256, d.x + DECOR_X[angle], d.y, d.z + DECOR_Z[angle], d.code)
         }
         if d.sides & 0x200 != 0 && (if back { near_z <= near_x } else { near_z > near_x }) {
-            show(d.shape, mut r, mut s, mut a, w.view, d.angle * 512 + 1280 & 0x7ff, d.x + DECOR_X2[angle], d.y, d.z + DECOR_Z2[angle], d.code)
+            draw_shape(d.shape, mut r, mut s, mut a, w.view, d.angle * 512 + 1280 & 0x7ff, d.x + DECOR_X2[angle], d.y, d.z + DECOR_Z2[angle], d.code)
         }
     }
 }
@@ -289,9 +289,9 @@ priv fn World.draw_objects<A: Actors>(w: World, mut r: Raster, mut s: Stage, mut
     let o: view GroundObjects = w.objects.items[w.pool[at].objects.to_u64()]
     if (o.height != 0) != raised { return }
     let y = o.y - o.height
-    show(o.bottom, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
-    show(o.middle, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
-    show(o.top, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
+    draw_shape(o.bottom, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
+    draw_shape(o.middle, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
+    draw_shape(o.top, mut r, mut s, mut a, w.view, 0, o.x, y, o.z, o.code)
 }
 
 /// Draws a wall between props that go over it, once those behind it are done.
@@ -348,7 +348,7 @@ priv fn World.draw_props<A: Actors>(mut w: World, mut r: Raster, mut s: Stage, m
         let high = tall(w.props.items[id].shape, a)
         if !w.area_hidden(w.pool[at].made_for, min_x, max_x, min_z, max_z, high) {
             let p: view Prop = w.props.items[id]
-            show(p.shape, mut r, mut s, mut a, w.view, p.yaw, p.x, p.y, p.z, p.code)
+            draw_shape(p.shape, mut r, mut s, mut a, w.view, p.yaw, p.x, p.y, p.z, p.code)
         }
         for x in min_x..max_x + 1 {
             for z in min_z..max_z + 1 {

@@ -1,0 +1,580 @@
+namespace client
+
+/// Layers inside layers that are looked at.
+pub const MAX_DEPTH: i32 = 32
+/// Entries after which no more players and npcs are listed.
+priv const CROWDED: u64 = 400
+priv const LOC_OPS: [i32; 5] = [DO_OP_LOC1, DO_OP_LOC2, DO_OP_LOC3, DO_OP_LOC4, DO_OP_LOC5]
+priv const NPC_OPS: [i32; 5] = [DO_OP_NPC1, DO_OP_NPC2, DO_OP_NPC3, DO_OP_NPC4, DO_OP_NPC5]
+priv const OBJ_OPS: [i32; 5] = [DO_OP_OBJ1, DO_OP_OBJ2, DO_OP_OBJ3, DO_OP_OBJ4, DO_OP_OBJ5]
+priv const PLAYER_OPS: [i32; 5] = [DO_OP_PLAYER1, DO_OP_PLAYER2, DO_OP_PLAYER3, DO_OP_PLAYER4, DO_OP_PLAYER5]
+priv const HELD_OPS: [i32; 5] = [DO_OP_HELD1, DO_OP_HELD2, DO_OP_HELD3, DO_OP_HELD4, DO_OP_HELD5]
+priv const INV_OPS: [i32; 5] = [DO_INV_BUTTON1, DO_INV_BUTTON2, DO_INV_BUTTON3, DO_INV_BUTTON4, DO_INV_BUTTON5]
+/// Where the areas a menu can open in are on the screen, and their size.
+priv const MENU_AREAS: [(i32, i32, i32, i32); 3] = [(4, 4, 512, 334), (553, 205, 190, 261), (17, 357, 479, 96)]
+priv const MENU_BACK: i32 = 0x5d5447
+
+/// What one thing offers in the menu: its name with a colour, and the two numbers that find it again.
+priv struct Thing { name: str, a: i32, b: i32, c: i32 }
+
+priv fn Menu.add(mut m: Menu, move text: str, action: i32, t: Thing) { m.entries.push(Entry { text, action, a: t.a, b: t.b, c: t.c }) }
+
+priv fn Menu.add_plain(mut m: Menu, move text: str, action: i32, c: i32 = 0) { m.entries.push(Entry { text, action, c }) }
+
+/// The `i`th thing a click offers, or "".
+priv fn op_at(ops: [str], i: u64) -> str { if i < ops.len() { ops[i].clone() } else { "" } }
+
+priv fn within(x: i32, y: i32, left: i32, top: i32, right: i32, bottom: i32) -> bool { x > left && y > top && x < right && y < bottom }
+
+/// Lists what the thing under the mouse offers.
+pub fn Client.build_menu(mut c: Client) {
+    if c.drag.area != 0 { return }
+    c.menu.entries.clear()
+    c.menu.add_plain("Cancel", DO_CANCEL)
+    c.add_private_options()
+    let x = c.shell.mouse_x
+    let y = c.shell.mouse_y
+
+    c.over_last = 0
+    if within(x, y, 4, 4, 516, 338) { if c.main_modal != -1 { c.add_component_options(c.main_modal, x, y, 4, 4, 0, 0) } else { c.add_world_options() } }
+    c.over_main = c.over_last
+
+    c.over_last = 0
+    if within(x, y, 553, 205, 743, 466) {
+        if c.side_modal != -1 {
+            c.add_component_options(c.side_modal, x, y, 553, 205, 0, 0)
+        } else if c.tab_widget() != -1 {
+            c.add_component_options(c.tab_widget(), x, y, 553, 205, 0, 0)
+        }
+    }
+    if c.over_last != c.over_side {
+        c.redraw_side = true
+        c.over_side = c.over_last
+    }
+
+    c.over_last = 0
+    if within(x, y, 17, 357, 496, 453) {
+        if c.chat_modal != -1 {
+            c.add_component_options(c.chat_modal, x, y, 17, 357, 0, 0)
+        } else if y < 434 && x < 426 {
+            c.add_chat_options(y - 357)
+        }
+    }
+    if c.chat_modal != -1 && c.over_last != c.over_chat {
+        c.redraw_chat = true
+        c.over_chat = c.over_last
+    }
+
+    // Moves the examining and cancelling to the top of the menu.
+    let sorted = false
+    while !sorted {
+        sorted = true
+        for i in 1..c.menu.entries.len() {
+            if c.menu.entries[i - 1].action < 1000 && c.menu.entries[i].action > 1000 {
+                c.menu.entries.swap(i - 1, i)
+                sorted = false
+            }
+        }
+    }
+}
+
+pub fn Client.tab_widget(c: Client) -> i32 { c.tabs[(c.tab & 15).to_u64() % 15] }
+
+/// Adds what can be done to the sender of a message.
+priv fn Client.add_sender_options(mut c: Client, name: str, extra: i32) {
+    if c.staff_level >= 1 { c.menu.add_plain("Report abuse @whi@$name", DO_ABUSE_REPORT + extra) }
+    c.menu.add_plain("Add ignore @whi@$name", DO_IGNORELIST_ADD + extra)
+    c.menu.add_plain("Add friend @whi@$name", DO_FRIENDLIST_ADD + extra)
+}
+
+/// Adds what can be done to the senders of private messages that show over the world.
+priv fn Client.add_private_options(mut c: Client) {
+    if c.split_private == 0 { return }
+    let row: i32 = if c.reboot_timer != 0 { 1 } else { 0 }
+    for i in 0..c.lines.len() {
+        if row >= 5 { return }
+        let kind = c.lines[i].kind
+        let (sender, _) = sender_of(c.lines[i].sender)
+        if (kind == LINE_PRIVATE_INFO || kind == LINE_PRIVATE_SENT) && c.private_mode < 2 { row += 1 }
+        if kind != LINE_PRIVATE_STAFF && !(kind == LINE_PRIVATE && c.lets_through(c.private_mode, sender)) { continue }
+        let y = 329 - row * 13
+        row += 1
+        let over = c.shell.mouse_y - 4
+        if c.shell.mouse_x <= 4 || over <= y - 10 || over > y + 3 { continue }
+        let width = min(c.fonts[P12].width_tagged("From:  $sender${c.lines[i].text}") + 25, 450)
+        if c.shell.mouse_x < width + 4 { c.add_sender_options(sender, DO_PRIORITY) }
+    }
+}
+
+/// Adds what can be done to the sender of the line at height `y` of the chat box.
+priv fn Client.add_chat_options(mut c: Client, y: i32) {
+    let row: i32 = 0
+    for i in 0..c.lines.len() {
+        let kind = c.lines[i].kind
+        let top = c.chat_scroll + 74 - row * 14
+        if top < -20 { break }
+        let (sender, _) = sender_of(c.lines[i].sender)
+        let over = y > top - 14 && y <= top
+        match kind {
+            LINE_GAME => row += 1
+            LINE_PUBLIC_STAFF | LINE_PUBLIC => {
+                if kind != LINE_PUBLIC_STAFF && !(c.public_mode == 0 || c.public_mode == 1 && c.is_friend(sender)) { continue }
+                if over && sender != c.own_name() { c.add_sender_options(sender, 0) }
+                row += 1
+            }
+            LINE_PRIVATE | LINE_PRIVATE_STAFF => {
+                if c.split_private != 0 || kind == LINE_PRIVATE && !c.lets_through(c.private_mode, sender) { continue }
+                if over { c.add_sender_options(sender, 0) }
+                row += 1
+            }
+            LINE_TRADE | LINE_DUEL => {
+                if !c.lets_through(c.trade_mode, sender) { continue }
+                if over { if kind == LINE_TRADE { c.menu.add_plain("Accept trade @whi@$sender", DO_ACCEPT_TRADEREQ) } else { c.menu.add_plain("Accept challenge @whi@$sender", DO_ACCEPT_DUELREQ) } }
+                row += 1
+            }
+            LINE_PRIVATE_INFO | LINE_PRIVATE_SENT => { if c.split_private == 0 && c.private_mode < 2 { row += 1 } }
+            _ => {}
+        }
+    }
+}
+
+/// Adds what the things in the world under the mouse offer.
+priv fn Client.add_world_options(mut c: Client) {
+    if !c.using && !c.targeting { c.menu.add("Walk here", DO_WALK, Thing { name: "", a: 0, b: c.shell.mouse_x, c: c.shell.mouse_y }) }
+    let last: i32 = -1
+    for i in 0..c.stage.picked.len() {
+        let code = c.stage.picked[i]
+        if code == last { continue }
+        last = code
+        let x = code & 127
+        let z = code >> 7 & 127
+        let id = code >> 14 & 0x7fff
+        match code >> 29 & 3 {
+            2 => { if c.world.info_of(c.level, x, z, code) >= 0 { c.add_loc_options(id, code, x, z) } }
+            1 => {
+                let .Some(at) = c.cast.npcs.find(id) else { continue }
+                let n: view Npc = c.cast.npcs.slab.items[at]
+                let alone = n.body.size != 1 || n.body.x & 127 != 64 || n.body.z & 127 != 64
+                if !alone { c.add_others_at(n.body.x, n.body.z, id, -1, x, z) }
+                c.add_npc_options(id, x, z)
+            }
+            0 => {
+                let .Some(at) = c.cast.players.find(id) else { continue }
+                let b: view Body = c.cast.players.slab.items[at].body
+                if b.x & 127 == 64 && b.z & 127 == 64 { c.add_others_at(b.x, b.z, -1, id, x, z) }
+                c.add_player_options(id, x, z)
+            }
+            _ => {
+                if !inside(x, z) { continue }
+                let here = ground_at(c.level, x, z)
+                let count = c.ground[here].len()
+                for k in 0..count { c.add_obj_options(c.ground[here][count - 1 - k].id, x, z) }
+            }
+        }
+    }
+}
+
+/// Adds everyone else who stands on the same spot, of whom only one is drawn.
+priv fn Client.add_others_at(mut c: Client, body_x: i32, body_z: i32, npc: i32, player: i32, x: i32, z: i32) {
+    for i in 0..c.npc_ids.len() {
+        let id = c.npc_ids[i]
+        let .Some(at) = c.cast.npcs.find(id) else { continue }
+        let b: view Body = c.cast.npcs.slab.items[at].body
+        if id != npc && b.size == 1 && b.x == body_x && b.z == body_z { c.add_npc_options(id, x, z) }
+    }
+    for i in 0..c.player_ids.len() {
+        let id = c.player_ids[i]
+        let .Some(at) = c.cast.players.find(id) else { continue }
+        let b: view Body = c.cast.players.slab.items[at].body
+        if id != player && b.x == body_x && b.z == body_z { c.add_player_options(id, x, z) }
+    }
+}
+
+/// While something is being used or a spell cast, adds just that, and returns whether it was so.
+priv fn Client.add_use(mut c: Client, t: Thing, use_action: i32, target_action: i32, mask: i32) -> bool {
+    if c.using {
+        c.menu.add("Use ${c.use_name} with ${t.name}", use_action, t)
+    } else if c.targeting {
+        if c.target_mask & mask != 0 { c.menu.add("${c.target_op} ${t.name}", target_action, t) }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn Client.add_loc_options(mut c: Client, id: i32, code: i32, x: i32, z: i32) {
+    let multi: view Multi = c.cast.lib.kinds.locs.at(id).multi
+    let seen = if multi.is_none() { id } else { multi.choose(c.cast.lib.kinds.bits, c.cast.vars) }
+    if seen == -1 { return }
+    let t = Thing { name: "@cya@${c.cast.lib.kinds.locs.at(seen).name}", a: code, b: x, c: z }
+    if c.add_use(t, DO_USEHELD_ONLOC, DO_TGT_LOC, 4) { return }
+    for k in 0..5 {
+        let op = op_at(c.cast.lib.kinds.locs.at(seen).ops, 4 - k)
+        if !op.is_empty() { c.menu.add("$op ${t.name}", LOC_OPS[4 - k], t) }
+    }
+    c.menu.add("Examine ${t.name}", DO_OP_LOC6, Thing { name: "", a: seen << 14, b: x, c: z })
+}
+
+pub fn Client.own_level(c: Client) -> i32 { if c.me() is .Some(at) { c.cast.players.slab.items[at].combat_level } else { 0 } }
+
+pub fn Client.add_npc_options(mut c: Client, id: i32, x: i32, z: i32) {
+    if c.menu.entries.len() >= CROWDED { return }
+    let .Some(at) = c.cast.npcs.find(id) else { return }
+    let seen = c.cast.seen_npc(c.cast.npcs.slab.items[at].kind)
+    if seen == -1 { return }
+    let n = c.cast.lib.kinds.npcs.at(seen).to_owned()
+    let level = if n.vislevel == 0 { "" } else { "${level_colour(c.own_level(), n.vislevel)} (level-${n.vislevel})" }
+    let t = Thing { name: "@yel@${n.name}$level", a: id, b: x, c: z }
+    if c.add_use(t, DO_USEHELD_ONNPC, DO_TGT_NPC, 2) { return }
+    for attacking in [false, true] {
+        for k in 0..5 {
+            let op = op_at(n.ops, 4 - k)
+            if op.is_empty() || (op.lower() == "attack") != attacking { continue }
+            let extra = if attacking && n.vislevel > c.own_level() { DO_PRIORITY } else { 0 }
+            c.menu.add("$op ${t.name}", NPC_OPS[4 - k] + extra, t)
+        }
+    }
+    c.menu.add("Examine ${t.name}", DO_OP_NPC6, t)
+}
+
+priv fn Client.add_player_options(mut c: Client, id: i32, x: i32, z: i32) {
+    if id == SELF || c.menu.entries.len() >= CROWDED { return }
+    let .Some(at) = c.cast.players.find(id) else { return }
+    let .Some(me) = c.me() else { return }
+    let p: view Player = c.cast.players.slab.items[at]
+    let own = c.own_level()
+    let level = if p.skill_level == 0 { "${level_colour(own, p.combat_level)} (level-${p.combat_level})" } else { " (skill-${p.skill_level})" }
+    let t = Thing { name: "@whi@${p.name}$level", a: id, b: x, c: z }
+    let stronger = p.combat_level > own
+    let team = p.team
+    let own_team = c.cast.players.slab.items[me].team
+    if !c.add_use(t, DO_USEHELD_ONPLAYER, DO_TGT_PLAYER, 8) {
+        for k in 0..5 {
+            let i = 4 - k
+            let op = c.player_ops[i].clone()
+            if op.is_empty() { continue }
+            let low = if op.lower() == "attack" { if own_team != 0 && team != 0 { own_team == team } else { stronger } } else { c.player_ops_first[i] }
+            c.menu.add("$op ${t.name}", PLAYER_OPS[i] + if low { DO_PRIORITY } else { 0 }, t)
+        }
+    }
+    for e in mut c.menu.entries {
+        if e.action == DO_WALK {
+            e.text = "Walk here ${t.name}"
+            break
+        }
+    }
+}
+
+priv fn Client.add_obj_options(mut c: Client, id: i32, x: i32, z: i32) {
+    let o = c.cast.lib.kinds.objs.at(id).to_owned()
+    let t = Thing { name: "@lre@${o.name}", a: id, b: x, c: z }
+    if c.add_use(t, DO_USEHELD_ONOBJ, DO_TGT_OBJ, 1) { return }
+    for k in 0..5 {
+        let op = op_at(o.ops, 4 - k)
+        if op.is_empty() && k == 2 { op = "Take" }
+        if !op.is_empty() { c.menu.add("$op ${t.name}", OBJ_OPS[4 - k], t) }
+    }
+    c.menu.add("Examine ${t.name}", DO_OP_OBJ6, t)
+}
+
+/// Adds what the component under the mouse offers. (`left`, `top`) is where `id` is on the screen.
+priv fn Client.add_component_options(mut c: Client, id: i32, x: i32, y: i32, left: i32, top: i32, scroll: i32, depth: i32) {
+    let com: view Component = c.ui.all.at(id)
+    if depth > MAX_DEPTH || com.kind != LAYER || com.hide || x < left || y < top || x > left + com.width || y > top + com.height { return }
+    let children = com.children.clone()
+    for child in children {
+        let it: view Component = c.ui.all.at(child.id)
+        let at_x = child.x + left + it.x
+        let at_y = child.y + top - scroll + it.y
+        let over = x >= at_x && y >= at_y && x < at_x + it.width && y < at_y + it.height
+        let kind = it.kind
+        if over && (it.over_layer >= 0 || it.colour_over != 0) { c.over_last = if it.over_layer >= 0 { it.over_layer } else { it.id } }
+        if kind == LAYER {
+            let (width, height, inner, offset) = (it.width, it.height, it.scroll_height, it.scroll)
+            c.add_component_options(child.id, x, y, at_x, at_y, offset, depth + 1)
+            if inner > height { c.drag_layer_scroll(child.id, x, y, at_x + width, at_y, height, inner) }
+            continue
+        }
+        if over { c.add_button_option(child.id) }
+        if kind == INVENTORY { c.add_slot_options(child.id, x, y, at_x, at_y) }
+    }
+}
+
+/// The first word of a spell's verb, and what follows it.
+priv fn split_verb(verb: str) -> (str, str) {
+    let at = std.text.find(verb, " ") catch { std.NotFound { .. } => return (verb.clone(), verb.clone()) }
+    (verb[..at].clone(), verb[at + 1..].clone())
+}
+
+priv fn Client.add_button_option(mut c: Client, id: i32) {
+    let com: view Component = c.ui.all.at(id)
+    let text = com.button_text.clone()
+    match com.button {
+        BUTTON_OK => { if !(com.client_code != 0 && c.add_social_options(id)) && !text.is_empty() { c.menu.add_plain(text, DO_IF_BUTTON, id) } }
+        BUTTON_TARGET => {
+            if c.targeting { return }
+            let (verb, _) = split_verb(com.target_verb)
+            c.menu.add_plain("$verb @gre@${com.target_base}", DO_TGT_BUTTON, id)
+        }
+        BUTTON_CLOSE => c.menu.add_plain("Close", DO_CLOSE_BUTTON, id)
+        BUTTON_TOGGLE => { if !text.is_empty() { c.menu.add_plain(text, DO_TOGGLE_BUTTON, id) } }
+        BUTTON_SELECT => { if !text.is_empty() { c.menu.add_plain(text, DO_SELECT_BUTTON, id) } }
+        BUTTON_CONTINUE => { if !text.is_empty() && !c.paused_button { c.menu.add_plain(text, DO_PAUSE_BUTTON, id) } }
+        _ => {}
+    }
+}
+
+/// The place in the friend list that a component with this client code shows, or -1.
+pub fn friend_row(code: i32) -> i32 {
+    if code >= 1 && code <= 100 { return code - 1 }
+    if code >= 101 && code <= 200 { return code - 101 }
+    if code >= 701 && code <= 800 { return code - 601 }
+    if code >= 801 && code <= 900 { return code - 701 }
+    -1
+}
+
+/// Adds what a row of the friend or ignore list offers, if `id` is one.
+priv fn Client.add_social_options(mut c: Client, id: i32) -> bool {
+    let code = c.ui.all.at(id).client_code
+    let row = friend_row(code)
+    if row != -1 {
+        let name = if row.to_u64() < c.friends.len() { c.friends[row.to_u64()].name.clone() } else { "" }
+        c.menu.add_plain("Remove @whi@$name", DO_FRIENDLIST_DEL)
+        c.menu.add_plain("Message @whi@$name", DO_MESSAGE_PRIVATE)
+        return true
+    }
+    if code < CC_IGNORES_START || code > CC_IGNORES_END { return false }
+    c.menu.add_plain("Remove @whi@${c.ui.all.at(id).text}", DO_IGNORELIST_DEL)
+    true
+}
+
+/// Where slot `i` of an inventory at (`x`, `y`) is.
+pub fn Component.slot_at(com: Component, i: u64, x: i32, y: i32) -> (i32, i32) {
+    let col = i.to_i32() % max(com.width, 1)
+    let row = i.to_i32() / max(com.width, 1)
+    let look = if i < com.looks.len() { com.looks[i] } else { SlotLook {} }
+    (x + col * (com.margin_x + 32) + look.x, y + row * (com.margin_y + 32) + look.y)
+}
+
+priv fn Client.add_slot_options(mut c: Client, id: i32, x: i32, y: i32, left: i32, top: i32) {
+    for i in 0..c.ui.all.at(id).slots.len() {
+        let com: view Component = c.ui.all.at(id)
+        let (at_x, at_y) = com.slot_at(i, left, top)
+        if x < at_x || y < at_y || x >= at_x + 32 || y >= at_y + 32 { continue }
+        c.drag.over_slot = i.to_i32()
+        c.drag.over_widget = id
+        if com.slots[i].obj <= 0 { continue }
+        let (can_op, can_use) = (com.can_op, com.can_use)
+        let own_ops = com.ops.clone()
+        let o = c.cast.lib.kinds.objs.at(com.slots[i].obj - 1).to_owned()
+        let t = Thing { name: "@lre@${o.name}", a: o.id, b: i.to_i32(), c: id }
+        if c.using && can_op {
+            if id != c.use_widget || i.to_i32() != c.use_slot { let _ = c.add_use(t, DO_USEHELD_ONHELD, DO_TGT_HELD, 16) }
+            continue
+        }
+        if c.targeting && can_op {
+            let _ = c.add_use(t, DO_USEHELD_ONHELD, DO_TGT_HELD, 16)
+            continue
+        }
+        if can_op {
+            for op in [4u64, 3] {
+                let text = op_at(o.iops, op)
+                if text.is_empty() && op == 4 { text = "Drop" }
+                if !text.is_empty() { c.menu.add("$text ${t.name}", HELD_OPS[op], t) }
+            }
+        }
+        if can_use { c.menu.add("Use ${t.name}", DO_USEHELD_START, t) }
+        if can_op {
+            for op in [2u64, 1, 0] {
+                let text = op_at(o.iops, op)
+                if !text.is_empty() { c.menu.add("$text ${t.name}", HELD_OPS[op], t) }
+            }
+        }
+        for k in 0..5 {
+            let text = op_at(own_ops, 4 - k)
+            if !text.is_empty() { c.menu.add("$text ${t.name}", INV_OPS[4 - k], t) }
+        }
+        c.menu.add("Examine ${t.name}", DO_OP_HELD6, t)
+    }
+}
+
+/// The colour tag for a level next to the player's own, from green for weak to red for strong.
+priv fn level_colour(own: i32, other: i32) -> str {
+    let ahead = own - other
+    if ahead < -9 { return "@red@" }
+    if ahead < -6 { return "@or3@" }
+    if ahead < -3 { return "@or2@" }
+    if ahead < 0 { return "@or1@" }
+    if ahead > 9 { return "@gre@" }
+    if ahead > 6 { return "@gr3@" }
+    if ahead > 3 { return "@gr2@" }
+    if ahead > 0 { return "@gr1@" }
+    "@yel@"
+}
+
+/// The row of the open menu at (`x`, `y`) in its area, or -1.
+priv fn Menu.row_at(m: Menu, x: i32, y: i32) -> i32 {
+    let row: i32 = -1
+    let n = m.entries.len().to_i32()
+    for i in 0..n { if within(x, y, m.x, m.row_y(i) - 13, m.x + m.width, m.row_y(i) + 3) { row = i } }
+    row
+}
+
+priv fn Menu.row_y(m: Menu, i: i32) -> i32 { m.y + (m.entries.len().to_i32() - 1 - i) * 15 + 31 }
+
+/// Draws the open menu.
+pub fn Client.draw_menu(mut c: Client) {
+    let m: view Menu = c.menu
+    c.r.to.rect(m.x, m.y, m.width, m.height, MENU_BACK)
+    c.r.to.rect(m.x + 1, m.y + 1, m.width - 2, 16, BLACK)
+    c.r.to.outline(m.x + 1, m.y + 18, m.width - 2, m.height - 19, BLACK)
+    c.fonts[B12].draw(mut c.r.to, "Choose Option", m.x + 3, m.y + 14, MENU_BACK)
+    let (left, top, _, _) = MENU_AREAS[m.area.to_u64()]
+    let lit = m.row_at(c.shell.mouse_x - left, c.shell.mouse_y - top)
+    for i in 0..m.entries.len() {
+        let rgb = if i.to_i32() == lit { YELLOW } else { WHITE }
+        c.fonts[B12].draw_tagged(mut c.r.to, m.entries[i].text, m.x + 3, m.row_y(i.to_i32()), rgb, true)
+    }
+}
+
+/// Draws what a click would do in the corner.
+pub fn Client.draw_menu_hint(mut c: Client) {
+    let n = c.menu.entries.len()
+    if n < 2 && !c.using && !c.targeting || n == 0 { return }
+    let text = if c.using && n < 2 { "Use ${c.use_name} with..." } else if c.targeting && n < 2 { "${c.target_op}..." } else { c.menu.entries[n - 1].text.clone() }
+    if n > 2 { text = "$text@whi@ / ${n - 2} more options" }
+    c.fonts[B12].draw_jittered(mut c.r.to, text, 4, 15, WHITE, true, c.cast.cycle / 1000)
+}
+
+/// Opens the menu where the mouse was clicked.
+pub fn Client.open_menu(mut c: Client) {
+    let width = c.fonts[B12].width_tagged("Choose Option")
+    for e in c.menu.entries { width = max(width, c.fonts[B12].width_tagged(e.text)) }
+    width += 8
+    let rows = c.menu.entries.len().to_i32() * 15
+    for i in 0..3 {
+        let (left, top, w, h) = MENU_AREAS[i]
+        let x = c.shell.click.x - left
+        let y = c.shell.click.y - top
+        if !within(x, y, 0, 0, w, h) { continue }
+        c.menu.open = true
+        c.menu.area = i.to_i32()
+        // Only over the world does a menu that is too big start at the edge.
+        c.menu.x = if i == 0 { max(min(x - width / 2, w - width), 0) } else if x - width / 2 < 0 { 0 } else { min(x - width / 2, w - width) }
+        c.menu.y = if i == 0 { max(min(y, h - rows - 21), 0) } else { min(y, h - rows - 21) }
+        c.menu.width = width
+        c.menu.height = rows + 22
+    }
+}
+
+priv fn Client.close_menu(mut c: Client) {
+    c.menu.open = false
+    if c.menu.area == 1 { c.redraw_side = true }
+    if c.menu.area == 2 { c.redraw_chat = true }
+}
+
+/// Whether entry `i` adds a friend, for which a menu always opens.
+pub fn Menu.adds_friend(m: Menu) -> bool {
+    let n = m.entries.len()
+    n > 0 && m.entries[n - 1].action % DO_PRIORITY == DO_FRIENDLIST_ADD
+}
+
+/// Does what the last entry says, or opens the menu if that is what a click does.
+pub fn Client.click_menu(mut c: Client) needs { webhost.Browser } {
+    let n = c.menu.entries.len()
+    if n > 2 && (c.one_button == 1 || c.menu.adds_friend()) { c.open_menu() } else if n > 0 { c.do_entry(n - 1) }
+}
+
+/// Handles a click on the menu, on something in the world or on an interface.
+pub fn Client.mouse_turn(mut c: Client) needs { webhost.Browser } {
+    if c.drag.area != 0 || c.dialog_open && c.over_chat_popup() { return }
+    let button = c.shell.click.button
+    if c.targeting && c.shell.click_in(516, 160, 765, 205) { button = 0 }
+    if c.menu.open {
+        let (left, top, _, _) = MENU_AREAS[c.menu.area.to_u64()]
+        if button == 1 {
+            let row = c.menu.row_at(c.shell.click.x - left, c.shell.click.y - top)
+            if row != -1 { c.do_entry(row.to_u64()) }
+            c.close_menu()
+            return
+        }
+        let x = c.shell.mouse_x - left
+        let y = c.shell.mouse_y - top
+        if !within(x, y, c.menu.x - 11, c.menu.y - 11, c.menu.x + c.menu.width + 11, c.menu.y + c.menu.height + 11) { c.close_menu() }
+        return
+    }
+    let n = c.menu.entries.len()
+    if n == 0 { return }
+    if button == 1 && c.start_drag(n - 1) { return }
+    if button == 1 { c.click_menu() } else if button == 2 { c.open_menu() }
+}
+
+/// Starts dragging the object that entry `i` is about, if it can be.
+priv fn Client.start_drag(mut c: Client, i: u64) -> bool {
+    let e: view Entry = c.menu.entries[i]
+    let slot = e.b
+    let id = e.c
+    let about = e.action == DO_USEHELD_START || e.action == DO_OP_HELD6
+    for k in 0..5 { if e.action == INV_OPS[k] || e.action == HELD_OPS[k] { about = true } }
+    if !about { return false }
+    let com: view Component = c.ui.all.at(id)
+    if !com.can_swap && !com.replaces { return false }
+    c.drag = Drag { area: c.area_of(id), widget: id, slot, x: c.shell.click.x, y: c.shell.click.y, over_widget: c.drag.over_widget, over_slot: c.drag.over_slot }
+    true
+}
+
+/// Which part of the screen component `id` is on: 1 for the main window, 2 for the side, 3 for the
+/// chat box.
+pub fn Client.area_of(c: Client, id: i32) -> i32 {
+    let layer = c.ui.all.at(id).layer
+    if layer == c.chat_modal { 3 } else if layer == c.main_modal { 1 } else { 2 }
+}
+
+/// Puts down the object that was dragged once the button is up.
+pub fn Client.drag_turn(mut c: Client) needs { webhost.Browser } {
+    if c.drag.area == 0 { return }
+    c.drag.cycles += 1
+    if abs(c.shell.mouse_x - c.drag.x) > 5 || abs(c.shell.mouse_y - c.drag.y) > 5 { c.drag.moved = true }
+    if c.shell.button != 0 { return }
+    if c.drag.area == 2 { c.redraw_side = true }
+    if c.drag.area == 3 { c.redraw_chat = true }
+    c.drag.area = 0
+    if c.drag.moved && c.drag.cycles >= 5 {
+        c.drag.over_widget = -1
+        c.build_menu()
+        if c.drag.over_widget == c.drag.widget && c.drag.over_slot != c.drag.slot { c.drop_on_slot(c.drag.widget, c.drag.slot, c.drag.over_slot) }
+    } else {
+        c.click_menu()
+    }
+    c.picked_cycle = 10
+    c.shell.click.button = 0
+}
+
+/// Moves the object in slot `from` to slot `to` and tells the server.
+pub fn Client.drop_on_slot(mut c: Client, id: i32, from: i32, to: i32) {
+    if !c.ui.all.has(id) { return }
+    let com: view Component = c.ui.all.at(id)
+    let insert = c.bank_mode == 1 && com.client_code == CC_BANKMODE && to.to_u64() < com.slots.len() && com.slots[to.to_u64()].obj > 0
+    let replaces = com.replaces
+    let row = id.to_u64()
+    if replaces {
+        if from.to_u64() < com.slots.len() && to.to_u64() < com.slots.len() {
+            c.ui.all.rows[row].slots[to.to_u64()] = c.ui.all.rows[row].slots[from.to_u64()]
+            c.ui.all.rows[row].slots[from.to_u64()] = Slot { obj: -1, count: 0 }
+        }
+    } else if insert {
+        let at = from
+        while at != to {
+            let next = if at > to { at - 1 } else { at + 1 }
+            c.ui.all.rows[row].swap_slots(at, next)
+            at = next
+        }
+    } else {
+        c.ui.all.rows[row].swap_slots(from, to)
+    }
+    c.send(OUT_INV_BUTTOND)
+    c.out.p2(id)
+    c.out.p2(from)
+    c.out.p2(to)
+    c.out.p1(if insert { 1 } else { 0 })
+}

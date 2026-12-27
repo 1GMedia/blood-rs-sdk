@@ -1,0 +1,57 @@
+namespace engine
+
+test "the world answers what the web server asks" {
+    let d = show_data()
+    d.cache.locs.all[1].op = [.None, .Some("Open")]
+    let w = World.new(d)
+    w.show_player(d, 5, Coord { level: 1, x: 3210, z: 3211 })
+    w.turns[0].push(5)
+    w.ground.collision.set(3209, 3210, 0, 0x100)
+    let board = web.Switchboard.new()
+    defer board.release()
+    let logins = std.sync.Shared.new(std.sync.Mutex.new(accounts.LoginTimes {}))
+    defer logins.release_mutex()
+    let window = WorldWindow.new(MemoryLog { role: "engine", dir: "", history: std.VecDeque.new() })
+    defer window.release()
+    provide { web.Sockets.On(board), std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Fs = std.sys.MemFs(), std.tasks.Tasks = std.tasks.PoolTasks, Window(window), WindowOnPlayers(window) } {
+        // Nobody answers yet, so nobody waits.
+        assert web.World.positions_json() == "[]"
+        assert web.World.tick_stats_json() == "{}"
+        window.open()
+        w.note_for_web(window)
+        assert web.World.player_count() == 1
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        scope {
+            let asking = fork {
+                defer { done.store(true, .Relaxed) }
+                assert web.World.positions_json() == "[{\"x\":3210,\"z\":3211,\"level\":1,\"name\":\"Feed5\"}]"
+                assert web.World.tick_stats_json().starts_with("{\"tick\":0,")
+                assert web.World.metrics().contains("\n${accounts.LoginTimes {}.metrics()}")
+                assert web.World.memory_json(true).contains("\"history\":[")
+                assert !web.World.memory_json(false).contains("\"history\"")
+                assert web.World.outdated_client("feed5").is_none()
+                assert web.OnlinePlayers.ironman("feed5") is .Some(player) && player.ironman && player.reason == "none"
+                assert web.OnlinePlayers.ironman("feed6").is_none()
+                let flags: Vec<i32> = []
+                assert web.World.zone_flags(3208, 3208, 0, mut flags)
+                assert flags.len() == 64
+                assert flags[10] == 0x100
+                assert !web.World.zone_flags(3216, 3208, 0, mut flags)
+                assert web.World.door_loc(1) is .Some(door) && door.opens
+                assert web.World.door_loc(0) is .Some(wall) && !wall.opens
+                assert web.World.door_loc(-1).is_none()
+                assert web.World.door_loc(9999).is_none()
+            }
+            while !done.load(.Relaxed) {
+                w.serve_web(d, window, logins)
+                web.Sockets.wait(1)
+            }
+            asking.join()
+        }
+        // Where players are is told anew after a second, which has not passed on this clock.
+        w.players[5].mob.at = Coord { level: 1, x: 3300, z: 3211 }
+        assert web.World.positions_json().contains("3210")
+        window.close()
+        assert web.World.metrics() == ""
+    }
+}
