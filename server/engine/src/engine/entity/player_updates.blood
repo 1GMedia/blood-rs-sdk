@@ -106,11 +106,20 @@ pub fn World.update_zones(mut w: World, p: u64) {
         let active = w.players[p].area.active.clone()
         w.players[p].area.loaded.retain { zone => active.contains(zone) }
     }
-    let news: std.Set<i32> = std.Set.new()
-    for zone in w.ground.tracked_zones() { let _ = news.insert(zone) }
     let name = w.players[p].name37
     let origin_x = w.players[p].origin_x
     let origin_z = w.players[p].origin_z
+    // When little happened the zones go out in the order that things happened in, or else in that of
+    // the map.
+    if !w.players[p].area.zones_changed && w.players[p].area.loaded.len() == w.players[p].area.active.len() && w.ground.tracked_zones().len() < w.players[p].area.active.len() {
+        for zone in w.ground.tracked_zones().to_vec() {
+            if !w.players[p].area.active.contains(zone) { continue }
+            for message in w.ground.zone_news(zone, name, origin_x, origin_z) { w.players[p].write(message) }
+        }
+        return
+    }
+    let news: std.Set<i32> = std.Set.new()
+    for zone in w.ground.tracked_zones() { let _ = news.insert(zone) }
     for zone in w.players[p].area.active.clone() {
         let known = w.players[p].area.loaded.contains(zone)
         if known && !news.contains(zone) { continue }
