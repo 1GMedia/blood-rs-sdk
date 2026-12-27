@@ -134,11 +134,15 @@ test "memory samples are kept, and a full file is put aside" {
         let context = std.json.object()
         context.push("players", std.json.Value.from_i64(123))
         let context = (move context).finish()
-        for _ in 0..130 { l.record(context) }
-        let first = std.sys.Fs.read_text("$dir/test.jsonl")?.split("\n")[0].clone()
+        l.record(context)
+        let lines = std.sys.Fs.read_text("$dir/test.jsonl")?.split("\n")
+        assert lines.len() == 2 && lines[1].is_empty()
+        let first = lines[0].clone()
+        for _ in 0..129 { l.record(context) }
         let sample = std.json.Value.parse(first)?
         assert sample.get("process")?.get("role")?.as_str() == .Some("test")
         assert (sample.get("process")?.get("rss")?.as_i64() ?? 0) > 0
+        assert (sample.get("native")?.get("current")?.as_i64() ?? 0) > 0
         assert (sample.get("native")?.get("peak")?.as_i64() ?? 0) > 0
         assert (sample.get("system")?.get("MemTotal")?.as_i64() ?? 0) > 0
         assert sample.get("context")?.get("players")?.as_i64() == .Some(123)

@@ -1,0 +1,155 @@
+namespace engine
+
+/// A task that a Slayer master may give, and how often it did.
+priv struct Task {
+    id: i32
+    name: str
+    weight: i32
+    least: i32
+    most: i32
+    odds: f64 = 0.0
+    seen: i32 = 0
+}
+
+/// The number at `index` in a column of a row.
+priv fn Play.cell(g: Play, row: rscache.DbRowType, column: str, index: i32) -> Option<i32> {
+    let table = g.d.cache.db_tables.get(row.table)?
+    let i = table.columns.find_index({ c => c.name == column })?
+    if row.read(g.d.cache.db_tables, i.to_i32(), index).get_cloned(0) is .Some(.Int(n)) { .Some(n) } else { .None }
+}
+
+/// How many entries a row has in a column.
+priv fn Play.cells(g: Play, row: rscache.DbRowType, column: str) -> i32 {
+    let .Some(table) = g.d.cache.db_tables.get(row.table) else { return 0 }
+    let .Some(i) = table.columns.find_index({ c => c.name == column }) else { return 0 }
+    let .Some(cell) = row.cells.get_view(i) else { return 0 }
+    if cell.types.is_empty() { 0 } else { (cell.values.len() / cell.types.len()).to_i32() }
+}
+
+priv fn Play.tasks_of(g: Play, master: str) -> Vec<Task> {
+    let out: Vec<Task> = []
+    let .Some(row) = g.d.cache.db_rows.by_name("${master}_task_table") else { return out }
+    for i in 0..g.cells(row, "task") {
+        let .Some(id) = g.cell(row, "task", i) else { continue }
+        let .Some(task) = g.d.cache.db_rows.get(id) else { continue }
+        out.push(Task {
+            id: g.cell(task, "task", 0) ?? -1, name: task.debugname.clone(), weight: g.cell(task, "weight", 0) ?? 0,
+            least: g.cell(task, "min_amount", 0) ?? -1, most: g.cell(task, "max_amount", 0) ?? -1
+        })
+    }
+    out
+}
+
+test "slayer: every master gives the tasks, amounts and odds that its table says" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("slayodds", 3200, 3200)
+        for stat in 0..STAT_COUNT { g.set_level(p, stat, 99) }
+        g.w.players[p].combat_level = 126
+        for (quest, stage) in [("priestperil", 61i32), ("zanaris", 6), ("legendsquest", 75), ("regicide_quest", 15)] { g.set_var(p, quest, stage) }
+        g.set_varbit(p, "horrorquest", 10)
+        let on = g.me(p)
+        let draws = 5000i32
+        for master in ["turael", "mazchna", "vannaka", "chaeldar", "duradel"] {
+            g.shuffle(master.len())
+            let tasks = g.tasks_of(master)
+            must(tasks.len() > 5, "$master has only ${tasks.len()} tasks")
+            // The list is gone through in order, each task with a chance of one in its weight, until one is given.
+            let left = 1.0
+            for i in 0..tasks.len() {
+                if g.answer("[proc,slayer_can_assign]", on, .None, [.Int(tasks[i].id)]) != 1 { continue }
+                must(tasks[i].weight > 0, "${tasks[i].name} has no weight")
+                tasks[i].odds = left / tasks[i].weight.to_f64()
+                left *= 1.0 - 1.0 / tasks[i].weight.to_f64()
+            }
+            for i in 0..tasks.len() { tasks[i].odds /= 1.0 - left }
+
+            let table = id_in(g.d.cache.db_rows, "${master}_task_table")
+            for _ in 0..draws {
+                g.set_var(p, "slayer_target", 0)
+                g.run(p, "[proc,generate_slayer_task]", .None, [.Int(table)])
+                let target = g.var(p, "slayer_target")
+                let count = g.var(p, "slayer_count")
+                let .Some(i) = tasks.find_index({ t => t.id == target }) else {
+                    must(false, "$master gave $target, which is not on its list")
+                    return
+                }
+                tasks[i].seen += 1
+                if count < tasks[i].least || count > tasks[i].most { must(false, "$master gave $count of ${tasks[i].name}") }
+            }
+            for t in tasks {
+                let share = t.seen.to_f64() / draws.to_f64()
+                let spread = std.f64.sqrt(t.odds * (1.0 - t.odds) / draws.to_f64())
+                let off = if spread > 0.0 { std.f64.abs(share - t.odds) / spread } else { 0.0 }
+                must(off <= 4.5, "$master gave ${t.name} ${t.seen} times")
+                must(t.odds > 0.0 || t.seen == 0, "$master gave ${t.name}, which it may not")
+                must(t.odds * draws.to_f64() <= 15.0 || t.seen > 0, "$master never gave ${t.name}")
+            }
+        }
+        assert complaints() == ""
+    }
+}
+
+/// The level of clue that each of these may drop.
+priv const CLUES: [(str, str); 10] = [
+    ("slayer_crawling_hand_1", ""), ("slayer_cockatrice", "medium"), ("slayer_pyrefiend_1", "medium"), ("slayer_jelly_1", "hard"),
+    ("slayer_abberant_spectre_1", "hard"), ("slayer_turoth", "hard"), ("slayer_kursk_1", "hard"), ("slayer_gargoyle", "hard"),
+    ("slayer_nechryael", "hard"), ("slayer_banshee_1", "easy")
+]
+
+/// Kills an npc once, and returns what it dropped.
+priv fn Play.kill(mut g: Play, name: str, kind: i32, death: ScriptRef, killer: i64) -> Vec<i32> needs { ScriptServices } {
+    let at = Coord { level: 0, x: 3421, z: 3546 }
+    let npc = g.npc_at(name, at)
+    g.w.npcs[npc.slot].hero_points.add(killer, 10)
+    let s = g.w.new_script(g.d, death, .Npc(npc), .None, [])
+    for _ in 0..20 {
+        g.w.execute(g.d, mut s)
+        must(s.execution != .Aborted, "the death of $name failed")
+        if s.execution == .Finished { break }
+    }
+    if g.w.npc(npc) is .Some(n) { g.w.remove_npc(g.d, n, 0) }
+    let dropped: Vec<i32> = []
+    let keys: Vec<ObjKey> = if g.w.ground.zone(zone_index(at)) is .Some(zone) { zone.objs.clone() } else { [] }
+    for key in keys {
+        if g.w.ground.obj(key) is .Some(o) { dropped.push(o.kind) }
+        g.w.ground.remove_obj(key, 0)
+    }
+    dropped
+}
+
+@timeout(ms: 600000)
+test "slayer: monsters die without a script error and drop clues of their own level" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        g.clear_ground(3421, 3546, 0)
+        let p = g.join("slaydrops", 3420, 3546)
+        let killer = g.w.players[p].name37
+        let checked = 0i32
+        for id in 0..g.d.cache.npcs.count() {
+            let .Some(kind) = g.d.cache.npcs.get(id) else { continue }
+            let name = kind.debugname.clone()
+            if !name.starts_with("slayer_") || kind.op.get_cloned(1) != .Some(.Some("Attack")) { continue }
+            // Gargoyles and rockslugs die once finished off with a hammer or salt.
+            let nth: i32 = if name.contains("gargoyle") || name.contains("rockslug") { 3 } else { 2 }
+            let .Some(death) = g.d.scripts.by_trigger(engine.trigger.AI_QUEUE1 + nth, id, kind.category) else { continue }
+            let expected = CLUES.find_index({ c => c.0 == name })
+            g.shuffle(id.to_u64())
+            let levels: Vec<str> = []
+            for _ in 0..5000 {
+                for item in g.kill(name, id, death, killer) {
+                    let .Some(obj) = g.d.cache.objs.get(item) else { continue }
+                    if !obj.debugname.starts_with("trail_clue") { continue }
+                    for level in ["easy", "medium", "hard"] { if obj.debugname.contains(level) && !levels.contains(level) { levels.push(level.clone()) } }
+                }
+            }
+            if expected is .Some(i) {
+                checked += 1
+                let wanted: Vec<str> = if CLUES[i].1.is_empty() { [] } else { [CLUES[i].1.clone()] }
+                must(levels == wanted, "$name drops clues of $levels")
+            }
+        }
+        assert checked == 10
+        assert complaints() == ""
+    }
+}

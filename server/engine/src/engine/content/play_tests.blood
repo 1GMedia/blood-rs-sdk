@@ -32,10 +32,7 @@ pub fn Play.bare() -> Play needs { std.sys.Fs, std.sys.Stdio } fails { LoadFault
     let config = WorldConfig {}
     config.build.src_dir = "$dir/../content"
     let d = GameData.load(config, "$dir/data/pack", Scripts.new()) catch {
-        e => {
-            must(false, "the packed data does not load: ${e.why}")
-            fail e
-        }
+        e => fail LoadFault { why: "this test needs the packed data, which does not load (run `packer build` in server/engine first): ${e.why}" }
     }
     let w = World.new(d)
     // The clock stands still at 0, which would stand for a world that was never asked when it began.
@@ -100,6 +97,8 @@ pub fn Play.bring(mut g: Play, name: str, saved: accounts.SavedPlayer, at: Coord
     me.mob.at = at
     me.mob.active = true
     me.safe_at = at
+    me.origin_x = at.x
+    me.origin_z = at.z
     me.slot = slot.to_i32()
     me.serial = g.w.new_serial()
     g.w.last_uid += 1
@@ -110,6 +109,16 @@ pub fn Play.bring(mut g: Play, name: str, saved: accounts.SavedPlayer, at: Coord
     g.w.infos.add_player(slot.to_i32())
     g.w.ground.enter_player(at, slot.to_i32())
     slot
+}
+
+/// A client that has just logged in as `name`, at connection `socket`.
+pub fn Play.arrive(mut g: Play, name: str, socket: u64, reconnecting: bool) {
+    let me = Player.restore(g.d.cache, name, accounts.SavedPlayer.fresh())
+    me.client = .Some(Client { socket, reader: PacketReader.new(), writer: PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0])) })
+    me.session = "session $socket"
+    me.address = "127.0.0.1"
+    me.reconnecting = reconnecting
+    g.w.arrivals.push(move me)
 }
 
 /// Takes a player out of the world, without its logout script.
@@ -277,6 +286,23 @@ pub fn Play.run_through(mut g: Play, name: str, on: Target, target: Target, move
     s
 }
 
+/// Runs commands for a player, with another player and an item to act on. Anything but an end fails
+/// the test.
+pub fn Play.command(mut g: Play, p: u64, other: Option<u64>, target: Target, move ops: Vec<ScriptOp>) -> ScriptState needs { ScriptServices } {
+    ops.push(RETURN)
+    g.d.scripts.all.push(Script { id: -1, name: "[proc,test]", path: "test.rs2", key: engine.trigger.PROC, lines: [], int_locals: 0, text_locals: 0, int_args: 0, ops, texts: [], switches: [] })
+    let on = g.me(p)
+    let s = g.w.new_script(g.d, ScriptRef { index: g.d.scripts.all.len() - 1 }, on, target, [])
+    s.pointers |= engine.pointer.PROTECTED_PLAYER
+    if other is .Some(q) {
+        s.players[1] = .Some(g.w.player_ref(q))
+        s.pointers |= engine.pointer.PLAYER2 | engine.pointer.PROTECTED_PLAYER2
+    }
+    g.w.execute(g.d, mut s)
+    assert s.execution == .Finished
+    s
+}
+
 /// The number that a script answers.
 pub fn Play.answer(mut g: Play, name: str, on: Target, target: Target, move args: Vec<ScriptArg>) -> i32 needs { ScriptServices } {
     let s = g.run_through(name, on, target, move args)
@@ -326,11 +352,12 @@ pub fn Play.until_asked(mut g: Play, p: u64) -> bool needs { ScriptServices } {
     false
 }
 
-/// What was reported, such as a script that failed. That there is no key for logins does not count.
+/// What was reported, such as a script that failed. That there is no key for logins and how many npcs
+/// there are does not count.
 priv fn complaints() -> str needs { std.sys.Stdio.CaptureControl } {
     let said: Option<str> = try std.sys.Stdio.Capture.stderr_text()
     let out: Vec<str> = []
-    for line in (said ?? "not text").split("\n") { if !line.is_empty() && !line.starts_with("No usable key") { out.push(line.clone()) } }
+    for line in (said ?? "not text").split("\n") { if !line.is_empty() && !line.starts_with("No usable key") && !line.ends_with("static NPCs added") { out.push(line.clone()) } }
     std.text.join(out, "\n")
 }
 

@@ -91,3 +91,26 @@ test "npcs walk, follow and teleport" {
     } }
     assert order == [12, 10, 1, 13, 7, 6, 4, 2, 8, 9, 11, 0, 5, 3]
 }
+
+test "only an npc that passes players and blocks nobody goes through walls" {
+    let passthru = rscache.move_restrict.PASSTHRU
+    for (restrict, block, through) in [(passthru, BlockWalk.None, true), (passthru, BlockWalk.Npc, false), (rscache.move_restrict.NORMAL, BlockWalk.None, false)] {
+        let kind = rscache.NpcType.blank(0)
+        kind.moverestrict = restrict
+        let g = Ground.new(GroundRules {})
+        g.collision.allocate(3200, 3200, 0)
+        g.collision.set(3202, 3200, 0, routefinder.flag.LOC)
+        let n = Npc.blank()
+        n.mob = Mob.new(Coord { level: 0, x: 3200, z: 3200 }, block, .Naive)
+        n.mob.active = true
+        n.mob.speed = .Walk
+        g.enter_npc(n.mob.at, 0)
+        let gait = n.gait(kind)
+        n.mob.queue_waypoint(3204, 3200)
+        for _ in 0..4 {
+            let _ = g.walk(mut n.mob, gait, .Npc(0))
+            n.mob.end_tick(.Walk)
+        }
+        assert n.mob.at.x == (if through { 3204 } else { 3201 })
+    }
+}
