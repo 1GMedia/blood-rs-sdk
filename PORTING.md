@@ -92,6 +92,18 @@ reference output. Print reference values from the original code and put them in 
 - `engine` removes an npc whose own walk trigger removes it. The original left it in its zone as a ghost.
 - `engine` starts a patrol from the first stop when an npc turns into a type with a shorter round, and a
   hunt that asks for an inventory that does not exist finds nobody. Both stopped the original's cycle.
+- `engine` runs scripts with these differences:
+  - A damaged script is refused when it is loaded, not when it runs.
+  - Where a JavaScript exception ended a script, the error has a text of its own: a split page, database
+    column or table, or variable that does not exist. A fault on a line that is not known shows line 0.
+  - `split_init` with no lines to a page fails. The original looped for ever.
+  - `map_boot` is the second a script first asked for it, not the second the server program started.
+  - A search ends at the edge of the map, and `map_findsquare` looks no further than the map is wide.
+    With a very large range the original stood still.
+  - `setidkcolour` refuses the slot after the last. The original took it and wrote a save it could not read.
+  - Colour tags of text in other scripts than ASCII are found by bytes, and half a surrogate pair becomes
+    U+FFFD.
+  - A ledger that cannot be written names the kind of failure, not the system's message.
 - The engine's tests run the content's own scripts against a world without sockets, in
   `server/engine/src/engine/content`. Where an original replaced a script or an engine function with a
   stand-in, the real one runs. These parts of the originals mean nothing in Blood: buffers that share
