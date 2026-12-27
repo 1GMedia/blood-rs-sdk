@@ -83,6 +83,12 @@ reference output. Print reference values from the original code and put them in 
 - `engine` dates logs with the start of the tick.
 - `engine` counts a client as gone as soon as it is told to hang up, not when the connection ends a second
   later. What it still sends is not read.
+- `engine` has no `::snapshot` command, which wrote a snapshot of the JavaScript heap. `::setstat` and
+  `::advancestat` refuse a level that is not a number from 1 to 99, and `::givecrap` picks among the items
+  that can be given instead of trying numbers until one fits.
+- `engine` removes an npc whose own walk trigger removes it. The original left it in its zone as a ghost.
+- `engine` starts a patrol from the first stop when an npc turns into a type with a shorter round, and a
+  hunt that asks for an inventory that does not exist finds nobody. Both stopped the original's cycle.
 - `rsaudio` draws the noise some sound effects are made of from a seeded generator, not `Math.random`, so
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The
@@ -126,6 +132,19 @@ reference output. Print reference values from the original code and put them in 
   - Code for client scripts, such as hooks, is left out. The original's server compiler never
     reaches it.
   - The `js5` writer compresses with `rsio.gzip`, so its bytes differ as above.
+- `web` runs the public site, the live connections and the management port in one process. The original
+  passed everything through a worker thread over loopback, which it called "WebTransport". That was HTTP
+  and WebSocket, never HTTP/3, and no client opens a browser WebTransport session, so nothing is lost.
+- `web` draws `/market` on the server. An item or list is chosen by query (`?item=1511&range=30`), not by
+  `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, shows times in UTC,
+  and has no figures that follow the pointer over a chart. `/api/market/*` returns the same data.
+- `web` refuses a request head above 8 KiB or 32 header lines with 431, and a path with a badly formed
+  escape or `%2F` with 400. The original took larger heads and answered such paths with 404.
+- `web` answers a missing pack file with an empty 500, not Bun's error page.
+- `web` has no `/profile` and `/memory/heap` on the management port. Both returned data that only the
+  JavaScript engine has. `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
+- `web` packs each WebSocket message by itself with its own encoder. The packed bytes differ from the
+  original's; the messages are the same.
 - The world map page asks again when the map archive is damaged. The original stopped with a dead page. It
   also refuses player positions and traces that make no sense, some of which hung the original.
 - The world map keeps time in steps of 14 ms, and one that falls behind skips what it missed. The original
