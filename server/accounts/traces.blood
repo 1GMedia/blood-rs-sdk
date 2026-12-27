@@ -137,7 +137,7 @@ priv struct TraceSegment {
 }
 
 /// The traces of the last `hours`, from the log files in `dir`, as gzipped JSON.
-pub fn build_traces(dir: str, hours: i64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+pub fn build_traces(dir: str, hours: i64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { bsqlite.Error } {
     let now = std.sys.Clock.wall().ns
     let since_ns = now - hours * 3_600_000_000_000
     let since = db_date(std.time.Timestamp { ns: since_ns })
@@ -197,7 +197,7 @@ pub fn build_traces(dir: str, hours: i64) -> Vec<u8> needs { std.sys.Fs, std.sys
 }
 
 priv fn add_raw(mut traces: TraceLines, dir: str, days: [str], since: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    let sessions: std.OrderedMap<str, Vec<TelemetrySample>> = std.OrderedMap.new()
+    let sessions: Groups<TelemetrySample> = Groups.new()
     let taken: u64 = 0
     for day in days {
         if taken >= TRACE_MAX_RAW { break }
@@ -208,15 +208,15 @@ priv fn add_raw(mut traces: TraceLines, dir: str, days: [str], since: str) needs
         for i in 0..rows.len() {
             let sample = TelemetrySample { epoch: epoch_of(rows, i, 2), x: cell_int(rows, i, 3), z: cell_int(rows, i, 4), level: 0, xp: 0 }
             let key = "${cell_text(rows, i, 0)}\0${cell_text(rows, i, 1)}"
-            sessions.entry(key).or_insert([]).push(sample)
+            sessions.push(key, sample)
         }
     }
     if taken >= TRACE_MAX_RAW { traces.cut = true }
-    for (_, track) in move sessions.into_entries() { add_track(mut traces, track) }
+    for track in sessions.groups { add_track(mut traces, track) }
 }
 
 /// The date in a cell as seconds since 1970, or 0.
-priv fn epoch_of(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+pub fn epoch_of(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
     let cell = rows.cell(row, column) ?? return 0
     let at = parse_db_date(cell) ?? return 0
     std.i64.div_floor(at.ns, 1_000_000_000)
@@ -235,4 +235,106 @@ priv fn traces_json(hours: i64, lines: [Vec<i64>]) -> str {
     }
     out.push("]}")
     out
+}
+
+priv const TRACE_FRESH_MS: i64 = 300_000
+
+pub struct TraceBuild {
+    priv hours: i64,
+    /// The gzipped JSON, or `None` when the build failed.
+    priv body: Option<Vec<u8>>,
+}
+
+priv struct CachedTraces {
+    priv hours: i64,
+    priv at: i64,
+    priv body: Vec<u8>,
+}
+
+/// The finished builds and who waits for one. A build that has gone stale is still served while
+/// its replacement is made, so nobody waits for a build they did not need.
+pub struct TraceCache {
+    priv ready: Vec<CachedTraces> = []
+    priv building: Vec<i64> = []
+    priv waiting: Vec<(u64, i64)> = []
+}
+
+/// Takes in finished builds, then answers what requests have come to `web`.
+pub fn TraceCache.serve(mut c: TraceCache, mut web: Hub, jobs: std.sync.Channel<i64>, done: std.sync.Channel<TraceBuild>)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    while done.try_recv() is .Ok(build) {
+        c.building.retain({ h => h != build.hours })
+        for (peer, hours) in c.waiting {
+            if hours != build.hours { continue }
+            match build.body {
+                .Some(body) => web.respond(peer, "200 OK", "application/octet-stream", body),
+                .None => web.respond(peer, "500 Internal Server Error", "", []),
+            }
+        }
+        c.waiting.retain({ w => w.1 != build.hours })
+        if build.body is .Some(body) {
+            c.ready.retain({ r => r.hours != build.hours })
+            c.ready.push(CachedTraces { hours: build.hours, at: hub_now_ms(), body: body.clone() })
+        }
+    }
+    for event in web.wait(0)? {
+        match event {
+            .Request { peer, target } => {
+                let hours = trace_target(target) ?? {
+                    web.respond(peer, "404 Not Found", "", [])
+                    continue
+                }
+                let fresh = false
+                let served = false
+                for r in c.ready {
+                    if r.hours != hours { continue }
+                    // Opaque bytes: a proxy must pass them on without unpacking them.
+                    web.respond(peer, "200 OK", "application/octet-stream", r.body)
+                    served = true
+                    fresh = hub_now_ms() - r.at <= TRACE_FRESH_MS
+                }
+                if !served { c.waiting.push((peer, hours)) }
+                if !fresh && !c.building.contains(hours) {
+                    c.building.push(hours)
+                    let _ = jobs.send(hours)
+                }
+            }
+            .Closed { peer } => c.waiting.retain({ w => w.0 != peer }),
+            _ => {}
+        }
+    }
+}
+
+/// The window that `/traces?hours=...` asks for; `None` for another path.
+priv fn trace_target(target: str) -> Option<i64> {
+    let parts = target.split("?")
+    if parts[0] != "/traces" { return .None }
+    let hours = 0.0
+    if parts.len() > 1 {
+        for pair in parts[1].split("&") {
+            if pair.starts_with("hours=") {
+                hours = std.num.parse_f64(pair[6..].trim()) ?? 0.0
+                break
+            }
+        }
+    }
+    .Some(trace_window(hours))
+}
+
+/// Makes the builds asked for, one after another, until `jobs` closes.
+pub fn build_forever(dir: str, jobs: std.sync.Channel<i64>, done: std.sync.Channel<TraceBuild>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    while (try jobs.recv()) is .Ok(hours) {
+        let started = hub_now_ms()
+        let body = try {
+            let made = build_traces(dir, hours)?
+            std.sys.Stdio.eprintln("Traces build for ${hours}h took ${hub_now_ms() - started}ms (${made.len()} bytes)")
+            Option<Vec<u8>>.Some(made)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("Traces build failed: $e")
+                .None
+            }
+        }
+        let _ = done.send(TraceBuild { hours, body })
+    }
 }

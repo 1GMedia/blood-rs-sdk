@@ -75,6 +75,7 @@ priv fn raw_peer() -> Peer {
         sent: 0,
         parts: .None,
         give_up: 0,
+        web: false,
         broken: false,
     }
 }
@@ -120,5 +121,23 @@ test "hub: split messages join, pings are answered and broken frames cut the pee
         read_frames(mut r, mut events)
         assert r.broken
         assert events.len() == 1
+    }
+}
+
+test "hub: a plain request gets one answer" {
+    provide { std.sys.Host } {
+        let web = Hub.listen_http(0)?
+        defer Hub.close(mut web)
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(web.port()?), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET /traces?hours=1 HTTP/1.1\r\nHost: x\r\n\r\n")?
+        for _ in 0u64..100 {
+            for event in web.wait(5)? {
+                if event is .Request { peer, target } { web.respond(peer, "200 OK", "text/plain", target) }
+            }
+        }
+        let answer = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut answer)? > 0 {}
+        assert answer.to_str()? == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 15\r\nConnection: close\r\n\r\n/traces?hours=1"
     }
 }

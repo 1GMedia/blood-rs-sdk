@@ -1,0 +1,190 @@
+/// The logger: keeps what the game world reports about sessions, trades and movement, and serves
+/// movement traces to the map.
+namespace accounts
+
+pub struct LoggerConfig {
+    /// Messages come in here; traces are served over HTTP one port up.
+    pub port: u16
+    /// The account database.
+    pub database: str
+    /// Where the day files go, from `LOG_DB_DIR`; empty for `logs/` beside the account database.
+    pub log_dir: str = ""
+    /// `TELEMETRY_COMPACT_MIN_AGE_HOURS`.
+    pub compact_age_hours: f64 = 1.0
+    /// `TELEMETRY_COMPACT_STARTUP_DELAY_MS`. Compaction must not meet the rush of players who
+    /// reconnect after a restart: its writes contend with their logins.
+    pub compact_delay_ms: i64 = 900_000
+}
+
+priv const COMPACT_EVERY_MS: i64 = 600_000
+priv const COMPACT_BATCH: u64 = 120_000
+/// Pause between groups, so that others get their turn at the lock.
+priv const COMPACT_PAUSE_MS: i64 = 10
+
+/// Stores one message of the world: `session_log`, `wealth_event`, `player_telemetry`,
+/// `runite_mine`, `report` or `input_track`. Other types are ignored. A message that lacks a
+/// required value is refused whole.
+pub fn store_log_message(mut s: LogStore, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LogRefusal } {
+    let msg = std.json.Value.parse(text) ?? fail LogRefusal { why: "not JSON" }
+    try {
+        s.roll()?
+        match json_text(msg, "type") {
+            "session_log" => add_rows(mut s.current, "session_log", ["session_uuid", "timestamp", "coord", "event", "event_type"], json_items(msg, "logs"))?,
+            "wealth_event" => add_rows(mut s.current, "session_wealth", [
+                "session_uuid", "timestamp", "coord", "event_type", "account_items", "account_value",
+                "recipient_session", "recipient_items", "recipient_value",
+            ], json_items(msg, "events"))?,
+            "player_telemetry" => add_rows(mut s.current, "player_telemetry", [
+                "timestamp", "username", "session_uuid", "x", "z", "level", "ip", "total_xp", "skills",
+            ], json_items(msg, "events"))?,
+            "runite_mine" => if msg.get_view("event") is .Some(event) {
+                add_rows(mut s.main, "runite_mine", ["timestamp", "profile", "username"], [event.to_owned()])?
+            },
+            "report" => add_rows(mut s.main, "report", ["session_uuid", "timestamp", "coord", "offender", "reason"], [msg.clone()])?,
+            "input_track" => {
+                let data = std.enc.base64_decode_vec(json_text(msg, "buf"), .Standard) ?? []
+                let _ = db_run(mut s.main, "INSERT INTO input_report (session_uuid, timestamp, data) VALUES (?, ?, ?)",
+                    [json_cell(msg, "session_uuid"), json_date(msg, "timestamp"), bsqlite.OwnedVal.blob(data)])?
+            }
+            _ => {}
+        }
+    } catch {
+        e => fail LogRefusal { why: "$e" }
+    }
+}
+
+pub struct LogRefusal { pub why: str }
+
+/// One row per item, all or none. Dates are turned into the stored form, and lists into JSON text.
+priv fn add_rows(mut db: bsqlite.Database, table: str, columns: Vec<str>, items: [std.json.Value]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if items.len() == 0 { return }
+    let marks = std.text.join(["?" for _ in 0..columns.len()], ",")
+    let sql = "INSERT INTO $table (${std.text.join(columns, ",")}) VALUES ($marks)"
+    let ran = try {
+        db_script(mut db, "BEGIN IMMEDIATE")?
+        for item in items {
+            let row: Vec<bsqlite.OwnedVal> = [if c == "timestamp" { json_date(item, c) } else { json_cell(item, c) } for c in columns]
+            let _ = db_run(mut db, sql, row)?
+        }
+        db_script(mut db, "COMMIT")?
+    }
+    if ran is .Err(e) {
+        db_rollback(mut db)
+        fail e
+    }
+}
+
+/// Packs the movement samples older than `age_hours` of the newest two day files into segments,
+/// which take a few bytes a sample instead of some 180. Nothing is lost: a segment decodes back to
+/// every sample. Returns how many rows went into how many segments.
+pub fn compact_telemetry(dir: str, age_hours: f64) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let now = std.sys.Clock.wall().ns
+    let first = log_day(std.time.Timestamp { ns: now - 86_400_000_000_000 })
+    let total: (u64, u64) = (0, 0)
+    for day in log_days(dir) {
+        if day < first { continue }
+        let db = open_account_db(log_file(dir, day))?
+        defer bsqlite.Database.close(move db)
+        let before = db_date(std.time.Timestamp { ns: now - (age_hours * 3.6e12).to_i64() })
+        while !std.tasks.scope_cancelled() {
+            let rows = db_query(mut db, "SELECT id, username, session_uuid, ip, timestamp, x, z, level, total_xp, skills FROM player_telemetry WHERE timestamp < ? ORDER BY id LIMIT $COMPACT_BATCH", [sql_text(before)])?
+            // One segment per player, session, address and hour. A group cut in two by the batch
+            // becomes two segments, which decode to the same samples.
+            let tracks: Groups<u64> = Groups.new()
+            for i in 0..rows.len() {
+                let hour = cell_text(rows, i, 4)
+                let key = "${cell_text(rows, i, 1)}\0${cell_text(rows, i, 2)}\0${cell_text(rows, i, 3)}\0${hour.split(":")[0]}"
+                tracks.push(key, i)
+            }
+            for track in tracks.groups {
+                let ran = try { pack_track(mut db, rows, track)? }
+                if ran is .Err(e) {
+                    db_rollback(mut db)
+                    fail e
+                }
+                total.0 += track.len()
+                total.1 += 1
+                std.time.sleep(std.time.millis(COMPACT_PAUSE_MS))
+            }
+            if rows.len() < COMPACT_BATCH { break }
+        }
+    }
+    total
+}
+
+/// Replaces the rows numbered in `track` by one segment, in one transaction.
+priv fn pack_track(mut db: bsqlite.Database, rows: bsqlite.RowSet, track: [u64]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let samples: Vec<TelemetrySample> = [
+        TelemetrySample { epoch: epoch_of(rows, i, 4), x: cell_int(rows, i, 5), z: cell_int(rows, i, 6), level: cell_int(rows, i, 7), xp: cell_int(rows, i, 8) } for i in track
+    ]
+    // Rows the format cannot hold, such as a clock that ran backwards, stay as they are.
+    let data = try { encode_segment(samples)? } catch { _ => return }
+    let first = track[0]
+    let last = track[track.len() - 1]
+    db_script(mut db, "BEGIN IMMEDIATE")?
+    let _ = db_run(mut db, "INSERT INTO player_telemetry_segment (username, session_uuid, ip, start_time, end_time, sample_count, data) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        sql_text(cell_text(rows, first, 1)), sql_text_opt(cell_text_opt(rows, first, 2)), sql_text_opt(cell_text_opt(rows, first, 3)),
+        sql_text(cell_text(rows, first, 4)), sql_text(cell_text(rows, last, 4)), .Int(track.len().to_i64()), bsqlite.OwnedVal.blob(data),
+    ])?
+    for i in track {
+        if cell_text_opt(rows, i, 9) is .Some(skills) {
+            let _ = db_run(mut db, "INSERT INTO player_skills_log (timestamp, username, total_xp, skills) VALUES (?, ?, ?, ?)",
+                [sql_text(cell_text(rows, i, 4)), sql_text(cell_text(rows, i, 1)), .Int(cell_int(rows, i, 8)), sql_text(skills)])?
+        }
+        let _ = db_run(mut db, "DELETE FROM player_telemetry WHERE id = ?", [.Int(cell_int(rows, i, 0))])?
+    }
+    db_script(mut db, "COMMIT")?
+}
+
+/// Runs the logger until its task scope is cancelled.
+pub fn run_logger(config: LoggerConfig)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
+    let dir = log_directory(config.database, config.log_dir)
+    let store = LogStore.open(config.database, dir)?
+    defer LogStore.close(move store)
+    let hub = Hub.listen(config.port)?
+    defer Hub.close(mut hub)
+    let web = Hub.listen_http(config.port + 1)?
+    defer Hub.close(mut web)
+    std.sys.Stdio.eprintln("Logger server listening on port ${config.port}")
+    std.sys.Stdio.eprintln("Telemetry traces listening on port ${config.port + 1}")
+    let jobs: std.sync.Channel<i64> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let done: std.sync.Channel<TraceBuild> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move done)
+    let age = config.compact_age_hours
+    let delay = config.compact_delay_ms
+    scope {
+        let packer = fork { compact_forever(dir, age, delay) }
+        let builder = fork { build_forever(dir, jobs, done) }
+        defer {
+            packer.cancel()
+            jobs.close()
+            builder.cancel()
+        }
+        let cache = TraceCache {}
+        while !std.tasks.scope_cancelled() {
+            for event in hub.wait(20)? {
+                if event is .Text { peer: _, text } {
+                    try { store_log_message(mut store, text)? } catch {
+                        LogRefusal { why } => std.sys.Stdio.eprintln("Logger: message not stored: $why"),
+                    }
+                }
+            }
+            cache.serve(mut web, jobs, done)?
+        }
+    }
+}
+
+priv fn compact_forever(dir: str, age_hours: f64, delay_ms: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(delay_ms)) ?? return
+    loop {
+        try {
+            let (rows, segments) = compact_telemetry(dir, age_hours)?
+            if rows > 0 { std.sys.Stdio.eprintln("Telemetry compaction: $rows rows -> $segments segments") }
+        } catch {
+            e => std.sys.Stdio.eprintln("Telemetry compaction failed: $e"),
+        }
+        std.tasks.sleep(std.time.millis(COMPACT_EVERY_MS)) ?? return
+    }
+}

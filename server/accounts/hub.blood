@@ -1,5 +1,5 @@
 /// Small text messages over WebSocket between the game world and the login, friend and logger
-/// servers. One `Hub` serves every connection of a program from one thread; nothing here waits
+/// servers, and the few plain requests they answer. One `Hub` serves every connection of a program from one thread; nothing here waits
 /// except `Hub.wait`.
 namespace accounts
 
@@ -23,12 +23,14 @@ pub enum HubEvent {
     /// The handshake is done; messages can go both ways.
     Opened { peer: u64 }
     Text { peer: u64, text: str }
+    /// A plain request to a `listen_http` hub. It waits for `Hub.respond`.
+    Request { peer: u64, target: str }
     /// The connection is gone, whether or not it ever opened.
     Closed { peer: u64 }
 }
 
 @derive(Copy, Eq)
-priv enum Phase { Connecting, Handshake, Open, Closing }
+priv enum Phase { Connecting, Handshake, Open, Serving, Closing }
 
 priv struct Peer {
     priv id: u64,
@@ -42,13 +44,17 @@ priv struct Peer {
     priv sent: u64,
     /// The parts of a message split over several frames, once its first frame is in.
     priv parts: Option<Vec<u8>>,
+    /// When to stop waiting for a handshake or a close; 0 while there is no limit.
     priv give_up: i64,
+    /// Whether plain requests are answered instead of WebSockets.
+    priv web: bool,
     priv broken: bool,
 }
 
 pub struct Hub {
     priv poll: std.sys.Poller,
     priv listener: i32,
+    priv web: bool,
     priv peers: Vec<Peer>,
     priv next: u64,
     priv events: Vec<HubEvent>,
@@ -56,7 +62,7 @@ pub struct Hub {
 
 /// A hub that only makes connections.
 pub fn Hub.new() -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
-    Hub { poll: std.sys.Poll.open()?, listener: -1, peers: [], next: 1, events: [] }
+    Hub { poll: std.sys.Poll.open()?, listener: -1, web: false, peers: [], next: 1, events: [] }
 }
 
 /// A hub that accepts connections on `port` of every address; port 0 picks a free one.
@@ -68,6 +74,13 @@ pub fn Hub.listen(port: u16) -> Hub needs { std.sys.Poll, std.sys.Net } fails { 
     let hub = Hub.new()?
     std.sys.Poll.register(mut hub.poll, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     hub.listener = raw
+    hub
+}
+
+/// A hub that answers plain `GET` requests on `port`, one for each connection.
+pub fn Hub.listen_http(port: u16) -> Hub needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let hub = Hub.listen(port)?
+    hub.web = true
     hub
 }
 
@@ -103,6 +116,17 @@ pub fn Hub.send(mut h: Hub, peer: u64, text: str) needs { std.sys.Random } {
     }
 }
 
+/// Answers a request and closes its connection.
+pub fn Hub.respond(mut h: Hub, peer: u64, status: str, kind: str, body: [u8]) {
+    for i in 0..h.peers.len() {
+        if h.peers[i].id != peer || !(h.peers[i].phase is .Serving) { continue }
+        let head = if kind.is_empty() { "" } else { "Content-Type: $kind\r\n" }
+        h.peers[i].tx.push_str("HTTP/1.1 $status\r\n${head}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+        h.peers[i].tx.push_bytes(body)
+        h.peers[i].phase = .Closing
+    }
+}
+
 /// Waits at most `timeout_ms` for something to happen, moves what bytes it can, and says what came.
 pub fn Hub.wait(mut h: Hub, timeout_ms: i64) -> Vec<HubEvent>
     needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
@@ -127,8 +151,9 @@ pub fn Hub.wait(mut h: Hub, timeout_ms: i64) -> Vec<HubEvent>
     }
     let now = hub_now_ms()
     for i in 0..h.peers.len() {
-        if !(h.peers[i].phase is .Open) && now >= h.peers[i].give_up { h.peers[i].broken = true }
         flush(mut h.peers[i])
+        if h.peers[i].phase is .Closing && h.peers[i].give_up == 0 { h.peers[i].give_up = now + HANDSHAKE_MS }
+        if h.peers[i].give_up != 0 && now >= h.peers[i].give_up { h.peers[i].broken = true }
     }
     h.sweep()
     std.mem.replace(mut h.events, [])
@@ -142,7 +167,7 @@ pub fn Hub.close(mut h: Hub) needs { std.sys.Poll, std.sys.Net } {
     let _ = try std.sys.Poll.close(mut h.poll)
 }
 
-priv fn hub_now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+pub fn hub_now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
 
 priv fn close_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 
@@ -169,6 +194,7 @@ priv fn Hub.adopt(mut h: Hub, raw: i32, phase: Phase, key: Option<str>, host: st
         sent: 0,
         parts: .None,
         give_up: hub_now_ms() + HANDSHAKE_MS,
+        web: h.web && key is .None,
         broken: false,
     })
     id
@@ -239,6 +265,7 @@ priv fn step(mut p: Peer, mut events: Vec<HubEvent>) needs { std.sys.Net, std.sy
     }
     let ended = receive(mut p)
     if p.phase is .Handshake && !p.broken { shake(mut p, mut events) }
+    if p.phase is .Serving { p.rx = std.bytes.Bytes.new() }
     if p.phase is .Open && !p.broken { read_frames(mut p, mut events) }
     if ended { p.broken = true }
 }
@@ -269,6 +296,18 @@ priv fn shake(mut p: Peer, mut events: Vec<HubEvent>) {
     let head = std.text.from_utf8_lossy(p.rx.view_range(0, end))
     drop_front(mut p.rx, end + 4)
     let lines = head.split("\r\n")
+    p.give_up = 0
+    if p.web {
+        let words = lines[0].split(" ")
+        if words.len() != 3 || words[0] != "GET" {
+            p.tx.push_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            p.phase = .Closing
+            return
+        }
+        p.phase = .Serving
+        events.push(HubEvent.Request { peer: p.id, target: words[1].clone() })
+        return
+    }
     let key = ""
     let accept = ""
     let upgrade = false
