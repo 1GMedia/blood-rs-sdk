@@ -31,7 +31,7 @@ These settings come from the environment or from `.env` in this folder:
 | Folder | Holds |
 |---|---|
 | `src` | The client. It builds natively too, so `blood test server/webclient` needs no browser |
-| `web` | What the page calls, and the scripts that start the module |
+| `web` | What the page calls |
 | `build` | The build program |
 
 The browser side - canvas, input, sockets, storage and sound - is in `server/webhost`. Its `host.js` is JavaScript,

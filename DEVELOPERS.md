@@ -42,8 +42,8 @@ The server is made of more packages. Each folder with a `package.blood` is one, 
 | `server/webhost/` | The browser side of the web client: canvas, input, sockets, storage, sound |
 | `server/setup/` | The page that edits `world.json` |
 
-A browser starts WebAssembly only from JavaScript, so `server/webhost/host.js` is JavaScript. The page scripts
-`client.js` and `mapview.js` in `server/webclient/web/` start the modules through it. Do not add game logic to them.
+A browser starts WebAssembly only from JavaScript, so `server/webhost/host.js` is JavaScript. The build
+writes the short page scripts that start the modules through it. Do not add game logic to it.
 
 > `server/{engine,content,webclient}` are vendored copies of upstream LostCity with local
 > modifications. **[server/PATCHES.md](server/PATCHES.md)** is the canonical checklist of every

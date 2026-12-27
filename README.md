@@ -118,8 +118,7 @@ You don't need to run your own gateway or web client bundler in order to run aut
 
 Server, gateway, clients, SDK, tools and MCP server are Blood. A browser starts WebAssembly only from
 JavaScript, so `server/webhost/host.js` lends the client its canvas, input, sockets, storage and sound. It
-and the start scripts `client.js` and `mapview.js` in `server/webclient/web` hold no game logic. The game's own
-content in `server/content` is RuneScript.
+holds no game logic. The game's own content in `server/content` is RuneScript.
 
 
 ## Running the server locally
