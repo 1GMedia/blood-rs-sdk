@@ -1,0 +1,163 @@
+/// Quest points counted from a save, by the conditions the login script itself uses.
+namespace packer.admin
+
+/// A number read from a save: a variable, or some of its bits.
+@derive(Copy, Eq, Show)
+priv struct SaveVar {
+    priv varp: i32
+    priv startbit: i32 = 0
+    priv endbit: i32 = 31
+}
+
+priv fn SaveVar.read(v: SaveVar, save: SaveFile) -> i32 { bit_range(save.varp(v.varp), v.startbit, v.endbit) }
+
+priv fn bit_range(value: i32, start: i32, end: i32) -> i32 {
+    let mask: u32 = if end - start >= 31 { 0xffff_ffff } else { (1u32 << (end - start + 1).to_u32()) - 1 }
+    ((value.to_u32() >> start.to_u32()) & mask).to_i32()
+}
+
+@derive(Copy, Eq, Show)
+priv enum Clause {
+    Equals { var: SaveVar, value: i32 }
+    AtLeast { var: SaveVar, value: i32 }
+    Bit { var: SaveVar, bit: i32 }
+}
+
+priv fn Clause.holds(c: Clause, save: SaveFile) -> bool {
+    match c {
+        .Equals { var, value } => var.read(save) == value
+        .AtLeast { var, value } => var.read(save) >= value
+        .Bit { var, bit } => bit_range(var.read(save), bit, bit) == 1
+    }
+}
+
+/// A quest is done when one of its clauses holds.
+priv struct Quest {
+    priv clauses: Vec<Clause>
+    priv points: i32
+}
+
+/// The quests of `[proc,count_questpoints]`.
+pub struct Quests {
+    priv all: Vec<Quest> = []
+}
+
+/// What the script's conditions name.
+priv struct QuestSource {
+    priv scripts: Vec<str>
+    priv constants: Map<str, i32>
+    priv varps: rscache.Configs<rscache.VarPlayerType>
+    priv varbits: rscache.Configs<rscache.VarBitType>
+}
+
+priv fn pattern(text: str) -> regex.Matcher fails { packer.PackError } {
+    regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime }) catch { e => fail refused("$text: $e") }
+}
+
+/// What each group of `m` matched in `text`, the whole match first, for every match.
+priv fn matches(m: regex.Matcher, text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for hit in m.captures_all(text) {
+        let groups: Vec<str> = []
+        let at: u64 = 0
+        while at < hit.len() {
+            groups.push(if hit.group(at) is .Some((start, end)) { text[start..end].clone() } else { "" })
+            at += 1
+        }
+        out.push(groups)
+    }
+    out
+}
+
+/// Reads the quests from the scripts in `content` and the variables of the build in `pack`.
+pub fn Quests.load(content: str, pack: str) -> Quests needs { std.sys.Fs, std.os.Libc } fails { packer.PackError } {
+    let files = packer.Files.scan("$content/scripts", "$content/scripts")?
+    let constants: Map<str, i32> = Map.new()
+    constants.insert("true", 1)
+    constants.insert("false", 0)
+    let constant = pattern(r"(?m)^\^(\w+)[ \t]*=[ \t]*(-?\d+)[ \t\r]*$")?
+    for path in files.with_ext("$content/scripts", ".constant") {
+        for hit in matches(constant, packer.read_text(path)?) {
+            if number_in(hit[2]) is .Some(value) { constants.insert(hit[1].clone(), value.to_i32()) }
+        }
+    }
+    let scripts: Vec<str> = []
+    for path in files.with_ext("$content/scripts", ".rs2") { scripts.push(packer.read_text(path)?) }
+    let varps = packer.load_split_from<rscache.VarPlayerType>(pack, "varp")?
+    let source = QuestSource { scripts, constants, varps, varbits: packer.load_split_from<rscache.VarBitType>(pack, "varbit")? }
+    quests_of(source, packer.read_text("$content/scripts/general/scripts/quests.rs2")?)?
+}
+
+priv fn quests_of(source: QuestSource, text: str) -> Quests fails { packer.PackError } {
+    let body = proc_body(text, "count_questpoints") ?? fail refused("[proc,count_questpoints] not found")
+    let blocks = matches(pattern(r"(?m)^if \((.+)\) \{[^\n]*\n\s*\$questpoints = add\(\$questpoints, \^(\w+)\);\s*\n\}")?, body)
+    let ifs = matches(pattern(r"(?m)^if \(")?, body).len()
+    if blocks.len() != ifs || ifs == 0 {
+        fail refused("read ${blocks.len()} quests but count_questpoints has $ifs if-blocks")
+    }
+    let quests = Quests {}
+    for block in blocks {
+        let clauses: Vec<Clause> = []
+        for clause in block[1].split("|") { clauses.push(source.clause(clause.trim())?) }
+        quests.all.push(Quest { clauses, points: source.constant(block[2])? })
+    }
+    quests
+}
+
+/// The text from a proc's name to the next script.
+priv fn proc_body(text: str, name: str) -> Option<str> {
+    let start = (try text.find("[proc,$name]")).ok()?
+    let rest = text[start..]
+    let end = (try rest.find("\n[")).ok() ?? rest.len()
+    .Some(rest[..end].clone())
+}
+
+priv fn QuestSource.constant(s: QuestSource, name: str) -> i32 fails { packer.PackError } {
+    s.constants.get_cloned(name) ?? fail refused("unknown constant ^$name")
+}
+
+priv fn QuestSource.save_var(s: QuestSource, name: str) -> SaveVar fails { packer.PackError } {
+    let varp = s.varps.id_of(name)
+    if varp != -1 { return SaveVar { varp } }
+    let bits = s.varbits.by_name(name) ?? fail refused("unknown var %$name")
+    if bits.startbit < 0 || bits.endbit < bits.startbit || bits.endbit > 31 { fail refused("varbit %$name has no bits") }
+    SaveVar { varp: bits.basevar, startbit: bits.startbit, endbit: bits.endbit }
+}
+
+/// `~proc` in a condition. Only one that returns some bits of a variable can be read.
+priv fn QuestSource.proc_var(s: QuestSource, name: str) -> SaveVar fails { packer.PackError } {
+    let found: Vec<str> = []
+    for text in s.scripts { if proc_body(text, name) is .Some(body) { found.push(body) } }
+    if found.len() != 1 { fail refused("expected one definition of ~$name, found ${found.len()}") }
+    let hits = matches(pattern(r"return\s*\(\s*getbit_range\(%(\w+),\s*(\d+),\s*(\d+)\)\s*\)\s*;")?, found[0])
+    if hits.is_empty() { fail refused("unsupported condition proc ~$name") }
+    let var = s.save_var(hits[0][1])?
+    if var.startbit != 0 || var.endbit != 31 { fail refused("unsupported condition proc ~$name: it reads bits of a varbit") }
+    SaveVar { varp: var.varp, startbit: (number_in(hits[0][2]) ?? 0).to_i32(), endbit: (number_in(hits[0][3]) ?? 31).to_i32() }
+}
+
+priv fn QuestSource.clause(s: QuestSource, text: str) -> Clause fails { packer.PackError } {
+    let compare = matches(pattern(r"^%(\w+)\s*(=|>=)\s*\^(\w+)$")?, text)
+    if !compare.is_empty() {
+        let (var, value) = (s.save_var(compare[0][1])?, s.constant(compare[0][3])?)
+        return if compare[0][2] == "=" { Clause.Equals { var, value } } else { Clause.AtLeast { var, value } }
+    }
+    let bit = matches(pattern(r"^testbit\(%(\w+),\s*\^(\w+)\)\s*=\s*\^true$")?, text)
+    if !bit.is_empty() { return Clause.Bit { var: s.save_var(bit[0][1])?, bit: s.constant(bit[0][2])? } }
+    let called = matches(pattern(r"^~(\w+)\s*=\s*\^(\w+)$")?, text)
+    if !called.is_empty() { return Clause.Equals { var: s.proc_var(called[0][1])?, value: s.constant(called[0][2])? } }
+    fail refused("unsupported count_questpoints condition: $text")
+}
+
+pub fn Quests.points(q: Quests, save: SaveFile) -> i32 {
+    let total: i32 = 0
+    for quest in q.all { if quest.clauses.any({ clause => clause.holds(save) }) { total += quest.points } }
+    total
+}
+
+/// `68 quests, 210 quest points available`
+pub fn Quests.summary(q: Quests) -> str {
+    let points: i32 = 0
+    for quest in q.all { points += quest.points }
+    "${q.all.len()} quests, $points quest points available"
+}

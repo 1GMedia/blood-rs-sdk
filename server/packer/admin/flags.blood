@@ -1,0 +1,97 @@
+namespace packer.admin
+
+/// A command line split into its words and its `--name=value` flags. A flag without a value is `true`.
+pub struct Flags {
+    pub words: Vec<str> = []
+    priv named: Map<str, str> = Map.new()
+}
+
+pub fn Flags.parse(args: [str]) -> Flags {
+    let f = Flags {}
+    for arg in args {
+        if !arg.starts_with("--") {
+            f.words.push(arg.clone())
+            continue
+        }
+        match try arg[2..].split_once("=") {
+            .Ok(pair) => f.named.insert(pair.before.clone(), pair.after.clone())
+            .Err(_) => f.named.insert(arg[2..].clone(), "true")
+        }
+    }
+    f
+}
+
+pub fn Flags.get(f: Flags, name: str) -> Option<str> { f.named.get_cloned(name) }
+
+pub fn Flags.on(f: Flags, name: str) -> bool { f.get(name) is .Some(v) && v == "true" }
+
+/// The word at `at` as a whole number from `least` to `most`.
+pub fn Flags.number(f: Flags, at: u64, name: str, least: i64, most: i64) -> i64 fails { packer.PackError } {
+    let word = f.words.get_cloned(at) ?? ""
+    let n = number_in(word) ?? fail refused("$name must be a number, not '$word'")
+    if n < least || n > most { fail refused("$name must be from $least to $most, not $n") }
+    n
+}
+
+/// The word at `at` as object ids with commas between them.
+pub fn Flags.objs(f: Flags, at: u64) -> Vec<i32> fails { packer.PackError } {
+    let ids: Vec<i32> = []
+    for word in (f.words.get_cloned(at) ?? "").split(",") {
+        let id = number_in(word) ?? fail refused("'$word' is no object id")
+        if id < 0 || id > 65_534 { fail refused("'$word' is no object id") }
+        ids.push(id.to_i32())
+    }
+    ids
+}
+
+priv fn number_in(word: str) -> Option<i64> { (try std.num.parse_i64(word)).ok() }
+
+priv fn refused(message: str) -> packer.PackError { packer.PackError { message: message.clone() } }
+
+priv fn db_error(path: str, e: bsqlite.Error) -> packer.PackError { refused("$path: $e") }
+
+priv fn io_error(e: std.sys.IoError) -> packer.PackError { refused("$e") }
+
+priv fn market_error(path: str, e: accounts.MarketError) -> packer.PackError {
+    match e {
+        .Store(why) => db_error(path, why)
+        .Refused { why } => refused("$path: $why")
+    }
+}
+
+/// Reads one kind of config of the build in `pack`.
+priv fn load_pack<T: rscache.Config>(pack: str) -> rscache.Configs<T> needs { std.sys.Fs } fails { packer.PackError } {
+    rscache.load_configs<T>(pack) catch {
+        std.sys.IoError { path, kind } => fail refused("$path: $kind")
+        rscache.CacheError.Truncated { kind } => fail refused("$pack/server/$kind.dat ends early")
+        rscache.CacheError.BadCode { kind, id, code } => fail refused("$pack/server/$kind.dat: record $id has the unknown opcode $code")
+        rscache.CacheError.Missing { name } => fail refused("$pack: there is no $name")
+        rscache.CacheError.BadArchive(why) => fail refused("$pack: $why")
+    }
+}
+
+/// The name a player's save goes by: lower case, with `_` for everything but letters and digits.
+pub fn save_name(username: str) -> str {
+    let out = ""
+    for c in username.chars() {
+        // Letters A to Z, a to z, and digits.
+        let lower: u32 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        let plain = lower >= 97 && lower <= 122 || lower >= 48 && lower <= 57
+        out.push(if plain { std.text.from_utf8_lossy([lower.to_u8()]) } else { "_" })
+    }
+    out
+}
+
+/// `at` as `2026-12-27T09:05:07.123Z`.
+pub fn iso_time(at_ms: i64) -> str {
+    let at = std.time.Timestamp { ns: at_ms * 1_000_000 }
+    let millis = std.i64.rem_floor(at_ms, 1000)
+    let zeros = if millis < 10 { "00" } else if millis < 100 { "0" } else { "" }
+    "${std.time.format_civil(std.time.utc(at), "%Y-%m-%dT%H:%M:%S")}.$zeros${millis}Z"
+}
+
+/// Milliseconds since 1970.
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000) }
+
+/// Prints `line` after the time.
+pub fn note(line: str) needs { std.sys.Clock, std.sys.Stdio } { packer.say("${iso_time(now_ms())} $line") }

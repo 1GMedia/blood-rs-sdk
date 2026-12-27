@@ -1,0 +1,82 @@
+/// Fills a server with idle players, to see how it copes. New accounts all start on the same tile,
+/// which makes a crowd.
+namespace lite.loadtest
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let flags = lite.Flags.parse(std.os.args())
+        provide { std.tasks.PoolTasks, http.DnsLookup, lite.Link.Live, lite.GameFiles.Live, lite.Gate.Live } {
+            match try run(flags) {
+                .Ok(_) => 0,
+                .Err(err) => {
+                    lite.complain("[loadtest] ${err.text()}")
+                    lite.complain("Usage: lite-loadtest [--n=100] [--host=localhost:8888] [--prefix=load] [--minutes=10] [--batch=10]")
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn run(flags: lite.Flags)
+    needs { lite.Link, lite.Gate, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+    fails { lite.SessionError } {
+        let n = flags.number("n", 100.0)?.min(MOST).to_u64()
+        let batch = flags.number("batch", 10.0)?.max(1.0).min(MOST_AT_ONCE).to_u64()
+        let hold_ms = (flags.number("minutes", 10.0)?.min(MOST) * 60_000.0).to_i64()
+        let host = flags.text("host", "localhost:8888")
+        let prefix = flags.text("prefix", "load")
+        let machine = lite.Machine.from_env()
+        let fleet = lite.Fleet.new()
+        let begun = now_ms()
+        let started: u64 = 0
+        let answered: u64 = 0
+        let failed: u64 = 0
+        let until: Option<i64> = .None
+        scope {
+            let logins = [fork { lite.Gate.work() } for _ in 0..batch]
+            loop {
+                if answered == started && started < n {
+                    for i in started..std.num.min(started + batch, n) {
+                        let options = lite.SessionOptions {
+                            host: host.clone(), username: username(prefix, i), password: "loadtest", quiet: true, censor: false, machine: machine.clone(),
+                        }
+                        lite.Gate.ask(i, options)
+                        started += 1
+                    }
+                }
+                for entered in fleet.admit() {
+                    answered += 1
+                    if entered.failure is .Some(err) {
+                        failed += 1
+                        lite.complain("[loadtest] ${username(prefix, entered.member)}: ${err.text()}")
+                    }
+                    if answered == started { lite.say("[loadtest] ${fleet.size()} in game, $failed failed (${(now_ms() - begun) / 1000}s)") }
+                }
+                for (i, reason) in fleet.step({ _, _, _ => () }) {
+                    lite.complain("[loadtest] ${username(prefix, i)}: session ended (${reason.text()})")
+                }
+                if answered == n && until is .None {
+                    lite.say("[loadtest] holding ${fleet.size()} sessions for ${hold_ms.to_f64() / 60_000.0} min")
+                    until = .Some(now_ms() + hold_ms)
+                }
+                if until is .Some(at) && now_ms() >= at { break }
+                std.sys.Clock.sleep(std.time.millis(lite.CYCLE_MS.to_i64()))
+            }
+            for t in move logins { t.cancel() }
+        }
+        lite.Fleet.close(move fleet)
+        lite.say("[loadtest] done")
+    }
+
+/// More players than any server holds, and more minutes than anyone waits.
+priv const MOST: f64 = 100_000.0
+/// Each login under way takes a thread.
+priv const MOST_AT_ONCE: f64 = 200.0
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn username(prefix: str, i: u64) -> str {
+    let digits = "$i"
+    "$prefix${"0".repeat(3 - std.num.min(digits.len(), 3u64))}$digits"
+}

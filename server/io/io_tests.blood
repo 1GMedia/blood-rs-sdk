@@ -188,3 +188,19 @@ test "login rsa matches node-forge and decrypts" {
         assert r.rsadec(public).is_none()
     }
 }
+
+test "a new rsa key signs and opens a login" {
+    provide { std.sys.Random.Live } {
+        let pair = rsio.RsaPair.generate(256, { size => std.sys.Random.bytes(size)? })?
+        assert pair.n.bit_len() == 256
+        let private = rsio.RsaKey.from_pem(pair.private_pem()?)?
+        let public = rsio.RsaKey.from_pem(pair.public_pem())?
+        assert private.n == pair.n && private.d == .Some(pair.d) && public.n == pair.n && public.e == pair.e
+        let p = rsio.Packet.new()
+        p.pjstr("hello")
+        p.rsaenc(public)
+        let r = rsio.Packet.of(p.written())
+        let .Some(plain) = r.rsadec(private) else { fail rsio.BadKey {} }
+        assert plain.gjstr() == "hello"
+    }
+}

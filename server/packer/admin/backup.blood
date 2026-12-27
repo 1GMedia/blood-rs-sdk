@@ -1,0 +1,105 @@
+namespace packer.admin
+
+priv const PLAYTIME_MIGRATION: str = "20261022000000_hiscore_playtime_ms"
+
+/// Copies what the playtime migration changes into `<dir>/backups`: the ranking tables, the
+/// exchange ledger's saves and the save files. Run it with the server stopped, before the migration.
+/// Answers where the copies are, or `.None` when the migration is done or there is nothing to copy.
+///
+/// Putting a copy back after play resumes loses everything since, so nothing does that on its own.
+pub fn backup_playtime(dir: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { packer.PackError } {
+    let database = "$dir/db.sqlite"
+    if !packer.exists(database)? { return .None }
+    let backup = "$dir/backups/playtime-ms-${now_ms()}"
+    let db = accounts.open_db(database, 10_000) catch { e => fail db_error(database, e) }
+    defer bsqlite.Database.close(move db)
+    let tables = tables_to_back_up(mut db) catch { e => fail db_error(database, e) }
+    if tables.is_empty() { return .None }
+    let counts = copy_tables(mut db, "$backup/hiscores.sqlite", tables)?
+    let ledger = "$dir/market.sqlite"
+    if packer.exists(ledger)? { back_up_ledger(ledger, "$backup/market.sqlite")? }
+    if packer.exists("$dir/players")? {
+        let tar = std.sys.argv_command(["tar", "-czf", "$backup/players.tar.gz", "-C", dir.clone(), "players"])
+        let _ = std.sys.Process.run(tar) catch {
+            std.sys.IoError { path, kind } => fail refused("Player backup failed: $path: $kind")
+            std.sys.Nonzero { output } => fail refused("Player backup failed: ${std.text.from_utf8_lossy(output.stderr)}")
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("at", iso_time(now_ms()))
+    w.field_str("migrationName", PLAYTIME_MIGRATION)
+    w.field_i64("legacyTickMs", LEGACY_TICK_MS)
+    w.field_object("counts", { w => for (table, count) in counts { w.field_i64(table, count) } })
+    w.field_str("scope", "Highscore tables and migration ledger, market checkpoints, player save files. Other main-DB tables are not modified by this migration.")
+    w.field_str("rollback", "Save version 10 requires the new loader. Do not deploy an old image against upgraded saves. Prefer a forward fix; an offline restoration of these snapshots would lose all progress since backup.")
+    w.end_object()
+    packer.write_bytes("$backup/complete.json", "${w.finish()}\n")?
+    packer.say("[playtime-migration] backups complete: $backup")
+    .Some(backup)
+}
+
+priv fn has_table(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    accounts.db_query(mut db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", [accounts.sql_text(name)])?.len() > 0
+}
+
+/// The tables the migration changes, or none when it ran or this is not an account database.
+priv fn tables_to_back_up(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !has_table(mut db, "hiscore")? { return [] }
+    if !has_table(mut db, "_prisma_migrations")? { return ["hiscore", "hiscore_large"] }
+    let done = accounts.db_query(mut db, "SELECT id FROM _prisma_migrations WHERE migration_name=? AND finished_at IS NOT NULL AND rolled_back_at IS NULL", [accounts.sql_text(PLAYTIME_MIGRATION)])?
+    if done.len() > 0 { return [] }
+    ["hiscore", "hiscore_large", "_prisma_migrations"]
+}
+
+/// Copies whole tables, without their keys and indexes, and answers how many rows each has.
+priv fn copy_tables(mut from: bsqlite.Database, path: str, tables: Vec<str>) -> Vec<(str, i64)>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { packer.PackError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") catch { e => fail io_error(e) }
+    try {
+        let to = accounts.open_db(path, 10_000)?
+        defer bsqlite.Database.close(move to)
+        fill_copy(mut from, mut to, tables)?
+    } catch { e => fail db_error(path, e) }
+}
+
+priv fn fill_copy(mut from: bsqlite.Database, mut to: bsqlite.Database, tables: Vec<str>) -> Vec<(str, i64)>
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let counts: Vec<(str, i64)> = []
+    accounts.db_script(mut to, "BEGIN IMMEDIATE")?
+    for table in tables {
+        let info = accounts.db_query(mut from, "PRAGMA table_info(\"$table\")", [])?
+        let columns = ["\"${accounts.cell_text(info, i, 1)}\"" for i in 0..info.len()]
+        let types = ["\"${accounts.cell_text(info, i, 1)}\" ${accounts.cell_text(info, i, 2)}" for i in 0..info.len()]
+        let marks: Vec<str> = ["?" for _ in 0..info.len()]
+        accounts.db_script(mut to, "CREATE TABLE \"$table\" (${std.text.join(types, ", ")})")?
+        let rows = accounts.db_query(mut from, "SELECT ${std.text.join(columns, ", ")} FROM \"$table\"", [])?
+        for i in 0..rows.len() {
+            let cells: Vec<bsqlite.OwnedVal> = []
+            for column in 0..info.len() {
+                match rows.cell(i, column) {
+                    .Some(cell) => cells.push(cell.to_owned())
+                    .None => cells.push(.Null)
+                }
+            }
+            let _ = accounts.db_run(mut to, "INSERT INTO \"$table\" VALUES (${std.text.join(marks, ", ")})", cells)?
+        }
+        counts.push((table.clone(), rows.len().to_i64()))
+    }
+    accounts.db_script(mut to, "COMMIT")?
+    let check = accounts.db_query(mut to, "PRAGMA integrity_check", [])?
+    if accounts.cell_text(check, 0, 0) != "ok" { fail bsqlite.Error.Corrupt }
+    counts
+}
+
+/// Copies the ledger with the writes that are still in its log, into one file.
+priv fn back_up_ledger(from: str, to: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { packer.PackError } {
+    let _ = std.sys.Fs.copy_file(from, to) catch { e => fail io_error(e) }
+    if packer.exists("$from-wal")? { let _ = std.sys.Fs.copy_file("$from-wal", "$to-wal") catch { e => fail io_error(e) } }
+    try {
+        let db = accounts.open_db(to, 10_000)?
+        defer bsqlite.Database.close(move db)
+        accounts.db_script(mut db, "PRAGMA journal_mode = DELETE")?
+    } catch { e => fail db_error(from, e) }
+}
