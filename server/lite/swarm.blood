@@ -1,0 +1,194 @@
+/// A fleet of bots in one process that pickpocket beside Lumbridge castle. They act on every game
+/// tick without the gateway, which would add its round trip to every attempt.
+namespace lite.swarm
+
+/// The server keeps a dropped player in the game for a few seconds and refuses to log it in again.
+priv const RELOGIN_MS: i64 = 5_000
+priv const RELOGIN_MAX_MS: i64 = 60_000
+/// Between the first logins, to spare the login server.
+priv const STAGGER_MS: i64 = 1_500
+priv const REPORT_MS: i64 = 30_000
+
+/// How many log in at the same time.
+priv const MOST_LOGINS: u64 = 8
+
+priv struct Member {
+    thief: lite.Thief
+    /// When to log in next, or nothing while the member is in the game or on its way there.
+    due: Option<i64> = .None
+    delay: i64 = RELOGIN_MS
+    online: bool = false
+    /// Whether the first login has been answered.
+    answered: bool = false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let flags = lite.Flags.parse(std.os.args())
+        if flags.plain.is_empty() {
+            lite.complain("Usage: lite-swarm <bot> [<bot>...] [--collector=<bot>] [--minutes=N] [--debug=<bot>]")
+            return 1
+        }
+        provide { std.tasks.PoolTasks, http.DnsLookup, lite.Link.Live, lite.GameFiles.Live, lite.Gate.Live } {
+            match try run(flags) {
+                .Ok(code) => code,
+                .Err(err) => {
+                    lite.complain("[swarm] ${err.text()}")
+                    if err is .Outdated { .. } { lite.runner.EXIT_OUTDATED } else { 1 }
+                }
+            }
+        }
+    }
+}
+
+priv fn run(flags: lite.Flags) -> u8
+    needs { lite.Link, lite.Gate, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Signals }
+    fails { lite.SessionError } {
+        let minutes = flags.number("minutes", 0.0)?
+        let retry = std.num.parse_i32(std.sys.Env.var("PICK_RETRY") ?? "6") ?? 6
+        let collector = flags.text("collector", flags.plain[0])
+        let watched = flags.text("debug", "")
+        let machine = lite.Machine.from_env()
+        let members: Vec<Member> = []
+        for name in flags.plain {
+            let thief = lite.Thief.new(name, name == collector)
+            thief.retry_ticks = retry
+            thief.watched = name == watched
+            members.push(Member { thief, due: .Some(now_ms() + members.len().to_i64() * STAGGER_MS) })
+        }
+        let interrupts = std.sys.Signals.open([.Int]) catch { err => fail .Failed { message: "could not watch for Ctrl-C: $err" } }
+        let fleet = lite.Fleet.new()
+        let begun = now_ms()
+        let next_report = begun + REPORT_MS
+        let settled = false
+        let failure: Option<lite.SessionError> = .None
+        scope {
+            let logins = [fork { lite.Gate.work() } for _ in 0..std.num.min(members.len(), MOST_LOGINS)]
+            loop {
+                let now = now_ms()
+                if stop_asked(interrupts) || (minutes > 0.0 && (now - begun).to_f64() >= minutes * 60_000.0) {
+                    let held = if members.find({ m => m.thief.collector }) is .Some(m) { m.thief.coins } else { 0 }
+                    lite.say("\n[swarm] stopping. Collector $collector holds $held gp.")
+                    break
+                }
+                for i in 0..members.len() {
+                    if !(members[i].due is .Some(at) && now >= at) { continue }
+                    members[i].due = .None
+                    match try login_of(members[i].thief.name, machine) {
+                        .Ok(options) => lite.Gate.ask(i, options),
+                        .Err(err) => members[i].failed(err, now),
+                    }
+                }
+                for entered in fleet.admit() {
+                    match entered.failure {
+                        .None => members[entered.member].entered(),
+                        // Every bot would meet the same revision, and trying again can't help.
+                        .Some(err) if err is .Outdated { .. } => failure = .Some(err.clone()),
+                        .Some(err) => members[entered.member].failed(err, now),
+                    }
+                }
+                if !settled && members.all({ m => m.answered }) {
+                    settled = true
+                    if !members.any({ m => m.online }) { failure = .Some(.Failed { message: "nothing logged in" }) }
+                }
+                if failure is .Some(_) { break }
+                for (i, reason) in fleet.step({ i, mut session, game => members[i].thief.on_tick(mut session.client, game) }) {
+                    members[i].lost(reason, now)
+                }
+                for m in mut members { for line in std.mem.take(mut m.thief.notes) { lite.say(line) } }
+                if now >= next_report {
+                    next_report = now + REPORT_MS
+                    lite.say(report(members, (now - begun).to_f64() / 60_000.0))
+                }
+                std.sys.Clock.sleep(std.time.millis(lite.CYCLE_MS.to_i64()))
+            }
+            for t in move logins { t.cancel() }
+        }
+        lite.Fleet.close(move fleet)
+        std.sys.SignalWatcher.close(move interrupts) catch {
+            std.sys.IoError { .. } => lite.complain("[swarm] could not stop watching for Ctrl-C")
+        }
+        match failure {
+            .Some(err) => fail err,
+            .None => 0,
+        }
+    }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn stop_asked(interrupts: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (try std.sys.Signals.try_recv(interrupts)) is .Ok(.Some(_))
+}
+
+priv fn login_of(name: str, machine: lite.Machine) -> lite.SessionOptions needs { std.sys.Fs } fails { lite.SessionError } {
+    let options = lite.BotEnv.find(name)?.session()?
+    options.machine = machine.clone()
+    options
+}
+
+priv fn Member.entered(mut m: Member) needs { std.sys.Stdio } {
+    m.thief.enter()
+    m.online = true
+    m.delay = RELOGIN_MS
+    if m.answered {
+        m.thief.stats.relogins += 1
+        lite.say("[swarm] ${m.thief.name} back online (${m.thief.stats.relogins} re-logins so far)")
+    } else {
+        lite.say("[swarm] ${m.thief.name} logged in${if m.thief.collector { " (COLLECTOR)" } else { "" }}")
+    }
+    m.answered = true
+}
+
+/// Tries again later, each time after a longer wait: the server may be starting up.
+priv fn Member.failed(mut m: Member, err: lite.SessionError, now: i64) needs { std.sys.Stdio, std.sys.Random } {
+    if m.answered {
+        lite.complain("[swarm] ${m.thief.name} re-login failed (${err.text()}); retrying in ${m.delay / 1000}s")
+        m.delay = std.num.min(m.delay * 2, RELOGIN_MAX_MS)
+    } else {
+        lite.complain("[swarm] ${m.thief.name} failed to log in: ${err.text()}")
+    }
+    m.answered = true
+    m.plan(now)
+}
+
+priv fn Member.lost(mut m: Member, reason: lite.EndReason, now: i64) needs { std.sys.Stdio, std.sys.Random } {
+    lite.complain("[swarm] ${m.thief.name} lost its session (${reason.text()}) - re-logging in")
+    m.online = false
+    m.plan(now)
+}
+
+/// Spreads the logins out, as a server that restarts drops the whole fleet at once.
+priv fn Member.plan(mut m: Member, now: i64) needs { std.sys.Random } {
+    let spread = std.num.max(m.delay - RELOGIN_MS, 1000i64).to_f64()
+    m.due = .Some(now + RELOGIN_MS + lite.login_jitter_ms(spread, lite.random_fraction()).to_i64())
+}
+
+priv fn report(members: [Member], minutes: f64) -> str {
+    let picks: i64 = 0
+    let held: i64 = 0
+    let online: i32 = 0
+    let collector: (str, i32) = ("", 0)
+    let lines: Vec<str> = []
+    for m in members {
+        let (t, s) = (m.thief.clone(), m.thief.stats)
+        picks += s.picks.to_i64()
+        held += t.coins.to_i64()
+        if m.online { online += 1 }
+        if t.collector { collector = (t.name.clone(), t.coins) }
+        let line = "  ${pad_end(t.name, 9)} th${pad_start(t.thieving, 2)} hp${pad_start(t.hp, 2)} ${pad_start(t.coins, 7)} gp | ${s.picks} picks ${s.stuns} stuns ${s.deaths} deaths ${s.drops} drops ${s.picked_up_gp} gp off the floor"
+        if s.rejected > 0 { line = "$line ${s.rejected} refused" }
+        if s.relogins > 0 { line = "$line ${s.relogins} re-logins" }
+        if !m.online { line = "$line  <- OFFLINE" }
+        if t.collector { line = "$line  <- COLLECTOR" }
+        lines.push(line)
+    }
+    let shown = std.text.fmt_f64_fixed(minutes, 1)
+    "\n[swarm] ${shown}m | $online/${members.len()} online | $picks picks | $held gp live in the fleet | collector ${collector.0} holds ${collector.1} gp\n${std.text.join(lines, "\n")}"
+}
+
+priv fn pad_end(s: str, width: u64) -> str { "$s${" ".repeat(width - std.num.min(s.len(), width))}" }
+
+priv fn pad_start(n: i32, width: u64) -> str {
+    let s = "$n"
+    "${" ".repeat(width - std.num.min(s.len(), width))}$s"
+}
