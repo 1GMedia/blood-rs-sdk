@@ -1,0 +1,107 @@
+namespace packer
+
+/// Packs every map square whose source changed, then the world map drawn from them.
+///
+/// A square has four parts, told apart by the first letter of their name: `m` its ground, `l` its
+/// locs, `n` its npcs and `o` its objs. The client gets the first two, gzipped.
+pub fn pack_maps(mut b: Build) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { PackError } {
+    let dir = "${b.settings.src}/maps"
+    if !exists(dir)? { return }
+    let fresh = b.files.older_than([b.ids.map.path(b.settings.src)], b.out("main_file_cache.idx$MAPS"))?
+    if fresh { b.cache.clear_archive(MAPS) }
+    let fill = b.cache.count(MAPS) == 0
+    let flags_stale = !b.has_flags("map")? || b.files.older_than([b.out("server/npc.dat")], b.out("client/versionlist"))?
+    let draw = worldmap_is_stale(b)?
+    let changed = fresh || b.files.outdated(dir, ".jm2", b.out(".cache/maps-server.manifest.json"))?
+    if !changed && !fill && !flags_stale && !draw { return }
+
+    let client = Store.open(b, "maps-client", fresh)?
+    let server = Store.open(b, "maps-server", fresh)?
+    let sources: Map<str, FoundFile> = Map.new()
+    for file in b.files.of_kind(dir, ".jm2") { sources.insert(stem(file.path, ".jm2"), file.clone()) }
+
+    let packed_any = false
+    for id in 0..b.ids.map.max {
+        let name = b.ids.map.name_of(id)
+        if !name.starts_with("m") { continue }
+        let square = name[1..].clone()
+        let .Some(file) = sources.get_view_str(name) else {
+            log(.Warn, "missing map m$square")
+            continue
+        }
+        let .Some(locs_id) = b.ids.map.find("l$square") else {
+            fail PackError { message: "map: l$square is missing an ID line, you may need to edit ${b.ids.map.path(b.settings.src)}" }
+        }
+        let stamp = file.stamp()
+        let is_current = client.current("m$square", stamp).is_some() && client.current("l$square", stamp).is_some() && ["m", "l", "n", "o"].all({ part => server.current("$part$square", stamp).is_some() })
+        if !is_current {
+            packed_any = true
+            let source = MapSquare.parse(file.path, read_bytes(file.path)?)?
+            let (land, locs) = (source.encode_land(), source.encode_locs())
+            client.put("m$square", stamp, rsio.gzip(land.written()))
+            client.put("l$square", stamp, rsio.gzip(locs.written()))
+            server.put("m$square", stamp, land.written().to_vec())
+            server.put("l$square", stamp, locs.written().to_vec())
+            server.put("n$square", stamp, source.encode_npcs().written().to_vec())
+            server.put("o$square", stamp, source.encode_objs().written().to_vec())
+        }
+        if fill || !is_current {
+            if client.current("m$square", stamp) is .Some(bytes) { let _ = b.cache.write(MAPS, id.to_u64(), bytes.view_of(), 1) }
+            if client.current("l$square", stamp) is .Some(bytes) { let _ = b.cache.write(MAPS, locs_id.to_u64(), bytes.view_of(), 1) }
+        }
+    }
+    client.save()?
+    server.save()?
+
+    if packed_any || flags_stale { flag_spawned(mut b, server)? }
+    if packed_any || draw { pack_worldmap(b, server)? }
+}
+
+/// Marks the models of every npc the maps place, which the client fetches before others.
+priv fn flag_spawned(mut b: Build, server: Store) needs { std.sys.Fs } fails { PackError } {
+    let npcs = load_split<rscache.NpcType>(b, "npc")?
+    b.begin_flags()
+    let seen: Set<i32> = Set.new()
+    for id in 0..b.ids.map.max {
+        let name = b.ids.map.name_of(id)
+        if !name.starts_with("m") { continue }
+        for spawn in server.spawns("n${name[1..]}", false) { seen.insert(spawn.id) }
+    }
+    for id in seen.items() {
+        let .Some(npc) = npcs.get(id) else { fail PackError { message: "A map places npc $id, which does not exist" } }
+        for model in npc.models { b.flag_model(model, packer.model_use.LOC) }
+        for model in npc.heads { b.flag_model(model, packer.model_use.LOC) }
+    }
+    b.save_flags("map")?
+}
+
+@derive(Copy)
+pub struct Spawn {
+    pub tile: i32
+    pub id: i32
+}
+
+/// The npcs or objs of a packed square. Objs have a count each, which this leaves out.
+pub fn Store.spawns(s: Store, name: str, counted: bool) -> Vec<Spawn> {
+    let out: Vec<Spawn> = []
+    let .Some(bytes) = s.bytes(name) else { return out }
+    let dat = rsio.Packet.of(bytes.view_of())
+    while dat.available() > 0 {
+        let tile = dat.g2()
+        for _ in 0..dat.g1() {
+            out.push(Spawn { tile, id: dat.g2() })
+            if counted { dat.skip(1) }
+        }
+    }
+    out
+}
+
+/// Reads back the records of a type that has a client half too.
+pub fn load_split<T: rscache.Config>(b: Build, kind: str) -> rscache.Configs<T> needs { std.sys.Fs } fails { PackError } {
+    let path = b.out("client/config")
+    let jag = read_jag(path)?
+    let client = rscache.read_jag(jag, "$kind.dat") catch { e => fail cache_error(path, e) }
+    let server_path = b.out("server/$kind.dat")
+    let server = rsio.Packet.from_vec(read_bytes(server_path)?)
+    rscache.parse_split_configs<T>(move server, move client) catch { e => fail cache_error(server_path, e) }
+}

@@ -1,0 +1,29 @@
+namespace gateway
+
+/// A port from the environment. Anything that isn't a port is `standard`.
+priv fn port_setting(name: str, standard: u16) -> u16 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var_non_empty(name) else { return standard }
+    std.num.parse_u16(text.trim()) ?? standard
+}
+
+priv fn setting(name: str, standard: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? standard.clone() }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } {
+    let standard = Config {}
+    let config = Config {
+        port: port_setting("AGENT_PORT", standard.port)
+        hostname: setting("GATEWAY_HOSTNAME", standard.hostname)
+        public_port: port_setting("GATEWAY_PUBLIC_PORT", standard.public_port)
+        auth: setting("LOGIN_SERVER", "") == "true"
+        login_host: setting("LOGIN_HOST", standard.login_host)
+        login_port: port_setting("LOGIN_PORT", standard.login_port)
+        engine_url: setting("ENGINE_MANAGEMENT_URL", "http://127.0.0.1:${port_setting("WEB_MANAGEMENT_PORT", 8898)}")
+        diagnostics_dir: setting("MEMORY_DIAGNOSTICS_DIR", "")
+    }
+    print_line("[Gateway] Starting Gateway Service on port ${config.port}...")
+    serve(config) catch { e => {
+        std.sys.Stdio.eprintln("[Gateway] ${e.why}")
+        return 1
+    } }
+    0
+}

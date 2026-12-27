@@ -1,0 +1,247 @@
+namespace sdk
+
+/// What `Link.receive` returned.
+pub enum LinkEvent {
+    /// One message from the gateway.
+    Text(str)
+    /// The connection is gone. `why` says how it ended.
+    Closed { why: str }
+    /// The deadline passed first.
+    Quiet
+}
+
+/// A connection or request failed.
+@derive(std.Eq, std.Show)
+pub struct LinkError {
+    pub why: str
+}
+
+/// An answer to `Link.get`.
+pub struct Fetched {
+    pub status: i32
+    pub body: str
+}
+
+/// Everything a `Bot` needs from outside: one socket to the gateway, web requests, the time and a log.
+///
+/// `Link.Live` is the real one. A test provides its own.
+pub service Link default Link.Live {
+    /// Connects to a `ws://` or `wss://` address. Closes the socket that was open before.
+    fn open(url: str, timeout_ms: u64) fails { LinkError };
+    fn is_open() -> bool;
+    fn send(text: str) fails { LinkError };
+    /// Waits for the next message until `deadline`, a value of `now`.
+    fn receive(deadline: u64) -> LinkEvent;
+    fn close();
+    /// Requests an `http://` or `https://` page.
+    fn get(url: str, timeout_ms: u64) -> Fetched fails { LinkError };
+    /// Milliseconds since some fixed moment.
+    fn now() -> u64;
+    /// Milliseconds since 1970.
+    fn unix_ms() -> i64;
+    fn sleep(ms: u64);
+    fn env(name: str) -> Option<str>;
+    /// Writes a line for the person or agent watching.
+    fn log(line: str);
+    /// Opens an address in the person's web browser. False if no browser could be started.
+    fn browse(url: str) -> bool;
+}
+
+/// The largest message the gateway may send: a full state is about 100 KB, a screenshot a few MB.
+priv const LINK_MAX_MESSAGE: u64 = 32u64 * 1024u64 * 1024u64
+
+/// The socket and the web come from `http`. Local addresses and `ws://` are allowed, because the
+/// usual gateway runs on the same machine.
+pub layer Link.Live: Link needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+    std.sys.Env, std.sys.Stdio, std.sys.Process
+} {
+    let slot: std.sync.Mutex<LinkSlot> = std.sync.Mutex.new(LinkSlot { conn: .None })
+    defer link_shutdown(move slot)
+
+    fn open(url: str, timeout_ms: u64) fails { LinkError } {
+        link_close(slot)
+        let limits = http.WsClientConfig { max_frame_bytes: LINK_MAX_MESSAGE, max_message_bytes: LINK_MAX_MESSAGE }
+        let config = http.WsDialConfig {
+            allow_insecure: true,
+            allow_private_ips: true,
+            connect_timeout_ms: timeout_ms,
+            client: limits,
+        }
+        let conn = try { http.WsConn.connect(url, [], .None, config)? } catch {
+            err => fail LinkError { why: "$err" },
+        }
+        link_put(slot, move conn)
+    }
+
+    fn is_open() -> bool {
+        slot.with { mut s =>
+            match s.conn {
+                .Some(c) => c.phase() is .Open,
+                .None => false,
+            }
+        }
+    }
+
+    fn send(text: str) fails { LinkError } {
+        link_send(slot, text)?
+    }
+
+    fn receive(deadline: u64) -> LinkEvent { link_receive(slot, deadline) }
+
+    fn close() { link_close(slot) }
+
+    fn get(url: str, timeout_ms: u64) -> Fetched fails { LinkError } {
+        link_get(url, timeout_ms)?
+    }
+
+    fn now() -> u64 { link_now() }
+
+    fn unix_ms() -> i64 { link_unix_ms() }
+
+    fn sleep(ms: u64) { link_sleep(ms) }
+
+    fn env(name: str) -> Option<str> { link_env(name) }
+
+    fn log(line: str) { link_log(line) }
+
+    fn browse(url: str) -> bool { link_browse(url) }
+}
+
+priv linear struct LinkSlot {
+    conn: Option<http.WsConn>
+}
+
+priv fn link_put(slot: std.sync.Mutex<LinkSlot>, move conn: http.WsConn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let old = slot.with { mut s => std.mem.replace(mut s.conn, .Some(conn)) }
+    match move old {
+        .Some(c) => http.WsConn.abort(move c),
+        .None => (),
+    }
+}
+
+priv fn link_take(slot: std.sync.Mutex<LinkSlot>) -> Option<http.WsConn> {
+    slot.with { mut s => std.mem.replace(mut s.conn, .None) }
+}
+
+priv fn link_close(slot: std.sync.Mutex<LinkSlot>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move link_take(slot) {
+        .Some(c) => http.WsConn.close(move c, http.WsClose.normal(), 1_000),
+        .None => (),
+    }
+}
+
+priv fn link_shutdown(move slot: std.sync.Mutex<LinkSlot>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    link_close(slot)
+    let LinkSlot { conn } = std.sync.Mutex.into_inner(move slot)
+    match move conn {
+        .Some(c) => http.WsConn.abort(move c),
+        .None => (),
+    }
+}
+
+/// Reads until a text message, the end of the connection or the deadline. The socket is out of its
+/// slot meanwhile, so the lock isn't held while waiting.
+priv fn link_receive(slot: std.sync.Mutex<LinkSlot>, deadline: u64) -> LinkEvent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let conn = match move link_take(slot) {
+        .Some(c) => c,
+        .None => return .Closed { why: "not connected" },
+    }
+    let end = deadline.saturating_mul(1_000_000)
+    loop {
+        let step: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(end)
+        match move step {
+            .Ok(.Some(.Message(.Text(text)))) => {
+                link_put(slot, move conn)
+                return .Text(text)
+            }
+            .Ok(.Some(.Closed(how))) => {
+                http.WsConn.abort(move conn)
+                return .Closed { why: "$how" }
+            }
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => {
+                http.WsConn.abort(move conn)
+                return .Closed { why: "closed" }
+            }
+            .Err(.Transport(.Timeout { .. })) => {
+                link_put(slot, move conn)
+                return .Quiet
+            }
+            .Err(err) => {
+                http.WsConn.abort(move conn)
+                return .Closed { why: "$err" }
+            }
+        }
+    }
+}
+
+priv fn link_browse(url: str) -> bool needs { std.sys.Process } {
+    // `open` is macOS, `wslview` Windows from inside WSL, `xdg-open` the rest.
+    for program in ["open", "wslview", "xdg-open"] {
+        let cmd = std.sys.command(program)
+        cmd.args.push(url.clone())
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        cmd.timeout_ns = 10_000_000_000
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(out) if out.status is .Code(0) => return true,
+            // Not installed, or it had no browser to open. Try the next one.
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn link_log(line: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$line\n")
+    match try std.sys.Stdio.write_out(bytes.view_of()) {
+        .Ok(_) => (),
+        // Nothing reads the output any more, as after `| head`. The bot goes on without its log.
+        .Err(err) => std.sys.Stdio.eprintln("log: $err"),
+    }
+}
+
+priv fn link_get(url: str, timeout_ms: u64) -> Fetched
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    } fails { LinkError } {
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.ClientFetch(policy) } {
+        let options = http.RequestOptions {
+            timeout: .Some(http.ClientTimeout {
+                connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms,
+            }),
+        }
+        let reply = try { http.Client.get(url, options)? } catch { err => fail LinkError { why: "$err" } }
+        Fetched { status: reply.status.to_i32(), body: std.text.from_utf8_lossy(reply.body) }
+    }
+    }
+
+// A layer method that calls a `std.sys` service itself is refused (`unsigned_dep`), so these do it.
+
+priv fn link_send(slot: std.sync.Mutex<LinkSlot>, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkError } {
+    let conn = link_take(slot) ?? fail LinkError { why: "not connected" }
+    let sent = try conn.send_text(text, std.sys.Clock.now() + 10_000_000_000)
+    link_put(slot, move conn)
+    match sent {
+        .Ok(_) => (),
+        .Err(err) => fail LinkError { why: "$err" },
+    }
+}
+
+priv fn link_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn link_unix_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn link_sleep(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(std.num.min(ms, 86_400_000).to_i64()))
+}
+
+priv fn link_env(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
+
+/// Everything a program with a bot provides: `provide { sdk.Online } { .. }`.
+pub bundle Online = { std.sys.Host, http.DnsLookup, Link.Live }

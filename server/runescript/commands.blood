@@ -1,0 +1,239 @@
+namespace runescript
+
+/// Commands whose arguments follow rules that a signature cannot express.
+@derive(Copy, Eq)
+priv enum Handler {
+    /// `db_find(column, value)`, giving the number of rows when `count` is set.
+    Find { count: bool }
+    /// `db_getfield(row, column, index)`.
+    GetField
+    /// `enum(inputtype, outputtype, enum, key)`.
+    Enum
+    /// `x_param(config, param)`, or `x_param(param)` when `ty` is 0.
+    Param { ty: u32 }
+    /// Queues a script with `numbers` numbers after it. With `extra` the script's own arguments
+    /// follow in a second list.
+    Queue { numbers: u32, extra: bool }
+    /// `settimer(script, interval, arguments...)` for scripts of type `ty`.
+    Timer { ty: u32 }
+    /// `dump(expressions...)`: the text and value of each.
+    Dump
+    /// `script`: the name of the script it is in.
+    ScriptName
+}
+
+priv fn add_handler(mut c: Compiler, name: str, handler: Handler) {
+    let id = intern(mut c.names, name)
+    c.handlers.insert(id, handler)
+}
+
+/// Adds the handler of a command that has a `.` form for the secondary player.
+priv fn add_both(mut c: Compiler, name: str, handler: Handler) {
+    add_handler(mut c, name, handler)
+    add_handler(mut c, ".$name", handler)
+}
+
+priv fn add_handlers(mut c: Compiler) {
+    let f = c.features
+    for (name, numbers) in [("queue", 2u32), ("weakqueue", 2), ("strongqueue", 2), ("longqueue", 3)] {
+        add_both(mut c, name, .Queue { numbers, extra: false })
+        // The typed forms take one number fewer: the plain ones pass an argument in its place.
+        if f.queue_typed { add_both(mut c, "$name*", .Queue { numbers: numbers - 1, extra: true }) }
+    }
+    let timer = script_type_named(mut c, "timer")
+    add_both(mut c, "settimer", .Timer { ty: timer })
+    let soft = script_type_named(mut c, "softtimer")
+    add_both(mut c, "softtimer", .Timer { ty: soft })
+    for (name, ty) in [("lc_param", LOC), ("loc_param", NO_TYPE), ("nc_param", NPC), ("npc_param", NO_TYPE), ("oc_param", OBJ),
+        ("obj_param", NO_TYPE)] {
+        add_handler(mut c, name, .Param { ty })
+    }
+    if f.enums { add_handler(mut c, "enum", .Enum) }
+    if f.structs { add_handler(mut c, "struct_param", .Param { ty: STRUCT }) }
+    if f.dbtables {
+        add_handler(mut c, "db_find", .Find { count: false })
+        add_handler(mut c, "db_find_refine", .Find { count: false })
+        add_handler(mut c, "db_find_with_count", .Find { count: true })
+        add_handler(mut c, "db_find_refine_with_count", .Find { count: true })
+        add_handler(mut c, "db_getfield", .GetField)
+    }
+    add_handler(mut c, "dump", .Dump)
+    add_handler(mut c, "script", .ScriptName)
+}
+
+priv fn script_type_named(mut c: Compiler, name: str) -> u32 {
+    let id = intern(mut c.names, name)
+    find_type(c.types, id)
+}
+
+/// The arguments of a command, or none for one written without a list.
+priv fn arguments(c: Compiler, id: u32) -> Span {
+    let n = node(c.tree, id)
+    if n.kind == .Command { n.kids } else { Span {} }
+}
+
+/// Checks argument `i` as `hint` and returns it, or 0 when it is missing.
+priv fn check_argument(mut c: Compiler, id: u32, i: u32, hint: u32) -> u32 {
+    let args = arguments(c, id)
+    if i >= args.len { return 0 }
+    let at = item(c.tree, args, i)
+    if hint != NO_TYPE { set_hint(mut c, at, hint) }
+    check(mut c, at)
+    at
+}
+
+/// Reads argument `i` as the name of a type and returns the type it names, or 0.
+priv fn check_type_argument(mut c: Compiler, id: u32, i: u32) -> u32 {
+    let args = arguments(c, id)
+    if i >= args.len { return NO_TYPE }
+    let at = item(c.tree, args, i)
+    let n = node(c.tree, at)
+    set_type(mut c, at, ERROR)
+    if n.kind != .Identifier {
+        error(mut c, at, "Type reference expected.")
+        return NO_TYPE
+    }
+    let ty = find_type(c.types, n.text)
+    if ty == NO_TYPE {
+        error(mut c, at, "'${text_of(c, n.text)}' is not a valid type.")
+        return NO_TYPE
+    }
+    let named = wrapped(mut c.types, mut c.names, .TypeName, ty)
+    let reference = add_symbol(mut c, Symbol { kind: .Config, name: n.text, ty: named })
+    set_type(mut c, at, named)
+    set_symbol(mut c, at, reference)
+    ty
+}
+
+/// Checks the types of a list of arguments, first giving a type to those that have none.
+priv fn check_arguments(mut c: Compiler, id: u32, args: Span, wanted: u32) -> bool {
+    let given: Vec<u32> = []
+    for i in 0..args.len {
+        let at = item(c.tree, args, i)
+        if found_type(c, at) == NO_TYPE { check(mut c, at) }
+        given.push(safe_type(c, at))
+    }
+    let actual = tuple_of(mut c.types, mut c.names, given)
+    expect_type(mut c, id, wanted, actual)
+    matches_type(c, wanted, actual)
+}
+
+/// The type an argument wraps, such as that of a param or column, or 0.
+priv fn inner_type(c: Compiler, at: u32) -> u32 { if at == 0 { NO_TYPE } else { type_of(c.types, found_type(c, at)).inner } }
+
+priv fn or_any(ty: u32) -> u32 { if ty == NO_TYPE { ANY } else { ty } }
+
+/// Checks the arguments of a command that has a handler, and gives the command its type.
+priv fn check_handled(mut c: Compiler, id: u32, handler: Handler) {
+    let args = arguments(c, id)
+    let any_column = wrapped(mut c.types, mut c.names, .Column, ANY)
+    match handler {
+        .Find { count } => {
+            let column = check_argument(mut c, id, 0, any_column)
+            let ty = inner_type(c, column)
+            let _ = check_argument(mut c, id, 1, ty)
+            if type_of(c.types, ty).kind == .Tuple {
+                error(mut c, column, "Tuple columns are not supported.")
+            } else {
+                let wanted_column = wrapped(mut c.types, mut c.names, .Column, or_any(ty))
+                let wanted = tuple_of(mut c.types, mut c.names, [wanted_column, or_any(ty)])
+                let _ = check_arguments(mut c, id, args, wanted)
+            }
+            set_type(mut c, id, if count { INT } else { UNIT })
+        }
+        .GetField => {
+            let _ = check_argument(mut c, id, 0, DBROW)
+            let column = check_argument(mut c, id, 1, any_column)
+            let _ = check_argument(mut c, id, 2, INT)
+            let ty = inner_type(c, column)
+            let wanted_column = wrapped(mut c.types, mut c.names, .Column, or_any(ty))
+            let wanted = tuple_of(mut c.types, mut c.names, [DBROW, wanted_column, INT])
+            let valid = check_arguments(mut c, id, args, wanted)
+            set_type(mut c, id, if valid { ty } else { ERROR })
+        }
+        .Enum => {
+            let input = check_type_argument(mut c, id, 0)
+            let output = check_type_argument(mut c, id, 1)
+            let _ = check_argument(mut c, id, 2, ENUM)
+            let _ = check_argument(mut c, id, 3, input)
+            let a = wrapped(mut c.types, mut c.names, .TypeName, or_any(input))
+            let b = wrapped(mut c.types, mut c.names, .TypeName, or_any(output))
+            let wanted = tuple_of(mut c.types, mut c.names, [a, b, ENUM, or_any(input)])
+            let _ = check_arguments(mut c, id, args, wanted)
+            set_type(mut c, id, if output == NO_TYPE { ERROR } else { output })
+        }
+        .Param { ty } => {
+            let wanted: Vec<u32> = []
+            if ty != NO_TYPE {
+                wanted.push(ty)
+                let _ = check_argument(mut c, id, 0, ty)
+            }
+            let any_param = wrapped(mut c.types, mut c.names, .Param, ANY)
+            let param = check_argument(mut c, id, wanted.len().to_u32(), any_param)
+            let is_param = param != 0 && type_of(c.types, found_type(c, param)).kind == .Param
+            let value = if is_param { inner_type(c, param) } else { NO_TYPE }
+            wanted.push(wrapped(mut c.types, mut c.names, .Param, or_any(value)))
+            let all = tuple_of(mut c.types, mut c.names, wanted)
+            if !check_arguments(mut c, id, args, all) {
+                value = ERROR
+            } else if value == NO_TYPE {
+                error(mut c, id, "Param return type was not able to be found.")
+                value = ERROR
+            }
+            set_type(mut c, id, value)
+        }
+        .Queue { numbers, extra } => {
+            let queue = script_type_named(mut c, "queue")
+            let script = check_argument(mut c, id, 0, queue)
+            let wanted: Vec<u32> = [queue]
+            for i in 0..numbers {
+                let _ = check_argument(mut c, id, i + 1, INT)
+                wanted.push(INT)
+            }
+            let all = tuple_of(mut c.types, mut c.names, wanted)
+            let _ = check_arguments(mut c, id, args, all)
+            if extra {
+                let n = node(c.tree, id)
+                let params = script_params(c, script, QUEUE)
+                let more = if n.kind == .Command { n.more } else { Span {} }
+                let _ = check_arguments(mut c, id, more, params)
+            }
+            set_type(mut c, id, UNIT)
+        }
+        .Timer { ty } => {
+            let script = check_argument(mut c, id, 0, ty)
+            let _ = check_argument(mut c, id, 1, INT)
+            let params = script_params(c, script, type_of(c.types, ty).trigger)
+            let wanted: Vec<u32> = [ty, INT]
+            if params != UNIT { wanted.push(params) }
+            let all = tuple_of(mut c.types, mut c.names, wanted)
+            let _ = check_arguments(mut c, id, args, all)
+            set_type(mut c, id, UNIT)
+        }
+        .Dump => {
+            if args.len == 0 { error(mut c, id, "Type mismatch: '<unit>' was given but 'any...' was expected.") }
+            for i in 0..args.len {
+                let at = check_argument(mut c, id, i, ANY)
+                let ty = safe_type(c, at)
+                let base = type_of(c.types, ty).base
+                if type_of(c.types, ty).kind == .Tuple {
+                    error(mut c, at, "Unable to dump multi-value types: ${show(c, ty)}")
+                } else if base != .Int && base != .Text {
+                    error(mut c, at, "Unable to debug expression with no return value.")
+                }
+            }
+            set_type(mut c, id, STRING)
+        }
+        .ScriptName => {
+            let _ = check_arguments(mut c, id, args, UNIT)
+            set_type(mut c, id, STRING)
+        }
+    }
+}
+
+/// The parameters of the script an argument refers to, when it is a script of `trigger`.
+priv fn script_params(c: Compiler, at: u32, trigger: u32) -> u32 {
+    if at == 0 { return UNIT }
+    let ty = type_of(c.types, found_type(c, at))
+    if ty.kind == .Script && ty.trigger == trigger { ty.params } else { UNIT }
+}

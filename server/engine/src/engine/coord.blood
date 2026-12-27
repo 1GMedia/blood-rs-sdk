@@ -1,0 +1,99 @@
+namespace engine
+
+/// A tile of the world: x east, z north, and a level from 0 to 3.
+@derive(Copy, Eq, Show, Hash)
+pub struct Coord {
+    pub level: i32
+    pub x: i32
+    pub z: i32
+}
+
+/// The coordinate as scripts and packets hold it, 2 bits of level and 14 each of x and z.
+pub fn Coord.pack(c: Coord) -> i32 { (c.z & 0x3fff) | ((c.x & 0x3fff) << 14) | ((c.level & 3) << 28) }
+
+pub fn Coord.unpack(packed: i32) -> Coord {
+    Coord { level: (packed >> 28) & 3, x: (packed >> 14) & 0x3fff, z: packed & 0x3fff }
+}
+
+/// The coordinate as map files name it, `level_mx_mz_lx_lz`, with `separator` between the numbers.
+pub fn Coord.format(c: Coord, separator: str) -> str {
+    let parts: Vec<str> = ["${n}" for n in [c.level, c.x >> 6, c.z >> 6, c.x & 63, c.z & 63]]
+    std.text.join(parts, separator)
+}
+
+/// The tile's place in its zone, one byte.
+pub fn pack_zone_coord(x: i32, z: i32) -> i32 { ((x & 7) << 4) | (z & 7) }
+
+/// The south-west corner of the 104 by 104 tiles a client keeps around `pos`, on one axis.
+pub fn zone_origin(pos: i32) -> i32 { ((pos >> 3) - 6) << 3 }
+
+/// The middle of something `size` tiles wide at `pos`, in half tiles.
+pub fn fine(pos: i32, size: i32) -> i32 { pos * 2 + size }
+
+/// The eight ways to step, in the order the client numbers them.
+pub const NORTH_WEST: i32 = 0
+pub const NORTH: i32 = 1
+pub const NORTH_EAST: i32 = 2
+pub const WEST: i32 = 3
+pub const EAST: i32 = 4
+pub const SOUTH_WEST: i32 = 5
+pub const SOUTH: i32 = 6
+pub const SOUTH_EAST: i32 = 7
+
+/// Which way `to` lies from `from`, or -1 for the same tile.
+pub fn direction(from_x: i32, from_z: i32, to_x: i32, to_z: i32) -> i32 {
+    let column: i32 = if to_x < from_x { 0 } else if to_x > from_x { 2 } else { 1 }
+    let row: i32 = if to_z > from_z { 0 } else if to_z < from_z { 2 } else { 1 }
+    let i = (row * 3 + column).to_u64()
+    let ways: [i32; 9] = [NORTH_WEST, NORTH, NORTH_EAST, WEST, -1, EAST, SOUTH_WEST, SOUTH, SOUTH_EAST]
+    ways[i]
+}
+
+pub fn delta_x(dir: i32) -> i32 {
+    match dir {
+        NORTH_EAST | EAST | SOUTH_EAST => 1
+        NORTH_WEST | WEST | SOUTH_WEST => -1
+        _ => 0
+    }
+}
+
+pub fn delta_z(dir: i32) -> i32 {
+    match dir {
+        NORTH_WEST | NORTH | NORTH_EAST => 1
+        SOUTH_WEST | SOUTH | SOUTH_EAST => -1
+        _ => 0
+    }
+}
+
+/// The tiles an entity covers.
+@derive(Copy, Eq, Show)
+pub struct Footprint {
+    pub x: i32
+    pub z: i32
+    pub width: i32 = 1
+    pub length: i32 = 1
+}
+
+/// The tile of `a` nearest to the south-west corner of `b`.
+pub fn Footprint.closest(a: Footprint, b: Footprint) -> (i32, i32) {
+    (std.num.clamp(b.x, a.x, a.x + a.width - 1), std.num.clamp(b.z, a.z, a.z + a.length - 1))
+}
+
+/// How many tiles apart two footprints are, counting a diagonal step as one.
+pub fn Footprint.distance(a: Footprint, b: Footprint) -> i32 {
+    let (ax, az) = a.closest(b)
+    let (bx, bz) = b.closest(a)
+    square_distance(ax, az, bx, bz)
+}
+
+pub fn Footprint.intersects(a: Footprint, b: Footprint) -> bool {
+    b.x < a.x + a.width && b.x + b.width > a.x && b.z < a.z + a.length && b.z + b.length > a.z
+}
+
+pub fn square_distance(ax: i32, az: i32, bx: i32, bz: i32) -> i32 {
+    let dx = (ax - bx).abs()
+    let dz = (az - bz).abs()
+    if dx > dz { dx } else { dz }
+}
+
+pub fn euclidean_squared(ax: i32, az: i32, bx: i32, bz: i32) -> i32 { (ax - bx) * (ax - bx) + (az - bz) * (az - bz) }

@@ -1,0 +1,169 @@
+namespace packer
+
+/// The config types, in the order they are packed. A type can use what the ones before it packed.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Param
+    DbTable
+    DbRow
+    Enum
+    Inv
+    MesAnim
+    Struct
+    Seq
+    Loc
+    Flo
+    SpotAnim
+    Npc
+    Obj
+    Idk
+    Varp
+    Varbit
+    Hunt
+    Varn
+    Vars
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Param => "param"
+        .DbTable => "dbtable"
+        .DbRow => "dbrow"
+        .Enum => "enum"
+        .Inv => "inv"
+        .MesAnim => "mesanim"
+        .Struct => "struct"
+        .Seq => "seq"
+        .Loc => "loc"
+        .Flo => "flo"
+        .SpotAnim => "spotanim"
+        .Npc => "npc"
+        .Obj => "obj"
+        .Idk => "idk"
+        .Varp => "varp"
+        .Varbit => "varbit"
+        .Hunt => "hunt"
+        .Varn => "varn"
+        .Vars => "vars"
+    }
+}
+
+pub fn Kind.ids(k: Kind, ids: AllIds) -> view Ids from { ids } {
+    match k {
+        .Param => ids.param
+        .DbTable => ids.dbtable
+        .DbRow => ids.dbrow
+        .Enum => ids.enums
+        .Inv => ids.inv
+        .MesAnim => ids.mesanim
+        .Struct => ids.structs
+        .Seq => ids.seq
+        .Loc => ids.loc
+        .Flo => ids.flo
+        .SpotAnim => ids.spotanim
+        .Npc => ids.npc
+        .Obj => ids.obj
+        .Idk => ids.idk
+        .Varp => ids.varp
+        .Varbit => ids.varbit
+        .Hunt => ids.hunt
+        .Varn => ids.varn
+        .Vars => ids.vars
+    }
+}
+
+/// The checksum of the original game's file, for types the client has. The packed file must match.
+pub fn Kind.client_crc(k: Kind) -> Option<i32> {
+    match k {
+        .Seq => .Some(-242638514)
+        .Loc => .Some(1377440186)
+        .Flo => .Some(960212554)
+        .SpotAnim => .Some(1927097609)
+        .Npc => .Some(-1876300755)
+        .Obj => .Some(272247075)
+        .Idk => .Some(-359342366)
+        .Varp => .Some(-1397499701)
+        .Varbit => .Some(1971565050)
+        _ => .None
+    }
+}
+
+/// Properties no record of this type can go without.
+pub fn Kind.required(k: Kind) -> Vec<str> {
+    match k {
+        .Param => ["type"]
+        .Varbit => ["basevar", "startbit", "endbit"]
+        _ => []
+    }
+}
+
+/// The id lists a script value can come from.
+priv const VALUE_LISTS: [str; 15] = ["category", "enum", "interface", "inv", "loc", "npc", "obj", "param", "seq", "synth", "spotanim", "struct", "varp", "dbrow", "midi"]
+
+/// The id lists this type's records refer to, besides its own.
+pub fn Kind.refers_to(k: Kind) -> Vec<str> {
+    let out: Vec<str> = match k {
+        .DbRow => ["dbtable"]
+        .Loc => ["model", "texture"]
+        .Npc => ["hunt", "model"]
+        .Obj | .Idk => ["model"]
+        .Flo => ["texture"]
+        .Hunt => ["category", "inv", "loc", "npc", "obj", "param", "varn", "varp"]
+        .Inv => ["obj"]
+        .MesAnim => ["seq"]
+        .Seq => ["anim", "obj"]
+        .SpotAnim => ["model", "seq"]
+        .Varbit => ["varp"]
+        _ => []
+    }
+    if k is .Param | .DbTable | .DbRow | .Enum | .Struct | .Loc | .Npc | .Obj { for name in VALUE_LISTS { out.push(name.clone()) } }
+    out.push(k.name())
+    out
+}
+
+pub fn Kind.parse(k: Kind, b: Build, key: str, value: str) -> Parsed {
+    match k {
+        .Param => parse_param_line(key, value)
+        .DbTable => parse_table_line(key, value)
+        .DbRow => parse_row_line(b, key, value)
+        .Enum => parse_enum_line(key, value)
+        .Inv => parse_inv_line(b, key, value)
+        .MesAnim => parse_mesanim_line(b, key, value)
+        .Struct => if key == "param" { parse_param(b, value) } else { .BadKey }
+        .Seq => parse_seq_line(b, key, value)
+        .Loc => parse_loc_line(b, key, value)
+        .Flo => parse_flo_line(b, key, value)
+        .SpotAnim => parse_spotanim_line(b, key, value)
+        .Npc => parse_npc_line(b, key, value)
+        .Obj => parse_obj_line(b, key, value)
+        .Idk => parse_idk_line(b, key, value)
+        .Varp => parse_varp_line(key, value)
+        .Varbit => parse_varbit_line(b, key, value)
+        .Hunt => parse_hunt_line(b, key, value)
+        .Varn | .Vars => if key == "type" { parse_type(value) } else { .BadKey }
+    }
+}
+
+/// Packs the properties of the record called `name`.
+pub fn Kind.pack(k: Kind, mut b: Build, mut out: Halves, name: str, props: [Property]) fails { PackError } {
+    match k {
+        .Param => pack_param(b, mut out.server, name, props)?
+        .DbTable => pack_table(b, mut out.server, name, props)?
+        .DbRow => pack_row(b, mut out.server, name, props)?
+        .Enum => pack_enum(b, mut out.server, name, props)?
+        .Inv => pack_inv(mut out.server, name, props)?
+        .MesAnim => pack_mesanim(mut out.server, props)
+        .Struct => out.server.params(props)
+        .Seq => pack_seq(mut out.client, name, props)?
+        .Loc => pack_loc(mut b, mut out, name, props)?
+        .Flo => pack_flo(mut out.client, props)
+        .SpotAnim => pack_spotanim(mut b, mut out.client, props)
+        .Npc => pack_npc(mut b, mut out, name, props)?
+        .Obj => pack_obj(mut b, mut out, name, props)?
+        .Idk => pack_idk(mut b, mut out.client, name, props)?
+        .Varp => pack_varp(mut out, name, props)?
+        .Varbit => pack_varbit(mut out.client, props)
+        .Hunt => pack_hunt(mut out.server, name, props)?
+        .Varn | .Vars => for p in props { out.server.op1(1, p.number()) }
+    }
+}

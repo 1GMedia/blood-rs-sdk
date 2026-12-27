@@ -1,0 +1,68 @@
+namespace lite
+
+/// Packets waiting to be sent.
+pub struct Outbox {
+    pub p: rsio.Packet = rsio.Packet.new()
+    /// Hides the opcodes. Empty until the login puts one in.
+    pub cipher: Vec<rsio.Isaac> = []
+}
+
+/// Starts a packet. `opcode` is one of `lite.client_prot`.
+pub fn Outbox.op(mut o: Outbox, opcode: i32) {
+    o.p.p1(opcode.wrapping_add(next_key(mut o.cipher)) & 0xff)
+}
+
+priv fn next_key(mut cipher: Vec<rsio.Isaac>) -> i32 { if cipher.is_empty() { 0 } else { cipher[0].next() } }
+
+/// The bytes to send, leaving none behind.
+pub fn Outbox.take(mut o: Outbox) -> Vec<u8> {
+    let out = o.p.written().to_vec()
+    o.p.reset()
+    out
+}
+
+/// Cuts the bytes a server sends into packets.
+pub struct Inbox {
+    priv bytes: Vec<u8> = []
+    priv at: u64 = 0
+    /// Uncovers the opcodes. Empty until the login puts one in.
+    pub cipher: Vec<rsio.Isaac> = []
+    /// The packet whose length or body is still arriving, or -1.
+    priv opcode: i32 = -1
+    priv size: i32 = 0
+}
+
+pub fn Inbox.push(mut b: Inbox, bytes: [u8]) {
+    if b.at > 0 {
+        b.bytes.consume(b.at)
+        b.at = 0
+    }
+    b.bytes.push_bytes(bytes)
+}
+
+pub fn Inbox.available(b: Inbox) -> u64 { b.bytes.len() - b.at }
+
+/// The next `n` bytes, or nothing while fewer have arrived.
+pub fn Inbox.take(mut b: Inbox, n: u64) -> Option<rsio.Packet> {
+    if b.available() < n { return .None }
+    let p = rsio.Packet.of(b.bytes.view_range(b.at, b.at + n))
+    b.at += n
+    .Some(p)
+}
+
+/// The next whole packet: its opcode, one of `lite.server_prot`, and its body.
+pub fn Inbox.next(mut b: Inbox) -> Option<(i32, rsio.Packet)> {
+    if b.opcode == -1 {
+        let .Some(p) = b.take(1) else { return .None }
+        b.opcode = p.g1().wrapping_sub(next_key(mut b.cipher)) & 0xff
+        b.size = lite.server_prot.SIZES[b.opcode.to_u64()]
+    }
+    if b.size < 0 {
+        let .Some(p) = b.take(if b.size == -1 { 1 } else { 2 }) else { return .None }
+        b.size = if b.size == -1 { p.g1() } else { p.g2() }
+    }
+    let .Some(body) = b.take(b.size.to_u64()) else { return .None }
+    let opcode = b.opcode
+    b.opcode = -1
+    .Some((opcode, body))
+}

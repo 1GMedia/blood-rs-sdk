@@ -1,0 +1,73 @@
+namespace packer
+
+priv fn parse_seq_line(b: Build, key: str, value: str) -> Parsed {
+    match key {
+        "loops" | "maxloops" => parse_range(value, 0, 1000)
+        "priority" => parse_range(value, 0, 10)
+        "reachforward" => parse_flag(value)
+        "walkmerge" => parse_labels(value)
+        "replaceheldleft" | "replaceheldright" => parse_held(b, value)
+        "preanim_move" => parse_choice(value, ["delaymove", "delayanim", "merge"])
+        "postanim_move" => parse_choice(value, ["delaymove", "abortanim", "merge"])
+        "duplicatebehaviour" => parse_choice(value, ["0", "reset", "reset_loop"])
+        _ if key.starts_with("frame") || key.starts_with("iframe") => parse_id(b.ids.anim, value)
+        _ if key.starts_with("delay") => parse_leading(value)
+        _ => .BadKey
+    }
+}
+
+/// Reads the number a value starts with.
+priv fn parse_leading(value: str) -> Parsed {
+    if leading_number(value) is .Some(n) { .Value(.Number(n)) } else { .BadValue }
+}
+
+/// Reads bone labels such as `label_12,label_13`.
+priv fn parse_labels(value: str) -> Parsed {
+    let out: Vec<i64> = []
+    for part in value.split(",") {
+        let digits = if (try part.find("_")).ok() is .Some(at) { part[at + 1..].clone() } else { part.clone() }
+        let .Some(label) = leading_number(digits) else { return .BadValue }
+        out.push(label)
+    }
+    .Value(.Numbers(move out))
+}
+
+/// What a hand holds during the animation: nothing (0), or an obj, counted from 512.
+priv fn parse_held(b: Build, value: str) -> Parsed {
+    if value == "hide" { return .Value(.Number(0)) }
+    let .Some(id) = b.ids.obj.find(value) else { return .BadValue }
+    .Value(.Number(id.to_i64() + 512))
+}
+
+priv fn pack_seq(mut out: Records, name: str, props: [Property]) fails { PackError } {
+    let frames = Numbered {}
+    let iframes = Numbered {}
+    let delays = Numbered {}
+    for p in props {
+        match p.key {
+            "loops" => out.op2(2, p.number())
+            "walkmerge" => if p.value is .Numbers(labels) {
+                out.op1(3, labels.len().to_i32())
+                for label in labels { out.dat.p1(label.to_i32()) }
+            }
+            "reachforward" => out.op(4, p.is(true))
+            "priority" => out.op1(5, p.number())
+            "replaceheldleft" => out.op2(6, p.number())
+            "replaceheldright" => out.op2(7, p.number())
+            "maxloops" => out.op1(8, p.number())
+            "preanim_move" => out.op1(9, p.number())
+            "postanim_move" => out.op1(10, p.number())
+            "duplicatebehaviour" => out.op1(11, p.number())
+            _ if p.key.starts_with("frame") => frames.set(name, p.key["frame".len()..], p.number())?
+            _ if p.key.starts_with("iframe") => iframes.set(name, p.key["iframe".len()..], p.number())?
+            _ => delays.set(name, p.key["delay".len()..], p.number())?
+        }
+    }
+    if frames.len() == 0 { return }
+    out.op1(1, frames.len().to_i32())
+    for i in 0..frames.len() {
+        out.dat.p2(frames.at(i))
+        out.dat.p2(iframes.at(i, -1))
+        out.dat.p2(delays.at(i))
+    }
+}
