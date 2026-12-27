@@ -1,0 +1,241 @@
+namespace wiki
+
+/// One line of a drop table: `chance` in `out_of` kills.
+pub struct Drop {
+    pub item: str
+    pub count: str
+    pub chance: i64
+    pub out_of: i64
+    pub members: bool
+}
+
+pub struct AlwaysDrop {
+    pub item: str
+    pub count: i64
+}
+
+@derive(Copy, Eq)
+pub enum ClueTier {
+    Easy
+    Medium
+    Hard
+}
+
+pub fn ClueTier.label(t: ClueTier) -> str {
+    match t {
+        .Easy => "easy"
+        .Medium => "medium"
+        .Hard => "hard"
+    }
+}
+
+/// What the NPCs named in `triggers` drop. A trigger is a config name, or `_` and a category.
+pub struct DropTable {
+    pub label: str
+    pub triggers: Vec<str> = []
+    pub entries: Vec<Drop> = []
+    pub always: Vec<AlwaysDrop> = []
+    pub clue_tier: Option<ClueTier> = .None
+}
+
+/// The chance a table's rolls are out of until its script says otherwise.
+priv const DEFAULT_ROLL: i64 = 128
+
+/// How many lines after an `if` can still belong to its branch.
+priv const BRANCH_LINES: u64 = 15
+
+priv struct Patterns {
+    trigger: regex.Matcher
+    label: regex.Matcher
+    roll: regex.Matcher
+    always: regex.Matcher
+    threshold: regex.Matcher
+    item: regex.Matcher
+    shared: regex.Matcher
+    range: regex.Matcher
+}
+
+priv fn pattern(text: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile(text, regex.CompileOptions {})? }
+
+priv fn patterns() -> Patterns fails { regex.Refused } {
+    Patterns {
+        trigger: pattern(r"^\[ai_queue3,([^\]]+)\]\s*(?:@(\w+)\s*;)?")?
+        label: pattern(r"^\[label,(\w+)\]")?
+        roll: pattern(r"random\((\d+)\)")?
+        always: pattern(r"obj_add\(npc_coord,\s*([^,]+),\s*(\d+)")?
+        threshold: pattern(r"(?:if|else\s+if)\s*\(\s*\$\w+\s*<\s*(\d+)\s*\)")?
+        item: pattern(r"obj_add\(npc_coord,\s*([^,)]+),\s*(.+?),\s*\^lootdrop_duration\)")?
+        shared: pattern(r"obj_add\(npc_coord,\s*~(\w+),\s*\^lootdrop_duration\)")?
+        range: pattern(r"~random_range\((\d+)\s*,\s*(\d+)\)")?
+    }
+}
+
+/// The text group `i` of the first match of `m` in `s` caught.
+priv fn group(m: regex.Matcher, s: str, i: u64) -> Option<str> { m.captures(s)?.text(s, i) }
+
+priv fn group_number(m: regex.Matcher, s: str) -> Option<i64> { wiki.leading_int(group(m, s, 1)?) }
+
+/// Every drop table in the scripts of `dir`.
+pub fn drop_tables(dir: str) -> Vec<DropTable> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, regex.Refused } {
+    let p = patterns()?
+    let out: Vec<DropTable> = []
+    for entry in wiki.dir_names(dir)? {
+        let file = entry.name
+        if !file.ends_with(".rs2") || file == "shared_droptables.rs2" || file == "drop_table.rs2" { continue }
+        for table in move parse_drop_file(p, wiki.read_text("$dir/$file")?) {
+            // A label belongs to the first file that has it.
+            match out.find_index({ t => t.label == table.label }) {
+                .Some(i) => for trigger in table.triggers { out[i].triggers.push(trigger.clone()) }
+                .None => if !table.triggers.is_empty() { out.push(table) }
+            }
+        }
+    }
+    out
+}
+
+/// The tables of one script, in the order their triggers first name them.
+priv fn parse_drop_file(p: Patterns, content: str) -> Vec<DropTable> {
+    let lines = [line.trim() for line in content.split("\n")]
+    let targets: Map<str, str> = Map.new()
+    let tables: Map<str, DropTable> = Map.new()
+    let current: Option<DropTable> = .None
+    let out_of = DEFAULT_ROLL
+    let last: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() || line.starts_with("//") { continue }
+        let start: Option<str> = .None
+        if p.trigger.captures(line) is .Some(c) {
+            let trigger = c.text(line, 1) ?? ""
+            if c.text(line, 2) is .Some(label) {
+                targets.insert(trigger, label)
+                continue
+            }
+            let label = "_inline_$trigger"
+            targets.insert(trigger, label.clone())
+            start = .Some(label)
+        } else {
+            start = group(p.label, line, 1)
+        }
+        if start is .Some(label) {
+            keep(mut tables, std.mem.replace(mut current, .Some(DropTable { label: label.clone() })))
+            out_of = DEFAULT_ROLL
+            last = 0
+            continue
+        }
+        let .Some(table) = std.mem.take(mut current) else { continue }
+        if line.contains("npc_param(death_drop)") {
+            // The item itself comes from the NPC's config.
+        } else {
+            note_clue(mut table, line)
+            if line.contains("def_int") && group_number(p.roll, line) is .Some(n) {
+                out_of = n
+                last = 0
+            } else if table.entries.is_empty() && always_drop(p, lines, i) is .Some(drop) {
+                table.always.push(drop)
+            } else if group_number(p.threshold, line) is .Some(threshold) {
+                push_branch(p, mut table, branch(lines, i), threshold - last, out_of)
+                last = threshold
+            }
+        }
+        current = .Some(table)
+    }
+    keep(mut tables, std.mem.take(mut current))
+    by_target(targets, move tables)
+}
+
+priv fn keep(mut tables: Map<str, DropTable>, move table: Option<DropTable>) {
+    if move table is .Some(t) { tables.insert(t.label.clone(), t) }
+}
+
+/// Hands each table its triggers.
+priv fn by_target(targets: Map<str, str>, move tables: Map<str, DropTable>) -> Vec<DropTable> {
+    let named: Map<str, Vec<str>> = Map.new()
+    targets.for_each { trigger, label => named.push_entry(label.clone(), trigger.clone()) }
+    let out: Vec<DropTable> = []
+    for (label, triggers) in move named.into_entries() {
+        let .Some(table) = tables.remove(label) else { continue }
+        table.triggers = triggers
+        out.push(table)
+    }
+    out
+}
+
+/// The easiest clue a table can roll wins, except that a later medium replaces a hard one.
+priv fn note_clue(mut table: DropTable, line: str) {
+    if line.contains("trail_easycluedrop") {
+        table.clue_tier = .Some(.Easy)
+    } else if line.contains("trail_mediumcluedrop") {
+        if !(table.clue_tier is .Some(.Easy)) { table.clue_tier = .Some(.Medium) }
+    } else if line.contains("trail_hardcluedrop") {
+        if table.clue_tier.is_none() { table.clue_tier = .Some(.Hard) }
+    }
+}
+
+/// An `obj_add` that runs whatever the roll: no variable in it and no `if` in the three lines above.
+priv fn always_drop(p: Patterns, lines: Vec<str>, i: u64) -> Option<AlwaysDrop> {
+    let line = lines[i]
+    if !line.contains("obj_add(npc_coord,") { return .None }
+    let found = p.always.captures(line)?
+    for name in ["$$random", "$$drop", "$$rng"] {
+        if line.contains(name) { return .None }
+    }
+    for above in lines.view_of()[(if i > 3 { i - 3 } else { 0 })..i] {
+        if above.contains("if (") || above.contains("else if") || above.contains("random(") { return .None }
+    }
+    .Some(AlwaysDrop { item: found.text(line, 1)?.trim(), count: wiki.leading_int(found.text(line, 2)?)? })
+}
+
+/// The lines of the branch that starts at `lines[i]`.
+priv fn branch(lines: Vec<str>, i: u64) -> str {
+    let out = lines[i].clone()
+    for j in i + 1..std.num.min(i + BRANCH_LINES, lines.len()) {
+        if lines[j].starts_with("} else if") || lines[j] == "}" { break }
+        out.push("\n")
+        out.push(lines[j])
+    }
+    out
+}
+
+/// Adds what one branch drops. A branch with a members test and an `else` drops one thing on
+/// members worlds and another on free ones.
+priv fn push_branch(p: Patterns, mut table: DropTable, block: str, chance: i64, out_of: i64) {
+    let members_test = "map_members = ^true"
+    let otherwise = "} else {"
+    let .Some((_, members)) = wiki.cut(block, members_test) else {
+        push_items(p, mut table, block, chance, out_of, false)
+        push_shared(p, mut table, block, chance, out_of, false)
+        return
+    }
+    if !block.contains(otherwise) {
+        push_items(p, mut table, block, chance, out_of, true)
+        push_shared(p, mut table, block, chance, out_of, true)
+        return
+    }
+    let (members_only, free) = wiki.cut(members, otherwise) ?? (members.clone(), "")
+    push_items(p, mut table, members_only, chance, out_of, true)
+    push_shared(p, mut table, members_only, chance, out_of, true)
+    push_items(p, mut table, free, chance, out_of, false)
+}
+
+priv fn push_items(p: Patterns, mut table: DropTable, block: str, chance: i64, out_of: i64, members: bool) {
+    for c in p.item.captures_all(block) {
+        let item = (c.text(block, 1) ?? "").trim()
+        if item.starts_with("~") { continue }
+        let count = quantity(p, (c.text(block, 2) ?? "").trim())
+        table.entries.push(Drop { item, count, chance, out_of, members })
+    }
+}
+
+/// Rolls on a table other NPCs share, named with a leading `~`.
+priv fn push_shared(p: Patterns, mut table: DropTable, block: str, chance: i64, out_of: i64, members: bool) {
+    for c in p.shared.captures_all(block) {
+        table.entries.push(Drop { item: "~${c.text(block, 1) ?? ""}", count: "1", chance, out_of, members })
+    }
+}
+
+/// `2-12` for a random range, else the number or the expression as written.
+priv fn quantity(p: Patterns, text: str) -> str {
+    if p.range.captures(text) is .Some(c) { return "${c.text(text, 1) ?? ""}-${c.text(text, 2) ?? ""}" }
+    if wiki.leading_int(text) is .Some(n) { "$n" } else { text.clone() }
+}

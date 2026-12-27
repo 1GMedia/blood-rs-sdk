@@ -1,0 +1,96 @@
+namespace wiki
+
+/// The characters that sort before letters, in the order the root Unicode collation gives them.
+priv const COLLATE_FIRST: str = "\t\n\u{b}\u{c}\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789"
+
+/// Where `b` sorts on its own: 0 for an ignored control character, letters equal in both cases.
+priv fn collate_rank(b: u8) -> u32 {
+    if b >= 'a' && b <= 'z' { return b.to_u32() + 100 }
+    if b >= 'A' && b <= 'Z' { return b.to_u32() + 132 }
+    if b >= 0x80 { return b.to_u32() + 200 }
+    let .Some(at) = COLLATE_FIRST.find_byte_from(0, { c => c == b }) else { return 0 }
+    at.to_u32() + 1
+}
+
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+/// Dictionary order: punctuation, digits, then letters whatever their case, with the lower-case
+/// spelling first among equals. This is the root Unicode collation for ASCII text. Other
+/// characters sort after `z` by code point.
+pub fn collate(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    let tie: Ordering = .Equal
+    while true {
+        while i < a.len() && collate_rank(a.byte(i)) == 0 { i += 1 }
+        while j < b.len() && collate_rank(b.byte(j)) == 0 { j += 1 }
+        if i >= a.len() || j >= b.len() { break }
+        let (x, y) = (a.byte(i), b.byte(j))
+        let by_rank = collate_rank(x).cmp(collate_rank(y))
+        if by_rank != .Equal { return by_rank }
+        if tie == .Equal && is_upper(x) != is_upper(y) { tie = if is_upper(x) { .Greater } else { .Less } }
+        i += 1
+        j += 1
+    }
+    if i < a.len() { return .Greater }
+    if j < b.len() { return .Less }
+    tie
+}
+
+/// The integer `s` starts with, after blanks, or `.None`. Stops at the first other character.
+pub fn leading_int(s: str) -> Option<i64> {
+    let t = s.trim()
+    let i: u64 = 0
+    let negative = t.starts_with("-")
+    if negative || t.starts_with("+") { i = 1 }
+    let from = i
+    let n: i64 = 0
+    while i < t.len() && std.text.is_ascii_digit(t.byte(i)) {
+        // Past 2^53 the exact value no longer matters; stop growing instead of overflowing.
+        if n < 0x20_0000_0000_0000 { n = n * 10 + (t.byte(i) - '0').to_i64() }
+        i += 1
+    }
+    if i == from { return .None }
+    .Some(if negative { -n } else { n })
+}
+
+/// Page file names: lower case, apostrophes dropped, every other run of punctuation a hyphen.
+pub fn slugify(name: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..name.len() {
+        let b = std.text.ascii_lower(name.byte(i))
+        if b == '\'' { continue }
+        if b < 128 && std.text.is_ascii_alnum(b) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            out.push_byte(b)
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+/// `rune_axe` as `Rune Axe`.
+pub fn prettify(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let inside = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' { b = ' ' }
+        let word = std.text.is_ascii_alnum(b)
+        out.push_byte(if word && !inside { std.text.ascii_upper(b) } else { b })
+        inside = word
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+/// The part of `s` before `sep` and the part after it.
+pub fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) ?? return .None
+    .Some((s[0..at].clone(), s[at + sep.len()..].clone()))
+}
+
+/// The first non-empty of `a` and `b`.
+pub fn or_text(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }

@@ -1,0 +1,172 @@
+namespace rscache
+
+pub const DB_INDEXED: i32 = 1
+pub const DB_REQUIRED: i32 = 2
+pub const DB_LIST: i32 = 4
+pub const DB_CLIENTSIDE: i32 = 8
+
+/// The shape of a table: its columns, each one value or a tuple of them.
+@derive(Show)
+pub struct DbTableType {
+    pub id: i32
+    pub debugname: str = ""
+    pub columns: Vec<DbColumn> = []
+}
+
+@derive(Show)
+pub struct DbColumn {
+    pub name: str = ""
+    /// The type of each member of the tuple.
+    pub types: Vec<i32> = []
+    /// What a row without this column holds, when the config says.
+    pub defaults: Option<Vec<Value>> = .None
+    /// A set of the `DB_*` flags.
+    pub props: i32 = 0
+}
+
+/// Grows `columns` until it has an entry `i`.
+priv fn reach(mut columns: Vec<DbColumn>, i: i32) -> u64 {
+    while columns.len() <= i.to_u64() { columns.push(DbColumn {}) }
+    i.to_u64()
+}
+
+impl Config for DbTableType {
+    fn kind(c: Self) -> str { "dbtable" }
+    fn blank(id: i32) -> Self { DbTableType { id } }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool {
+        match code {
+            1 => {
+                let count = dat.g1()
+                if count > 0 { let _ = reach(mut c.columns, count - 1) }
+                let setting = dat.g1()
+                while setting != 255 && !dat.overrun {
+                    let i = reach(mut c.columns, setting & 0x7f)
+                    c.columns[i].types = [dat.g1() for _ in 0..dat.g1()]
+                    if setting & 0x80 != 0 { c.columns[i].defaults = .Some(read_fields(mut dat, c.columns[i].types)) }
+                    setting = dat.g1()
+                }
+            }
+            250 => c.debugname = dat.gjstr()
+            251 => for n in 0..dat.g1() {
+                let i = reach(mut c.columns, n)
+                c.columns[i].name = dat.gjstr()
+            }
+            252 => for n in 0..dat.g1() {
+                let i = reach(mut c.columns, n)
+                c.columns[i].props = dat.g1()
+            }
+            _ => return false
+        }
+        true
+    }
+    fn script_name(c: Self) -> str { c.debugname.clone() }
+}
+
+/// A one-byte count of tuples, then their members in order.
+priv fn read_fields(mut dat: rsio.Packet, types: Vec<i32>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for _ in 0..dat.g1() {
+        for t in types { out.push(read_value(mut dat, t)) }
+    }
+    out
+}
+
+/// What a row without `column` holds.
+pub fn DbTableType.default_of(t: DbTableType, column: i32) -> Vec<Value> {
+    if column < 0 { return [] }
+    let .Some(col) = t.columns.get_view(column.to_u64()) else { return [] }
+    if col.defaults is .Some(d) { return d.clone() }
+    [rscache.var_type.default_value(ty) for ty in col.types]
+}
+
+/// One row of a table.
+@derive(Show)
+pub struct DbRowType {
+    pub id: i32
+    pub debugname: str = ""
+    pub table: i32 = 0
+    pub cells: Vec<DbCell> = []
+}
+
+/// A row's column: any number of tuples, end to end.
+@derive(Show)
+pub struct DbCell {
+    pub types: Vec<i32> = []
+    pub values: Vec<Value> = []
+}
+
+impl Config for DbRowType {
+    fn kind(c: Self) -> str { "dbrow" }
+    fn blank(id: i32) -> Self { DbRowType { id } }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool {
+        match code {
+            3 => {
+                let count = dat.g1()
+                c.cells = [DbCell {} for _ in 0..count]
+                let column = dat.g1()
+                while column != 255 && !dat.overrun {
+                    while c.cells.len() <= column.to_u64() { c.cells.push(DbCell {}) }
+                    let types = [dat.g1() for _ in 0..dat.g1()]
+                    let values = read_fields(mut dat, types)
+                    c.cells[column.to_u64()] = DbCell { types, values }
+                    column = dat.g1()
+                }
+            }
+            4 => c.table = dat.g2()
+            250 => c.debugname = dat.gjstr()
+            _ => return false
+        }
+        true
+    }
+    fn script_name(c: Self) -> str { c.debugname.clone() }
+}
+
+/// The tuple at `index` in `column`, or the table's default when the row has none there.
+pub fn DbRowType.read(r: DbRowType, tables: Configs<DbTableType>, column: i32, index: i32) -> Vec<Value> {
+    if column >= 0 && index >= 0 && r.cells.get_view(column.to_u64()) is .Some(cell) {
+        let size = cell.types.len()
+        let from = index.to_u64() * size
+        if size > 0 && from < cell.values.len() {
+            return cell.values.slice(from, std.num.min(from + size, cell.values.len()))
+        }
+    }
+    if tables.get(r.table) is .Some(t) { t.default_of(column) } else { [] }
+}
+
+/// Which rows hold a value, for every indexed column.
+pub struct DbIndex {
+    priv rows: Map<i32, Map<Value, Vec<i32>>>
+}
+
+/// A column's number in scripts: the table, the column and the tuple member.
+pub fn pack_column(table: i32, column: i32, member: i32) -> i32 {
+    ((table & 0xffff) << 12) | ((column & 0x7f) << 4) | (member & 0xf)
+}
+
+pub fn DbIndex.new(tables: Configs<DbTableType>, rows: Configs<DbRowType>) -> DbIndex {
+    let index = DbIndex { rows: Map.new() }
+    for row in rows.all {
+        let .Some(table) = tables.get(row.table) else { continue }
+        for column in 0..std.num.min(row.cells.len(), table.columns.len()) {
+            if table.columns[column].props & DB_INDEXED == 0 { continue }
+            let size = row.cells[column].types.len()
+            for i in 0..row.cells[column].values.len() {
+                let member = if size > 1 { i % size } else { 0 }
+                let packed = rscache.pack_column(table.id, column.to_i32(), member.to_i32())
+                let at = index.rows.ensure(packed, Map.new())
+                let value = row.cells[column].values[i].clone()
+                index.rows.with_value_mut(at) { mut ids => ids.push_entry(value.clone(), row.id) }
+            }
+        }
+    }
+    index
+}
+
+/// The rows whose column holds `value`, in id order. `.None` when the column is not indexed.
+///
+/// The low four bits of `packed` are 0 for the whole column or a tuple member counted from 1.
+pub fn DbIndex.find(index: DbIndex, value: Value, packed: i32) -> Option<Vec<i32>> {
+    let key = if packed & 0xf == 0 { packed } else { packed - 1 }
+    let .Some(ids) = index.rows.get_view(key) else { return .None }
+    .Some(ids.get_cloned(value) ?? [])
+}

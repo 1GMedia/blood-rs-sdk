@@ -1,0 +1,149 @@
+namespace rscache
+
+/// How long each jingle and song in the client cache plays, in milliseconds.
+pub struct MidiLengths {
+    priv ms: Vec<i32> = []
+    /// The ids whose file is missing or unreadable.
+    pub bad: Vec<i32> = []
+}
+
+/// Reads archive 3 of the client cache.
+pub fn MidiLengths.load(cache: rsio.FileStream) -> MidiLengths {
+    let out = MidiLengths {}
+    for i in 0..cache.count(3) {
+        let bytes = cache.read_unpacked(3, i) ?? []
+        let length = midi_length(bytes) ?? 0
+        if length == 0 { out.bad.push(i.to_i32()) }
+        out.ms.push(length)
+    }
+    out
+}
+
+/// The length of `id` in milliseconds, or 0.
+pub fn MidiLengths.get(m: MidiLengths, id: i32) -> i32 {
+    if id < 0 { 0 } else { m.ms.get_cloned(id.to_u64()) ?? 0 }
+}
+
+/// The game ticks a script waits for `id` to finish.
+pub fn MidiLengths.ticks(m: MidiLengths, id: i32) -> i32 { (m.get(id).to_i64() + 599).to_i32() / 600 + 1 }
+
+@derive(Copy)
+priv struct Tempo {
+    tick: u64
+    /// Microseconds in a quarter note.
+    tempo: u64
+}
+
+/// How long a MIDI file plays in milliseconds. `.None` when it is not one.
+pub fn midi_length(src: [u8]) -> Option<i32> {
+    let .Some(body) = unwrap_riff(src) else { return .None }
+    let p = rsio.Packet.from_vec(move body)
+    if p.gdata(4) != b"MThd" { return .None }
+    let head_size = p.g4().to_u64()
+    if head_size < 6 || head_size > p.available() { return .None }
+    let head_end = p.pos + head_size
+    let format = p.g2()
+    let tracks = p.g2()
+    let division = p.g2()
+    p.pos = head_end
+    if format > 2 || tracks == 0 { return .None }
+    let last: u64 = 0
+    let tempos: Vec<Tempo> = []
+    for _ in 0..tracks {
+        if p.gdata(4) != b"MTrk" { return .None }
+        let size = p.g4().to_u64()
+        let track = rsio.Packet.from_vec(p.gdata(size))
+        if p.overrun { return .None }
+        let .Some(tick) = read_track(mut track, mut tempos) else { return .None }
+        last = std.num.max(last, tick)
+    }
+    if division & 0x8000 != 0 {
+        let rate = (0x100 - ((division >> 8) & 0xff)) * (division & 0xff)
+        return .Some(if rate > 0 { round(last.to_f64() / rate.to_f64() * 1000.0) } else { 0 })
+    }
+    let per_beat = if division == 0 { 1.0 } else { division.to_f64() }
+    tempos.sort_by { a, b => a.tick.cmp(b.tick) }
+    let tempo: u64 = 500000
+    let from: u64 = 0
+    let us = 0.0f64
+    for t in tempos {
+        us += (t.tick - from).to_f64() * tempo.to_f64() / per_beat
+        tempo = t.tempo
+        from = t.tick
+    }
+    if last > from { us += (last - from).to_f64() * tempo.to_f64() / per_beat }
+    .Some(round(us / 1000.0))
+}
+
+priv fn round(x: f64) -> i32 { (x + 0.5).to_i32() }
+
+/// Notes the tempo changes in a track, and returns the tick it ends on.
+priv fn read_track(mut p: rsio.Packet, mut tempos: Vec<Tempo>) -> Option<u64> {
+    let tick: u64 = 0
+    let running: i32 = 0
+    while p.available() > 0 {
+        let .Some(delta) = read_var_len(mut p) else { return .None }
+        tick += delta
+        if p.available() == 0 { break }
+        let status = p.peek()
+        if status < 0x80 {
+            if running == 0 { return .None }
+            status = running
+        } else {
+            p.skip(1)
+            if status < 0xf0 { running = status }
+        }
+        if status == 0xff {
+            if p.available() == 0 { return .None }
+            let kind = p.g1()
+            let .Some(size) = read_var_len(mut p) else { return .None }
+            if size > p.available() { return .None }
+            if kind == 0x51 && size == 3 { tempos.push(Tempo { tick, tempo: p.g3().to_u64() }) } else { p.skip(size) }
+            if kind == 0x2f { break }
+            continue
+        }
+        let size: u64 = match status {
+            0xf0 | 0xf7 => {
+                let .Some(n) = read_var_len(mut p) else { return .None }
+                n
+            }
+            0xf1 | 0xf3 => 1
+            0xf2 => 2
+            _ if status > 0xf0 => 0
+            _ => if status & 0xe0 == 0xc0 { 1 } else { 2 }
+        }
+        if size > p.available() { return .None }
+        p.skip(size)
+    }
+    .Some(tick)
+}
+
+/// A MIDI variable-length number: up to four bytes, seven bits each.
+priv fn read_var_len(mut p: rsio.Packet) -> Option<u64> {
+    let value: u64 = 0
+    for _ in 0..4 {
+        if p.available() == 0 { return .None }
+        let b = p.g1().to_u64()
+        value = value << 7 | (b & 0x7f)
+        if b & 0x80 == 0 { return .Some(value) }
+    }
+    .None
+}
+
+/// The MIDI file in `src`. Some of the game's jingles are wrapped in a RIFF container.
+priv fn unwrap_riff(src: [u8]) -> Option<Vec<u8>> {
+    let whole: Vec<u8> = []
+    whole.push_bytes(src)
+    if src.len() < 12 || src[..4] != b"RIFF" { return .Some(move whole) }
+    if src[8..12] != b"RMID" { return .None }
+    let at: u64 = 12
+    while at + 8 <= src.len() {
+        let size = std.bytes.load_u32_le(src, at + 4).to_u64()
+        let is_data = src[at..at + 4] == b"data"
+        at += 8
+        if at + size > src.len() { return .None }
+        if is_data { return .Some(whole.slice(at, at + size)) }
+        at += size + size % 2
+    }
+    .None
+}

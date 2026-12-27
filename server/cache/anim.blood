@@ -1,0 +1,193 @@
+namespace rscache
+
+/// What a base does with the vertices or faces of a label: rotate about a point, move, and so on.
+pub const ANIM_BASE: i32 = 0
+pub const ANIM_TRANSLATE: i32 = 1
+pub const ANIM_ROTATE: i32 = 2
+pub const ANIM_SCALE: i32 = 3
+pub const ANIM_ALPHA: i32 = 5
+
+/// The groups of labels an animation moves together, shared by its frames.
+pub struct AnimBase {
+    pub types: Vec<i32>
+    pub labels: Vec<Vec<i32>>
+}
+
+pub fn AnimBase.parse(mut dat: rsio.Packet) -> AnimBase {
+    let count = dat.g1()
+    let types = [dat.g1() for _ in 0..count]
+    let labels = [[dat.g1() for _ in 0..dat.g1()] for _ in 0..count]
+    AnimBase { types, labels }
+}
+
+/// One pose.
+pub struct AnimFrame {
+    /// Client ticks to hold it, unless the sequence says otherwise.
+    pub delay: i32
+    /// Its place in `AnimFrames.bases`.
+    pub base: u64
+    pub moves: Vec<AnimMove>
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimMove {
+    pub group: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+/// Every animation frame in the client cache, by id.
+pub struct AnimFrames {
+    pub bases: Vec<AnimBase> = []
+    pub frames: Map<i32, AnimFrame> = Map.new()
+    /// Frame ids in the order they were read.
+    pub order: Vec<i32> = []
+}
+
+/// Reads archive 2 of the client cache.
+pub fn AnimFrames.load(cache: rsio.FileStream) -> AnimFrames fails { CacheError } {
+    let out = AnimFrames {}
+    for i in 0..cache.count(2) {
+        if cache.read_unpacked(2, i) is .Some(bytes) { out.unpack(bytes)? }
+    }
+    out
+}
+
+/// Adds the frames of one file: four interleaved streams, then their base, then the stream sizes.
+pub fn AnimFrames.unpack(mut a: AnimFrames, src: [u8]) fails { CacheError } {
+    let head = rsio.Packet.of(src)
+    if src.len() < 8 { fail CacheError.Truncated { kind: "anim" } }
+    head.pos = src.len() - 8
+    let head_size = head.g2().to_u64() + 2
+    let flags_size = head.g2().to_u64()
+    let values_size = head.g2().to_u64()
+    let delays_size = head.g2().to_u64()
+    let flags = rsio.Packet.of(src)
+    flags.skip(head_size)
+    let values = rsio.Packet.of(src)
+    values.skip(head_size + flags_size)
+    let delays = rsio.Packet.of(src)
+    delays.skip(head_size + flags_size + values_size)
+    let tail = rsio.Packet.of(src)
+    tail.skip(head_size + flags_size + values_size + delays_size)
+    let base = AnimBase.parse(mut tail)
+    head.pos = 0
+    for _ in 0..head.g2() {
+        let id = head.g2()
+        let delay = delays.g1()
+        let moves = read_moves(head.g1(), base.types, mut flags, mut values)
+        a.order.push(id)
+        a.frames.insert(id, AnimFrame { delay, base: a.bases.len(), moves })
+    }
+    if head.overrun || flags.overrun || values.overrun || delays.overrun || tail.overrun { fail CacheError.Truncated { kind: "anim" } }
+    a.bases.push(move base)
+}
+
+priv fn read_moves(groups: i32, types: Vec<i32>, mut flags: rsio.Packet, mut values: rsio.Packet) -> Vec<AnimMove> {
+    let out: Vec<AnimMove> = []
+    let last: i32 = -1
+    for group in 0..groups {
+        let set = flags.g1()
+        if set == 0 { continue }
+        let kind = types.get_cloned(group.to_u64()) ?? -1
+        if kind != ANIM_BASE {
+            // A move happens about the nearest point before it that no earlier move used.
+            let at = group - 1
+            while at > last && (types.get_cloned(at.to_u64()) ?? -1) != ANIM_BASE { at -= 1 }
+            if at > last { out.push(AnimMove { group: at, x: 0, y: 0, z: 0 }) }
+        }
+        let rest: i32 = if kind == ANIM_SCALE { 128 } else { 0 }
+        out.push(AnimMove {
+            group
+            x: if set & 1 != 0 { values.gsmart_signed() } else { rest }
+            y: if set & 2 != 0 { values.gsmart_signed() } else { rest }
+            z: if set & 4 != 0 { values.gsmart_signed() } else { rest }
+        })
+        last = group
+    }
+    out
+}
+
+/// An animation: frames in order, and what it does to the player playing it.
+@derive(Show)
+pub struct SeqType {
+    pub id: i32
+    pub debugname: str = ""
+    pub frames: Vec<i32> = []
+    /// Second frames blended in by `walkmerge`, or -1.
+    pub iframes: Vec<i32> = []
+    pub delay: Vec<i32> = []
+    pub loops: i32 = -1
+    /// The groups the second animation keeps, ended by 9999999. Empty without one.
+    pub walkmerge: Vec<i32> = []
+    pub reachforward: bool = false
+    pub priority: i32 = 5
+    pub replaceheldleft: i32 = -1
+    pub replaceheldright: i32 = -1
+    pub maxloops: i32 = 99
+    pub preanim_move: i32 = -1
+    pub postanim_move: i32 = -1
+    pub duplicatebehaviour: i32 = 0
+    /// The sum of its delays, in client ticks.
+    pub duration: i32 = 0
+}
+
+impl Config for SeqType {
+    fn kind(c: Self) -> str { "seq" }
+    fn blank(id: i32) -> Self { SeqType { id } }
+    fn decode(mut c: Self, code: i32, mut dat: rsio.Packet) -> bool {
+        match code {
+            1 => {
+                c.frames.clear()
+                c.iframes.clear()
+                c.delay.clear()
+                for _ in 0..dat.g1() {
+                    c.frames.push(dat.g2())
+                    c.iframes.push(read_id(mut dat))
+                    c.delay.push(dat.g2())
+                }
+            }
+            2 => c.loops = dat.g2()
+            3 => {
+                c.walkmerge = [dat.g1() for _ in 0..dat.g1()]
+                c.walkmerge.push(9999999)
+            }
+            4 => c.reachforward = true
+            5 => c.priority = dat.g1()
+            6 => c.replaceheldleft = dat.g2()
+            7 => c.replaceheldright = dat.g2()
+            8 => c.maxloops = dat.g1()
+            9 => c.preanim_move = dat.g1()
+            10 => c.postanim_move = dat.g1()
+            11 => c.duplicatebehaviour = dat.g1()
+            250 => c.debugname = dat.gjstr()
+            _ => return false
+        }
+        true
+    }
+    fn finish(mut c: Self) {
+        let stand = if c.walkmerge.is_empty() { 0 } else { 2 }
+        if c.preanim_move == -1 { c.preanim_move = stand }
+        if c.postanim_move == -1 { c.postanim_move = stand }
+    }
+    fn script_name(c: Self) -> str { c.debugname.clone() }
+}
+
+/// Fills in the delays the sequences leave to their frames, and each sequence's duration.
+pub fn finish_seqs(mut seqs: Configs<SeqType>, frames: AnimFrames) {
+    for s in mut seqs.all {
+        if s.frames.is_empty() {
+            s.frames = [-1]
+            s.iframes = [-1]
+            s.delay = [-1]
+            continue
+        }
+        s.duration = 0
+        for i in 0..s.delay.len() {
+            if s.delay[i] == 0 && frames.frames.get_view(s.frames[i]) is .Some(f) { s.delay[i] = f.delay }
+            if s.delay[i] == 0 { s.delay[i] = 1 }
+            s.duration += s.delay[i]
+        }
+    }
+}
