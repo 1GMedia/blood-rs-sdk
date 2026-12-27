@@ -1,0 +1,86 @@
+namespace engine
+
+/// What a Prometheus server may collect about the world.
+pub struct Metrics {
+    pub players: i64 = 0
+    pub npcs: i64 = 0
+    pub cycle: Histogram
+    pub world: Histogram
+    pub client_in: Histogram
+    pub client_out: Histogram
+    pub npc: Histogram
+    pub player: Histogram
+    pub zone: Histogram
+    pub login: Histogram
+    pub logout: Histogram
+    pub bytes_in: i64 = 0
+    pub bytes_out: i64 = 0
+    pub session_events: i64 = 0
+}
+
+/// How many durations fell below each of some limits, in milliseconds.
+pub struct Histogram {
+    priv limits: Vec<i64>
+    priv counts: Vec<u64>
+    priv sum: i64 = 0
+    priv count: u64 = 0
+}
+
+pub fn Histogram.new(move limits: Vec<i64>) -> Histogram { Histogram { counts: Vec.filled(limits.len(), 0), limits } }
+
+pub fn Histogram.observe(mut h: Histogram, ms: i64) {
+    h.sum += ms
+    h.count += 1
+    for i in 0..h.limits.len() { if ms <= h.limits[i] { h.counts[i] += 1 } }
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics {
+        cycle: Histogram.new([10, 20, 30, 50, 80, 100, 150, 200, 250, 300, 400, 450, 550, 600, 800, 1000])
+        world: Histogram.new([10, 20, 30, 40, 50, 100])
+        client_in: Histogram.new([10, 30, 50, 100, 200, 300, 400])
+        client_out: Histogram.new([10, 30, 50, 100, 200, 300, 400])
+        npc: Histogram.new([10, 20, 30, 40, 50, 100])
+        player: Histogram.new([10, 20, 30, 40, 50, 100])
+        zone: Histogram.new([10, 20, 30, 40, 50, 100])
+        login: Histogram.new([10, 30, 50, 100])
+        logout: Histogram.new([10, 30, 50, 100])
+    }
+}
+
+/// The metrics in the Prometheus text format.
+pub fn Metrics.text(m: Metrics) -> str {
+    let o = std.bytes.Bytes.new()
+    put_number(mut o, "active_players", "gauge", "Active player count.", m.players)
+    put_number(mut o, "active_npcs", "gauge", "Active NPC count.", m.npcs)
+    put_histogram(mut o, "cycle_ms", "Overall", m.cycle)
+    put_histogram(mut o, "cycle_world_ms", "World (not overall)", m.world)
+    put_histogram(mut o, "cycle_client_in_ms", "Client In", m.client_in)
+    put_histogram(mut o, "cycle_client_out_ms", "Client Out", m.client_out)
+    put_histogram(mut o, "cycle_npc_ms", "NPC", m.npc)
+    put_histogram(mut o, "cycle_player_ms", "Player", m.player)
+    put_histogram(mut o, "cycle_zone_ms", "Zone", m.zone)
+    put_histogram(mut o, "cycle_login_ms", "Login", m.login)
+    put_histogram(mut o, "cycle_logout_ms", "Logout", m.logout)
+    put_number(mut o, "cycle_bandwidth_in_bytes", "counter", "Total incoming bandwidth in bytes.", m.bytes_in)
+    put_number(mut o, "cycle_bandwidth_out_bytes", "counter", "Total outgoing bandwidth in bytes.", m.bytes_out)
+    put_number(mut o, "session_events_published", "counter", "Total number of session events published.", m.session_events)
+    std.text.from_utf8_lossy(o.view_of())
+}
+
+priv fn put_head(mut o: std.bytes.Bytes, name: str, kind: str, help: str) {
+    if o.len() > 0 { o.push_byte('\n') }
+    o.push_str("# HELP lostcity_$name $help\n# TYPE lostcity_$name $kind\n")
+}
+
+priv fn put_number(mut o: std.bytes.Bytes, name: str, kind: str, help: str, value: i64) {
+    put_head(mut o, name, kind, help)
+    o.push_str("lostcity_$name $value\n")
+}
+
+priv fn put_histogram(mut o: std.bytes.Bytes, name: str, what: str, h: Histogram) {
+    put_head(mut o, name, "histogram", "$what processing duration in milliseconds.")
+    for i in 0..h.limits.len() { o.push_str("lostcity_${name}_bucket{le=\"${h.limits[i]}\"} ${h.counts[i]}\n") }
+    o.push_str("lostcity_${name}_bucket{le=\"+Inf\"} ${h.count}\n")
+    o.push_str("lostcity_${name}_sum ${h.sum}\nlostcity_${name}_count ${h.count}\n")
+}

@@ -1,0 +1,28 @@
+namespace engine
+
+/// The world's random numbers. Players see many raw rolls, so a generator that could be worked out
+/// from them would let players foretell drops: every number comes from the operating system.
+pub struct Dice { priv pool: Vec<u8> }
+
+priv const POOL_BYTES: u64 = 16384
+
+pub fn Dice.new() -> Dice { Dice { pool: [] } }
+
+/// A number from 0 up to but not 1, with 53 random bits.
+pub fn Dice.unit(mut d: Dice) -> f64 needs { std.sys.Random } {
+    if d.pool.len() < 8 {
+        // A world without randomness would be a wrong one, so there is nothing to fall back to.
+        let fresh = (try std.sys.Random.bytes(POOL_BYTES)).ok()
+        assert fresh.is_some()
+        d.pool = fresh ?? []
+    }
+    let bits = 0u64
+    for _ in 0..8 { bits = (bits << 8) | (d.pool.pop() ?? 0).to_u64() }
+    (bits >> 11).to_f64() / 9007199254740992.0
+}
+
+/// A number from 0 up to but not `sides`. 0 when `sides` is not positive.
+pub fn Dice.below(mut d: Dice, sides: i32) -> i32 needs { std.sys.Random } {
+    if sides <= 0 { return 0 }
+    std.f64.to_i32(d.unit() * sides.to_f64())
+}
