@@ -57,6 +57,7 @@ pub struct World {
     pub ground: Ground
     pub infos: Infos
     pub finder: routefinder.PathFinder
+    pub dice: Dice
     /// The players in the world by slot, in eight groups by address. This is the order of their turns.
     pub turns: Vec<Vec<u64>>
     /// The players that join at the end of this tick.
@@ -93,6 +94,7 @@ pub fn World.new(data: GameData) -> World {
         ground: Ground.new(rules)
         infos: Infos.new()
         finder: routefinder.PathFinder.new()
+        dice: Dice.new()
         turns: [[] for _ in 0..8]
     }
     for kind in data.cache.invs.all { if kind.scope == rscache.SCOPE_SHARED { w.invs.push(Inventory.of(kind)) } }
@@ -170,29 +172,6 @@ pub fn World.shuts_down_soon(w: World) -> bool { w.shutdown_tick != -1 && w.tick
 
 /// Whether a script may have protected access to a player now.
 pub fn World.can_access(w: World, p: u64) -> bool { w.is_shut_down() || !w.players[p].protect && !w.players[p].is_busy() }
-
-/// What a target covers, and on which level. None when it is gone.
-pub fn World.place_of(w: World, t: Target) -> Option<(Footprint, i32)> {
-    match t {
-        .None => .None
-        .Player(r) => {
-            let mob = w.players[w.player(r)?].mob
-            .Some((mob.footprint(), mob.at.level))
-        }
-        .Npc(r) => {
-            let mob = w.npcs[w.npc(r)?].mob
-            .Some((mob.footprint(), mob.at.level))
-        }
-        .Loc(key) => {
-            let loc = w.ground.loc(key)?
-            .Some((Footprint { x: loc.at.x, z: loc.at.z, width: loc.width, length: loc.length }, loc.at.level))
-        }
-        .Obj(key) => {
-            let at = w.ground.obj(key)?.at
-            .Some((Footprint { x: at.x, z: at.z }, at.level))
-        }
-    }
-}
 
 /// Sends a message to a player's client, if it has one.
 pub fn Player.write(mut p: Player, message: ServerMessage) {
