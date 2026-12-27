@@ -1,0 +1,302 @@
+namespace previews
+
+/// A made-up offer: slot, item, side, quantity, price, how much was traded, and its state.
+priv const OFFERS: [(i64, str, str, i64, i64, i64, str); 4] = [
+    (0, "ashes", "buy", 1000, 3, 400, "cancelled"),
+    (1, "rune_sword", "sell", 1, 554, 1, "completed"),
+    (2, "eye_of_newt", "buy", 498, 5, 0, "open"),
+    (3, "bucket_water", "sell", 200, 31, 80, "open"),
+]
+priv const OWNER: str = "gepreview"
+priv const KEYS_IN: [i32; 4] = [1, 2, 3, 4]
+priv const KEYS_OUT: [i32; 4] = [5, 6, 7, 8]
+
+/// Players at the exchange: the world they are in, and the client of the one whose turn it is.
+pub struct Desk {
+    d: engine.GameData
+    w: engine.World
+    p: u64 = 0
+    c: client.Client
+    /// The clients of the others, by the player's place in the world.
+    others: Map<u64, client.Client> = Map.new()
+    files: Files
+    pictures: Vec<Picture> = []
+}
+
+/// An empty desk. `engine_dir` is the engine's directory.
+pub fn Desk.new(engine_dir: str) -> Desk needs { std.sys.Fs, std.sys.Stdio } fails { BadFiles, engine.LoadFault } {
+    let config = engine.WorldConfig {}
+    config.build.src_dir = "$engine_dir/../content"
+    let d = engine.GameData.load(config, "$engine_dir/data/pack", engine.Scripts.new())?
+    let w = engine.World.new(d)
+    Desk { d, w, c: client.Client.new(client.Setup {}, 0), files: Files.open("$engine_dir/data/pack")? }
+}
+
+/// Puts a new player next to the exchange's table and makes it their turn.
+pub fn Desk.join(mut s: Desk, name: str) -> u64 needs { std.sys.Fs } fails { BadFiles } {
+    let p: u64 = s.others.len() + if s.p == 0 { 1 } else { 2 }
+    let at = engine.Coord { level: 0, x: 3181, z: 3443 }
+    let me = engine.Player.restore(s.d.cache, name, accounts.SavedPlayer.fresh())
+    me.mob.at = at
+    me.mob.active = true
+    me.safe_at = at
+    me.slot = p.to_i32()
+    me.serial = s.w.new_serial()
+    s.w.last_uid += 1
+    me.uid = s.w.last_uid
+    let reader = engine.PacketReader.new()
+    reader.set_cipher(rsio.Isaac.new(KEYS_OUT))
+    me.client = .Some(engine.Client { socket: p, reader, writer: engine.PacketWriter.new(rsio.Isaac.new(KEYS_IN)) })
+    s.w.players[p] = move me
+    s.w.uids.insert(s.w.last_uid, s.w.player_ref(p))
+    s.w.turns[0].push(p)
+
+    let c = client.Client.new(client.Setup {}, 7)
+    c.ingame = true
+    c.in_key = rsio.Isaac.new(KEYS_IN)
+    c.out_key = rsio.Isaac.new(KEYS_OUT)
+    c.ui = client.Components.read(s.files.jag("interface")?, rsio.Jagfile.new())
+    let title = s.files.jag("title")?
+    for font in ["p11_full", "p12_full", "b12_full", "q8_full"] {
+        c.fonts.push(client.Font.read(title, font, font == "q8_full") catch { _ => fail BadFiles { why: "the title archive has no font $font" } })
+    }
+    c.cast.lib = s.files.library(mut c.cast.random)?
+    c.r.load_textures(s.files.jag("textures")?)
+    c.r.set_brightness(0.8)
+    c.r.low_detail = false
+    let before = std.mem.replace(mut s.c, move c)
+    if s.p != 0 { s.others.insert(s.p, move before) }
+    s.p = p
+    p
+}
+
+/// Makes it another player's turn.
+pub fn Desk.turn(mut s: Desk, p: u64) {
+    if p == s.p { return }
+    let .Some(c) = s.others.remove(p) else { return }
+    let before = std.mem.replace(mut s.c, move c)
+    s.others.insert(s.p, move before)
+    s.p = p
+}
+
+pub fn Desk.com(s: Desk, name: str) -> i32 {
+    let id = s.d.cache.components.id_of(name)
+    assert id != -1
+    id
+}
+
+priv fn Desk.button(s: Desk, name: str) -> i32 { s.com("grand_exchange:$name") }
+
+/// Takes both sides' messages to the other until neither has any left. The server ends each turn as it
+/// ends a tick: with the windows that opened and the inventories that changed.
+pub fn Desk.talk(mut s: Desk) needs { engine.ScriptServices, webhost.Browser } {
+    loop {
+        s.w.players[s.p].send_interfaces()
+        s.w.update_invs(s.d, s.p)
+        for v in mut s.w.players[s.p].invs { v.end_tick() }
+        let .Some(held) = s.w.players[s.p].client.take() else { return }
+        let link = move held
+        let told = std.mem.take(mut link.out)
+        let said = s.c.out.written().to_vec()
+        s.c.out = rsio.Packet.new()
+        let wishes: Vec<engine.ClientMessage> = []
+        let at: u64 = 0
+        loop {
+            let news: engine.Incoming = link.reader.next({ n =>
+                if at + n > said.len() { .None } else {
+                    at += n
+                    .Some(said[at - n..at].to_vec())
+                }
+            })
+            match move news {
+                .Packet { opcode, body } => { if engine.ClientMessage.decode(opcode, move body) is .Some(m) { wishes.push(m) } }
+                .Waiting => break
+                .Broken => { assert false }
+            }
+        }
+        s.w.players[s.p].client = .Some(move link)
+
+        s.c.stream.receive(told)
+        while s.c.read_packet() {}
+        // An update for a component the client does not have asks the player to reload the page.
+        assert !s.c.warned_reload
+        for m in wishes { assert s.w.handle(s.d, s.p, m) }
+        if told.is_empty() && wishes.is_empty() { return }
+    }
+}
+
+/// Clicks a button of the exchange wherever it is.
+priv fn Desk.press(mut s: Desk, name: str) needs { engine.ScriptServices, webhost.Browser } {
+    let com = s.button(name)
+    assert s.w.handle(s.d, s.p, .IfButton { com })
+    s.talk()
+}
+
+/// Clears the search and types `query` and Enter.
+priv fn Desk.search(mut s: Desk, query: str) needs { engine.ScriptServices, webhost.Browser } {
+    s.c.sync_market()
+    assert s.c.click_market(s.button("search_clear"))
+    s.talk()
+    for i in 0..query.len() { s.c.shell.keys.push(query.byte(i).to_i32()) }
+    s.c.shell.keys.push(13)
+    assert s.c.typing_turn()
+    s.talk()
+    s.c.sync_market()
+}
+
+/// Puts the mouse at a place on the screen, and returns what a click there would do.
+priv fn Desk.point(mut s: Desk, x: i32, y: i32) -> client.Entry {
+    s.c.shell.mouse_x = x
+    s.c.shell.mouse_y = y
+    s.c.build_menu()
+    s.c.menu.entries[s.c.menu.entries.len() - 1].clone()
+}
+
+/// The same for a place in the main window.
+priv fn Desk.point_in(mut s: Desk, x: i32, y: i32) -> i32 { s.point(x + 4, y + 4).c }
+
+priv fn Desk.text(s: Desk, name: str) -> str { s.c.ui.all.at(s.button(name)).text.clone() }
+
+priv fn Desk.is_hidden(s: Desk, name: str) -> bool { s.c.ui.all.at(s.button(name)).hide }
+
+/// Draws the exchange, with the backpack beside it when `side` is set, and nothing under the mouse.
+priv fn Desk.draw(mut s: Desk, name: str, side: bool = false) {
+    let main = s.com("grand_exchange")
+    let bag = s.com("grand_exchange_side")
+    let _ = s.point(0, 0)
+    s.c.picked_area = 0
+    loop {
+        let to = client.Canvas.new(if side { 730 } else { 512 }, 334)
+        s.c.r.swap(mut to)
+        s.c.r.centre()
+        s.c.draw_interface(main, 0, 0, 0)
+        if side { s.c.draw_interface(bag, 530, 0, 0) }
+        s.c.r.swap(mut to)
+        if !s.files.supply(mut s.c.cast.lib) {
+            s.pictures.push(Picture { name: name.clone(), image: move to })
+            return
+        }
+    }
+}
+
+pub fn Desk.give(mut s: Desk, obj: i32, count: i32) fails { engine.ScriptFault } {
+    assert s.w.inv_add(s.d, s.p, s.d.cache.inv, obj, count)? == count
+}
+
+/// How many of an item a player has in the backpack.
+pub fn Desk.holds(mut s: Desk, p: u64, obj: i32) -> i32 {
+    let .Some(at) = s.w.find_inv(s.d, p, s.d.cache.inv) else { return 0 }
+    s.w.inv_at(p, at).count(obj)
+}
+
+pub fn Desk.obj(s: Desk, name: str) -> i32 {
+    let id = s.d.cache.objs.id_of(name)
+    assert id != -1
+    id
+}
+
+/// Writes the made-up offers to the ledger, which nothing else has open.
+priv fn Desk.make_offers(s: Desk, ledger: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let store = accounts.MarketStore.open(ledger)?
+    defer accounts.MarketStore.close(move store)
+    for (slot, name, side, quantity, price, filled, state) in OFFERS {
+        let left = quantity - filled
+        let gross = filled * price
+        let sells = side == "sell"
+        let tax = if sells { gross / 20 } else { 0 }
+        let coins = if sells { gross - tax } else if state == "cancelled" { left * price } else { 0 }
+        accounts.db_script(mut store.db, "INSERT INTO offers(owner,slot,item,side,quantity,price,remaining,filled,state,created,gross,tax,items,coins) VALUES('$OWNER',$slot,${s.obj(name)},'$side',$quantity,$price,${if state == "open" { left } else { 0 }},$filled,'$state',0,$gross,$tax,${if sells { 0 } else { filled }},$coins)")?
+    }
+}
+
+/// Goes through every screen of the exchange with made-up offers, checks what the mouse and the
+/// keyboard do there, and returns a picture of each. The ledger is only ever in memory.
+pub fn market_pictures(engine_dir: str) -> Vec<Picture>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, webhost.Browser }
+    fails { BadFiles, engine.LoadFault, engine.ScriptFault }
+{
+    let s = Desk.new(engine_dir)?
+    let _ = s.join(OWNER)?
+    let ledger = "/previews/market.sqlite"
+    provide { std.sys.Fs = std.sys.MemFs() } {
+        {
+            let book = engine.ExchangeBook.open(ledger) catch { e => fail BadFiles { why: "the ledger cannot be made: $e" } }
+            defer book.release()
+            provide { engine.ExchangeLedger.Open(book) } {
+                s.w.open_exchange(s.d, s.p, 3180, 3443)
+                s.talk()
+                assert s.c.main_modal == s.com("grand_exchange") && s.c.side_modal == s.com("grand_exchange_side")
+                s.draw("empty")
+            }
+        }
+        s.make_offers(ledger) catch { e => fail BadFiles { why: "the ledger cannot be filled: $e" } }
+        let book = engine.ExchangeBook.open(ledger) catch { e => fail BadFiles { why: "the ledger cannot be made: $e" } }
+        defer book.release()
+        provide { engine.ExchangeLedger.Open(book) } {
+            s.press("home")
+            s.draw("offers")
+            for (slot, name) in [(3i32, "detail"), (0, "detail-cancelled"), (1, "detail-completed"), (2, "detail-buy")] {
+                s.press("home")
+                s.press("slot${slot}_view")
+                s.draw(name)
+            }
+            s.try_buying()
+            s.try_selling()?
+
+            s.press("home")
+            s.press("slot3_view")
+            for (x, name) in [(80i32, "view_collect"), (240, "view_notes"), (410, "view_cancel")] { assert s.point_in(x, 272) == s.button(name) }
+        }
+    }
+    let Desk { pictures, .. } = move s
+    pictures
+}
+
+priv fn Desk.try_buying(mut s: Desk) needs { engine.ScriptServices, webhost.Browser } {
+    s.press("home")
+    s.press("slot4_buy")
+    s.search("rune")
+    s.draw("search")
+    s.search("rscim")
+    s.draw("search-alias")
+
+    // A click on the picture of the first result chooses it.
+    assert s.point_in(38, 138) == s.button("result0_select")
+    s.c.do_entry(s.c.menu.entries.len() - 1)
+    s.talk()
+    assert s.text("offer_name") == "Rune scimitar"
+    // There is no "All" to buy, and where it would be the mouse finds nothing.
+    assert s.is_hidden("offer_sell_quantity")
+    let _ = s.point_in(216, 219)
+    let all = s.button("offer_qty_all")
+    assert !s.c.menu.entries.any({ e => e.c == all })
+    s.draw("search-selected")
+
+    s.c.sync_market()
+    s.press("row6")
+    s.search("unobtainium")
+    s.draw("search-empty")
+}
+
+priv fn Desk.try_selling(mut s: Desk) needs { engine.ScriptServices, webhost.Browser } fails { engine.ScriptFault } {
+    s.press("home")
+    s.give(s.obj("rune_scimitar"), 1)?
+    s.press("slot4_sell")
+    let logs = s.obj("logs")
+    s.give(s.d.items.note_for(logs), 1250)?
+    s.give(logs, 2)?
+    assert s.w.exchange_search(s.d, s.p, "", 0)
+    s.talk()
+    s.draw("sell-inventory", true)
+
+    // A click on noted logs offers them, together with the others.
+    let e = s.point(620, 225)
+    assert e.text == "Sell @lre@Logs" && e.c == s.com("grand_exchange_side:inv")
+    assert e.a == s.d.items.note_for(logs)
+    s.c.do_entry(s.c.menu.entries.len() - 1)
+    s.talk()
+    assert s.text("offer_quantity") == "1,252"
+    assert !s.is_hidden("offer_sell_quantity")
+    assert s.point_in(216, 219) == s.button("offer_qty_all")
+    s.draw("sell-offer", true)
+}

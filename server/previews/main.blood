@@ -1,0 +1,39 @@
+namespace previews
+
+priv const HELP: str = """
+    Draws the grand exchange as the client shows it, and checks what the mouse and the keyboard do
+    there. Run it from server/engine, after `packer build`:
+
+      blood run previews.main [-- FOLDER]
+
+    The pictures go to FOLDER, or to screenshots/grand-exchange in the repository.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, webhost.Browser } {
+        let args = std.os.args()
+        let to = if args.is_empty() { "../../screenshots/grand-exchange" } else { args[0].clone() }
+        if args.len() > 1 || to.starts_with("-") {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        let why = try {
+            let drawn = market_pictures(".")?
+            drawn.append_move(bank_pictures(".")?)
+            save(drawn, to)?
+            std.sys.Stdio.eprintln("The pictures are in $to.")
+            return 0
+        } catch {
+            BadFiles { why } => why
+            engine.LoadFault { why } => why
+            engine.ScriptFault { why } => why
+        }
+        std.sys.Stdio.eprintln("FAILED: $why")
+        1
+    }
+}
+
+priv fn save(all: [Picture], to: str) needs { std.sys.Fs } fails { BadFiles } {
+    std.sys.Fs.make_dir_all(to) catch { e => fail BadFiles { why: "$to cannot be made: $e" } }
+    for p in all { p.write(to) catch { _ => fail BadFiles { why: "${p.name}.png cannot be written to $to" } } }
+}
