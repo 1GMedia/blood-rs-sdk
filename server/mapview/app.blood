@@ -7,6 +7,8 @@ pub struct App {
     priv view: MapView
     priv map_id: i32 = 0
     priv map: Vec<u8> = []
+    /// The map while it is unpacked, one part each turn.
+    priv reader: Option<AtlasReader> = .None
     /// When to ask for the map again, and how many seconds to wait after the next failure.
     priv retry_at: f64 = 0.0
     priv patience: i32 = 5
@@ -94,14 +96,21 @@ pub fn App.tick(mut app: App, now: f64) -> f64 needs { webhost.Browser } {
         }
         .Unpacking => {
             app.done = now
-            let map = std.mem.take(mut app.map)
-            let read: Option<Atlas> = (try Atlas.parse(map)).ok()
-            let .Some(atlas) = move read else {
-                app.retry(now)
-                return 0.0
+            let .Some(taken) = std.mem.replace(mut app.reader, .None) else {
+                let map = std.mem.take(mut app.map)
+                app.reader = (try AtlasReader.open(map)).ok()
+                if app.reader is .None { app.retry(now) }
+                return 1.0
             }
-            app.view = MapView.new(move atlas, webhost.Browser.canvas_width(), webhost.Browser.canvas_height())
-            app.stage = .Ready
+            let reader = move taken
+            match (try reader.step()) {
+                .Ok(true) => app.reader = .Some(move reader)
+                .Ok(false) => {
+                    app.view = MapView.new(reader.finish(), webhost.Browser.canvas_width(), webhost.Browser.canvas_height())
+                    app.stage = .Ready
+                }
+                .Err(_) => app.retry(now)
+            }
             1.0
         }
         .Ready => app.run(now)

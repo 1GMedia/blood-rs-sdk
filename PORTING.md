@@ -161,7 +161,7 @@ reference output. Print reference values from the original code and put them in 
   the caller decides whether two runs sound alike. With the same noise all 1,000 effects match the client.
 - The engine's sound render tool used an older synthesiser that cannot read the current effects. The
   `rsaudio` program uses the client's, so its WAV files hold what players hear.
-- Music plays two seconds ahead of the clock. The original rendered a whole song within seconds and kept
+- Music plays eight seconds ahead of the clock. The original rendered a whole song within seconds and kept
   it. The samples are the same, apart from how much of a song's last notes ring into the next one.
 - The synthesiser stops at 512 notes sounding at once. The original grew without limit.
 - MIDI tracks merge in time order. The original could lose a track whose first message came late; no
@@ -178,6 +178,7 @@ reference output. Print reference values from the original code and put them in 
   the first one. The original answered 404 and drew black. No page of the site asks for either.
 - `web.painter` draws on the thread that answers the request. The original kept a worker for it. The first
   picture still waits for the models to load.
+- `mapview` unpacks the map in parts, one each turn, so no turn holds the page up. The original did it in one.
 - The page at `/mapview` starts `/client/mapview.wasm` through `/client/host.js`. A build puts both in
   `out/standard` of the web client, where `mapview.js` was.
 - `mapview.items` replaces the web client's `test-viewer.ts`. It is a page the web server can offer, with no
@@ -279,6 +280,9 @@ reference output. Print reference values from the original code and put them in 
 - `web` draws `/market` on the server. An item or list is chosen by query (`?item=1511&range=30`), not by
   `#` routes, so old bookmarks open the first list. The page reloads every 30 seconds, shows times in UTC,
   and has no figures that follow the pointer over a chart. `/api/market/*` returns the same data.
+- `web` draws the item icons of `/hiscores/bank`, as it does on the outfit page. The original had each browser
+  fetch all of the game's models, 10 MB, and draw them there.
+- `/viewer/index.html` is sent as a page. The original sent it without a type, and the browser showed nothing.
 - `web` refuses a request head above 8 KiB or 32 header lines with 431, and a path with a badly formed
   escape or `%2F` with 400. The original took larger heads and answered such paths with 404.
 - `web` answers a missing pack file with an empty 500, not Bun's error page.
