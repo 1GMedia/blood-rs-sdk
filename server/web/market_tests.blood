@@ -132,3 +132,15 @@ test "figures are shortened and grouped" {
     assert grouped(.Some(1_234_567.25)) == "1,234,567.3"
     assert grouped(.Some(-1234.0)) == "-1,234"
 }
+
+priv fn hour_candle(hour: i64, volume: i64) -> accounts.MarketCandle {
+    accounts.MarketCandle { time: hour * HOUR_MS, volume: volume, gross: 50 * volume, tax: 0, low: 40, high: 60, vwap: 50.0, trades: 1 }
+}
+
+test "a chart gives the figures of the nearest trade everywhere across it" {
+    let bands = chart_bands([hour_candle(20, 7), hour_candle(60, 1200)], 0, 100 * HOUR_MS)
+    assert bands.split("<rect ").len() == 3
+    assert bands.contains("x=\"0%\" width=\"40%\"") && bands.contains("x=\"40%\" width=\"60%\"")
+    assert bands.contains("<title>1970-01-01 20:00 UTC · VWAP 50 gp · VOL 7</title>")
+    assert bands.contains("<title>1970-01-03 12:00 UTC · VWAP 50 gp · VOL 1,200</title>")
+}
