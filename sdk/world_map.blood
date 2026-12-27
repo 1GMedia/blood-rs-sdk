@@ -1,0 +1,148 @@
+namespace sdk
+
+/// The walls, scenery and doors of the whole game world, for finding ways across it.
+///
+/// Every door counts as open, because a walk opens the doors in its way.
+pub struct WorldMap {
+    priv collision: routefinder.Collision
+    priv finder: routefinder.PathFinder
+    priv doors: std.Map<i64, Door>
+    /// The 8 by 8 zones with anything in them. One without is most likely sea.
+    priv land: std.Map<i64, bool>
+}
+
+@derive(std.Eq, Copy, std.Show)
+pub struct Door {
+    pub level: i32
+    pub x: i32
+    pub z: i32
+    pub shape: i32
+    pub angle: i32
+    pub blocks_sight: bool
+}
+
+@derive(std.Eq, Copy, std.Show)
+pub struct Waypoint {
+    pub x: i32
+    pub z: i32
+    pub level: i32
+}
+
+/// The world map's file isn't what `sdk.fetch_map` writes.
+@derive(std.Eq, std.Show)
+pub struct BadMap {
+    pub why: str
+}
+
+/// The rows of `collision-data.json`.
+@derive(std.Json)
+priv struct MapFile {
+    /// `level, x, z, flags`
+    tiles: Vec<Vec<i64>> = []
+    /// `level, x, z` of a zone's south-west corner
+    zones: Vec<Vec<i64>> = []
+    /// `level, x, z, shape, angle, blocks sight`
+    doors: Vec<Vec<i64>> = []
+}
+
+/// Doors that open from one side only. A walk through one would trap the character, so they count
+/// as walls: the front door of Draynor Manor and three in the cellar of Melzar's Maze.
+priv const ONE_WAY_DOORS: [(i32, i32); 5] = [(3108, 3353), (3109, 3353), (2924, 9654), (2927, 9649), (2931, 9640)]
+
+priv fn is_one_way(x: i32, z: i32) -> bool {
+    for (door_x, door_z) in ONE_WAY_DOORS { if x == door_x && z == door_z { return true } }
+    false
+}
+
+pub fn place(level: i32, x: i32, z: i32) -> i64 {
+    (level.to_i64() & 3) << 28 | (x.to_i64() & 0x3fff) << 14 | (z.to_i64() & 0x3fff)
+}
+
+/// A map cell as `i32`s, or `.None` for a row that no map has.
+priv fn cell(row: Vec<i64>, columns: u64) -> Option<(i32, i32, i32)> {
+    if row.len() < columns { return .None }
+    let (level, x, z) = (row[0], row[1], row[2])
+    if level < 0 || level > 3 || x < 0 || x > 16383 || z < 0 || z > 16383 { return .None }
+    .Some((level.to_i32(), x.to_i32(), z.to_i32()))
+}
+
+/// Reads the text of `collision-data.json`.
+pub fn WorldMap.parse(text: str) -> WorldMap fails { BadMap } {
+    let file = try { std.json.decode<MapFile>(text)? } catch { err => fail BadMap { why: "$err" } }
+    let m = WorldMap {
+        collision: routefinder.Collision.new(), finder: routefinder.PathFinder.long(), doors: std.Map.new(), land: std.Map.new(),
+    }
+    for row in file.zones {
+        let (level, x, z) = cell(row, 3) ?? fail BadMap { why: "a zone is off the map" }
+        m.collision.allocate(x, z, level)
+    }
+    // Open ground with nothing on it is missing from the file. Without this the mainland would be
+    // islands to the pathfinder.
+    for i in 0i32..137 { for j in 0i32..81 { m.collision.allocate(2304 + i * 8, 2944 + j * 8, 0) } }
+    for row in file.tiles {
+        let (level, x, z) = cell(row, 4) ?? fail BadMap { why: "a tile is off the map" }
+        m.collision.set(x, z, level, (row[3] & 0xffff_ffff).to_u32())
+        m.land.insert(place(level, x & ~7, z & ~7), true)
+    }
+    for row in file.doors {
+        let (level, x, z) = cell(row, 6) ?? fail BadMap { why: "a door is off the map" }
+        if level == 0 && is_one_way(x, z) { continue }
+        let door = Door { level, x, z, shape: (row[3] & 31).to_i32(), angle: (row[4] & 3).to_i32(), blocks_sight: row[5] != 0 }
+        m.swing(door, .Remove)
+        m.doors.insert(place(level, x, z), door)
+    }
+    m
+}
+
+/// Where a diagonal door stands once open, by its angle when closed.
+priv const DIAGONAL_OPENS_TO: [(i32, i32); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)]
+
+/// Closes a door with `.Add`, and opens it with `.Remove`.
+priv fn WorldMap.swing(mut m: WorldMap, d: Door, closed: routefinder.Edit) {
+    if d.shape != 9 {
+        m.collision.change_wall(d.x, d.z, d.level, d.angle, d.shape, d.blocks_sight, closed)
+        return
+    }
+    // A diagonal door fills its own tile while closed, and the next one while open.
+    let (dx, dz) = DIAGONAL_OPENS_TO[(d.angle & 3).to_u64()]
+    m.collision.change_loc(d.x, d.z, d.level, 1, 1, d.blocks_sight, closed)
+    m.collision.change_loc(d.x + dx, d.z + dz, d.level, 1, 1, d.blocks_sight, match closed { .Add => .Remove, .Remove => .Add })
+}
+
+/// Whether the map knows the zone around a tile.
+pub fn WorldMap.is_known(m: WorldMap, level: i32, x: i32, z: i32) -> bool { m.collision.is_allocated(x, z, level) }
+
+/// Whether one can stand on the tile.
+pub fn WorldMap.is_walkable(m: WorldMap, level: i32, x: i32, z: i32) -> bool {
+    !m.collision.is_flagged(x, z, level, routefinder.flag.WALK_BLOCKED)
+}
+
+/// Whether anything is known around the tile. If not, it is most likely sea.
+pub fn WorldMap.is_land(m: WorldMap, level: i32, x: i32, z: i32) -> bool { m.land.contains(place(level, x & ~7, z & ~7)) }
+
+pub fn WorldMap.door_at(m: WorldMap, level: i32, x: i32, z: i32) -> Option<Door> { m.doors.get_cloned(place(level, x, z)) }
+
+/// The corners of the shortest walk, or of the walk that ends nearest if there is none. `shut` are
+/// doors to go around.
+pub fn WorldMap.path(mut m: WorldMap, from: Waypoint, x: i32, z: i32, shut: [Door], max_corners: u64 = 500) -> Vec<Waypoint> {
+    for d in shut { m.swing(d, .Add) }
+    let tiles = m.finder.find(m.collision, from.level, from.x, from.z, 1, routefinder.Target { x, z }, true, max_corners, .Normal)
+    for d in shut { m.swing(d, .Remove) }
+    tiles.map({ t => Waypoint { x: t.x, z: t.z, level: from.level } })
+}
+
+priv const BESIDE: [(i32, i32); 5] = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0)]
+
+/// The doors on the path or right beside it, in its order.
+pub fn WorldMap.doors_along(m: WorldMap, path: [Waypoint]) -> Vec<Door> {
+    let found: Vec<Door> = []
+    for w in path {
+        for (dx, dz) in BESIDE {
+            match m.door_at(w.level, w.x + dx, w.z + dz) {
+                .Some(d) => { if !found.contains(d) { found.push(d) } }
+                .None => (),
+            }
+        }
+    }
+    found
+}

@@ -1,0 +1,213 @@
+namespace accounts
+
+/// Stands for the id of a new connection.
+priv const ANY_ID: str = "uuid"
+priv const DONE: str = "\"replyTo\":\"r\""
+
+/// Sends one message and does whatever bcrypt work it asks for. Returns the answers.
+priv fn talk(mut s: LoginServer, text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { LoginFault } {
+    s.receive(1, text.replace(ANY_ID, "${std.sys.Clock.now()}"))?
+    while !s.jobs.is_empty() { for job in std.mem.replace(mut s.jobs, []) { s.job_done(work_on(job))? } }
+    [text.clone() for (_, text) in std.mem.replace(mut s.outbox, [])]
+}
+
+priv fn login_text(name: str, password: str, node: i64, more: str) -> str {
+    "{\"type\":\"player_login\",\"replyTo\":\"r\",\"nodeId\":$node,\"nodeTime\":1798362669123,\"nodeMembers\":true,\"profile\":\"main\",\"socket\":\"$ANY_ID\",\"remoteAddress\":\"10.0.0.1\",\"uid\":5,\"username\":\"$name\",\"password\":\"$password\",\"reconnecting\":false,\"hasSave\":false$more}"
+}
+
+priv fn leave_text(kind: str, name: str, node: i64, save: [u8]) -> str {
+    "{\"type\":\"$kind\",\"replyTo\":\"r\",\"nodeId\":$node,\"profile\":\"main\",\"username\":\"$name\",\"save\":\"${std.enc.base64_str(save, .Standard)}\"}"
+}
+
+priv fn test_config(dir: str) -> LoginServerConfig needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error, MigrateError } {
+    LoginServerConfig {
+        database: seeded_accounts(dir, [])?, players_dir: std.path.join(dir, "players"),
+        banned_words: ["rude"], hop_ms: 0, takeover_ms: 60_000,
+    }
+}
+
+test "login: a new name registers, plays, saves and comes back" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = LoginServer.open(test_config(temp.path())?, sample_game())?
+        defer LoginServer.close(move s)
+        let facts = "\"account_id\":1,\"staffmodlevel\":0,\"muted_until\":null"
+        assert talk(mut s, login_text("amy", "secret", 10, ""))? == ["{$DONE,\"response\":4,$facts,\"messageCount\":0}"]
+        assert cell_text(db_query(mut s.db, "SELECT password FROM account", [])?, 0, 0).starts_with("$2b$10$")
+        assert cell_text(db_query(mut s.db, "SELECT disqualified_reason FROM account_ironman", [])?, 0, 0) == "none"
+        assert talk(mut s, login_text("amy", "wrong", 10, ""))? == ["{$DONE,\"response\":1}"]
+        assert talk(mut s, login_text("xrudex", "p", 10, ""))? == ["{$DONE,\"response\":1}"]
+
+        // Autosave keeps the player online; an older playtime never replaces a newer one.
+        let save = sample_save()?
+        assert talk(mut s, leave_text("player_autosave", "amy", 10, save))?.is_empty()
+        assert talk(mut s, leave_text("player_logout", "amy", 10, write_save(SavedPlayer.fresh())))? == ["{$DONE,\"response\":0}"]
+        let path = std.path.join(temp.path(), "players/main/amy.sav")
+        assert std.sys.Fs.read(path)? == save
+        assert cell_int(db_query(mut s.db, "SELECT logged_out FROM account_login", [])?, 0, 0) == 10
+        assert cell_int(db_query(mut s.db, "SELECT count(*) FROM hiscore_bank", [])?, 0, 0) == 1
+
+        let back = talk(mut s, login_text("amy", "secret", 10, ""))?
+        assert back == ["{$DONE,\"response\":0,$facts,\"save\":\"${std.enc.base64_str(save, .Standard)}\",\"members\":1,\"messageCount\":0}"]
+        assert s.jobs.is_empty()
+
+        // The world lost the connection, not the player.
+        let again = login_text("amy", "secret", 10, "").replace("\"reconnecting\":false,\"hasSave\":false", "\"reconnecting\":true,\"hasSave\":true")
+        assert talk(mut s, again)? == ["{$DONE,\"response\":2,$facts,\"members\":1,\"messageCount\":0}"]
+
+        // A second login takes over once, and not again right after.
+        assert talk(mut s, login_text("amy", "secret", 11, ""))?[0].starts_with("{$DONE,\"response\":0")
+        assert talk(mut s, login_text("amy", "secret", 12, ""))? == ["{$DONE,\"response\":3}"]
+        assert talk(mut s, "{\"type\":\"world_startup\",\"nodeId\":11,\"profile\":\"main\"}")?.is_empty()
+        assert talk(mut s, login_text("amy", "secret", 12, ""))?[0].starts_with("{$DONE,\"response\":0")
+
+        // A damaged save, or a lost one, must not start the player over.
+        assert talk(mut s, leave_text("player_force_logout", "amy", 12, []))?.is_empty()
+        std.sys.Fs.write(path, b"broken save")?
+        assert talk(mut s, login_text("amy", "secret", 12, ""))? == ["{$DONE,\"response\":7}"]
+        std.sys.Fs.remove(path)?
+        assert talk(mut s, login_text("amy", "secret", 12, ""))? == ["{$DONE,\"response\":7}"]
+
+        assert talk(mut s, "{\"type\":\"player_ban\",\"staff\":\"m\",\"username\":\"amy\",\"until\":\"2999-01-01T00:00:00.000Z\"}")?.is_empty()
+        assert talk(mut s, login_text("amy", "secret", 12, ""))? == ["{$DONE,\"response\":5}"]
+        assert talk(mut s, "{\"type\":\"sdk_auth\",\"replyTo\":\"r\",\"username\":\"Amy\",\"password\":\"secret\"}")? == ["{$DONE,\"success\":false,\"error\":\"Account is banned\"}"]
+        db_script(mut s.db, "INSERT INTO ipban (ip) VALUES ('10.0.0.1')")?
+        assert talk(mut s, login_text("bob", "p", 12, ""))? == ["{$DONE,\"response\":7}"]
+    }
+}
+
+test "login: hop timer, unfinished logins, and names that would leave the save directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = test_config(temp.path())?
+        config.hop_ms = 45_000
+        config.auto_subscribe = false
+        let s = LoginServer.open(config, sample_game())?
+        defer LoginServer.close(move s)
+        s.receive(1, login_text("amy", "secret", 10, ""))?
+        assert talk(mut s, login_text("Amy", "secret", 10, ""))? == ["{$DONE,\"response\":8}", "{$DONE,\"response\":9}"]
+        db_script(mut s.db, "UPDATE account SET members = 1")?
+        assert talk(mut s, login_text("amy", "secret", 10, ""))?[0].starts_with("{$DONE,\"response\":4")
+        let _ = talk(mut s, leave_text("player_logout", "amy", 10, sample_save()?))?
+        let hopped = talk(mut s, login_text("amy", "secret", 11, ""))?[0].clone()
+        assert hopped.starts_with("{$DONE,\"response\":10,\"remaining\":4")
+        assert talk(mut s, login_text("amy", "secret", 10, ""))?[0].starts_with("{$DONE,\"response\":0")
+
+        for name in ["../../etc/x", "a/b", ".", ""] {
+            db_script(mut s.db, "UPDATE account SET members = 1")?
+            let got = talk(mut s, login_text(name, "secret", 10, ",\"nodeMembers\":false"))?
+            assert got.len() == 1 && got[0].starts_with("{$DONE,\"response\":")
+            assert (try s.receive(1, leave_text("player_logout", name, 10, sample_save()?))) is .Err(_)
+        }
+        for bad in ["", "{", "[1]", "{\"type\":\"nothing\"}", "{\"type\":\"player_login\"}", "{\"type\":\"player_logout\"}"] {
+            let _ = try s.receive(1, bad)
+            for job in std.mem.replace(mut s.jobs, []) { let _ = try s.job_done(work_on(job)) }
+        }
+    }
+}
+
+test "login: the SDK gateway registers and checks accounts" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("login")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = LoginServer.open(test_config(temp.path())?, sample_game())?
+        defer LoginServer.close(move s)
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let ask = "{\"type\":\"sdk_auth\",\"replyTo\":\"r\",\"username\":\"Bitty Bot\",\"password\":\"pw\",\"sentAt\":$now}"
+        // Two first requests at once: the second finds the account of the first.
+        s.receive(1, ask)?
+        assert talk(mut s, ask)? == ["{$DONE,\"success\":true,\"account_id\":1}", "{$DONE,\"success\":true,\"account_id\":1}"]
+        assert cell_text(db_query(mut s.db, "SELECT username || registration_ip FROM account", [])?, 0, 0) == "bitty_botsdk"
+        assert talk(mut s, ask.replace("pw", "no"))? == ["{$DONE,\"success\":false,\"error\":\"Invalid username or password\"}"]
+        assert talk(mut s, ask.replace("Bitty Bot", "RudeBot"))? == ["{$DONE,\"success\":false,\"error\":\"Username contains inappropriate language\"}"]
+        assert talk(mut s, ask.replace("$now", "${now - 15_000}"))?.is_empty()
+    }
+}
+
+test "passwords: outcomes are remembered for each stored hash" {
+    let c = PasswordCache.new()
+    assert c.look_up("a", "h1") is .None
+    c.remember("a", "h1", true)
+    c.remember("b", "h1", false)
+    assert c.look_up("a", "h1") == .Some(true) && c.look_up("b", "h1") == .Some(false)
+    assert c.look_up("a", "h2") is .None
+    // Guesses are forgotten in batches; the right password stays.
+    for i in 0i32..100 { c.remember("guess$i", "h1", false) }
+    assert c.look_up("a", "h1") == .Some(true) && c.look_up("b", "h1") is .None
+}
+
+test "links: logins get one answer each, with a server, without one, and alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = test_config(temp.path())?
+        let players = config.players_dir.clone()
+        let port: u16 = {
+            let probe = Hub.listen(0)?
+            defer Hub.close(mut probe)
+            probe.port()?
+        }
+        let times = std.sync.Shared.new_mutex(LoginTimes {})
+        defer std.sync.Shared.release_mutex(move times)
+        let who = LoginOrder.Login {
+            socket: "s1", remote_address: "10.0.0.2", username: "amy", password: "secret", uid: 1,
+            low_memory: true, reconnecting: false, has_save: false,
+        }
+        let again = LoginOrder.Login {
+            socket: "s2", remote_address: "10.0.0.2", username: "amy", password: "secret", uid: 1,
+            low_memory: true, reconnecting: false, has_save: false,
+        }
+        let bye = LoginOrder.Logout { username: "amy", save: sample_save()? }
+
+        // Nobody listens yet: the login fails and the logout is not acknowledged.
+        let answers: std.sync.Channel<LoginAnswer> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move answers)
+        let link = LoginLinkConfig { enabled: true, host: "127.0.0.1", port, node_id: 10, node_members: true, profile: "main", players_dir: players.clone() }
+        run_orders(link, [who.clone(), bye.clone()], answers, times)?
+        assert answers.recv()? is .Login { reply: -1, socket: "s1", low_memory: true, .. }
+        assert answers.recv()? is .Logout { success: false, .. }
+
+        // The save store works the same without a login server.
+        let alone = LoginLinkConfig { enabled: false, node_id: 10, node_members: true, profile: "main", players_dir: players.clone() }
+        run_orders(alone, [who.clone(), bye.clone(), who.clone()], answers, times)?
+        assert answers.recv()? is .Login { reply: 4, account_id: 1, save: .None, .. }
+        assert answers.recv()? is .Logout { success: true, .. }
+        assert answers.recv()? is .Login { reply: 0, save: .Some(_), .. }
+        std.sys.Fs.remove(std.path.join(players, "main/amy.sav"))?
+
+        let s = LoginServer.open(config, sample_game())?
+        defer LoginServer.close(move s)
+        let hub = Hub.listen(port)?
+        defer Hub.close(mut hub)
+        scope {
+            let client = fork { try { run_orders(link, [LoginOrder.WorldStartup, who.clone(), again.clone()], answers, times)? } catch { _ => {} } }
+            defer client.join_ok()
+            let got: Vec<LoginAnswer> = []
+            while got.len() < 2 {
+                for event in hub.wait(10)? { if event is .Text { peer, text } { s.receive(peer, text)? } }
+                for job in std.mem.replace(mut s.jobs, []) { s.job_done(work_on(job))? }
+                for (peer, text) in std.mem.replace(mut s.outbox, []) { hub.send(peer, text) }
+                if answers.try_recv() is .Ok(a) { got.push(a) }
+            }
+            // The two logins are sent at once, so the second one meets the first.
+            let replies: Vec<i64> = []
+            for a in got { if a is .Login { reply, .. } { replies.push(reply) } }
+            assert replies.contains(4) && replies.contains(8)
+        }
+        let t = times.with_mutex({ mut t => t })
+        assert t.attempts == 3 && t.count == 3
+        assert t.metrics().contains("lostcity_login_time_ms_bucket{le=\"+Inf\"} 3\n")
+    }
+}
+
+/// Runs a link on a fixed list of orders.
+priv fn run_orders(config: LoginLinkConfig, list: [LoginOrder], answers: std.sync.Channel<LoginAnswer>, times: std.sync.Shared<std.sync.Mutex<LoginTimes>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
+    let orders: std.sync.Channel<LoginOrder> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move orders)
+    for o in list { let _ = orders.send(o.clone()) }
+    orders.close()
+    run_login_link(config, orders, answers, times)?
+}

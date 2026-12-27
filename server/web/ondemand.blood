@@ -1,0 +1,150 @@
+namespace web
+
+/// The queues behind the on-demand file service. A client asks for files as it needs them; each file
+/// goes out in numbered chunks, urgent files first, and every client gets a turn.
+pub struct OnDemand {
+    priv clients: std.Map<u64, FileQueue>
+    /// The clients with work, in the order of their turns.
+    priv turns: std.VecDeque<u64>
+}
+
+/// One request for a file.
+@derive(Copy, std.Eq)
+pub struct FileRequest {
+    pub archive: u8
+    pub file: u16
+    /// 0 to 2, where 2 is the most urgent.
+    pub priority: u8
+}
+
+/// What to do after reading requests from a client.
+@derive(Copy)
+pub enum Verdict { Keep, Close }
+
+priv struct FileQueue {
+    waiting: [std.VecDeque<u32>; 3]
+    /// The priority each waiting file is to go out at. An entry in a queue that disagrees with it is
+    /// left over from before the client asked more urgently.
+    pending: std.Map<u32, u8>
+    /// The file going out, while `sending`.
+    sending: bool = false
+    key: u32 = 0
+    data: Vec<u8> = []
+    pos: u64 = 0
+    part: u8 = 0
+}
+
+priv const MAX_PENDING: u64 = 2048
+priv const SLICE_BYTES: u64 = 8000
+priv const SLICE_CHUNKS: u64 = 16
+priv const CHUNK_BYTES: u64 = 500
+pub const REQUEST_BYTES: u64 = 4
+
+pub fn OnDemand.new() -> OnDemand { OnDemand { clients: std.Map.new(), turns: std.VecDeque.new() } }
+
+/// Reads one request, or nothing when it asks for an archive or a priority there is not.
+pub fn FileRequest.parse(bytes: [u8]) -> Option<FileRequest> {
+    if bytes.len() < REQUEST_BYTES { return .None }
+    if bytes[0] > 3 || bytes[3] > 2 { return .None }
+    .Some(FileRequest { archive: bytes[0], file: (bytes[1].to_u16() << 8) | bytes[2].to_u16(), priority: bytes[3] })
+}
+
+/// Queues a request. A client that has too many outstanding is to be closed.
+pub fn OnDemand.request(mut o: OnDemand, client: u64, r: FileRequest) -> Verdict {
+    if !o.clients.contains(client) {
+        o.clients.insert(client, FileQueue { waiting: [std.VecDeque.new(), std.VecDeque.new(), std.VecDeque.new()], pending: std.Map.new() })
+        o.turns.push_back(client)
+    }
+    let key = (r.archive.to_u32() << 16) | r.file.to_u32()
+    let full = false
+    o.clients.modify(client) { mut q =>
+        if q.sending && q.key == key { return }
+        let before = q.pending.lookup(key)
+        if before is .Some(p) && p >= r.priority { return }
+        if before.is_none() && q.pending.len() >= MAX_PENDING {
+            full = true
+            return
+        }
+        q.pending.insert(key, r.priority)
+        q.waiting[r.priority.to_u64()].push_back(key)
+    }
+    if full {
+        o.forget(client)
+        return .Close
+    }
+    .Keep
+}
+
+/// Drops everything a client that left was waiting for.
+pub fn OnDemand.forget(mut o: OnDemand, client: u64) { let _ = o.clients.remove(client) }
+
+pub fn OnDemand.is_idle(o: OnDemand) -> bool { o.clients.is_empty() }
+
+/// Gives the next client its turn and returns the chunks for it, or none when nobody can take any.
+/// `full` lists the clients that are behind with what they already got, and `read` finds a file of
+/// the game's cache by archive and number.
+pub fn OnDemand.serve(mut o: OnDemand, full: std.Set<u64>, read: (u64, u64) -> Option<Vec<u8>>) -> Option<(u64, std.bytes.Bytes)> {
+    let tries = o.turns.len()
+    while tries > 0 && o.turns.pop_front() is .Some(client) {
+        tries -= 1
+        if o.clients.contains(client) && full.contains(client) {
+            o.turns.push_back(client)
+            continue
+        }
+        let out = std.bytes.Bytes.new()
+        let more = false
+        let found = o.clients.modify(client) { mut q =>
+            fill_slice(mut q, mut out, read)
+            more = q.sending || !q.pending.is_empty()
+        }
+        if !found { continue }
+        if more { o.turns.push_back(client) } else { o.forget(client) }
+        return .Some((client, out))
+    }
+    .None
+}
+
+priv fn fill_slice(mut q: FileQueue, mut out: std.bytes.Bytes, read: (u64, u64) -> Option<Vec<u8>>) {
+    let chunks: u64 = 0
+    while out.len() < SLICE_BYTES && chunks < SLICE_CHUNKS {
+        if !q.sending {
+            let .Some(key) = next_file(mut q) else { return }
+            q.key = key
+            q.data = read((key >> 16).to_u64() + 1, (key & 0xffff).to_u64()) ?? []
+            q.pos = 0
+            q.part = 0
+            q.sending = true
+        }
+        put_chunk(mut q, mut out)
+        q.sending = q.pos < q.data.len()
+        chunks += 1
+    }
+}
+
+priv fn next_file(mut q: FileQueue) -> Option<u32> {
+    let priority: u8 = 3
+    while priority > 0 {
+        priority -= 1
+        while q.waiting[priority.to_u64()].pop_front() is .Some(key) {
+            if q.pending.lookup(key) is .Some(p) && p == priority {
+                let _ = q.pending.remove(key)
+                return .Some(key)
+            }
+        }
+    }
+    .None
+}
+
+/// The next chunk: archive, file, the length of the whole file, the part number and up to 500 bytes.
+/// A file that does not exist is one empty chunk of length 0.
+@overflow(wrap)
+priv fn put_chunk(mut q: FileQueue, mut out: std.bytes.Bytes) {
+    let count = std.num.min(CHUNK_BYTES, q.data.len() - q.pos)
+    out.push_byte((q.key >> 16).to_u8())
+    out.push_u16_be((q.key & 0xffff).to_u16())
+    out.push_u16_be(q.data.len().to_u16())
+    out.push_byte(q.part)
+    out.push_bytes(q.data[q.pos..q.pos + count])
+    q.pos += count
+    q.part += 1
+}

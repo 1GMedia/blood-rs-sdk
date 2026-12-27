@@ -1,0 +1,160 @@
+namespace sdk
+
+pub trait ShopTarget { fn choose_goods(t: Self) -> Choice<ShopItem> from {}; }
+impl ShopTarget for str { fn choose_goods(t: Self) -> Choice<ShopItem> { .Name(t.clone()) } }
+impl ShopTarget for ShopItem { fn choose_goods(t: Self) -> Choice<ShopItem> { .This(t.clone()) } }
+impl ShopTarget for InventoryItem {
+    fn choose_goods(t: Self) -> Choice<ShopItem> { .This(ShopItem { id: t.id, name: t.name.clone() }) }
+}
+
+priv fn pick_goods(items: [ShopItem], c: Choice<ShopItem>) -> Option<ShopItem> {
+    match c {
+        .Name(name) => best_match(items, Pattern.new(name)),
+        .This(x) => { for i in items { if i.id == x.id { return .Some(i.clone()) } }; .None }
+    }
+}
+
+/// Buying and selling stop after this many clicks or this long, whatever was asked for.
+priv const MAX_SHOP_CLICKS: i32 = 120
+priv const SHOP_TIME: u64 = 60_000
+pub const MAX_SHOP_AMOUNT: i32 = 1_000
+
+/// The largest step that a shop's menu offers.
+priv fn shop_step(left: i32) -> i32 { if left >= 10 { 10 } else if left >= 5 { 5 } else { 1 } }
+
+/// The refusal for an amount that isn't from 1 to `most`.
+pub fn bad_amount(amount: i32, most: i32) -> Option<Outcome> {
+    if amount <= 0 { return .Some(did_not("invalid_amount", "Amount must be a positive integer, got $amount")) }
+    if amount > most { return .Some(did_not("invalid_amount", "Amount $amount exceeds the maximum $most")) }
+    .None
+}
+
+/// Sets success and reason by how much of the amount happened.
+pub fn amount_outcome(doing: str, name: str, requested: i32, amount: i32) -> Outcome {
+    let all = amount == requested
+    let of = if all { "" } else { " of $requested requested" }
+    Outcome {
+        success: all, message: "$doing $name x$amount$of", requested, amount,
+        reason: if all { "" } else if amount > 0 { "partial_fill" } else { "timeout" },
+    }
+}
+
+/// Opens a shop by trading with an npc. An empty name takes the nearest shopkeeper, or else anyone who
+/// trades, since many shops belong to someone with a name.
+pub fn Bot.open_shop<N: NpcTarget>(mut b: Bot, target: N) -> Outcome needs { Link } fails { Halt } {
+    b.dismiss_blocking_ui()?
+    if b.state.shop.is_open { return did("Shop already open: ${b.state.shop.title}") }
+    let choice = NpcTarget.choose_npc(target)
+    let anyone = choice.label().is_empty()
+    let found = if anyone { b.npc(r"shop\s*keeper") } else { b.pick_npc(choice) }
+    if anyone && found is .None { found = b.nearest_trader() }
+    let missing = if anyone { "No nearby NPC with a Trade option" } else { "Shopkeeper not found: ${choice.label()}" }
+    let npc = found ?? return did_not("npc_not_found", missing)
+    let trade = option_with(npc.options_with_index, "trade") ?? return did_not("no_matching_option", "No trade option on NPC")
+    if npc.distance > 2 {
+        let walk = b.walk_to(npc.x, npc.z, 2)?
+        if !walk.success { return did_not("cant_reach", "Cannot reach ${npc.name}: ${walk.message}") }
+    }
+    let sent = b.send_interact_npc(npc.index, trade.op_index)?
+    if !sent.success { return sent_outcome(sent) }
+    if b.wait_until(10_000, { s => s.shop.is_open })? { return did("Opened shop: ${b.state.shop.title}") }
+    did_not("timeout", "Timed out waiting for shop to open")
+}
+
+priv fn Bot.nearest_trader(b: Bot) -> Option<NearbyNpc> {
+    let best: Option<NearbyNpc> = .None
+    for n in b.state.nearby_npcs {
+        if option_with(n.options_with_index, "trade") is .None { continue }
+        let nearer = match best { .Some(x) => n.distance < x.distance, .None => true }
+        if nearer { best = .Some(n.clone()) }
+    }
+    best
+}
+
+/// Buys from the open shop. It succeeds only if all of `amount` arrived; `amount` in the outcome says
+/// how many did.
+pub fn Bot.buy_from_shop<S: ShopTarget>(mut b: Bot, target: S, amount: i32 = 1) -> Outcome needs { Link } fails { Halt } {
+    match bad_amount(amount, MAX_SHOP_AMOUNT) { .Some(o) => return o, .None => () }
+    if !b.state.shop.is_open { return did_not("shop_not_open", "Shop is not open") }
+    let choice = ShopTarget.choose_goods(target)
+    let goods = pick_goods(b.state.shop.shop_items, choice) ?? return did_not("item_not_found", "Item not found in shop: ${choice.label()}")
+    // A shop lists everything it could ever sell.
+    if goods.count <= 0 { return Outcome { requested: amount, ..did_not("out_of_stock", "${goods.name} is out of stock") } }
+    let start = count_held(b.state, goods.id)
+    // With one of them held already, a stack may still grow.
+    if b.is_full() && start == 0 {
+        return Outcome { requested: amount, ..did_not("no_inventory_space", "No inventory space to buy ${goods.name}") }
+    }
+    let left = amount
+    let clicks: i32 = 0
+    let trouble = ""
+    let end = Link.now() + SHOP_TIME
+    while left > 0 && clicks < MAX_SHOP_CLICKS && Link.now() < end {
+        let step = shop_step(left)
+        let before = count_held(b.state, goods.id)
+        let sent = b.send_shop_buy(goods.slot, step)?
+        if !sent.success { trouble = sent.message.clone(); break }
+        clicks += 1
+        if !b.wait_until(5_000, { s => count_held(s, goods.id) > before })? {
+            trouble = "Failed to buy ${goods.name} (no coins, out of stock, or full inventory?)"
+            break
+        }
+        left -= step
+    }
+    let bought = std.num.max(0, count_held(b.state, goods.id) - start)
+    let how = amount_outcome("Bought", goods.name, amount, bought)
+    how.item = b.state.inventory.find({ i => i.id == goods.id })
+    if bought == 0 && !trouble.is_empty() { how.message = trouble }
+    how
+}
+
+priv fn count_for_sale(s: WorldState, id: i32) -> i32 {
+    let total: i32 = 0
+    for i in s.shop.player_items { if i.id == id { total = total.saturating_add(i.count) } }
+    total
+}
+
+/// Sells to the open shop. `-1` sells all of them. It succeeds only if all of `amount` was sold.
+pub fn Bot.sell_to_shop<S: ShopTarget>(mut b: Bot, target: S, amount: i32 = 1) -> Outcome needs { Link } fails { Halt } {
+    if amount != -1 { match bad_amount(amount, MAX_SHOP_AMOUNT) { .Some(o) => return o, .None => () } }
+    if !b.state.shop.is_open { return did_not("shop_not_open", "Shop is not open") }
+    let choice = ShopTarget.choose_goods(target)
+    let goods = pick_goods(b.state.shop.player_items, choice) ?? return did_not("item_not_found", "Item not found to sell: ${choice.label()}")
+    let start = count_for_sale(b.state, goods.id)
+    let requested = if amount == -1 { start } else { amount }
+    let mark = b.message_mark()
+    let left = requested
+    let clicks: i32 = 0
+    let trouble = ""
+    let end = Link.now() + SHOP_TIME
+    while left > 0 && clicks < MAX_SHOP_CLICKS && Link.now() < end && b.state.shop.is_open {
+        let step = shop_step(left)
+        let before = count_for_sale(b.state, goods.id)
+        // Items that don't stack leave from a different slot each time.
+        let next = b.state.shop.player_items.find({ i => i.id == goods.id }) ?? break
+        let sent = b.send_shop_sell(next.slot, step)?
+        if !sent.success { trouble = sent.message.clone(); break }
+        clicks += 1
+        let over = b.wait_until(5_000, { s => sale_refusal(s, mark, goods.name) is .Some { .. } || count_for_sale(s, goods.id) < before })?
+        if sale_refusal(b.state, mark, goods.name) is .Some { .. } || !over { break }
+        left -= step
+    }
+    // Once the shop is closed its list is empty, which doesn't mean that everything was sold.
+    let sold = if b.state.shop.is_open { std.num.max(0, start - count_for_sale(b.state, goods.id)) } else { requested - left }
+    let how = amount_outcome("Sold", goods.name, requested, sold)
+    match sale_refusal(b.state, mark, goods.name) {
+        .Some(why) => { how.success = false; how.reason = "rejected"; how.message = if sold > 0 { "${how.message}, then: $why" } else { why } }
+        .None => {
+            if sold == 0 { how.message = if trouble.is_empty() { "Failed to sell ${goods.name} (timeout)" } else { trouble } }
+        }
+    }
+    how
+}
+
+/// Why the shop won't take an item, if it said so since `mark`.
+priv fn sale_refusal(s: WorldState, mark: i64, name: str) -> Option<str> {
+    if server_said(s, mark, ["can't sell this item to this shop"]) is .Some { .. } { return .Some("Shop doesn't buy $name") }
+    if server_said(s, mark, ["can't sell this item to a shop"]) is .Some { .. } { return .Some("Cannot sell $name to any shop") }
+    if server_said(s, mark, ["can't sell this item"]) is .Some { .. } { return .Some("$name is not tradeable") }
+    .None
+}

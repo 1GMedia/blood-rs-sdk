@@ -1,0 +1,42 @@
+namespace engine
+
+/// Listens for clients that connect to the game directly rather than through the web server.
+/// Whoever is given a connection has to close it; it is non-blocking.
+pub struct GamePort { priv listener: std.os.Fd }
+
+priv const ACCEPT_WAIT_MS: u64 = 250
+
+/// Takes the port, on every address of the machine. Port 0 takes a free one.
+pub fn GamePort.open(port: u16) -> GamePort needs { std.sys.Net } fails { std.sys.IoError } {
+    let any = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), port)
+    let listener = std.sys.Net.listen(any, std.sys.ListenOptions { backlog: 511 })?
+    let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+    if set is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail e
+    }
+    GamePort { listener }
+}
+
+pub fn GamePort.number(p: GamePort) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(p.listener)? }
+
+/// Hands out connections until `is_over`, then gives the port back.
+pub fn GamePort.serve(move p: GamePort, is_over: () -> bool, on_client: i32 -> ())
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let GamePort { listener } = move p
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = (try std.sys.Poll.close(mut poller)) }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while !is_over() {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(ACCEPT_WAIT_MS * 1_000_000))?
+        loop {
+            match move (try std.sys.Net.accept_nonblocking(listener)) {
+                .Ok(client) => on_client(std.os.into_raw(move client))
+                // Nobody is waiting, or whoever was has gone again.
+                .Err(_) => break
+            }
+        }
+    }
+}

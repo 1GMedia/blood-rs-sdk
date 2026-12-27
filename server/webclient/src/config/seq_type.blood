@@ -1,0 +1,91 @@
+namespace client
+
+/// What an animation does to walking, before the walk starts and once it has.
+pub const DELAY_MOVE: i32 = 0
+pub const DELAY_ANIM: i32 = 1
+pub const ABORT_ANIM: i32 = 1
+pub const MERGE: i32 = 2
+
+pub struct SeqType {
+    pub frames: Vec<i32> = []
+    pub second_frames: Vec<i32> = []
+    delays: Vec<i32> = []
+    /// How many frames from the end to go back to, or -1 to stop.
+    pub loops: i32 = -1
+    /// The parts that keep walking during the animation, in order, ending with a huge one.
+    pub walkmerge: Vec<i32> = []
+    pub reachforward: bool = false
+    pub priority: i32 = 5
+    pub replaceheldleft: i32 = -1
+    pub replaceheldright: i32 = -1
+    pub maxloops: i32 = 99
+    pub preanim_move: i32 = -1
+    pub postanim_move: i32 = -1
+    pub duplicatebehaviour: i32 = 0
+}
+
+pub fn SeqType.table(jag: rsio.Jagfile) -> Table<SeqType> {
+    let p = config_file(jag, "seq.dat")
+    let t = Table { blank: SeqType.finish(SeqType {}) }
+    for _ in 0..p.g2() { t.rows.push(SeqType.read(mut p)) }
+    t
+}
+
+priv fn SeqType.read(mut p: rsio.Packet) -> SeqType {
+    let s = SeqType {}
+    while true {
+        match p.g1() {
+            0 => { break }
+            1 => {
+                for _ in 0..p.g1() {
+                    s.frames.push(p.g2s())
+                    s.second_frames.push(p.g2s())
+                    s.delays.push(p.g2s())
+                }
+            }
+            2 => { s.loops = p.g2() }
+            3 => {
+                for _ in 0..p.g1() { s.walkmerge.push(p.g1()) }
+                s.walkmerge.push(9999999)
+            }
+            4 => { s.reachforward = true }
+            5 => { s.priority = p.g1() }
+            6 => { s.replaceheldleft = p.g2() }
+            7 => { s.replaceheldright = p.g2() }
+            8 => { s.maxloops = p.g1() }
+            9 => { s.preanim_move = p.g1() }
+            10 => { s.postanim_move = p.g1() }
+            11 => { s.duplicatebehaviour = p.g1() }
+            12 => { p.skip(4) }
+            _ => {}
+        }
+    }
+    SeqType.finish(move s)
+}
+
+priv fn SeqType.finish(move s: SeqType) -> SeqType {
+    let q = move s
+    if q.frames.is_empty() {
+        q.frames = [-1]
+        q.second_frames = [-1]
+        q.delays = [-1]
+    }
+    let rest = if q.walkmerge.is_empty() { DELAY_MOVE } else { MERGE }
+    if q.preanim_move == -1 { q.preanim_move = rest }
+    if q.postanim_move == -1 { q.postanim_move = rest }
+    q
+}
+
+pub fn SeqType.len(s: SeqType) -> i32 { s.frames.len().to_i32() }
+
+/// Frame `i`, or -1.
+pub fn SeqType.frame(s: SeqType, i: i32) -> i32 { if i.to_u64() < s.frames.len() { s.frames[i.to_u64()] } else { -1 } }
+
+/// How long frame `i` lasts. Never negative, so that stepping through the frames always ends.
+pub fn SeqType.delay(s: SeqType, frames: Frames, i: i32) -> i32 {
+    if i.to_u64() >= s.delays.len() { return 1 }
+    let own = s.delays[i.to_u64()]
+    if own != 0 { return max(own, 0) }
+    let from_frame = frames.delay(s.frame(i))
+    if from_frame == 0 { 1 } else { from_frame }
+}

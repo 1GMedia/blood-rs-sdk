@@ -1,0 +1,150 @@
+namespace client
+
+/// A sprite of palette indexes. Index 0 is transparent.
+pub struct Pix8 {
+    pub data: Vec<u8> = []
+    pub pal: Vec<i32> = []
+    pub w: i32 = 0
+    pub h: i32 = 0
+    /// Where the stored pixels sit inside the full image.
+    pub xof: i32 = 0
+    pub yof: i32 = 0
+    pub full_w: i32 = 0
+    pub full_h: i32 = 0
+}
+
+@derive(Copy)
+pub enum BadSprite { Missing, Truncated }
+
+/// The archive entry names are the sprite's own plus `.dat`; `index.dat` holds every sprite's shape.
+pub fn Pix8.read(jag: rsio.Jagfile, name: str, sprite: u64 = 0) -> Pix8 fails { BadSprite } {
+    let (dat, index) = sheet(jag, name)?
+    let full_w = index.g2()
+    let full_h = index.g2()
+    let count = index.g1().to_u64()
+    let pal: Vec<i32> = Vec.with_capacity(count)
+    pal.push(0)
+    for _ in 1..count { pal.push(index.g3()) }
+    for _ in 0..sprite {
+        index.skip(2)
+        let size = index.g2().to_u64() * index.g2().to_u64()
+        dat.skip(size)
+        index.skip(1)
+    }
+    if dat.overrun || index.overrun || index.available() == 0 { fail BadSprite.Truncated }
+    let xof = index.g1()
+    let yof = index.g1()
+    let w = index.g2()
+    let h = index.g2()
+    let by_column = index.g1() == 1
+    let data = pixels(mut dat, w.to_u64(), h.to_u64(), by_column)?
+    Pix8 { data: move data, pal: move pal, w, h, xof, yof, full_w, full_h }
+}
+
+/// The pixel data and the shapes, both at the start of `name`.
+priv fn sheet(jag: rsio.Jagfile, name: str) -> (rsio.Packet, rsio.Packet) fails { BadSprite } {
+    let dat = jag.read("$name.dat") catch { _ => fail BadSprite.Missing }
+    let index = jag.read("index.dat") catch { _ => fail BadSprite.Missing }
+    index.pos = dat.g2().to_u64()
+    (move dat, move index)
+}
+
+/// `w` by `h` bytes in row order, from a stream that may be in column order.
+priv fn pixels(mut dat: rsio.Packet, w: u64, h: u64, by_column: bool) -> Vec<u8> fails { BadSprite } {
+    let raw = dat.gdata(w * h)
+    if dat.overrun { fail BadSprite.Truncated }
+    if !by_column { return raw }
+    let data = Vec.filled<u8>(w * h, 0)
+    let from: u64 = 0
+    for x in 0..w {
+        for y in 0..h {
+            data[x + y * w] = raw[from]
+            from += 1
+        }
+    }
+    data
+}
+
+/// The palette colour at pixel `i`.
+@inline
+pub fn Pix8.rgb(p: Pix8, i: u64) -> i32 { cell(p.pal, p.data[i].to_i32()) }
+
+/// Halves the full image, keeping the last source pixel of each block.
+pub fn Pix8.halve(mut p: Pix8) {
+    p.full_w /= 2
+    p.full_h /= 2
+    p.place(1)
+}
+
+/// Grows the stored pixels to the full image.
+pub fn Pix8.trim(mut p: Pix8) {
+    if p.w != p.full_w || p.h != p.full_h { p.place(0) }
+}
+
+priv fn Pix8.place(mut p: Pix8, shift: i32) {
+    let full = Vec.filled<u8>(p.full_w.to_u64() * p.full_h.to_u64(), 0)
+    let from: u64 = 0
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let to = (((x + p.xof) >> shift) + ((y + p.yof) >> shift) * p.full_w).to_u64()
+            if to < full.len() { full[to] = p.data[from] }
+            from += 1
+        }
+    }
+    p.data = move full
+    p.w = p.full_w
+    p.h = p.full_h
+    p.xof = 0
+    p.yof = 0
+}
+
+pub fn Pix8.tint(mut p: Pix8, r: i32, g: i32, b: i32) {
+    for rgb in mut p.pal { rgb = shift_rgb(rgb, r, g, b, 0) }
+}
+
+/// Adds to each channel, holding it between `floor` and 255.
+priv fn shift_rgb(rgb: i32, r: i32, g: i32, b: i32, floor: i32) -> i32 {
+    let red = max(min((rgb >> 16 & 0xff) + r, 255), floor)
+    let green = max(min((rgb >> 8 & 0xff) + g, 255), floor)
+    let blue = max(min((rgb & 0xff) + b, 255), floor)
+    red << 16 | green << 8 | blue
+}
+
+pub fn Pix8.hflip(mut p: Pix8) {
+    mirror_rows(mut p.data, p.w.to_u64())
+    p.xof = p.full_w - p.w - p.xof
+}
+
+pub fn Pix8.vflip(mut p: Pix8) {
+    flip_rows(mut p.data, p.w.to_u64())
+    p.yof = p.full_h - p.h - p.yof
+}
+
+priv fn mirror_rows<T>(mut px: [T], w: u64) {
+    if w == 0 { return }
+    for row in 0..px.len() / w {
+        for x in 0..w / 2 { px.swap(row * w + x, row * w + w - 1 - x) }
+    }
+}
+
+priv fn flip_rows<T>(mut px: [T], w: u64) {
+    if w == 0 { return }
+    let rows = px.len() / w
+    for row in 0..rows / 2 {
+        for x in 0..w { px.swap(row * w + x, (rows - 1 - row) * w + x) }
+    }
+}
+
+@overflow(wrap)
+pub fn Pix8.plot(p: Pix8, mut c: Canvas, x: i32, y: i32) {
+    let .Some(b) = blit(c, x + p.xof, y + p.yof, p.w, p.h, 0) else { return }
+    let to = b.to
+    let from = b.from
+    for _ in 0..b.h {
+        for i in 0..b.w {
+            if p.data[from + i] != 0 { c.px[to + i] = p.rgb(from + i) }
+        }
+        to += c.width.to_u64()
+        from += p.w.to_u64()
+    }
+}

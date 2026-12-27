@@ -1,0 +1,175 @@
+/// The headless bot runner: it plays as one bot and takes its orders from the gateway, like a
+/// browser tab would.
+namespace lite.runner
+
+priv const RECONNECT_MS: u64 = 3_000
+priv const CONNECT_TIMEOUT_MS: u64 = 30_000
+priv const PROBE_TIMEOUT_MS: u64 = 3_000
+/// How many messages of the gateway one cycle takes in at the most.
+priv const MAX_MESSAGES: i32 = 64
+
+/// How long the gateway task waits for a message before it looks for one to send.
+priv const RELAY_WAIT_MS: u64 = 5
+
+/// The exit code when the server runs another revision. Starting again won't help.
+pub const EXIT_OUTDATED: u8 = 3
+
+/// Plays as a bot: `lite-runner NAME` in the repository reads `bots/NAME/bot.env`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            lite.complain("Usage: lite-runner <botname>")
+            return 1
+        }
+        provide { std.tasks.PoolTasks, http.DnsLookup, lite.Link.Live, lite.GameFiles.Live } {
+            match try run(args[0]) {
+                .Ok(code) => code,
+                .Err(err) => {
+                    lite.complain("[lite-runner] ${err.text()}")
+                    if err is .Outdated { .. } { EXIT_OUTDATED } else { 1 }
+                }
+            }
+        }
+    }
+}
+
+priv fn run(name: str) -> u8
+    needs { lite.Link, lite.GameFiles, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Signals }
+    fails { lite.SessionError } {
+        let env = lite.BotEnv.find(name)?
+        let options = env.session()?
+        let filter = env.get("PROFANITY_FILTER") ?? std.sys.Env.var("PROFANITY_FILTER") ?? ""
+        options.machine = lite.Machine.from_env()
+        options.censor = !lite.says_no(filter)
+
+        let started = lite.start_session(options)?
+        lite.say("[lite-runner] '${options.username}' logged into ${options.host}")
+
+        let gateway = env.non_empty("GATEWAY_URL") ?? std.sys.Env.var_non_empty("GATEWAY_URL") ?? lite.gateway_url(options.host)
+        let mode = lite.read_text("${env.root}/bots/logs/fleet-runtime.mode") ?? ""
+        let fast = mode.trim() == lite.FAST_KBD_MODE
+        if fast { lite.say("[lite-runner] in-process KBD op2 enabled") }
+        let bridge = lite.Bridge.new(options.password, fast)
+        let direct = std.sys.Env.var("GATEWAY_DIRECT") != .Some("false")
+        // Threads take over which signals are watched when they start, so this comes before them.
+        let watching = try std.sys.Signals.open([.Int])
+        let interrupts = match move watching {
+            .Ok(w) => w,
+            .Err(err) => {
+                lite.Started.run(move started, { _, _ => () })
+                fail .Failed { message: "could not watch for Ctrl-C: $err" }
+            }
+        }
+        let incoming = std.sync.Channel.unbounded<FromGateway>()
+        let outgoing = std.sync.Channel.unbounded<str>()
+        let code: Result<u8, std.sys.IoError> = .Ok(1)
+        scope {
+            let talker = fork { keep_connected(gateway, direct, incoming, outgoing) }
+            lite.Started.run(move started, { mut session, g => code = try play(mut session, g, mut bridge, interrupts, incoming, outgoing) })
+            talker.cancel()
+        }
+        std.sys.SignalWatcher.close(move interrupts) catch {
+            std.sys.IoError { .. } => lite.complain("[lite-runner] could not stop watching for Ctrl-C")
+        }
+        std.sync.Channel.release(move incoming)
+        std.sync.Channel.release(move outgoing)
+        match code {
+            .Ok(c) => c,
+            .Err(err) => fail .Failed { message: "could not watch for Ctrl-C: $err" },
+        }
+    }
+
+/// The gateway's own port, for the servers known to have one. It spares the detour through the
+/// game server. It is looked for on every connect, as it can come and go.
+priv fn best_gateway(url: str, direct: bool) -> str needs { lite.Link } {
+    if !direct || url != "wss://rs-sdk.maxbittker.com/gateway" { return url.clone() }
+    let page = lite.Link.get("https://rs-sdk.maxbittker.com:7443/", PROBE_TIMEOUT_MS) catch { lite.LinkError { .. } => return url.clone() }
+    if page.status >= 200 && page.status < 300 { "wss://rs-sdk.maxbittker.com:7443" } else { url.clone() }
+}
+
+/// What the task that talks to the gateway has to tell.
+priv enum FromGateway {
+    Connected
+    Text(str)
+    Closed
+}
+
+/// Keeps a connection to the gateway until the task is cancelled. Connecting can take seconds, and
+/// the game must go on meanwhile.
+priv fn keep_connected(url: str, direct: bool, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>)
+    needs { lite.Link, std.tasks.Tasks, std.sys.Stdio } {
+        while !std.tasks.scope_cancelled() {
+            let best = best_gateway(url, direct)
+            lite.say("[lite-runner] Connecting to gateway $best")
+            if (try lite.Link.open(best, .None, CONNECT_TIMEOUT_MS)) is .Ok(socket) {
+                // What was meant for the connection before is of no use on this one.
+                while outgoing.try_recv() is .Ok(_) {}
+                let _ = incoming.send(.Connected)
+                relay(socket, incoming, outgoing)
+                lite.Link.close(socket)
+                let _ = incoming.send(.Closed)
+            }
+            if std.tasks.scope_cancelled() { return }
+            lite.complain("[lite-runner] Gateway closed, reconnecting in ${RECONNECT_MS}ms")
+            std.tasks.sleep(std.time.millis(RECONNECT_MS.to_i64())) catch { std.tasks.Cancelled { .. } => return }
+        }
+    }
+
+/// Carries messages both ways until the connection or the task ends.
+priv fn relay(socket: u64, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>) needs { lite.Link } {
+    while !std.tasks.scope_cancelled() {
+        while outgoing.try_recv() is .Ok(text) {
+            if (try lite.Link.send_text(socket, text)) is .Err(_) { return }
+        }
+        match move lite.Link.receive(socket, RELAY_WAIT_MS) {
+            .Text(text) => { let _ = incoming.send(.Text(text)) }
+            .Closed { .. } => return,
+            .Bytes(_) | .Quiet => (),
+        }
+    }
+}
+
+/// Plays until the session ends, and returns the exit code.
+priv fn play(mut session: lite.Session, game: lite.Game, mut bridge: lite.Bridge, interrupts: std.sys.SignalWatcher, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>) -> u8
+    needs { lite.Link, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+        loop {
+            if std.sys.Signals.try_recv(interrupts)? is .Some(_) {
+                lite.say("\n[lite-runner] SIGINT, shutting down")
+                return 0
+            }
+            match session.step(game) {
+                .Tick => {
+                    bridge.on_tick(mut session.client, game)
+                    post(mut bridge, outgoing)
+                    continue
+                }
+                .Ended(reason) => {
+                    lite.say("[lite-runner] Game session ended (${reason.text()})")
+                    return if reason is .Stopped { 0 } else { 1 }
+                }
+                .Quiet => (),
+            }
+            let now = (std.sys.Clock.now() / 1_000_000).to_i64()
+            for _ in 0..MAX_MESSAGES {
+                let .Ok(event) = incoming.try_recv() else { break }
+                match event {
+                    .Connected => bridge.on_connected(session.client, std.sys.Clock.wall().ns / 1_000_000),
+                    .Text(text) => bridge.on_message(text, now),
+                    .Closed => bridge.on_closed(),
+                }
+            }
+            bridge.on_cycle(mut session.client, game, now)
+            post(mut bridge, outgoing)
+            for line in std.mem.take(mut bridge.notes) { lite.say(line) }
+            if bridge.stopping {
+                lite.say("[lite-runner] Game session ended (stopped)")
+                return 0
+            }
+            std.sys.Clock.sleep(std.time.millis(lite.CYCLE_MS.to_i64()))
+        }
+    }
+
+priv fn post(mut bridge: lite.Bridge, outgoing: std.sync.Channel<str>) {
+    for text in std.mem.take(mut bridge.out) { let _ = outgoing.send(text.clone()) }
+}

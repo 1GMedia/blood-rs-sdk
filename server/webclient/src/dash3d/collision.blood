@@ -1,0 +1,126 @@
+namespace client
+
+/// Squares along each side of the area that is loaded.
+pub const AREA: i32 = 104
+
+// What blocks a square. The low byte has a bit for each side, clockwise from the north-west; the same
+// bits 9 higher block sight.
+priv const SCENERY: i32 = 0x100
+priv const FLOOR: i32 = 0x200000
+/// A square nobody can stand on.
+priv const BLOCKED: i32 = 0x280100
+priv const EDGE: i32 = 0xffffff
+priv const SIGHT: i32 = 9
+
+/// The eight sides, clockwise from the north-west, and the step to each.
+priv const SIDE_X: [i32; 8] = [-1, 0, 1, 1, 1, 0, -1, -1]
+priv const SIDE_Z: [i32; 8] = [1, 1, 1, 0, -1, -1, -1, 0]
+pub const N: i32 = 1
+pub const E: i32 = 3
+pub const S: i32 = 5
+pub const W: i32 = 7
+
+/// Where one level can be walked on.
+pub struct Collision { pub flags: Vec<i32> }
+
+pub fn Collision.new() -> Collision {
+    let c = Collision { flags: Vec.filled((AREA * AREA).to_u64(), 0) }
+    c.reset()
+    c
+}
+
+pub fn Collision.reset(mut c: Collision) {
+    for x in 0..AREA {
+        for z in 0..AREA { c.flags[(x * AREA + z).to_u64()] = if x == 0 || z == 0 || x == AREA - 1 || z == AREA - 1 { EDGE } else { 0 } }
+    }
+}
+
+@inline
+pub fn Collision.at(c: Collision, x: i32, z: i32) -> i32 { if inside(x, z) { c.flags[(x * AREA + z).to_u64()] } else { EDGE } }
+
+@inline
+priv fn inside(x: i32, z: i32) -> bool { x >= 0 && z >= 0 && x < AREA && z < AREA }
+
+priv fn Collision.mark(mut c: Collision, x: i32, z: i32, bits: i32, on: bool) {
+    if !inside(x, z) { return }
+    let at = (x * AREA + z).to_u64()
+    c.flags[at] = if on { c.flags[at] | bits } else { c.flags[at] & (EDGE - bits) }
+}
+
+pub fn Collision.block_floor(mut c: Collision, x: i32, z: i32) { c.mark(x, z, FLOOR, true) }
+
+pub fn Collision.unblock_floor(mut c: Collision, x: i32, z: i32) {
+    if inside(x, z) { c.flags[(x * AREA + z).to_u64()] &= ~FLOOR }
+}
+
+/// Puts scenery down, or takes it away when `on` is false. `sight` is whether it blocks projectiles.
+pub fn Collision.scenery(mut c: Collision, x: i32, z: i32, width: i32, length: i32, angle: i32, sight: bool, on: bool) {
+    let sideways = angle == NORTH || angle == SOUTH
+    let bits = if sight { SCENERY | SCENERY << SIGHT } else { SCENERY }
+    for tx in x..x + if sideways { length } else { width } {
+        for tz in z..z + if sideways { width } else { length } { c.mark(tx, tz, bits, on) }
+    }
+}
+
+/// Puts a wall up, or takes it down when `on` is false.
+pub fn Collision.wall(mut c: Collision, x: i32, z: i32, shape: i32, angle: i32, sight: bool, on: bool) {
+    if angle < 0 || angle > 3 { return }
+    if shape == WALL_STRAIGHT {
+        c.side(x, z, angle * 2 + W & 7, sight, on)
+    } else if shape == WALL_DIAGONAL_CORNER || shape == WALL_SQUARE_CORNER {
+        c.side(x, z, angle * 2, sight, on)
+    } else if shape == WALL_L {
+        c.side(x, z, angle * 2 + W & 7, sight, on)
+        c.side(x, z, angle * 2 + N & 7, sight, on)
+    }
+}
+
+/// Blocks one side of a square, and the facing side of its neighbour.
+priv fn Collision.side(mut c: Collision, x: i32, z: i32, side: i32, sight: bool, on: bool) {
+    let both: i32 = if sight { 1 | 1 << SIGHT } else { 1 }
+    c.mark(x, z, both << side, on)
+    c.mark(x + SIDE_X[side.to_u64()], z + SIDE_Z[side.to_u64()], both << (side + 4 & 7), on)
+}
+
+/// On which side of (`x`, `z`) its neighbour (`from_x`, `from_z`) is: N, E, S or W, or -1.
+priv fn side_of(from_x: i32, from_z: i32, x: i32, z: i32) -> i32 {
+    for side in [N, E, S, W] { if from_x == x + SIDE_X[side.to_u64()] && from_z == z + SIDE_Z[side.to_u64()] { return side } }
+    -1
+}
+
+/// Whether nothing blocks the way out of (`x`, `z`), which is on `side` of the square it leads to.
+priv fn Collision.open(c: Collision, x: i32, z: i32, side: i32, also: i32) -> bool { c.at(x, z) & (also | 1 << (side + 4 & 7)) == 0 }
+
+/// Whether the wall at (`x`, `z`) can be used from (`from_x`, `from_z`).
+pub fn Collision.reaches_wall(c: Collision, from_x: i32, from_z: i32, x: i32, z: i32, shape: i32, angle: i32) -> bool {
+    if from_x == x && from_z == z { return true }
+    let side = side_of(from_x, from_z, x, z)
+    if side == -1 { return false }
+    let out = angle * 2 + W & 7
+    if shape == WALL_STRAIGHT { return side == out || side != (out + 4 & 7) && c.open(from_x, from_z, side, BLOCKED) }
+    if shape == WALL_L { return side == out || side == (out + 2 & 7) || c.open(from_x, from_z, side, BLOCKED) }
+    shape == WALL_DIAGONAL && c.open(from_x, from_z, side, 0)
+}
+
+/// Whether the wall decoration at (`x`, `z`) can be used from (`from_x`, `from_z`).
+pub fn Collision.reaches_decor(c: Collision, from_x: i32, from_z: i32, x: i32, z: i32, shape: i32, angle: i32) -> bool {
+    if from_x == x && from_z == z { return true }
+    let side = side_of(from_x, from_z, x, z)
+    if side == -1 { return false }
+    if shape == DECOR_DIAGONAL_BOTH { return c.open(from_x, from_z, side, 0) }
+    if shape != DECOR_DIAGONAL_OFFSET && shape != DECOR_DIAGONAL { return false }
+    let turned = if shape == DECOR_DIAGONAL { angle + 2 & 3 } else { angle }
+    (side == (turned * 2 + E & 7) || side == (turned * 2 + S & 7)) && c.open(from_x, from_z, side, 0)
+}
+
+/// Whether scenery with its south-west corner at (`x`, `z`) can be used from (`from_x`, `from_z`).
+/// `closed` has a bit for each side it can not be used from: north, east, south, west.
+pub fn Collision.reaches_scenery(c: Collision, from_x: i32, from_z: i32, x: i32, z: i32, width: i32, length: i32, closed: i32) -> bool {
+    let max_x = x + width - 1
+    let max_z = z + length - 1
+    let in_x = from_x >= x && from_x <= max_x
+    let in_z = from_z >= z && from_z <= max_z
+    if in_x && in_z { return true }
+    let side: i32 = if in_z && from_x == x - 1 { W } else if in_z && from_x == max_x + 1 { E } else if in_x && from_z == z - 1 { S } else if in_x && from_z == max_z + 1 { N } else { -1 }
+    side != -1 && c.open(from_x, from_z, side, 0) && closed >> (side >> 1) & 1 == 0
+}

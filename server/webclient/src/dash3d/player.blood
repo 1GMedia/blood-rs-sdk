@@ -1,0 +1,215 @@
+namespace client
+
+/// The colours a player can choose from, by what is coloured: hair, torso, legs, feet and skin. The
+/// first is the one in the models.
+priv const COLOURS: [[i32; 16]; 5] = [
+    [6798, 107, 10283, 16, 4797, 7744, 5799, 4634, 33697, 22433, 2983, 54193, 0, 0, 0, 0]
+    [8741, 12, 64030, 43162, 7735, 8404, 1701, 38430, 24094, 10153, 56621, 4783, 1341, 16578, 35003, 25239]
+    [25238, 8742, 12, 64030, 43162, 7735, 8404, 1701, 38430, 24094, 10153, 56621, 4783, 1341, 16578, 35003]
+    [4626, 11146, 6439, 12, 4758, 10270, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    [4550, 4537, 5681, 5673, 5790, 6806, 8076, 4574, 0, 0, 0, 0, 0, 0, 0, 0]
+]
+pub const COLOUR_COUNTS: [i32; 5] = [12, 16, 16, 6, 8]
+
+/// The darker shade of each torso colour.
+priv const SLEEVES: [i32; 16] = [9104, 10275, 7595, 3610, 7975, 8526, 918, 38802, 24466, 10145, 58654, 5027, 1457, 16565, 34991, 25486]
+
+/// Gives a model colour `choice` for `part` of the body.
+pub fn Model.dye(mut m: Model, part: u64, choice: i32) {
+    if choice <= 0 || choice >= COLOUR_COUNTS[part] { return }
+    m.recolour(COLOURS[part][0], COLOURS[part][choice.to_u64()])
+    if part == 1 { m.recolour(SLEEVES[0], SLEEVES[choice.to_u64()]) }
+}
+
+/// The parts of the body that are things worn, in `Player.appearance`.
+priv const RIGHT_HAND: u64 = 3
+priv const LEFT_HAND: u64 = 5
+
+pub struct Player {
+    pub body: Body = Body {}
+    pub name: str = ""
+    /// Whether its appearance has arrived.
+    pub ready: bool = false
+    pub gender: i32 = 0
+    pub headicons: i32 = 0
+    /// What covers each part of the body: 256 and up are body parts, 512 and up objects.
+    pub appearance: [i32; 12] = [0; 12]
+    pub colours: [i32; 5] = [0; 5]
+    pub combat_level: i32 = 0
+    pub skill_level: i32 = 0
+    pub team: i32 = 0
+    /// The npc it looks like, or -1.
+    pub transmog: i32 = -1
+    /// The appearance as one number.
+    look: i64 = 0
+    /// The last look that was drawn.
+    drawn_look: i64 = -1
+    /// Too far away or too many about to bother with animation.
+    pub low_memory: bool = false
+    pub y: i32 = 0
+    /// A loc it carries or sits in: its model, when, and where from.
+    pub loc_model: Option<Model> = .None
+    pub loc_start: i32 = 0
+    pub loc_stop: i32 = 0
+    pub loc_x: i32 = 0
+    pub loc_y: i32 = 0
+    pub loc_z: i32 = 0
+    pub min_tile_x: i32 = 0
+    pub min_tile_z: i32 = 0
+    pub max_tile_x: i32 = 0
+    pub max_tile_z: i32 = 0
+}
+
+/// Reads an appearance update.
+pub fn Player.read_appearance(mut p: Player, mut buf: rsio.Packet, objs: Table<ObjType>) {
+    buf.pos = 0
+    p.gender = buf.g1()
+    p.headicons = buf.g1()
+    p.transmog = -1
+    p.team = 0
+    for part in 0..12 {
+        let high = buf.g1()
+        if high == 0 {
+            p.appearance[part] = 0
+            continue
+        }
+        p.appearance[part] = (high << 8) + buf.g1()
+        if part == 0 && p.appearance[0] == 65535 {
+            p.transmog = buf.g2()
+            break
+        }
+        if p.appearance[part] >= 512 {
+            let team = objs.at(p.appearance[part] - 512).team
+            if team != 0 { p.team = team }
+        }
+    }
+    for part in 0..5 {
+        let colour = buf.g1()
+        p.colours[part] = if colour >= COLOUR_COUNTS[part] { 0 } else { colour }
+    }
+    p.body.readyanim = take_id(mut buf)
+    p.body.turnanim = take_id(mut buf)
+    p.body.walkanim = take_id(mut buf)
+    p.body.walkanim_b = take_id(mut buf)
+    p.body.walkanim_l = take_id(mut buf)
+    p.body.walkanim_r = take_id(mut buf)
+    p.body.runanim = take_id(mut buf)
+    p.name = rsio.to_display_name(rsio.from_base37(buf.g8()))
+    p.combat_level = buf.g1()
+    p.skill_level = buf.g2()
+    p.ready = true
+    p.set_look()
+}
+
+@overflow(wrap)
+pub fn Player.set_look(mut p: Player) {
+    let look: i64 = 0
+    for part in p.appearance {
+        look = look << 4
+        if part >= 256 { look += part.to_i64() - 256 }
+    }
+    if p.appearance[0] >= 256 { look += (p.appearance[0].to_i64() - 256) >> 4 }
+    if p.appearance[1] >= 256 { look += (p.appearance[1].to_i64() - 256) >> 8 }
+    for colour in p.colours { look = (look << 3) + colour.to_i64() }
+    p.look = (look << 1) + p.gender.to_i64()
+}
+
+/// The two frames to pose the body in, or -1.
+pub fn Body.frames(b: Body, seqs: Table<SeqType>) -> (i32, i32) {
+    let second = if b.second_anim >= 0 { seqs.at(b.second_anim).frame(b.second_frame) } else { -1 }
+    if b.anim < 0 || b.anim_delay != 0 { return (second, -1) }
+    (seqs.at(b.anim).frame(b.frame), if b.second_anim != b.readyanim { second } else { -1 })
+}
+
+/// The player's body in its pose, before anything is put on it.
+@overflow(wrap)
+pub fn Library.player_model(mut lib: Library, r: Raster, mut p: Player) -> Option<Model> {
+    let (first, second) = p.body.frames(lib.kinds.seqs)
+    if p.transmog != -1 { return lib.npc_model(r, p.transmog, first, -1, []) }
+
+    let worn = p.appearance
+    let look = p.look
+    if p.body.anim >= 0 && p.body.anim_delay == 0 {
+        let s: view SeqType = lib.kinds.seqs.at(p.body.anim)
+        if s.replaceheldleft >= 0 {
+            look += ((s.replaceheldleft - worn[LEFT_HAND]) << 8).to_i64()
+            worn[LEFT_HAND] = s.replaceheldleft
+        }
+        if s.replaceheldright >= 0 {
+            look += ((s.replaceheldright - worn[RIGHT_HAND]) << 16).to_i64()
+            worn[RIGHT_HAND] = s.replaceheldright
+        }
+    }
+    let found = lib.player_models.find(look)
+    if found.is_none() {
+        let ready = true
+        for part in worn { if !lib.part_ready(part, p.gender) { ready = false } }
+        if ready {
+            found = .Some(lib.player_models.put(look, lib.dress(worn, p.colours, p.gender)))
+            p.drawn_look = look
+        } else if p.drawn_look != -1 {
+            found = lib.player_models.find(p.drawn_look)
+        }
+    }
+    let .Some(at) = found else { return .None }
+    let m = lib.player_models.at(at).to_owned()
+    if p.low_memory { return .Some(move m) }
+    m.pose_both(lib.frames, r, first, second, lib.kinds.seqs.at(p.body.anim).walkmerge)
+    m.measure()
+    .Some(move m)
+}
+
+priv fn Library.part_ready(mut lib: Library, part: i32, gender: i32) -> bool {
+    if part >= 512 { return lib.kinds.objs.at(part - 512).wear_ready(mut lib.files, gender) }
+    part < 256 || lib.kinds.idks.at(part - 256).ready(mut lib.files)
+}
+
+/// Puts a body together from its parts and clothes.
+priv fn Library.dress(mut lib: Library, worn: [i32; 12], colours: [i32; 5], gender: i32) -> Model {
+    let parts: Vec<Model> = []
+    for part in worn {
+        if part >= 512 {
+            push_some(mut parts, lib.kinds.objs.at(part - 512).wear_model(mut lib.files, gender))
+        } else if part >= 256 {
+            push_some(mut parts, lib.kinds.idks.at(part - 256).model(mut lib.files))
+        }
+    }
+    let m = Model.join(parts)
+    for i in 0..5 { m.dye(i, colours[i]) }
+    m.gather_labels()
+    m.light(64, 850, -30, -50, -30)
+    m
+}
+
+priv fn push_some(mut to: Vec<Model>, move m: Option<Model>) {
+    match move m {
+        .Some(part) => { to.push(move part) }
+        .None => {}
+    }
+}
+
+/// The player's talking head, or `.None` while its models are on their way.
+pub fn Library.player_head(mut lib: Library, p: Player) -> Option<Model> {
+    if !p.ready { return .None }
+    if p.transmog != -1 { return lib.kinds.npcs.at(p.transmog).head(mut lib.files) }
+    let ready = true
+    for part in p.appearance {
+        if part >= 512 {
+            if !lib.kinds.objs.at(part - 512).head_ready(mut lib.files, p.gender) { ready = false }
+        } else if part >= 256 {
+            if !lib.kinds.idks.at(part - 256).head_ready(mut lib.files) { ready = false }
+        }
+    }
+    if !ready { return .None }
+    let parts: Vec<Model> = []
+    for part in p.appearance {
+        if part >= 512 {
+            push_some(mut parts, lib.kinds.objs.at(part - 512).head_model(mut lib.files, p.gender))
+        } else if part >= 256 {
+            parts.push(lib.kinds.idks.at(part - 256).head(mut lib.files))
+        }
+    }
+    let m = Model.join(parts)
+    for i in 0..5 { m.dye(i, p.colours[i]) }
+    .Some(move m)
+}

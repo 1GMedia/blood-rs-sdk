@@ -1,0 +1,99 @@
+namespace web
+
+priv const MAX_REPORT: u64 = 64 * 1024
+priv const MAX_REPORT_TEXT: u64 = 8000
+/// Refuse reports once the log is this large, so that a route without a login cannot fill the disk.
+priv const MAX_REPORT_LOG: u64 = 32 * 1024 * 1024
+
+/// `POST /bug-report` files a report about the SDK: its text, or `{text, sdkVersion}` as JSON.
+/// Reports are never served back; read the log on the server.
+priv fn bug_report(config: Config, ask: Ask) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !ask.is_at("/bug-report") { return .None }
+    if ask.method is .Options {
+        return .Some(http.Response.empty(200)
+            .with_header("Access-Control-Allow-Origin", "*")
+            .with_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Content-Type"))
+    }
+    if !(ask.method is .Post) { return .Some(refused(405, "Write-only: POST a bug report here")) }
+    let raw = std.text.from_utf8_lossy(ask.body)
+    if utf16_len(raw) > MAX_REPORT { return .Some(refused(413, "Report too large (max $MAX_REPORT bytes)")) }
+    if (try std.sys.Fs.stat(config.bug_reports_file)) is .Ok(st) && st.len > MAX_REPORT_LOG {
+        return .Some(refused(507, "Bug report log is full"))
+    }
+
+    let (text, version) = read_report(raw)
+    text = text.trim()
+    if text.is_empty() { return .Some(refused(400, "Empty report")) }
+    if utf16_len(text) > MAX_REPORT_TEXT { text = "${utf16_prefix(text, MAX_REPORT_TEXT)}\n…[truncated]" }
+
+    let now = now_ms()
+    let id = "${base36(now.to_u64())}-${random_hex(4)}"
+    let line = std.json.object()
+    line.push("id", .Str { value: id.clone() })
+    line.push("receivedAt", .Str { value: iso_time(now) })
+    line.push("text", .Str { value: text.clone() })
+    line.push("sdkVersion", if version is .Some(v) { .Str { value: v.clone() } } else { .Null })
+    if (try append_line(config.bug_reports_file, (move line).finish().encode())) is .Err(e) { return .Some(refused(500, "$e")) }
+    let first = text.lines().get(0) ?? ""
+    std.sys.Stdio.eprintln("[BugReport] $id (sdk ${version ?? "unknown"}): $first")
+
+    let ok = std.json.object()
+    ok.push("ok", .Bool { value: true })
+    ok.push("id", .Str { value: id })
+    .Some(json_reply(201, (move ok).finish().encode()))
+}
+
+priv fn refused(status: u16, error: str) -> http.Response {
+    let o = std.json.object()
+    o.push("ok", .Bool { value: false })
+    o.push("error", .Str { value: error.clone() })
+    json_reply(status, (move o).finish().encode())
+}
+
+/// The text and the SDK version of a report. A body that is not a JSON object is all text.
+priv fn read_report(raw: str) -> (str, Option<str>) {
+    let .Ok(v) = (try std.json.Value.parse(raw)) else { return (raw.clone(), .None) }
+    if !v.is_object() { return (raw.clone(), .None) }
+    let text = ""
+    for key in ["text", "report", "body"] {
+        if v.get_view(key) is .Some(found) && !found.is_null() {
+            text = json_text(found)
+            break
+        }
+    }
+    let version = if v.get_view("sdkVersion") is .Some(found) { json_text(found) } else { "" }
+    let unset = version.is_empty() || version == "null" || version == "false" || version == "0"
+    if unset { return (text, .None) }
+    (text, .Some(utf16_prefix(version, 100)))
+}
+
+/// A JSON value as text: strings as they are, anything else as it was written.
+priv fn json_text(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
+
+/// Appends a line to a log. If an earlier write was cut short, as when the disk was full, the new
+/// line still starts on a line of its own.
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try path.rfind("/")) is .Ok(i) && i > 0 { std.sys.Fs.make_dir_all(path[..i].clone())? }
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { let _ = (try std.sys.Fs.close(move fd)) }
+    let size = (try std.sys.Fs.stat(path)).ok()
+    let cut = if size is .Some(st) && st.len > 0 { !ends_with_newline(path, st.len) } else { false }
+    std.sys.Fs.write_all(fd, "${if cut { "\n" } else { "" }}$line\n")?
+}
+
+priv fn ends_with_newline(path: str, len: u64) -> bool needs { std.sys.Fs } {
+    let last = std.bytes.Bytes.new()
+    let read = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { let _ = (try std.sys.Fs.close(move fd)) }
+        std.sys.Fs.read_at(fd, len - 1, 1, mut last)?
+    }
+    // A log that cannot be read is taken to be whole.
+    if read is .Ok(1) { last.view_of()[0] == '\n' } else { true }
+}
+
+/// `n` random bytes in hexadecimal.
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } {
+    std.enc.hex_str((try std.sys.Random.bytes(n)).ok() ?? std.Vec.filled(n, 0))
+}

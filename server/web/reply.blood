@@ -1,0 +1,53 @@
+namespace web
+
+/// A request as the pages see it.
+pub struct Ask {
+    pub method: http.Method = .Get
+    /// The path as sent, percent escapes and all, with `.` and `..` resolved.
+    pub path: str = "/"
+    pub query: str = ""
+    pub real_ip: Option<str> = .None
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+}
+
+/// Whether the path is `path`, with or without a slash at its end.
+pub fn Ask.is_at(a: Ask, path: str) -> bool {
+    a.path == path || (a.path.len() == path.len() + 1 && a.path.starts_with(path) && a.path.ends_with("/"))
+}
+
+/// The query with its question mark, or an empty text.
+pub fn Ask.search(a: Ask) -> str { if a.query.is_empty() { "" } else { "?${a.query}" } }
+
+priv fn html_reply(move html: str) -> http.Response { typed_reply(200, "text/html", move html) }
+
+/// A page that browsers must ask for again every time.
+priv fn fresh_page(move html: str) -> http.Response { html_reply(move html).with_header("Cache-Control", "no-cache") }
+
+priv fn typed_reply(status: u16, content_type: str, move text: str) -> http.Response {
+    http.Response.text(status, move text).with_content_type(content_type)
+}
+
+/// JSON that scripts on any site may read.
+priv fn json_reply(status: u16, move json: str) -> http.Response {
+    typed_reply(status, "application/json", move json).with_header("Access-Control-Allow-Origin", "*")
+}
+
+/// JSON for our own pages.
+priv fn own_json(status: u16, move json: str) -> http.Response { typed_reply(status, "application/json", move json) }
+
+priv fn plain_reply(status: u16, move text: str) -> http.Response { typed_reply(status, "text/plain;charset=utf-8", move text) }
+
+/// `{"error": ..}`, or `{"error": .., "message": ..}` on indented lines.
+priv fn error_json(error: str) -> str {
+    let o = std.json.object()
+    o.push("error", .Str { value: error.clone() })
+    (move o).finish().encode()
+}
+
+priv fn failure_json(error: str, message: str) -> str {
+    let o = std.json.object()
+    o.push("error", .Str { value: error.clone() })
+    o.push("message", .Str { value: message.clone() })
+    std.json.encode_pretty((move o).finish())
+}

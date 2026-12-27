@@ -1,0 +1,188 @@
+namespace client
+
+/// A lump of random faces. Its points lie on a grid, so that neighbours meet.
+pub fn Dice.model(mut d: Dice, share: bool) -> Model {
+    let points = d.of(6, 20)
+    let faces = d.of(8, 24)
+    let m = Model { layered: true, planes: [TextureAxes { p: 0, m: 1, n: 2 }] }
+    for _ in 0..points { m.points.push(Point { x: d.of(-2, 3) * 32, y: -d.of(0, 5) * 50, z: d.of(-2, 3) * 32 }) }
+    for _ in 0..faces {
+        let a = d.of(0, points).to_u16()
+        let b = d.of(0, points).to_u16()
+        let c = d.of(0, points).to_u16()
+        let kind = d.of(0, 8)
+        m.faces.push(Face {
+            a
+            b
+            c
+            kind: if kind == 7 { 2 } else if kind == 6 { 1 } else { 0 }
+            colour: (if kind == 7 { d.of(0, 4) } else { d.of(0, 65536) }).to_u16()
+            priority: d.of(0, 12).to_u8()
+            alpha: (if d.of(0, 6) == 0 { d.of(0, 256) } else { 0 }).to_u8()
+        })
+    }
+    m.light(64, 768, -50, -10, -50, share)
+    m
+}
+
+priv fn Dice.corners(mut d: Dice, a: i32, b: i32) -> Corners { Corners { sw: d.of(a, b), se: d.of(a, b), ne: d.of(a, b), nw: d.of(a, b) } }
+
+priv fn Dice.hues(mut d: Dice) -> Corners {
+    let hue = d.of(0, 512) << 7
+    let c = d.corners(2, 127)
+    Corners { sw: c.sw + hue, se: c.se + hue, ne: c.ne + hue, nw: c.nw + hue }
+}
+
+@derive(Copy)
+priv struct Statues {}
+
+impl Actors for Statues {
+    fn pose(mut a: Statues, shape: Shape, r: Raster) -> Option<Model> { .None }
+    fn height(a: Statues, shape: Shape) -> i32 { 0 }
+}
+
+priv fn Dice.world(mut d: Dice, size: i32) -> World {
+    let w = World.new(size, size)
+    for x in 0..size + 1 {
+        for z in 0..size + 1 {
+            let y = -d.of(0, 4) * 16
+            for l in 0..LEVELS { w.set_height(l, x, z, y - l * 240) }
+        }
+    }
+    w.start_at(0)
+    for l in 0..LEVELS {
+        for x in 0..size {
+            for z in 0..size {
+                if l > 0 && d.of(0, 8) != 0 { continue }
+                let shape = max(d.of(-8, 13), 0)
+                let turn = d.of(0, 4)
+                let texture = if d.of(0, 4) == 0 { d.of(0, 4) } else { -1 }
+                let under = if d.of(0, 16) == 0 { Corners { sw: NO_COLOUR, se: NO_COLOUR, ne: NO_COLOUR, nw: NO_COLOUR } } else { d.hues() }
+                let over = if texture == -1 { d.hues() } else { d.corners(0, 128) }
+                let y = Corners { sw: w.height(l, x, z), se: w.height(l, x + 1, z), ne: w.height(l, x + 1, z + 1), nw: w.height(l, x, z + 1) }
+                w.set_ground(l, x, z, shape, turn, texture, y, under, over, d.of(0, 0x1000000), d.of(0, 0x1000000))
+            }
+        }
+    }
+    for i in 0..THINGS { d.place(mut w, size, i) }
+    w.share_light(64, 768, -50, -10, -50)
+    for _ in 0..12 {
+        let x = d.of(2, 30)
+        let z = d.of(2, 30)
+        let l = d.of(0, 4)
+        let len = d.of(4, 9)
+        let y = w.height(0, x, z)
+        let kind = d.of(0, 3)
+        if kind == 0 {
+            w.add_occluder(l, 1, x * 128, y - 240, z * 128, x * 128, y, (z + len) * 128)
+        } else if kind == 1 {
+            w.add_occluder(l, 2, x * 128, y - 240, z * 128, (x + len) * 128, y, z * 128)
+        } else {
+            w.add_occluder(l, 4, x * 128, y - 240, z * 128, (x + len) * 128, y - 240, (z + len) * 128)
+        }
+    }
+    for _ in 0..6 {
+        let x = d.of(0, size)
+        w.push_down(x, d.of(0, size))
+    }
+    for _ in 0..10 {
+        let x = d.of(0, size)
+        let z = d.of(0, size)
+        w.del_wall(0, x, z)
+        w.del_scenery(0, x, z)
+        w.del_decor(0, x, z)
+        w.move_decor(0, x, z, 8)
+    }
+    w
+}
+
+priv const THINGS: i32 = 900
+
+/// Puts one thing of a random kind somewhere.
+priv fn Dice.place(mut d: Dice, mut w: World, size: i32, i: i32) {
+    let l = max(d.of(-6, 4), 0)
+    let x = d.of(1, size - 3)
+    let z = d.of(1, size - 3)
+    let y = w.height(l, x, z)
+    let kind = d.of(0, 6)
+    let code = 0x40000000 + i
+    let share = d.of(0, 2) == 0
+    let one: i32 = 1
+    if kind == 0 {
+        let angle1 = one << d.of(0, 8)
+        let angle2 = if d.of(0, 2) == 0 { one << d.of(0, 4) } else { 0 }
+        let first: Shape = .Still(d.model(share))
+        let second: Shape = if d.of(0, 2) == 0 { .Still(d.model(share)) } else { .None }
+        w.set_wall(l, x, z, y, angle1, angle2, move first, move second, code, i)
+    } else if kind == 1 {
+        let m: Shape = .Still(d.model(false))
+        let angle = d.of(0, 4)
+        w.set_decor(l, x, z, y, 0, 0, code, move m, i, angle, if d.of(0, 2) == 0 { one << d.of(0, 4) } else { d.of(1, 4) << 8 })
+    } else if kind == 2 {
+        w.set_ground_decor(.Still(d.model(share)), l, x, z, y, code, i)
+    } else if kind == 3 {
+        let top: Shape = .Still(d.model(false))
+        let middle: Shape = if d.of(0, 2) == 0 { .Still(d.model(false)) } else { .None }
+        w.set_objects(x, z, y, l, code, move top, move middle, .None)
+    } else {
+        let m: Shape = .Still(d.model(share))
+        let width = d.of(1, 4)
+        let length = d.of(1, 4)
+        let _ = w.add_scenery(l, x, z, y, move m, code, i, width, length, d.of(0, 4) * 512)
+    }
+}
+
+test "a random world matches the original from every side" {
+    let r = Raster.new(Canvas.new(512, 334))
+    let d = Dice { random: JavaRandom.new(1234) }
+    d.textures(mut r)
+    let size: i32 = 40
+    let w = d.world(size)
+
+    let map: Vec<i32> = Vec.filled(160 * 160, 0)
+    for x in 0..size { for z in 0..size { w.draw_map_floor(0, x, z, mut map, ((size - 1 - z) * 640 + x * 4).to_u64(), 160) } }
+    assert digest(map) == 0x590fc8b2
+
+    let distances: Vec<i32> = []
+    for i in 0..9 {
+        let pitch: u64 = 143 + i * 32
+        distances.push(((600 + pitch.to_i32() * 3) * r.sin[pitch]) >> 16)
+    }
+    w.view.survey(r, distances, 500, 800, 512, 334)
+    let s = Stage.new()
+    s.picking = true
+    s.mouse_x = 256
+    s.mouse_y = 167
+    let picks: i32 = 0
+    let want: [u32; 40] = [
+        0x38042e7a, 0xe7b2372e, 0xea939990, 0xaa07436d, 0xfc4f4899, 0x65c3af2b, 0xe2865cf2, 0x26a2211c, 0x1f12c952, 0xc3b4c3b9
+        0x02d31e18, 0x83f04990, 0x4885b9e5, 0x100d77df, 0xb9e6291f, 0x0532bdb4, 0xe633b5e0, 0xf60540a0, 0xc9b2272a, 0xd14a965e
+        0x1a727f2a, 0x34923183, 0x1fd60f46, 0x1282aa63, 0x2f83e727, 0x439f144a, 0x82330aee, 0x53e582e5, 0xbecea32e, 0xcc766c51
+        0x81b3c0a0, 0xee0d7fc6, 0xf3d46b06, 0x55840c24, 0x981a79b3, 0x61a89568, 0x7811865a, 0x7ed06303, 0x83a1132f, 0x875e83ce
+    ]
+    for i in 0..40 {
+        r.to.clear()
+        s.picked.clear()
+        let m: Shape = .Still(d.model(false))
+        let x = d.of(1000, 4000)
+        let z = d.of(1000, 4000)
+        let _ = w.add_passing(0, x, 0, z, move m, 77, d.of(0, 2048), 60, true)
+        let pitch = d.of(128, 384)
+        let yaw = d.of(0, 2048)
+        let mouse_x = d.of(0, 512)
+        w.view.pick_ground(mouse_x, d.of(0, 334))
+        let eye_x = d.of(0, size * 128)
+        let eye_y = -d.of(300, 1500)
+        let eye_z = d.of(0, size * 128)
+        let statues = Statues {}
+        w.draw(mut r, mut s, mut statues, eye_x, eye_y, eye_z, d.of(0, 4), yaw, pitch)
+        w.remove_passing()
+        for code in s.picked { picks = hash_on(picks, code) }
+        picks = hash_on(picks, w.view.picked_x * 100 + w.view.picked_z)
+        assert digest(r.to.px) == want[i]
+    }
+    assert picks == -1839060772
+}
+
+@overflow(wrap)
+priv fn hash_on(h: i32, v: i32) -> i32 { h * 31 + v }

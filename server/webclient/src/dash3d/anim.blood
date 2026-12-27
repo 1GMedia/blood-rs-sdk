@@ -1,0 +1,296 @@
+namespace client
+
+/// What a step of an animation frame does to the parts it names.
+@derive(Copy, Eq)
+priv enum Move { Origin, Translate, Rotate, Scale, Fade, None }
+
+priv fn Move.of(code: i32) -> Move {
+    match code {
+        0 => .Origin
+        1 => .Translate
+        2 => .Rotate
+        3 => .Scale
+        5 => .Fade
+        _ => .None
+    }
+}
+
+/// The parts that a group of frames can move, and how.
+priv struct Skeleton {
+    moves: Vec<Move> = []
+    labels: Vec<Vec<u8>> = []
+}
+
+@derive(Copy)
+priv struct Step { part: i32, x: i32, y: i32, z: i32 }
+
+priv struct Frame {
+    delay: i32
+    skeleton: u64
+    steps: Vec<Step> = []
+}
+
+/// Every animation frame received so far.
+pub struct Frames {
+    /// Where each frame lies in `frames`, or -1.
+    index: Vec<i32> = []
+    frames: Vec<Frame> = []
+    skeletons: Vec<Skeleton> = []
+}
+
+/// Adds the frames in an animation file.
+pub fn Frames.add(mut frames: Frames, src: [u8]) {
+    if src.len() < 8 { return }
+    let at = src.len() - 8
+    let head_len = take2(src, mut at).to_u64()
+    let flags_len = take2(src, mut at).to_u64()
+    let values_len = take2(src, mut at).to_u64()
+    let delays_len = take2(src, mut at).to_u64()
+    let head: u64 = 0
+    let flags = head_len + 2
+    let values = flags + flags_len
+    let delays = values + values_len
+    let bones = delays + delays_len
+
+    let skeleton = Skeleton {}
+    let parts = take1(src, mut bones)
+    for _ in 0..parts { skeleton.moves.push(Move.of(take1(src, mut bones))) }
+    for _ in 0..parts {
+        let labels: Vec<u8> = []
+        for _ in 0..take1(src, mut bones) { labels.push(take1(src, mut bones).to_u8()) }
+        skeleton.labels.push(move labels)
+    }
+
+    let count = take2(src, mut head)
+    for _ in 0..count {
+        if head >= src.len() { break }
+        let id = take2(src, mut head).to_u64()
+        let frame = Frame { delay: take1(src, mut delays), skeleton: frames.skeletons.len() }
+        let last: i32 = -1
+        for part in 0..take1(src, mut head) {
+            let flag = take1(src, mut flags)
+            if flag == 0 { continue }
+            let kind = skeleton.move_of(part)
+            if kind != .Origin {
+                // Turning and scaling need the origin that was set before them, even if this frame
+                // leaves it alone.
+                let group = part - 1
+                while group > last && skeleton.move_of(group) != .Origin { group -= 1 }
+                if group > last { frame.steps.push(Step { part: group, x: 0, y: 0, z: 0 }) }
+            }
+            let rest: i32 = if kind == .Scale { 128 } else { 0 }
+            frame.steps.push(Step {
+                part
+                x: if flag & 1 != 0 { take_smart(src, mut values) } else { rest }
+                y: if flag & 2 != 0 { take_smart(src, mut values) } else { rest }
+                z: if flag & 4 != 0 { take_smart(src, mut values) } else { rest }
+            })
+            last = part
+        }
+        if frames.index.len() <= id { frames.index.reserve(id + 1 - frames.index.len()) }
+        while frames.index.len() <= id { frames.index.push(-1) }
+        frames.index[id] = frames.frames.len().to_i32()
+        frames.frames.push(move frame)
+    }
+    frames.skeletons.push(move skeleton)
+}
+
+priv fn Skeleton.move_of(s: Skeleton, part: i32) -> Move {
+    let at = part.to_u64()
+    if at < s.moves.len() { s.moves[at] } else { .None }
+}
+
+/// How long frame `id` lasts by itself, or 0 when it is not here.
+pub fn Frames.delay(frames: Frames, id: i32) -> i32 {
+    match frames.find(id) {
+        .Some(at) => frames.frames[at].delay
+        .None => 0
+    }
+}
+
+pub fn Frames.has(frames: Frames, id: i32) -> bool { frames.find(id).is_some() }
+
+priv fn Frames.find(frames: Frames, id: i32) -> Option<u64> {
+    let at = cell(frames.index, id)
+    if id.to_u64() < frames.index.len() && at >= 0 { .Some(at.to_u64()) } else { .None }
+}
+
+/// Sorts points and faces by label, ready for `pose`.
+pub fn Model.gather_labels(mut m: Model) {
+    if !m.point_labels.is_empty() {
+        m.points_by_label = Labelled.of(m.point_labels)
+        m.point_labels = []
+    }
+    if m.has_face_labels {
+        let labels: Vec<u8> = Vec.with_capacity(m.faces.len())
+        for f in m.faces { labels.push(f.label) }
+        m.faces_by_label = Labelled.of(labels)
+        m.has_face_labels = false
+    }
+}
+
+pub fn Labelled.of(labels: [u8]) -> Labelled {
+    let last: u64 = 0
+    for l in labels { last = std.num.max(last, l.to_u64()) }
+    let starts: Vec<u32> = Vec.filled(last + 2, 0)
+    for l in labels { starts[l.to_u64() + 1] += 1 }
+    for i in 1..starts.len() { starts[i] += starts[i - 1] }
+    let next = starts.clone()
+    let members: Vec<u16> = Vec.filled(labels.len(), 0)
+    for i in 0..labels.len() {
+        let label = labels[i].to_u64()
+        members[next[label].to_u64()] = i.to_u16()
+        next[label] += 1
+    }
+    Labelled { starts: move starts, members: move members }
+}
+
+/// Where the members of `label` lie in `members`.
+@inline
+pub fn Labelled.span(l: Labelled, label: u8) -> (u64, u64) {
+    let at = label.to_u64()
+    if at + 1 >= l.starts.len() { return (0, 0) }
+    (l.starts[at].to_u64(), l.starts[at + 1].to_u64())
+}
+
+/// Moves the model into animation frame `id`. -1 is no frame.
+pub fn Model.pose(mut m: Model, frames: Frames, r: Raster, id: i32) {
+    if m.points_by_label.starts.is_empty() { return }
+    let .Some(at) = frames.find(id) else { return }
+    let frame: view Frame = frames.frames[at]
+    let bones: view Skeleton = frames.skeletons[frame.skeleton]
+    let origin = Point { x: 0, y: 0, z: 0 }
+    for s in frame.steps { m.step(bones, r, mut origin, s) }
+}
+
+/// Moves the model into `first`, except for the parts in `mask`, which follow `second`.
+pub fn Model.pose_mixed(mut m: Model, frames: Frames, r: Raster, first: i32, second: i32, mask: [i32]) {
+    if first == -1 { return }
+    let .Some(at_first) = frames.find(first) else { return }
+    let .Some(at_second) = frames.find(if mask.is_empty() { -1 } else { second }) else {
+        m.pose(frames, r, first)
+        return
+    }
+    let frame: view Frame = frames.frames[at_first]
+    let other: view Frame = frames.frames[at_second]
+    if m.points_by_label.starts.is_empty() && m.faces_by_label.starts.is_empty() { return }
+    let bones: view Skeleton = frames.skeletons[frame.skeleton]
+    m.pose_some(bones, r, frame.steps, mask, false)
+    m.pose_some(bones, r, other.steps, mask, true)
+}
+
+/// Takes the steps for parts that are in `mask`, or those that are not. Both need the origins.
+priv fn Model.pose_some(mut m: Model, bones: Skeleton, r: Raster, steps: [Step], mask: [i32], masked: bool) {
+    let origin = Point { x: 0, y: 0, z: 0 }
+    let at: u64 = 0
+    for s in steps {
+        while at < mask.len() && s.part > mask[at] { at += 1 }
+        let named = at < mask.len() && s.part == mask[at]
+        if named == masked || bones.move_of(s.part) == .Origin { m.step(bones, r, mut origin, s) }
+    }
+}
+
+@overflow(wrap)
+priv fn Model.step(mut m: Model, bones: Skeleton, r: Raster, mut origin: Point, s: Step) {
+    let part = s.part.to_u64()
+    if part >= bones.moves.len() { return }
+    match bones.moves[part] {
+        .Origin => {
+            let sum = Point { x: 0, y: 0, z: 0 }
+            let count: i32 = 0
+            for label in bones.labels[part] {
+                let (start, end) = m.points_by_label.span(label)
+                for i in start..end {
+                    let p = m.points[m.points_by_label.members[i].to_u64()]
+                    sum = Point { x: sum.x + p.x, y: sum.y + p.y, z: sum.z + p.z }
+                    count += 1
+                }
+            }
+            origin = Point { x: div(sum.x, count) + s.x, y: div(sum.y, count) + s.y, z: div(sum.z, count) + s.z }
+        }
+        .Translate => {
+            for label in bones.labels[part] {
+                let (start, end) = m.points_by_label.span(label)
+                for i in start..end {
+                    let at = m.points_by_label.members[i].to_u64()
+                    let p = m.points[at]
+                    m.points[at] = Point { x: p.x + s.x, y: p.y + s.y, z: p.z + s.z }
+                }
+            }
+        }
+        .Rotate => {
+            let turn = Rotation.new(r, (s.x & 255) * 8, (s.y & 255) * 8, (s.z & 255) * 8)
+            for label in bones.labels[part] {
+                let (start, end) = m.points_by_label.span(label)
+                for i in start..end {
+                    let at = m.points_by_label.members[i].to_u64()
+                    let p = m.points[at]
+                    let q = turn.apply(Point { x: p.x - origin.x, y: p.y - origin.y, z: p.z - origin.z })
+                    m.points[at] = Point { x: q.x + origin.x, y: q.y + origin.y, z: q.z + origin.z }
+                }
+            }
+        }
+        .Scale => {
+            for label in bones.labels[part] {
+                let (start, end) = m.points_by_label.span(label)
+                for i in start..end {
+                    let at = m.points_by_label.members[i].to_u64()
+                    let p = m.points[at]
+                    m.points[at] = Point {
+                        x: (p.x - origin.x) * s.x / 128 + origin.x
+                        y: (p.y - origin.y) * s.y / 128 + origin.y
+                        z: (p.z - origin.z) * s.z / 128 + origin.z
+                    }
+                }
+            }
+        }
+        .Fade => {
+            for label in bones.labels[part] {
+                let (start, end) = m.faces_by_label.span(label)
+                for i in start..end {
+                    let at = m.faces_by_label.members[i].to_u64()
+                    m.faces[at].alpha = max(min(m.faces[at].alpha.to_i32() + s.x * 8, 255), 0).to_u8()
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// A rotation: roll about z, then pitch about x, then yaw about y, each out of 2048.
+@derive(Copy)
+pub struct Rotation {
+    pitch: i32
+    yaw: i32
+    roll: i32
+    sin_pitch: i32
+    cos_pitch: i32
+    sin_yaw: i32
+    cos_yaw: i32
+    sin_roll: i32
+    cos_roll: i32
+}
+
+pub fn Rotation.new(r: Raster, pitch: i32, yaw: i32, roll: i32) -> Rotation {
+    Rotation {
+        pitch
+        yaw
+        roll
+        sin_pitch: cell(r.sin, pitch)
+        cos_pitch: cell(r.cos, pitch)
+        sin_yaw: cell(r.sin, yaw)
+        cos_yaw: cell(r.cos, yaw)
+        sin_roll: cell(r.sin, roll)
+        cos_roll: cell(r.cos, roll)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Rotation.apply(t: Rotation, p: Point) -> Point {
+    let q = p
+    if t.roll != 0 { q = Point { x: (q.y * t.sin_roll + q.x * t.cos_roll) >> 16, y: (q.y * t.cos_roll - q.x * t.sin_roll) >> 16, z: q.z } }
+    if t.pitch != 0 { q = Point { x: q.x, y: (q.y * t.cos_pitch - q.z * t.sin_pitch) >> 16, z: (q.y * t.sin_pitch + q.z * t.cos_pitch) >> 16 } }
+    if t.yaw != 0 { q = Point { x: (q.z * t.sin_yaw + q.x * t.cos_yaw) >> 16, y: q.y, z: (q.z * t.cos_yaw - q.x * t.sin_yaw) >> 16 } }
+    q
+}

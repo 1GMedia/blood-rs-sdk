@@ -119,9 +119,14 @@ priv fn run(mut c: Compiler, move sources: Vec<Source>, symbols: Symbols, option
     c.files = sources
     let log: str = ""
     let parsed: Vec<Span> = []
+    c.expansions = Vec.filled(c.files.len(), [])
     for i in 0..c.files.len() {
         c.file = i.to_u32()
-        parsed.push(if c.files[i].path.ends_with(".rs2") { parse_source(mut c) } else { Span {} })
+        if options.features.macros && c.files[i].path.ends_with(".macro") { read_macros(mut c) }
+    }
+    for i in 0..c.files.len() {
+        c.file = i.to_u32()
+        parsed.push(if c.files[i].path.ends_with(".rs2") { parse_source(mut c, options.features.macros) } else { Span {} })
     }
     finish_phase(mut c, mut log)?
 
@@ -172,16 +177,28 @@ priv fn is_excluded(path: str, excluded: Vec<str>) -> bool {
 }
 
 /// Parses the current file.
-priv fn parse_source(mut c: Compiler) -> Span {
-    let src = c.files[c.file.to_u64()].text.clone()
-    let lexed = lex(src, false)
+priv fn parse_source(mut c: Compiler, with_macros: bool) -> Span {
+    let src = if with_macros { expand_macros(mut c) } else { c.files[c.file.to_u64()].text.clone() }
+    if c.expansion_failed { return Span {} }
+    let lexed = lex(src)
+    let errors = lexed.errors
     let p = Parser { src, tokens: lexed.tokens }
-    parse_file(mut p, mut c.tree, mut c.names) catch { Unparsable {} => {
+    let scripts = parse_file(mut p, mut c.tree, mut c.names) catch { Unparsable {} => {
         c.tree.open.clear()
         let t = p.tokens[p.at]
-        c.log.push(Diagnostic { severity: .Syntax, file: c.file, line: t.line, col: t.col + 1, text: "syntax error" })
-        Span {}
+        if !p.too_deep {
+            let found = syntax_errors(move p.src, Lexed { tokens: p.tokens, errors }, c.file)
+            if found.len() > 0 {
+                c.log.append_move(move found)
+                return Span {}
+            }
+        }
+        let text = if p.too_deep { "nested too deeply []" } else { "unexpected token []" }
+        c.log.push(Diagnostic { severity: .Syntax, file: c.file, line: t.line, col: t.col + 1, text })
+        return Span {}
     } }
+    for e in errors { c.log.push(unread_text(p.src, e, c.file)) }
+    scripts
 }
 
 /// Moves what a phase reported to `log`, and stops if there are errors among it.
