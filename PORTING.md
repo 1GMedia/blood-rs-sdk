@@ -21,6 +21,7 @@ same commit that finishes the replacement.
 | `sdk` | `sdk` | `sdk` |
 | `gateway` | `server/gateway` | `server/gateway` |
 | `rsmcp` | `mcp` | `mcp` |
+| `launcher` | `server/launcher` | `server/start.ts` |
 | `rsaudio` | `server/audio` | web client `src/sound`, MIDI playback, engine `tools/render/sound` |
 | `lite` | `server/lite` | web client `src/lite` |
 | `mapview` | `server/mapview` | web client `src/mapview`, `src/viewer` |
@@ -118,6 +119,30 @@ reference output. Print reference values from the original code and put them in 
   looks up `LOGIN_HOST` or that address, unless they are numeric addresses.
 - `gateway` writes `error` before `screenshotId` in a message with both, and chat from `/chat` always
   has `fromSelf`.
+- Bot programs (`sdk.Run`) end at once on Ctrl+C or a signal, without the line "[Runner] Received". The end of
+  the time limit and every other end still report and disconnect. `sdk.Run` always makes its own connection;
+  the original could take one that was open.
+- `sdk` programs find `bots/NAME/bot.env` from any folder of the repository, not only from its root.
+- `sdk.bug_report` shows the HTTP status of a refused report without its reason phrase. `--version` names the
+  commit of the repository around the current folder.
+- `sdk.chat` sends a message once. The original sent it again after a timeout, so it could appear twice. An empty
+  `SERVER` means this machine, as for the other programs.
+- `bots.create` refuses a name that differs from an existing bot's only by case, since the game treats them as one
+  player. It exits with 1 after an error and has `--help`. A bot's program is `bots/NAME/script.blood`, in the
+  namespace `bots.NAME`.
+- `rsmcp` runs Blood instead of TypeScript, so what `execute_code` accepts is different:
+  - Each call is compiled first and runs as a process of its own that connects to the gateway. `list_bots` therefore
+    lists the bots used so far, and `connected` says whether the last run reached the game.
+  - The result is what the code gives to `output(value)`, not what it returns. `error.kind` can be `compile_error`,
+    and never `unserializable_result`, which the compiler rules out.
+  - `script` is a program with a `main`, which can use the SDK and the other files in its folder.
+  - `error.activeActions` says only whether the run was connecting or in its own code.
+  - The world after a run comes from the gateway, so it is there even when the program was stopped.
+- `launcher` shows numbered menus and reads a number, instead of a menu for the arrow keys. It runs this
+  repository's server, so it doesn't clone the original projects or ask for a game version. Only the Java client
+  is cloned, on first use. "engine dev" starts the server again after a change of any `.blood` file in `server`.
+- `server/Dockerfile` builds with Blood and copies only the programs, the packed content and the web client's files
+  into the final image.
 - `runescript` (replaces the npm package `@lostcityrs/runescript` 0.9.7):
   - Sources are read in the order of their paths. The original takes the order of the file system,
     which decides the order of its messages when several files have errors.

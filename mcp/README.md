@@ -82,7 +82,7 @@ use `world` to choose how much state comes back (`brief` by default, `full`, or
 ```json
 {
   "bot_name": "mybot",
-  "code": "let to = std.json.decode<(i32, i32)>(std.json.encode(args))?\noutput(bot.walk_to(to.0, to.1)?)",
+  "code": "let to = std.json.decode<Vec<i32>>(std.json.encode(args))?\noutput(bot.walk_to(to[0], to[1])?)",
   "args": [3222, 3218],
   "world": "none"
 }
