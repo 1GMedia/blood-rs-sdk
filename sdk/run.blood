@@ -1,0 +1,269 @@
+/// The frame around a bot program: it finds the login, connects, and reports how it went.
+namespace sdk
+
+/// What a run does when it loses its connection.
+@derive(std.Eq, Copy, std.Show)
+pub enum OnDisconnect {
+    /// The next call that waits fails, which ends the program.
+    Fail
+    /// Tries to reconnect for this long. The calls go on once it worked.
+    Wait { timeout_ms: u64 = 60_000 }
+    /// Tries to reconnect forever.
+    Ignore
+}
+
+@derive(Copy)
+pub struct RunOptions {
+    /// How long the program may take once it is connected. With 0 there is no limit.
+    pub timeout_ms: u64 = 0
+    pub on_disconnect: OnDisconnect = .Fail
+    /// Whether the end shows where the character is, what it gained and what it carries.
+    pub print_state: bool = true
+}
+
+/// One run of a bot program.
+///
+/// ```
+/// pub fn main() -> u8 {
+///     provide { sdk.Online } {
+///         let run = sdk.Run.new("mybot")
+///         let bot = run.connect() ?? return 1
+///         run.finish(try play(mut bot), mut bot)
+///     }
+/// }
+///
+/// priv fn play(mut bot: sdk.Bot) needs { sdk.Online } fails { sdk.Halt } {
+///     sdk.output(bot.chop_tree("tree")?)
+/// }
+/// ```
+pub struct Run {
+    /// The folder in `bots` with the login.
+    pub bot: str = ""
+    pub options: RunOptions = RunOptions {}
+    priv username: str = ""
+    priv skills_before: Vec<SkillState> = []
+}
+
+/// The login comes from the environment if `BOT_USERNAME` and `PASSWORD` are set, or else from
+/// `bots/BOT/bot.env`. Without `bot`, the program's first argument names it.
+pub fn Run.new(bot: str = "", options: RunOptions = RunOptions {}) -> Run {
+    Run { bot: bot.clone(), options }
+}
+
+/// How `execute_code` of the MCP server follows a program that it started.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RunReport {
+    pub connected: bool = false
+    pub finished: bool = false
+    pub timed_out: bool = false
+    pub error: Option<str> = .None
+}
+
+/// The folder that the MCP server and the program share. Empty without the server.
+pub const RUN_FOLDER_VARIABLE: str = "RS_RUN_FOLDER"
+/// How long such a program may take from its start, in milliseconds.
+pub const RUN_LIMIT_VARIABLE: str = "RS_RUN_LIMIT_MS"
+
+priv const CONNECT_LIMIT_MS: u64 = 90_000
+/// A live game changes its tick more than ten times in this time.
+priv const LIVE_CLIENT_WAIT_MS: u64 = 10_000
+
+/// Connects and makes sure that the character is in the game. If that fails, it says why and
+/// returns `.None`.
+pub fn Run.connect(mut r: Run) -> Option<Bot> needs { Link, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let folder = std.sys.Env.var(RUN_FOLDER_VARIABLE) ?? ""
+    let started = try { r.login()? } catch {
+        LinkError { why } => {
+            if folder.is_empty() { std.sys.Stdio.eprintln("[Runner] Failed to connect: $why") }
+            write_report(folder, RunReport { finished: true, error: .Some(why) })
+            return .None
+        }
+    }
+    let b = Bot.new(started.config)
+    let opened = if folder.is_empty() { try b.open_attached(started) } else { try b.open_hosted() }
+    match opened {
+        .Ok(_) => (),
+        .Err(LinkError { why }) => {
+            b.disconnect()
+            if folder.is_empty() { std.sys.Stdio.eprintln("[Runner] Failed to connect: $why") }
+            write_report(folder, RunReport { finished: true, error: .Some(why) })
+            return .None
+        }
+    }
+    write_report(folder, RunReport { connected: true })
+    r.username = b.config.username.clone()
+    r.skills_before = b.state.skills.clone()
+    if r.options.timeout_ms > 0 { let _ = b.limit_time(r.options.timeout_ms) }
+    .Some(b)
+}
+
+/// Shows how the program ended, disconnects, and returns the exit code: 1 after a failure.
+pub fn Run.finish(r: Run, result: Result<(), Halt>, mut b: Bot) -> u8 needs { Link, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let folder = std.sys.Env.var(RUN_FOLDER_VARIABLE) ?? ""
+    let error: Option<str> = match result {
+        .Ok(_) => .None,
+        .Err(.OutOfTime) => .Some(if r.options.timeout_ms > 0 { "Script timeout after ${r.options.timeout_ms}ms" } else { "Out of time" }),
+        .Err(.NotConnected { why }) => .Some("Bot client disconnected during script execution: $why"),
+        .Err(.Stopped { why }) => .Some(why.clone()),
+    }
+    let failed = error is .Some(_)
+    if folder.is_empty() {
+        match error { .Some(why) => Link.log("\n── Error ── $why"), .None => () }
+        if r.options.print_state && b.has_state {
+            Link.log("\n── State ──\n${format_summary(b.state, b.state_age(), .Some(r.skills_before.clone()))}")
+        }
+        std.sys.Stdio.eprintln("[Runner] Disconnecting bot \"${r.username}\"...")
+    }
+    b.disconnect()
+    write_report(folder, RunReport { connected: true, finished: true, timed_out: result == .Err(.OutOfTime), error })
+    if failed { 1 } else { 0 }
+}
+
+/// Shows a result as JSON, and text as it is. Under `execute_code`, the last one is the answer.
+pub fn output<T: std.Json>(value: T) needs { Link, std.sys.Env, std.sys.Fs } {
+    let json = std.json.encode(value)
+    let folder = std.sys.Env.var(RUN_FOLDER_VARIABLE) ?? ""
+    if !folder.is_empty() {
+        let written = try std.sys.Fs.write_atomic("$folder/result.json", std.bytes.of_str(json).view_of())
+        match written { .Ok(_) => return, .Err(err) => Link.log("Could not hand the result over: $err") }
+    }
+    let plain: Option<str> = try std.json.decode<str>(json)
+    let pretty: Option<str> = try std.json.format_pretty(json)
+    Link.log("\n── Result ──\n${plain ?? pretty ?? json}")
+}
+
+/// The `args` of `execute_code`, or null for a program started in another way.
+pub fn run_args() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let folder = std.sys.Env.var(RUN_FOLDER_VARIABLE) ?? ""
+    if folder.is_empty() { return .Null }
+    let text: Option<str> = try std.sys.Fs.read_text("$folder/args.json")
+    let value: Option<std.json.Value> = try std.json.decode<std.json.Value>(text ?? "null")
+    value ?? .Null
+}
+
+priv fn write_report(folder: str, report: RunReport) needs { std.sys.Fs, std.sys.Stdio } {
+    if folder.is_empty() { return }
+    match try std.sys.Fs.write_atomic("$folder/report.json", std.bytes.of_str(std.json.encode(report)).view_of()) {
+        .Ok(_) => (),
+        .Err(err) => std.sys.Stdio.eprintln("Could not write the run's report: $err"),
+    }
+}
+
+/// The login and what its messages need.
+priv struct RunLogin {
+    config: Config
+    server: str
+}
+
+priv fn Run.login(r: Run) -> RunLogin needs { std.sys.Env, std.sys.Fs } fails { LinkError } {
+    let found = BotEnv {}
+    if (std.sys.Env.var("BOT_USERNAME") ?? "").is_empty() || (std.sys.Env.var("PASSWORD") ?? "").is_empty() {
+        let name = if !r.bot.is_empty() { r.bot.clone() } else { std.os.args().find({ a => !a.starts_with("-") }) ?? "" }
+        if !name.is_empty() {
+            found = BotEnv.find(name) ?? fail LinkError { why: "Bot \"$name\" not found: no bots/$name/bot.env here or in the folders above" }
+        }
+    }
+    let username = run_setting(found, "BOT_USERNAME")
+    let password = run_setting(found, "PASSWORD")
+    for (key, value) in [("BOT_USERNAME", username.clone()), ("PASSWORD", password.clone())] {
+        if value.is_empty() { fail LinkError { why: "$key not set. Name the bot, as in `blood run mybot.main -- mybot`, or set $key in its bot.env" } }
+    }
+    let server = run_setting(found, "SERVER")
+    let hosted = !(std.sys.Env.var(RUN_FOLDER_VARIABLE) ?? "").is_empty()
+    let config = Config {
+        username, password,
+        gateway_url: derive_gateway_url(server, run_setting(found, "GATEWAY_URL")),
+        // A program attaches to a client that is already running. A fleet of them must not open
+        // browsers because a client is away for a moment.
+        launch_browser: if hosted { parse_launch_browser(run_setting(found, "AUTO_LAUNCH_BROWSER")) ?? .Auto } else { .Never },
+        show_chat: shows_chat(run_setting(found, "SHOW_CHAT")),
+        auto_reconnect: hosted || !(r.options.on_disconnect is .Fail),
+        reconnect_limit: match r.options.on_disconnect { .Wait { timeout_ms } if !hosted => .Some(timeout_ms), _ => .None },
+    }
+    RunLogin { config, server }
+}
+
+/// What the bot's file says, or else the environment.
+priv fn run_setting(file: BotEnv, key: str) -> str needs { std.sys.Env } {
+    if file.names(key) { file.get(key) } else { std.sys.Env.var(key) ?? "" }
+}
+
+/// Connects for a person at a terminal. A game client has to be running already.
+priv fn Bot.open_attached(mut b: Bot, started: RunLogin) needs { Link, std.sys.Stdio } fails { LinkError } {
+    let name = b.config.username.clone()
+    std.sys.Stdio.eprintln("[Runner] Connecting to bot \"$name\"...")
+    let old = b.limit_time(CONNECT_LIMIT_MS)
+    match try b.connect() {
+        .Ok(_) => (),
+        .Err(.OutOfTime) => fail LinkError { why: "Connection timed out after ${CONNECT_LIMIT_MS / 1000}s" },
+        .Err(.NotConnected { why }) | .Err(.Stopped { why }) => fail LinkError { why },
+    }
+    let tick = b.state.tick
+    let live = b.has_state && match try b.wait_for_change(LIVE_CLIENT_WAIT_MS, { s => s.tick != tick }) {
+        .Ok(changed) => changed,
+        .Err(.OutOfTime) => false,
+        .Err(.NotConnected { why }) | .Err(.Stopped { why }) => fail LinkError { why },
+    }
+    if !live { fail LinkError { why: b.no_client_text(started.server) } }
+    b.restore_limit(old)
+    std.sys.Stdio.eprintln("[Runner] Connected to bot \"$name\"")
+}
+
+/// The gateway accepts a login without a game client, but then no action would do anything.
+priv fn Bot.no_client_text(b: Bot, server: str) -> str needs { Link } {
+    let why = if b.has_state {
+        "its last state is ${(b.state_age() + 500) / 1000}s old and no new tick arrived in ${LIVE_CLIENT_WAIT_MS / 1000}s"
+    } else { "no game state was received" }
+    let name = b.config.username.clone()
+    let page = "${game_origin(server)}/bot?bot="
+    std.url.encode_component(mut page, name)
+    """
+        No game client is attached to "$name" ($why).
+        Scripts drive a running client; they don't start one. Start one, leave it running, then rerun:
+          browser: $page&password=<PASSWORD from bot.env>
+        MCP execute_code can open that browser automatically. For fleets of many bots, an optional lite client is available: blood run lite.runner.main -- $name
+        """
+}
+
+/// Where the game's pages are for the `SERVER` of a bot.env.
+priv fn game_origin(server: str) -> str {
+    if server.is_empty() || server.starts_with("localhost") || server.starts_with("127.") { return "http://localhost:8888" }
+    if !server.starts_with("ws://") && !server.starts_with("wss://") { return "https://$server" }
+    let web = "http${server[2..server.len()]}"
+    if web.ends_with("/gateway") { web[0..web.len() - 8].clone() } else { web }
+}
+
+priv const HOSTED_ATTEMPTS: u64 = 3
+/// Half of it may go to a browser that is still loading the game.
+priv const HOSTED_ATTEMPT_MS: u64 = 60_000
+
+/// Connects for the MCP server: it tries three times and goes on without a live client, because an
+/// agent looks into just that with `execute_code`.
+priv fn Bot.open_hosted(mut b: Bot) needs { Link, std.sys.Env } fails { LinkError } {
+    let limit_ms: Option<u64> = try (std.sys.Env.var(RUN_LIMIT_VARIABLE) ?? "").parse_u64()
+    match limit_ms {
+        .Some(ms) => { let _ = b.limit_time(ms) }
+        .None => (),
+    }
+    for attempt in 1..HOSTED_ATTEMPTS + 1 {
+        let limit = b.limit_time(HOSTED_ATTEMPT_MS)
+        let opened = try b.connect()
+        b.restore_limit(limit)
+        let why = match opened {
+            .Ok(_) => break,
+            .Err(.NotConnected { why }) | .Err(.Stopped { why }) => why,
+            .Err(.OutOfTime) => "Connection timed out after ${HOSTED_ATTEMPT_MS / 1000}s",
+        }
+        b.disconnect()
+        let left = try b.check_time()
+        if left is .Err(_) { fail LinkError { why } }
+        if attempt == HOSTED_ATTEMPTS { fail LinkError { why: "Failed to connect after $attempt attempts. Last error: $why" } }
+        Link.sleep(attempt * 2_000)
+    }
+    // Whatever goes wrong here, the program's own first call reports it better.
+    let fresh = b.state_age() <= 10_000 || (try b.wait_for_change(15_000, { _ => true })) == .Ok(true)
+    if !fresh || (!b.state.in_game && (try b.wait_for_ready(15_000)) != .Ok(true)) {
+        Link.log("[warn] No fresh in-game state; running anyway, actions may not take effect.")
+    }
+}
