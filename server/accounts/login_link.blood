@@ -1,0 +1,224 @@
+/// The game world's side of the login server: orders in, answers out.
+namespace accounts
+
+/// How often a link looks for new orders.
+pub const LINK_POLL_MS: i64 = 10
+
+pub struct LoginLinkConfig {
+    /// Without a login server, saves live in `players_dir` and any password will do.
+    pub enabled: bool
+    pub host: str = "localhost"
+    pub port: u16 = 43500
+    pub node_id: i64
+    pub node_members: bool
+    pub profile: str
+    pub players_dir: str = "data/players"
+}
+
+pub enum LoginOrder {
+    /// This world has just started, so nobody is on it.
+    WorldStartup
+    Login {
+        /// The id of the connection, which becomes the session's id.
+        socket: str, remote_address: str, username: str, password: str, uid: i64,
+        low_memory: bool, reconnecting: bool,
+        /// The world still has the player, so it needs no save back.
+        has_save: bool,
+    }
+    Logout { username: str, save: Vec<u8> }
+    /// Not answered.
+    Autosave { username: str, save: Vec<u8> }
+    /// Lets the player log in elsewhere and leaves the save alone.
+    ForceLogout { username: str }
+    Ban { staff: str, username: str, until: std.time.Timestamp }
+    Mute { staff: str, username: str, until: std.time.Timestamp }
+}
+
+pub enum LoginAnswer {
+    Login {
+        socket: str, username: str, low_memory: bool, reconnecting: bool,
+        /// 0 welcome, 2 welcome back, 4 new player; anything else refuses the login, and -1 means
+        /// that the login server gave no answer.
+        reply: i64,
+        account_id: i64, staff_level: i64, save: Option<Vec<u8>>, muted_until: Option<std.time.Timestamp>,
+        members: bool, message_count: i64,
+        /// Milliseconds until the player may change worlds, with reply 10.
+        remaining: i64,
+    }
+    Logout { username: str, success: bool }
+}
+
+/// Counts of login attempts and how long the login server took, for the metrics page.
+@derive(Copy)
+pub struct LoginTimes {
+    pub attempts: u64 = 0
+    pub count: u64 = 0
+    pub sum_ms: i64 = 0
+    /// Answers within 100, 250, 500, 1000, 2500 and 5000 ms, each including the ones before.
+    pub within: [u64; 6] = [0, 0, 0, 0, 0, 0]
+}
+
+pub const LOGIN_TIME_BUCKETS: [i64; 6] = [100, 250, 500, 1000, 2500, 5000]
+
+priv fn LoginTimes.record(mut t: LoginTimes, ms: i64) {
+    t.count += 1
+    t.sum_ms += ms
+    for i in 0u64..6 { if ms <= LOGIN_TIME_BUCKETS[i] { t.within[i] += 1 } }
+}
+
+/// The figures in the Prometheus text format.
+pub fn LoginTimes.metrics(t: LoginTimes) -> str {
+    let buckets = std.text.join(["lostcity_login_time_ms_bucket{le=\"${LOGIN_TIME_BUCKETS[i]}\"} ${t.within[i]}\n" for i in 0u64..6], "")
+    "# HELP lostcity_login_attempts Total login attempts.\n# TYPE lostcity_login_attempts counter\nlostcity_login_attempts ${t.attempts}\n\n# HELP lostcity_login_time_ms Login processing duration in milliseconds.\n# TYPE lostcity_login_time_ms histogram\n${buckets}lostcity_login_time_ms_bucket{le=\"+Inf\"} ${t.count}\nlostcity_login_time_ms_sum ${t.sum_ms}\nlostcity_login_time_ms_count ${t.count}\n"
+}
+
+/// What an open question was about.
+priv enum Asked {
+    Login { socket: str, username: str, low_memory: bool, reconnecting: bool, at: i64 }
+    Logout { username: str }
+}
+
+/// Carries out orders until the channel closes and the last answer is in, or until the task scope
+/// is cancelled. Every login and logout gets one answer.
+pub fn run_login_link(config: LoginLinkConfig, orders: std.sync.Channel<LoginOrder>, answers: std.sync.Channel<LoginAnswer>, times: std.sync.Shared<std.sync.Mutex<LoginTimes>>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError } {
+    if !config.enabled {
+        while !std.tasks.scope_cancelled() {
+            match orders.recv_timeout(1_000_000_000) {
+                .Ok(order) => answer_alone(config, order, answers)
+                .Err(.Closed) => break
+                .Err(.Timeout) => {}
+            }
+        }
+        return
+    }
+    let link = Link.new(config.host, config.port)?
+    defer Link.close(mut link)
+    let asked: std.OrderedMap<u64, Asked> = std.OrderedMap.new()
+    let closed = false
+    while !std.tasks.scope_cancelled() && !(closed && link.waiting() == 0) {
+        while !closed {
+            match orders.try_recv() {
+                .Ok(order) => send_order(config, mut link, mut asked, order, times)
+                .Err(.Closed) => closed = true
+                .Err(_) => break
+            }
+        }
+        for event in link.wait(LINK_POLL_MS)? {
+            match event {
+                .Reply { id, msg } => if asked.remove(id) is .Some(about) { answer(about, msg, answers, times) }
+                .Lost { id } => if asked.remove(id) is .Some(about) { answer(about, .Null, answers, times) }
+                .News { msg: _ } => {}
+            }
+        }
+    }
+}
+
+priv fn send_order(config: LoginLinkConfig, mut link: Link, mut asked: std.OrderedMap<u64, Asked>, order: LoginOrder, times: std.sync.Shared<std.sync.Mutex<LoginTimes>>)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let node = "\"nodeId\":${config.node_id},\"nodeTime\":${std.sys.Clock.wall().ns / 1_000_000}"
+    let profile = "\"profile\":${json_quote(config.profile)}"
+    match order {
+        .WorldStartup => link.tell("\"type\":\"world_startup\",$node,$profile")
+        .Login { socket, remote_address, username, password, uid, low_memory, reconnecting, has_save } => {
+            times.with_mutex({ mut t => t.attempts += 1 })
+            let id = link.ask("\"type\":\"player_login\",$node,\"nodeMembers\":${config.node_members},$profile,\"socket\":${json_quote(socket)},\"remoteAddress\":${json_quote(remote_address)},\"uid\":$uid,\"username\":${json_quote(username)},\"password\":${json_quote(password)},\"reconnecting\":$reconnecting,\"hasSave\":$has_save")
+            asked.insert(id, Asked.Login { socket: socket.clone(), username: username.clone(), low_memory, reconnecting, at: hub_now_ms() })
+        }
+        .Logout { username, save } => {
+            let id = link.ask("\"type\":\"player_logout\",$node,$profile,\"username\":${json_quote(username)},\"save\":\"${std.enc.base64_str(save, .Standard)}\"")
+            asked.insert(id, Asked.Logout { username: username.clone() })
+        }
+        .Autosave { username, save } => link.tell("\"type\":\"player_autosave\",$node,$profile,\"username\":${json_quote(username)},\"save\":\"${std.enc.base64_str(save, .Standard)}\"")
+        .ForceLogout { username } => link.tell("\"type\":\"player_force_logout\",$node,$profile,\"username\":${json_quote(username)}")
+        .Ban { staff, username, until } => link.tell("\"type\":\"player_ban\",$node,${sentence(staff, username, until)}")
+        .Mute { staff, username, until } => link.tell("\"type\":\"player_mute\",$node,${sentence(staff, username, until)}")
+    }
+}
+
+priv fn sentence(staff: str, username: str, until: std.time.Timestamp) -> str {
+    "\"staff\":${json_quote(staff)},\"username\":${json_quote(username)},\"until\":${until.ns / 1_000_000}"
+}
+
+/// Passes on what came back, `Null` when nothing did.
+priv fn answer(about: Asked, m: std.json.Value, answers: std.sync.Channel<LoginAnswer>, times: std.sync.Shared<std.sync.Mutex<LoginTimes>>) needs { std.sys.Clock } {
+    match about {
+        .Logout { username } => {
+            let success = json_int(m, "response") == .Some(0)
+            let _ = answers.send(LoginAnswer.Logout { username: username.clone(), success })
+        }
+        .Login { socket, username, low_memory, reconnecting, at } => {
+            let ms = hub_now_ms() - at
+            times.with_mutex({ mut t => t.record(ms) })
+            let save: Option<Vec<u8>> = .None
+            let bytes = std.enc.base64_decode_vec(json_text(m, "save"), .Standard) ?? []
+            if bytes.len() > 0 { save = .Some(bytes) }
+            let _ = answers.send(LoginAnswer.Login {
+                socket: socket.clone(), username: username.clone(), low_memory, reconnecting,
+                reply: json_int(m, "response") ?? -1,
+                account_id: json_int(m, "account_id") ?? -1,
+                staff_level: json_int(m, "staffmodlevel") ?? 0,
+                save, muted_until: parse_db_date(json_cell(m, "muted_until")),
+                members: json_true(m, "members"),
+                message_count: json_int(m, "messageCount") ?? 0,
+                remaining: json_int(m, "remaining") ?? 0,
+            })
+        }
+    }
+}
+
+/// Where the save of `username` is kept, or none for a name that could lead out of the directory.
+pub fn save_path(players_dir: str, profile: str, username: str) -> Option<str> {
+    for part in [profile.clone(), username.clone()] {
+        if part.is_empty() || part.starts_with(".") || part.contains("/") || part.contains("\\") || part.contains("\0") { return .None }
+    }
+    .Some("$players_dir/$profile/$username.sav")
+}
+
+/// Stores a save. A crash leaves the old one or the new one, never half of either.
+pub fn store_save(path: str, save: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, save)?
+}
+
+/// Answers an order without a login server.
+priv fn answer_alone(config: LoginLinkConfig, order: LoginOrder, answers: std.sync.Channel<LoginAnswer>) needs { std.sys.Fs, std.sys.Stdio } {
+    match order {
+        .Login { socket, remote_address: _, username, password: _, uid: _, low_memory, reconnecting, has_save: _ } => {
+            let found: Option<Vec<u8>> = .None
+            if save_path(config.players_dir, config.profile, username) is .Some(path) && (std.sys.Fs.exists(path) ?? true) {
+                found = try { .Some(std.sys.Fs.read(path)?) } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("cannot read $path: $e")
+                        return
+                    }
+                }
+            }
+            let _ = answers.send(LoginAnswer.Login {
+                socket: socket.clone(), username: username.clone(), low_memory, reconnecting,
+                reply: if found is .Some(_) { 0 } else { 4 },
+                account_id: 1, staff_level: 0, save: move found, muted_until: .None,
+                members: config.node_members, message_count: 0, remaining: 0,
+            })
+        }
+        .Logout { username, save } => {
+            let success = keep_alone(config, username, save)
+            let _ = answers.send(LoginAnswer.Logout { username: username.clone(), success })
+        }
+        .Autosave { username, save } => { let _ = keep_alone(config, username, save) }
+        _ => {}
+    }
+}
+
+priv fn keep_alone(config: LoginLinkConfig, username: str, save: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let path = save_path(config.players_dir, config.profile, username) ?? return false
+    try {
+        store_save(path, save)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("cannot write $path: $e")
+            false
+        }
+    }
+}
