@@ -11,29 +11,49 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: 0.0.23
     steps:
       - uses: actions/checkout@v4
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.14
+      # The installer checks the archive against the release's checksums.
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Install root dependencies
-        run: bun install --frozen-lockfile
+      - name: Fetch the packages
+        run: blood pkg fetch
 
-      - name: Install webclient dependencies
-        working-directory: server/webclient
-        run: bun install --frozen-lockfile
+      - name: Check
+        run: blood check
 
-      - name: Install engine dependencies
-        working-directory: server/engine
-        run: bun install --frozen-lockfile
+      - name: Lint
+        run: blood lint
 
-      - name: Build game content for compiled-script regression tests
+      - name: Build the programs
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          for program in \
+            app.game.main app.migrate.main app.services.main \
+            gateway.main launcher.main setup.main packer.main packer.admin.main \
+            client.build.main lite.runner.main lite.swarm.main \
+            rsmcp.main bots.create.main bots.template.main \
+            sdk.cli.main sdk.chat.main sdk.bug_report.main sdk.fetch_map.main sdk.api_docs.main
+          do
+            blood build "$program" -o "$RUNNER_TEMP/bin/$program"
+          done
+
+      # The content tests play on the packed content.
+      - name: Pack the content
         working-directory: server/engine
         env:
           BUILD_VERIFY: "false"
-        run: bun run build
+        run: '"$RUNNER_TEMP/bin/packer.main" build'
 
-      - name: Type-check, test, and verify generated docs
-        run: bun run check
+      - name: Test
+        run: blood test
+
+      - name: Check that the SDK reference is up to date
+        run: '"$RUNNER_TEMP/bin/sdk.api_docs.main" --check'

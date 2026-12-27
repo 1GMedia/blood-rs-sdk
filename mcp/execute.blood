@@ -151,8 +151,24 @@ priv fn compile_now(desk: Desk, shop: Workshop, id: u64, bot: str, source: Sourc
     let made: Option<()> = try std.sys.Fs.make_dir_all(place)
     if made is .None { return .Some(.Refused(Trouble { kind: .Exception, message: "Could not make the folder $place" })) }
     let main = shop.lay_out(source) catch { Trouble { kind, message } => return .Some(.Refused(Trouble { kind, message })) }
+    let first = build_program(desk, shop, id, main, place, source)
+    if !(first is .Some(.Refused(t)) && t.message.contains("blood pkg fetch")) { return first }
+    // The compiler has never fetched these packages on this machine.
+    let fetch = std.sys.command(shop.compiler)
+    fetch.args = ["pkg", "fetch"]
+    fetch.cwd = shop.workspace.clone()
+    let console = Console { first_most: 60, last_most: 0 }
+    match run_command(desk, id, fetch, BUILD_LIMIT_MS, mut console) {
+        .Stopped(reason) => .Some(.Stopped(reason.clone())),
+        .Exited(.Code(0)) => build_program(desk, shop, id, main, place, source),
+        _ => .Some(.Refused(Trouble { kind: .Exception, message: "Could not fetch the packages of the SDK:\n${std.text.join(console.lines(), "\n")}" })),
+    }
+}
+
+/// Runs the compiler once.
+priv fn build_program(desk: Desk, shop: Workshop, id: u64, main: str, place: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Fs, std.sys.Process } {
     let build = std.sys.command(shop.compiler)
-    build.args = ["build", "--dev", main, "-o", "$place/program"]
+    build.args = ["build", "--dev", main.clone(), "-o", "$place/program"]
     build.cwd = shop.workspace.clone()
     let console = Console { first_most: 60, last_most: 0 }
     let end = run_command(desk, id, build, BUILD_LIMIT_MS, mut console)

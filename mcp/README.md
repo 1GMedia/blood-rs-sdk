@@ -8,9 +8,10 @@ Claude Code auto-discovers the MCP server via `.mcp.json`. Just:
 
 1. **Install [Blood](https://github.com/anomalyco/blood)** 0.0.23, so that `blood` is on your `PATH`.
 
-2. **Create a bot (if you haven't), from the project root:**
+2. **Create a bot (if you haven't), from the project root.** The first line is needed once:
 
    ```bash
+   blood pkg fetch
    blood run bots.create.main -- mybot
    ```
 

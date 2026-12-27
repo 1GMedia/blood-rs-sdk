@@ -33,6 +33,7 @@ COPY server ./server
 # The compile cache makes a rebuild after a small change quick.
 RUN --mount=type=cache,target=/root/.cache/blood \
     mkdir -p /opt/bin && \
+    blood pkg fetch && \
     blood build "${WORLD}" -o /opt/bin/world && \
     blood build gateway.main -o /opt/bin/gateway && \
     blood build packer.main -o /opt/bin/packer && \
@@ -42,7 +43,7 @@ RUN --mount=type=cache,target=/root/.cache/blood \
 # The web client: out/standard, out/bot and out/viewer. out/ is not shipped from the build context
 # (see .dockerignore), so that the image can't serve a stale client.
 RUN --mount=type=cache,target=/root/.cache/blood \
-    cd /opt/server/webclient && blood run client.build.main
+    blood pkg fetch && cd /opt/server/webclient && blood run client.build.main
 
 # The settings come from the environment, or from data/config/world.json.
 RUN cd /opt/server/engine && BUILD_VERIFY=false /opt/bin/packer build
