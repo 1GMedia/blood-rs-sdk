@@ -1,0 +1,50 @@
+namespace engine
+
+/// No player in particular: an item everyone sees.
+pub const NOBODY: i64 = -1
+/// The owner of a pile that several players dropped onto.
+pub const SHARED_OWNER: i64 = -2
+
+/// How an item came to lie on the ground, which decides whether taking it costs a player their
+/// Iron Man standing.
+@derive(Copy, Eq, Show)
+pub enum ObjOrigin { World, PlayerDrop, PvpLoot, PartyRoom }
+
+/// The origin of a pile made of two: the one that costs most.
+pub fn ObjOrigin.merge(a: ObjOrigin, b: ObjOrigin) -> ObjOrigin {
+    for worst in [ObjOrigin.PvpLoot, ObjOrigin.PartyRoom, ObjOrigin.PlayerDrop] { if a == worst || b == worst { return worst } }
+    .World
+}
+
+/// An item on the ground.
+@derive(Copy)
+pub struct Obj {
+    pub at: Coord
+    pub kind: i32
+    pub count: i32
+    pub life: LifeCycle
+    /// The base-37 name of the only player who sees it, or `NOBODY` when all do.
+    pub receiver: i64 = NOBODY
+    /// Who dropped it. Stays after everyone can see it.
+    pub owner: i64 = NOBODY
+    pub origin: ObjOrigin = .World
+    /// Ticks until everyone sees it, or -1.
+    pub reveal: i32 = -1
+    /// The tick its count last changed, or -1.
+    pub last_change: i32 = -1
+    pub active: bool = false
+    /// As for a [[Loc]].
+    pub timer: i32 = -1
+    pub timer_set: i32 = -1
+    priv ticket: u64 = 0
+}
+
+pub fn Obj.new(at: Coord, life: LifeCycle, kind: i32, count: i32) -> Obj { Obj { at, kind, count, life } }
+
+pub fn Obj.is_valid(o: Obj) -> bool { o.count >= 1 && o.active }
+
+/// Whether it is there for the player called `name`.
+pub fn Obj.is_valid_for(o: Obj, name: i64) -> bool {
+    if o.reveal > -1 && name != 0 && name != o.receiver { return false }
+    o.is_valid()
+}

@@ -1,0 +1,51 @@
+namespace engine
+
+/// Whether something in the world comes back after it goes, or goes after it comes.
+@derive(Copy, Eq, Show)
+pub enum LifeCycle {
+    /// Always there.
+    Forever
+    /// Part of the map: removed for a while, then back.
+    Respawn
+    /// Added by a script: there for a while, then gone.
+    Despawn
+}
+
+/// How a loc looks and stands.
+@derive(Copy, Eq, Show)
+pub struct LocLook {
+    pub kind: i32
+    pub shape: i32
+    pub angle: i32
+}
+
+pub fn LocLook.new(kind: i32, shape: i32, angle: i32) -> LocLook { LocLook { kind: kind & 0x3fff, shape: shape & 0x1f, angle: angle & 3 } }
+
+/// A piece of scenery: a wall, a tree, a door.
+@derive(Copy)
+pub struct Loc {
+    pub at: Coord
+    pub width: i32
+    pub length: i32
+    pub life: LifeCycle
+    /// What it is when nothing has changed it.
+    pub base: LocLook
+    pub look: LocLook
+    /// Whether it is in the world now. One of the map stays known while it is not.
+    pub active: bool = false
+    /// Ticks until it comes back, changes back or goes, or -1.
+    pub timer: i32 = -1
+    /// The tick `timer` was last set.
+    pub timer_set: i32 = -1
+    /// Which entry of the ground's timers is its own, or 0.
+    priv ticket: u64 = 0
+}
+
+pub fn Loc.new(at: Coord, width: i32, length: i32, life: LifeCycle, kind: i32, shape: i32, angle: i32) -> Loc {
+    let look = LocLook.new(kind, shape, angle)
+    Loc { at, width, length, life, base: look, look }
+}
+
+pub fn Loc.is_changed(l: Loc) -> bool { l.look != l.base }
+
+pub fn Loc.layer(l: Loc) -> Option<routefinder.LocLayer> { routefinder.loc_layer(l.base.shape) }

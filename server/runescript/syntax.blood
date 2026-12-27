@@ -1,0 +1,305 @@
+namespace runescript
+
+/// A parser that only reports what is wrong with a source. After an error it skips or makes up
+/// tokens the way ANTLR's parsers do, so that later errors are found too.
+priv struct Recovery {
+    grammar: Grammar
+    src: str
+    tokens: Vec<Token>
+    lex_errors: Vec<LexError>
+    /// How many of `lex_errors` are reported.
+    lex_reported: u64 = 0
+    at: u64 = 0
+    /// The states that entered the current rules, except for the first one.
+    calls: Vec<u32> = []
+    /// The rules, with how tightly their operators must bind.
+    rules: Vec<(u32, u32)> = []
+    /// After an error, until a token fits again. Nothing is reported meanwhile.
+    recovering: bool = false
+    /// Where the last recovery took place, and in which states.
+    last_at: u64 = NEVER
+    last_states: Set<u32> = Set.new()
+    /// Stops at the first error, without reporting it.
+    dry: bool = false
+    file: u32
+    found: Vec<Diagnostic> = []
+    /// The steps that choices took.
+    work: u64 = 0
+}
+
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The source does not fit the grammar at the current token. `upto` is the last token looked at if no
+/// alternative fits.
+@derive(Copy)
+priv struct Mismatch { upto: Option<u64> }
+
+/// Finds the syntax errors of a source, in the order the parser runs into them.
+priv fn syntax_errors(move src: str, move lexed: Lexed, file: u32) -> Vec<Diagnostic> {
+    let r = Recovery { grammar: grammar_new(), src, tokens: lexed.tokens, lex_errors: lexed.errors, file }
+    // ANTLR first makes an attempt without recovery. All it reports is the text that is no token.
+    if r.lex_errors.len() > 0 {
+        r.dry = true
+        recover_file(mut r)
+        r.dry = false
+        r.at = 0
+        r.recovering = false
+        r.last_at = NEVER
+        r.last_states.clear()
+    }
+    recover_file(mut r)
+    std.mem.take(mut r.found)
+}
+
+priv fn recover_file(mut r: Recovery) {
+    r.calls.clear()
+    r.rules.clear()
+    r.rules.push((0, 0))
+    let state = r.grammar.starts[0]
+    loop {
+        let from = state
+        state = take_step(mut r, from) catch { Mismatch { upto } => {
+            if r.dry { return }
+            if r.work > MAX_WORK {
+                r.recovering = false
+                report_syntax(mut r, "too complicated to read")
+                return
+            }
+            report_mismatch(mut r, from, upto)
+            recover_at(mut r, from)
+            r.grammar.ends[r.rules[r.rules.len() - 1].0.to_u64()]
+        } }
+        while r.grammar.states[state.to_u64()].kind is .End {
+            r.rules.truncate(r.rules.len() - 1)
+            let call = r.calls.pop() catch { NotFound {} => return }
+            state = call_follow(r.grammar, call)
+        }
+        if r.rules.len() > MAX_HEIGHT {
+            r.recovering = false
+            report_syntax(mut r, "nested too deeply")
+            return
+        }
+    }
+}
+
+/// Goes from one state to the next, and returns that.
+priv fn take_step(mut r: Recovery, state: u32) -> u32 fails { Mismatch } {
+    let kind = r.grammar.states[state.to_u64()].kind
+    let edge = r.grammar.states[state.to_u64()].edges[0]
+    if kind is .Again {
+        check_next(mut r, state)?
+        if edge is .Skip { to } { return take_way(mut r, to)? }
+    }
+    if r.grammar.states[state.to_u64()].edges.len() > 1 {
+        check_next(mut r, state)?
+        return take_way(mut r, state)?
+    }
+    match edge {
+        .Skip { to } | .Admit { to, .. } | .Leave { to, .. } => to
+        .Read { set, to } => {
+            read_token(mut r, state, set, to)?
+            to
+        }
+        .Enter { rule, binding, .. } => {
+            r.calls.push(state)
+            r.rules.push((rule, binding))
+            r.grammar.starts[rule.to_u64()]
+        }
+    }
+}
+
+/// Chooses an alternative of a decision and returns where it starts.
+priv fn take_way(mut r: Recovery, decision: u32) -> u32 fails { Mismatch } {
+    let bit = token_bit(look_at(mut r, 0))
+    let last = r.grammar.states[decision.to_u64()].edges.len() - 1
+    let way = last
+    if r.grammar.settled[decision.to_u64()].len() > 0 {
+        let fits = false
+        for i in 0..r.grammar.settled[decision.to_u64()].len() {
+            if !fits && r.grammar.settled[decision.to_u64()][i] & bit != 0 {
+                way = i
+                fits = true
+            }
+        }
+        if !fits && r.grammar.states[decision.to_u64()].kind is .Fork { fail Mismatch { upto: .Some(r.at) } }
+    } else {
+        let effort = Effort { seen: r.at, work: r.work }
+        let binding = r.rules[r.rules.len() - 1].1
+        let found = choose(r.grammar, r.tokens, r.at, decision, r.calls, binding, !r.dry, mut effort) catch {
+            NoAlternative { at } => {
+                r.work = effort.work
+                report_unread(mut r, effort.seen)
+                fail Mismatch { upto: .Some(at) }
+            }
+            TooMuchWork {} => {
+                r.work = effort.work
+                fail Mismatch { upto: .None }
+            }
+        }
+        r.work = effort.work
+        report_unread(mut r, effort.seen)
+        way = std.num.min(found.to_u64() - 1, last)
+    }
+    match r.grammar.states[decision.to_u64()].edges[way] {
+        .Skip { to } => to
+        _ => decision
+    }
+}
+
+/// The type of the token `n` places ahead.
+priv fn look_at(mut r: Recovery, n: u64) -> u8 {
+    let i = std.num.min(r.at + n, r.tokens.len() - 1)
+    report_unread(mut r, i)
+    r.tokens[i].kind
+}
+
+/// Reports the text before token `i` that is no token, unless that was done before.
+priv fn report_unread(mut r: Recovery, i: u64) {
+    while r.lex_reported < r.lex_errors.len() && r.lex_errors[r.lex_reported].before.to_u64() <= i {
+        r.found.push(unread_text(r.src, r.lex_errors[r.lex_reported], r.file))
+        r.lex_reported += 1
+    }
+}
+
+/// The diagnostic for text that is no token.
+priv fn unread_text(src: str, e: LexError, file: u32) -> Diagnostic {
+    let text = src[e.start.to_u64()..e.end.to_u64()]
+    Diagnostic { severity: .Syntax, file, line: e.line, col: e.col + 1, text: "token recognition error at: '$text' []" }
+}
+
+priv fn skip_token(mut r: Recovery) {
+    if r.tokens[r.at].kind != EOF { r.at += 1 }
+    report_unread(mut r, r.at)
+}
+
+/// Reads one of the tokens in `set`. An extra token before it is dropped, and a missing one is made
+/// up if the source goes on well after it.
+priv fn read_token(mut r: Recovery, state: u32, set: u64, after: u32) fails { Mismatch } {
+    let bit = token_bit(look_at(mut r, 0))
+    if set & bit != 0 {
+        end_recovery(mut r)
+        skip_token(mut r)
+        return
+    }
+    if r.dry { fail Mismatch { upto: .None } }
+    if drop_extra(mut r, state) {
+        skip_token(mut r)
+        return
+    }
+    let stacks = stacks_new()
+    let stack = stack_of(r.grammar, mut stacks, r.calls)
+    if next_tokens_in(r.grammar, move stacks, after, stack) & bit == 0 { fail Mismatch { upto: .None } }
+    if !r.recovering {
+        r.recovering = true
+        let text = "missing ${show_tokens(expected_tokens(mut r, state))} at ${show_token(r)}"
+        report_syntax(mut r, text)
+    }
+}
+
+/// Checks that the next token can follow a decision. If it cannot, skips tokens or fails.
+priv fn check_next(mut r: Recovery, state: u32) fails { Mismatch } {
+    if r.dry || r.recovering { return }
+    let next = next_tokens(mut r.grammar, state)
+    if next & (token_bit(look_at(mut r, 0)) | RULE_END) != 0 { return }
+    if r.grammar.states[state.to_u64()].kind is .Again {
+        report_extra(mut r, state)
+        let stop = expected_tokens(mut r, state) | recovery_tokens(mut r)
+        skip_until(mut r, stop)
+    } else if !drop_extra(mut r, state) {
+        fail Mismatch { upto: .None }
+    }
+}
+
+/// Drops the next token if the one after it is expected.
+priv fn drop_extra(mut r: Recovery, state: u32) -> bool {
+    let second = token_bit(look_at(mut r, 1))
+    if expected_tokens(mut r, state) & second == 0 { return false }
+    report_extra(mut r, state)
+    skip_token(mut r)
+    end_recovery(mut r)
+    true
+}
+
+priv fn end_recovery(mut r: Recovery) {
+    r.recovering = false
+    r.last_at = NEVER
+    r.last_states.clear()
+}
+
+/// Skips to a token that a rule further out can go on with.
+priv fn recover_at(mut r: Recovery, state: u32) {
+    if r.last_at == r.at && r.last_states.contains(state) { skip_token(mut r) }
+    r.last_at = r.at
+    r.last_states.insert(state)
+    let stop = recovery_tokens(mut r)
+    skip_until(mut r, stop)
+}
+
+priv fn skip_until(mut r: Recovery, stop: u64) {
+    while r.tokens[r.at].kind != EOF && token_bit(r.tokens[r.at].kind) & stop == 0 { skip_token(mut r) }
+}
+
+/// What can come next in `state`, given the rules the parser is in.
+priv fn expected_tokens(mut r: Recovery, state: u32) -> u64 {
+    let next = next_tokens(mut r.grammar, state)
+    let out = next
+    let i = r.calls.len()
+    while i > 0 && next & RULE_END != 0 {
+        i -= 1
+        next = next_tokens(mut r.grammar, call_follow(r.grammar, r.calls[i]))
+        out |= next
+    }
+    if next & RULE_END != 0 { out |= EOF_BIT }
+    out & ~RULE_END
+}
+
+/// What can come after any of the rules the parser is in.
+priv fn recovery_tokens(mut r: Recovery) -> u64 {
+    let out: u64 = 0
+    for i in 0..r.calls.len() { out |= next_tokens(mut r.grammar, call_follow(r.grammar, r.calls[i])) }
+    out & ~RULE_END
+}
+
+priv fn report_extra(mut r: Recovery, state: u32) {
+    if r.recovering { return }
+    r.recovering = true
+    let text = "extraneous input ${show_token(r)} expecting ${show_tokens(expected_tokens(mut r, state))}"
+    report_syntax(mut r, text)
+}
+
+priv fn report_mismatch(mut r: Recovery, state: u32, upto: Option<u64>) {
+    if r.recovering { return }
+    r.recovering = true
+    let .Some(last) = upto else {
+        let text = "mismatched input ${show_token(r)} expecting ${show_tokens(expected_tokens(mut r, state))}"
+        report_syntax(mut r, text)
+        return
+    }
+    let text = "no viable alternative at input ${show_input(r, r.at, last)}"
+    let t = r.tokens[last]
+    r.found.push(Diagnostic { severity: .Syntax, file: r.file, line: t.line, col: t.col + 1, text: "$text []" })
+}
+
+/// Reports a message about the current token.
+priv fn report_syntax(mut r: Recovery, text: str) {
+    let t = r.tokens[r.at]
+    r.found.push(Diagnostic { severity: .Syntax, file: r.file, line: t.line, col: t.col + 1, text: "$text []" })
+}
+
+priv fn show_token(r: Recovery) -> str { show_input(r, r.at, r.at) }
+
+/// The source from token `first` to token `last` in quotes, without the text that is no token.
+priv fn show_input(r: Recovery, first: u64, last: u64) -> str {
+    if r.tokens[first].kind == EOF { return "'<EOF>'" }
+    let from = r.tokens[first].start
+    let to = r.tokens[last].end
+    let out: str = ""
+    for e in r.lex_errors {
+        if e.start < from || e.start >= to { continue }
+        out.push(r.src[from.to_u64()..e.start.to_u64()])
+        from = e.end
+    }
+    out.push(r.src[from.to_u64()..to.to_u64()])
+    let shown = out.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "'$shown'"
+}
