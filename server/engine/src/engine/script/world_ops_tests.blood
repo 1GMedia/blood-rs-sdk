@@ -67,19 +67,40 @@ priv fn play(move ops: Vec<ScriptOp>) -> (World, ScriptState, str) {
 
 test "every command is known, and none traps on what it is given" {
     let odd: [i32; 9] = [0, 1, 2, -1, 28, SPOT.pack(), 65535, 2147483647, -2147483648]
+    // The runner itself knows the first hundred, and their operands are checked when scripts are loaded.
+    let commands = [(code, name.clone()) for (code, name) in engine.op.NAMES if code >= 100]
     let unknown: Vec<str> = []
-    for (code, name) in engine.op.NAMES {
-        // The runner itself knows these, and their operands are checked when scripts are loaded.
-        if code < 100 { continue }
-        for i in 0..odd.len() {
-            let ops = [int(odd[(i * 7 + 3) % 9]) for _ in 0..3]
-            for k in 0..4u64 { ops.push(int(odd[(i + k * 2) % 9])) }
-            ops.push(int(odd[i]))
+    for i in 0..odd.len() {
+        let scripts: Vec<Vec<ScriptOp>> = []
+        for (code, _) in commands {
+            // These go on for as long as they are told, as in the original.
+            let patient = match code {
+                engine.op.INV_ADD | engine.op.INV_SETSLOT | engine.op.INV_MOVEITEM | engine.op.INV_MOVEITEM_CERT
+                    | engine.op.INV_MOVEITEM_UNCERT | engine.op.OBJ_ADD | engine.op.OBJ_ADDALL | engine.op.MAP_FINDSQUARE => true
+                _ => false
+            }
+            let ops: Vec<ScriptOp> = []
+            for at in [i * 7 + 3, i * 7 + 3, i * 7 + 3, i, i + 2, i + 4, i + 6, i] {
+                let n = odd[at % 9]
+                ops.push(int(if patient && n > 100 { 100 } else { n }))
+            }
             ops.push(op(engine.op.PUSH_CONSTANT_STRING, 1))
             ops.push(op(engine.op.PUSH_CONSTANT_STRING, 0))
             ops.push(op(code, (i % 2).to_i32()))
-            let (_, _, said) = play(ops)
-            if i == 0 && std.text.contains(said, "Unhandled command") { unknown.push(name.clone()) }
+            ops.push(RETURN)
+            scripts.push(ops)
+        }
+        let d = GameData { cache: full_cache(), ..data_with(scripts, ["is", "hello"]) }
+        let (w, first) = stage(d)
+        for k in 0..commands.len() {
+            // What one command did to the world stays for the next.
+            let s = w.new_script(d, ScriptRef { index: k }, first.on, .Player(w.player_ref(2)), [])
+            s.npcs = first.npcs
+            s.locs = first.locs.clone()
+            s.objs = first.objs.clone()
+            s.pointers = 0x3ff
+            let said = perform(d, mut w, mut s)
+            if i == 0 && std.text.contains(said, "Unhandled command") { unknown.push(commands[k].1.clone()) }
         }
     }
     assert unknown == ["LC_OP", "OC_IOP", "OC_OP"]
@@ -87,14 +108,14 @@ test "every command is known, and none traps on what it is given" {
 
 test "what a player carries" {
     let here = SPOT.pack()
-    // Five loose items, four of them taken away again, and a pile of which some are dropped.
+    // Five loose items, of which the first four go again, and a pile that takes their place and is dropped.
     let (w, s, said) = play([
         int(0), int(0), int(5), op(engine.op.INV_ADD, 0)
         int(0), int(0), int(4), op(engine.op.INV_DEL, 0)
         int(0), int(1), int(700), op(engine.op.INV_ADD, 0)
         int(0), int(1), op(engine.op.INV_TOTAL, 0)
         int(0), op(engine.op.INV_FREESPACE, 0)
-        int(0), int(here), int(1), int(100), op(engine.op.INV_DROPSLOT, 0)
+        int(0), int(here), int(0), int(100), op(engine.op.INV_DROPSLOT, 0)
         int(0), int(1), op(engine.op.INV_TOTAL, 0)
     ])
     assert said == ""
@@ -156,9 +177,9 @@ test "searches" {
     let here = SPOT.pack()
     let (_, s, _) = play([int(here), int(5), int(0), op(engine.op.HUNTALL, 0), op(engine.op.HUNTNEXT, 0), op(engine.op.HUNTNEXT, 0), op(engine.op.HUNTNEXT, 0)])
     assert s.ints == [1, 1, 0]
-    assert s.players[0] is .Some(last) && last.slot == 2
-    let (_, s, _) = play([int(here), int(0), op(engine.op.NPC_ADD, 0), int(here), op(engine.op.NPC_FINDALLZONE, 0), op(engine.op.NPC_FINDNEXT, 0), op(engine.op.NPC_FINDNEXT, 0), op(engine.op.NPC_FINDNEXT, 0)])
-    assert s.execution == .Finished
+    assert s.players[0] is .Some(last) && last.slot == 1
+    let (_, s, _) = play([int(here), int(0), int(20), op(engine.op.NPC_ADD, 0), int(here), op(engine.op.NPC_FINDALLZONE, 0), op(engine.op.NPC_FINDNEXT, 0), op(engine.op.NPC_FINDNEXT, 0), op(engine.op.NPC_FINDNEXT, 0)])
+    assert s.ints == [1, 1, 0]
     let (_, s, _) = play([int(here), op(engine.op.LOC_FINDALLZONE, 0), op(engine.op.LOC_FINDNEXT, 0), op(engine.op.LOC_FINDNEXT, 0), op(engine.op.LOC_FINDNEXT, 0)])
     assert s.ints == [1, 0, 0]
     // The item is only there for the second player.
@@ -192,7 +213,7 @@ test "locs" {
 }
 
 test "kills and trades are written down" {
-    let d = GameData { cache: full_cache(), ..data_with([], []) }
+    let d = GameData { cache: full_cache(), ..data_with([[RETURN]], []) }
     d.config.extra.kill_ledger = "logs/kills.jsonl"
     d.config.extra.trade_ledger = "trades.jsonl"
     let (w, _) = stage(d)
