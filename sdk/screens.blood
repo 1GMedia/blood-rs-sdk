@@ -1,0 +1,54 @@
+namespace sdk
+
+/// Windows that must not be closed in passing, by interface id. Closing one would turn down a trade or
+/// duel, or leave something undone that the game waits for.
+priv const KEEP_OPEN: [i32; 6] = [
+    40000, // the Grand Exchange
+    3323, // a trade, first screen
+    3443, // a trade, second screen
+    6412, // a duel
+    6554, // the cube of the random event
+    3559, // the design of a new character
+]
+
+/// Whether a window is open that only informs. A choice between answers isn't one.
+pub fn is_blocked(s: WorldState) -> bool { blocking_dialog(s) || blocking_window(s) }
+
+priv fn blocking_dialog(s: WorldState) -> bool { s.dialog.is_open && s.dialog.options.len() <= 1 }
+
+priv fn blocking_window(s: WorldState) -> bool {
+    if !s.interface.is_open || s.shop.is_open || s.bank.is_open { return false }
+    match s.ge { .Some(ge) if ge.is_open => return false, _ => () }
+    for id in KEEP_OPEN { if id == s.interface.interface_id { return false } }
+    true
+}
+
+/// Closes windows that only inform, such as a new level or a book. Leaves a question for the script
+/// to answer.
+pub fn Bot.dismiss_blocking_ui(mut b: Bot) needs { Link } fails { Halt } {
+    for _ in 0..10 {
+        if b.state.dialog.is_open {
+            if !blocking_dialog(b.state) { return }
+            let index = if b.state.dialog.options.is_empty() { 0 } else { b.state.dialog.options[0].index }
+            let _ = b.send_click_dialog(index)?
+        } else if blocking_window(b.state) {
+            let _ = b.send_close_modal()?
+        } else {
+            return
+        }
+        let _ = b.wait_for_change(2_000, { _ => true })?
+    }
+}
+
+/// Like `wait_until`, but closes windows that only inform while it waits. It returns true only with
+/// none of them open, so that the next action isn't blocked.
+pub fn Bot.wait_for_effect(mut b: Bot, timeout_ms: u64, ready: (WorldState) -> bool) -> bool needs { Link } fails { Halt } {
+    let end = Link.now().saturating_add(timeout_ms)
+    while Link.now() < end {
+        if is_blocked(b.state) { b.dismiss_blocking_ui()? }
+        if b.has_state && !is_blocked(b.state) && ready(b.state) { return true }
+        let left = end.saturating_sub(Link.now())
+        if left > 0 { let _ = b.wait_for_change(std.num.min(left, 2_000), { _ => true })? }
+    }
+    false
+}

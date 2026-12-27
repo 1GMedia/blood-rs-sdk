@@ -1,0 +1,38 @@
+namespace engine
+
+priv const GRID: i32 = 2048
+priv const GRID_WORDS: u64 = 64
+
+/// Marks zones of one level, to find out quickly whether a marked one is near.
+pub struct ZoneGrid {
+    /// Per zone x, a bit for each zone z.
+    priv columns: Vec<[u32; 64]>
+}
+
+pub fn ZoneGrid.new() -> ZoneGrid { ZoneGrid { columns: Vec.filled(GRID.to_u64(), [0; 64]) } }
+
+priv fn in_grid(zone_x: i32, zone_z: i32) -> bool { zone_x >= 0 && zone_x < GRID && zone_z >= 0 && zone_z < GRID }
+
+pub fn ZoneGrid.mark(mut g: ZoneGrid, zone_x: i32, zone_z: i32) {
+    if in_grid(zone_x, zone_z) { g.columns[zone_x.to_u64()][(zone_z >> 5).to_u64()] |= 1u32 << (zone_z & 31).to_u32() }
+}
+
+pub fn ZoneGrid.unmark(mut g: ZoneGrid, zone_x: i32, zone_z: i32) {
+    if in_grid(zone_x, zone_z) { g.columns[zone_x.to_u64()][(zone_z >> 5).to_u64()] &= ~(1u32 << (zone_z & 31).to_u32()) }
+}
+
+/// Whether a marked zone lies within `radius` zones.
+pub fn ZoneGrid.is_marked_near(g: ZoneGrid, zone_x: i32, zone_z: i32, radius: i32) -> bool {
+    let low = std.num.max(0, zone_z - radius)
+    let high = std.num.min(GRID - 1, zone_z + radius)
+    if low > high { return false }
+    for x in std.num.max(0, zone_x - radius)..std.num.min(GRID - 1, zone_x + radius) + 1 {
+        for word in (low >> 5)..(high >> 5) + 1 {
+            let bits = g.columns[x.to_u64()][word.to_u64()]
+            if word == low >> 5 { bits &= 0xffff_ffffu32 << (low & 31).to_u32() }
+            if word == high >> 5 { bits &= 0xffff_ffffu32 >> (31 - (high & 31)).to_u32() }
+            if bits != 0 { return true }
+        }
+    }
+    false
+}

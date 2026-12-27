@@ -6,6 +6,8 @@ pub shareable service Site {
     fn started_ms() -> i64;
     /// A file of the game's cache.
     fn cache_read(archive: u64, file: u64) -> Option<Vec<u8>>;
+    /// The checksums the client compares with its own archives: the body of `/crc`.
+    fn cache_crcs() -> Vec<u8>;
     /// Reads the game's cache again, after the content was rebuilt.
     fn reload_cache();
     fn record(route: str, ms: u64);
@@ -28,6 +30,7 @@ pub layer Site.Live(config: Config): Site needs { World, Market, SpritePainter, 
 
     fn started_ms() -> i64 { started }
     fn cache_read(archive: u64, file: u64) -> Option<Vec<u8>> { Mutex.with(cache) { files => files.read(archive, file) } }
+    fn cache_crcs() -> Vec<u8> { Mutex.with(cache) { files => rscache.CacheCrcs.new(files).bytes.clone() } }
     fn reload_cache() {
         let fresh = open_cache(config)
         Mutex.with(cache) { mut files => files = fresh.clone() }
