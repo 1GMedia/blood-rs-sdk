@@ -195,6 +195,9 @@ reference output. Print reference values from the original code and put them in 
 - `client` is one WebAssembly module, `client.wasm`. The build writes a `client.js` of three lines, which makes
   the `Client` class of the pages from `pageClass` in `host.js`. That class has what the pages, the console
   helpers and the SDK's browser tests use (`client.PAGE_METHODS`), and not the original's other members.
+- The tools below the game on `/vanilla` and `/rs2.cgi` are part of `client` (`client.Tools`), where the page
+  had a script of 230 lines. Its functions that people can call at the console (`client.TOOL_CALLS`) are still
+  there. The page shows "Loading..." through its style sheet until the module runs, and if it never does.
 - `client.build.main` replaces `bundle.ts` with the same `BUILD_MODE` and key settings. It makes no source
   maps and no copies in `out/` itself, and it needs no minifier.
 - `client` reads a damaged cache file or packet as far as it goes. The original threw, and an error in a

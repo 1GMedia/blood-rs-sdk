@@ -1,0 +1,180 @@
+namespace client
+
+// The row of tools below the game on its page: how large the game is, fullscreen, screenshots, and
+// hiding the row.
+
+/// What people can call at the browser's console.
+pub const TOOL_CALLS: [str; 7] = ["setSize", "setFilter", "toggleFullscreen", "saveScreenshot", "hideControls", "showControls", "setFaviconConnected"]
+
+/// Tags of the tools' page events.
+priv const ON_SIZE: i32 = 9100
+priv const ON_FILTER: i32 = 9101
+priv const ON_KEYBOARD: i32 = 9102
+priv const ON_FULLSCREEN: i32 = 9103
+priv const ON_SCREENSHOT: i32 = 9104
+priv const ON_HIDE: i32 = 9105
+priv const ON_KEY: i32 = 9106
+
+/// Names in localStorage.
+priv const SIZE_KEY: str = "canvasSize"
+priv const FILTER_KEY: str = "filtering"
+priv const HIDDEN_KEY: str = "hideControls"
+/// For how many seconds a line tells how to get the tools back.
+priv const NOTICE: i32 = 10
+
+@derive(Copy)
+pub struct Tools {
+    /// Whether the page has the tools.
+    here: bool = false
+    hidden: bool = false
+    /// How many seconds the line about hidden tools has left, and when the next is over.
+    notice: i32 = 0
+    notice_at: f64 = 0.0
+}
+
+/// Sets the page up as it was left the last time.
+pub fn Client.tools_begin(mut c: Client) needs { webhost.Browser } {
+    c.tools.here = !c.setup.bot && webhost.dom_get("controls", "id") == "controls"
+    if !c.tools.here { return }
+    for (id, name, tag) in [("size", "change", ON_SIZE), ("fullscreen", "click", ON_FULLSCREEN), ("screenshot", "click", ON_SCREENSHOT)] {
+        webhost.Browser.dom_listen(id, name, tag)
+    }
+    set_filter(if webhost.local_get(FILTER_KEY) == .Some("true") { "pixelated" } else { "auto" })
+    if c.shell.mobile {
+        webhost.Browser.dom_style("mobilekeyboard-container", "display", "inline-block")
+        let kept = webhost.local_get("mobileKeyboardMode") ?? ""
+        webhost.Browser.dom_set("mobilekeyboard", "value", if kept == "canvas" || kept == "native" { kept } else { "hybrid" })
+    } else {
+        c.tools.set_size(webhost.local_get(SIZE_KEY) ?? "auto")
+        if webhost.local_get(HIDDEN_KEY) == .Some("true") { c.tools.hide() }
+    }
+    for (id, name, tag) in [
+        ("filtering", "change", ON_FILTER), ("mobilekeyboard", "change", ON_KEYBOARD), ("hide", "click", ON_HIDE), ("", "keydown", ON_KEY),
+    ] { webhost.Browser.dom_listen(id, name, tag) }
+}
+
+/// Takes an event of the page, and returns whether to keep it from the browser. `data` is what the
+/// element holds, or the key.
+pub fn Client.tools_event(mut c: Client, id: i32, data: str) -> bool needs { webhost.Browser } {
+    match id {
+        ON_SIZE => c.tools.set_size(data)
+        ON_FILTER => keep_filter(data)
+        ON_KEYBOARD => {
+            webhost.Browser.local_set("mobileKeyboardMode", data)
+            webhost.Browser.page_call("alert", "Please reload the page to apply the changes.")
+        }
+        ON_FULLSCREEN => toggle_fullscreen()
+        // The browser then follows the link, which saves the picture.
+        ON_SCREENSHOT => save_screenshot(c.date)
+        ON_HIDE => c.tools.hide()
+        ON_KEY => {
+            if data != "Ctrl+Alt+KeyI" { return false }
+            if c.tools.hidden { c.tools.show() } else { c.tools.hide() }
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Answers the browser's console. There is no answer to a name that is not in the lists.
+pub fn Client.tools_call(mut c: Client, name: str, args: [u8]) -> Option<str> needs { webhost.Browser } {
+    let all = std.json.Cursor.new(args)
+    let first = (try page_text(all, 0)).ok()
+    match name {
+        "setSize" => c.tools.set_size(first ?? webhost.dom_get("size", "value"))
+        "setFilter" => match first ?? "dropdown" {
+            "dropdown" => keep_filter(webhost.dom_get("filtering", "value"))
+            filter => set_filter(filter)
+        }
+        "toggleFullscreen" => toggle_fullscreen()
+        "saveScreenshot" => save_screenshot(c.date)
+        "hideControls" => c.tools.hide()
+        "showControls" => c.tools.show()
+        "setFaviconConnected" => webhost.Browser.dom_set("favicon", "href", if (try page_flag(all, 0)).ok() == .Some(true) { "/favicon.ico" } else { "/favicon-disconnected.ico" })
+        _ => return .None
+    }
+    .Some("null")
+}
+
+/// Counts down the line about hidden tools.
+pub fn Client.tools_clock(mut c: Client) needs { webhost.Browser } {
+    if c.tools.notice == 0 || c.now < c.tools.notice_at { return }
+    c.tools.notice_at = c.now + 1000.0
+    c.tools.notice -= 1
+    c.tools.show_notice()
+}
+
+priv fn Tools.show_notice(t: Tools) needs { webhost.Browser } {
+    webhost.Browser.dom_style("hide-message", "display", if t.notice > 0 { "" } else { "none" })
+    webhost.Browser.dom_text("count-down", "${t.notice}s")
+    t.refit()
+}
+
+priv fn Tools.hide(mut t: Tools) needs { webhost.Browser } {
+    t.hidden = true
+    t.notice = NOTICE
+    t.notice_at = webhost.Browser.now() + 1000.0
+    webhost.Browser.dom_style("controls", "display", "none")
+    webhost.Browser.local_set(HIDDEN_KEY, "true")
+    t.show_notice()
+}
+
+priv fn Tools.show(mut t: Tools) needs { webhost.Browser } {
+    t.hidden = false
+    t.notice = 0
+    webhost.Browser.dom_style("controls", "display", "")
+    webhost.Browser.local_remove(HIDDEN_KEY)
+    t.show_notice()
+}
+
+/// Fits the game to the window again, if that is the size that was chosen.
+pub fn Tools.refit(t: Tools) needs { webhost.Browser } {
+    if t.here && webhost.local_get(SIZE_KEY) == .Some("auto") { t.set_size("auto") }
+}
+
+/// Shows the game at `size`: "1", "2" or "3" times its own, or "auto" for all the room there is.
+priv fn Tools.set_size(t: Tools, size: str) needs { webhost.Browser } {
+    if size == "auto" {
+        let window_height = window_size("innerHeight")
+        let row = if t.hidden && t.notice == 0 { 0.0 } else { std.num.max(window_height * 0.05, 40.0) }
+        let height = window_height - row
+        let scale = std.num.min(height / 503.0, window_size("innerWidth") / 765.0)
+        canvas_style([("width", "${765.0 * scale}px"), ("height", "${503.0 * scale}px"), ("max-width", "100vw"), ("max-height", "${height}px")])
+    } else if (try std.num.parse_i32(size)).ok() is .Some(times) {
+        let times = std.num.clamp(times, 0, 100)
+        canvas_style([("width", "${765 * times}px"), ("height", "${503 * times}px"), ("max-width", "none"), ("max-height", "none")])
+    } else {
+        return
+    }
+    webhost.Browser.dom_set("size", "value", size)
+    webhost.Browser.local_set(SIZE_KEY, size)
+}
+
+priv fn window_size(side: str) -> f64 needs { webhost.Browser } { std.num.parse_f64(webhost.info(side)) ?? 0.0 }
+
+priv fn canvas_style(all: [(str, str)]) needs { webhost.Browser } { for (name, value) in all { webhost.Browser.dom_style("canvas", name, value) } }
+
+/// Draws the game's pixels as they are, or smooths them for "auto".
+priv fn set_filter(filter: str) needs { webhost.Browser } {
+    webhost.Browser.dom_set("filtering", "value", filter)
+    canvas_style([("image-rendering", filter.clone())])
+}
+
+priv fn keep_filter(filter: str) needs { webhost.Browser } {
+    webhost.Browser.local_set(FILTER_KEY, if filter == "auto" { "false" } else { "true" })
+    canvas_style([("image-rendering", filter.clone())])
+}
+
+/// The names of a method differ between browsers.
+priv fn toggle_fullscreen() needs { webhost.Browser } {
+    let on = !webhost.dom_get("", "fullscreenElement").is_empty() || !webhost.dom_get("", "webkitFullscreenElement").is_empty()
+    let names = if on { ["exitFullscreen", "webkitExitFullscreen"] } else { ["requestFullscreen", "webkitRequestFullscreen"] }
+    for name in names { if webhost.Browser.dom_call(if on { "" } else { "canvas" }, name) { return } }
+}
+
+/// Turns the link that was clicked into one that saves a picture of the game.
+priv fn save_screenshot(date: f64) needs { webhost.Browser } {
+    webhost.Browser.dom_set("screenshot", "download", "screenshot-${date.to_i64() / 1000}.png")
+    webhost.Browser.dom_set("screenshot", "href", webhost.canvas_png())
+}
