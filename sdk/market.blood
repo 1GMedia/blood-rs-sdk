@@ -1,0 +1,210 @@
+namespace sdk
+
+// Prices of the Grand Exchange from the game server's web address, for anyone and without a bot. Trading
+// is in ge.blood and happens in the game.
+
+/// How `MarketClient.items` orders its results. All but `Relevance`, `Name` and `NameDesc` are rankings.
+@derive(std.Json, std.Eq, Copy, std.Show)
+@std.Json(rename_all: "camelCase")
+pub enum MarketSort {
+    Relevance
+    Name
+    @std.Json(rename: "name-desc")
+    NameDesc
+    Recent
+    Rises
+    Falls
+    MarketCap
+    Price
+    Volume
+    Value
+    BuyValue
+    SellRecent
+}
+
+/// Prices are per item, in coins. Times are milliseconds since 1970.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MarketQuote {
+    pub id: i64 = 0
+    pub name: str = ""
+    /// The value in the item's definition. Not a market price.
+    pub base_price: i64 = 0
+    pub item: i64 = 0
+    /// The highest open offer to buy, and the lowest to sell.
+    pub bid: Option<i64> = .None
+    pub ask: Option<i64> = .None
+    pub buy_quantity: i64 = 0
+    /// Coins waiting in open offers to buy.
+    pub buy_value: i64 = 0
+    pub sell_quantity: i64 = 0
+    /// Coins asked for in open offers to sell.
+    pub sell_value: i64 = 0
+    /// When the newest open offer to sell was made.
+    pub last_sell_at: Option<i64> = .None
+    /// Items traded in the chosen period.
+    pub volume: i64 = 0
+    /// Coins paid in the chosen period.
+    pub gross: i64 = 0
+    pub tax: i64 = 0
+    pub trades: i64 = 0
+    pub last_price: Option<i64> = .None
+    pub last_trade_at: Option<i64> = .None
+    /// The average price in the chosen period, weighted by quantity.
+    pub vwap: Option<f64> = .None
+    /// The last price before the chosen period.
+    pub reference_price: Option<i64> = .None
+    pub change: Option<i64> = .None
+    pub change_percent: Option<f64> = .None
+    /// The quantity on sale times the last price. Not the value of all such items.
+    pub market_cap: Option<i64> = .None
+}
+
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct MarketSummary {
+    pub volume: i64 = 0
+    pub gross: i64 = 0
+    pub active_items: i64 = 0
+    pub total_items: i64 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MarketItems {
+    pub items: Vec<MarketQuote> = []
+    pub total: i64 = 0
+    pub offset: i64 = 0
+    pub limit: i64 = 0
+    pub days: i64 = 7
+    pub sort: MarketSort = .Relevance
+    pub updated_at: i64 = 0
+    pub summary: MarketSummary = MarketSummary {}
+    /// The item that is traded most.
+    pub featured: Option<MarketQuote> = .None
+}
+
+/// The trades of one hour or day, which starts at `time`.
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct MarketPeriod {
+    pub time: i64 = 0
+    pub volume: i64 = 0
+    pub gross: i64 = 0
+    pub tax: i64 = 0
+    pub low: i64 = 0
+    pub high: i64 = 0
+    pub vwap: f64 = 0.0
+    pub trades: i64 = 0
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct MarketHistory {
+    pub item: i64 = 0
+    pub from: i64 = 0
+    pub to: i64 = 0
+    pub interval: i64 = 0
+    /// Periods without a trade are left out.
+    pub history: Vec<MarketPeriod> = []
+}
+
+/// Whether this server has a Grand Exchange.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct GeAvailability {
+    pub enabled: bool
+    @std.Json(omit_empty: true)
+    pub message: Option<str> = .None
+}
+
+pub const NO_EXCHANGE: str = "Grand Exchange is not available on this server."
+
+@derive(std.Eq, std.Show)
+pub enum MarketError {
+    /// The server has switched the Grand Exchange off. Trying again won't help.
+    Unavailable { why: str }
+    /// The request failed or was refused. `status` is 0 if there was no answer.
+    Failed { status: i32, why: str }
+}
+
+pub struct MarketClient {
+    /// Such as `http://localhost:8888`.
+    pub origin: str
+}
+
+/// A client for the game at `url`, which is the game's web address and not the gateway's. Only its scheme,
+/// host and port are used, so a password in it goes nowhere.
+pub fn MarketClient.at(url: str) -> MarketClient fails { MarketError } {
+    let u = try { std.url.parse(url)? } catch { std.Malformed { .. } => fail .Failed { status: 0, why: "Market origin is not an address." } }
+    let origin = u.origin()
+    if !origin.starts_with("http://") && !origin.starts_with("https://") { fail .Failed { status: 0, why: "Market origin must use HTTP or HTTPS." } }
+    MarketClient { origin }
+}
+
+/// The market of the server this bot plays on. It needs no connection.
+pub fn Bot.market(b: Bot) -> MarketClient fails { MarketError } { MarketClient.at(b.config.client_url())? }
+
+/// Whether the server has a Grand Exchange.
+pub fn MarketClient.status(m: MarketClient) -> GeAvailability needs { Link } fails { MarketError } {
+    market_answer<GeAvailability>(m.fetch("status", [])?)?
+}
+
+/// Finds items by name, allowing for typos and short names such as `"rscim"`, and quotes them. An empty
+/// `query` means all.
+///
+/// `days` is the period of the totals: 1, 7, 30 or 90. The server returns at most 100 items at once.
+pub fn MarketClient.items(m: MarketClient, query: str = "", sort: Option<MarketSort> = .None, days: i64 = 7, limit: i64 = 25, offset: i64 = 0) -> MarketItems
+    needs { Link } fails { MarketError } {
+    let params = [("q", query.clone()), ("days", "$days"), ("limit", "$limit"), ("offset", "$offset")].to_vec()
+    match sort { .Some(s) => params.push(("sort", std.json.encode(s).replace("\"", ""))), .None => () }
+    market_answer<MarketItems>(m.fetch("items", params)?)?
+}
+
+/// Quotes one item by its id, unnoted.
+pub fn MarketClient.item(m: MarketClient, id: i64, days: i64 = 7) -> MarketQuote needs { Link } fails { MarketError } {
+    market_answer<MarketQuote>(m.fetch("items/${market_id(id)?}", [("days", "$days")])?)?
+}
+
+pub const HOUR_MS: i64 = 3_600_000
+pub const DAY_MS: i64 = 86_400_000
+
+/// The trades of one item by hour or day, as `interval` says. Without `from` and `to` it covers the last
+/// 30 days.
+pub fn MarketClient.history(m: MarketClient, id: i64, from: Option<i64> = .None, to: Option<i64> = .None, interval: i64 = DAY_MS) -> MarketHistory
+    needs { Link } fails { MarketError } {
+    let params = [("interval", "$interval")].to_vec()
+    match from { .Some(t) => params.push(("from", "$t")), .None => () }
+    match to { .Some(t) => params.push(("to", "$t")), .None => () }
+    market_answer<MarketHistory>(m.fetch("items/${market_id(id)?}/history", params)?)?
+}
+
+priv fn market_id(id: i64) -> i64 fails { MarketError } {
+    if id < 1 { fail .Failed { status: 0, why: "Item ID must be a positive integer." } }
+    id
+}
+
+/// Requests a page of the market and returns its JSON.
+pub fn MarketClient.fetch(m: MarketClient, path: str, params: [(str, str)]) -> str needs { Link } fails { MarketError } {
+    let url = "${m.origin}/api/market/$path"
+    let sep = "?"
+    for (key, value) in params {
+        url.push(sep)
+        std.url.push_query(mut url, key, value)
+        sep = "&"
+    }
+    let got = try { Link.get(url, 10_000)? } catch { LinkError { why } => fail .Failed { status: 0, why: "Market API: $why" } }
+    if got.status >= 200 && got.status < 300 { return got.body }
+    let refusal = try { std.json.decode<MarketRefused>(got.body)? } catch { std.json.Bad { .. } => fail not_json(got.status) }
+    if refusal.reason == "ge_unavailable" { fail .Unavailable { why: if refusal.error.is_empty() { NO_EXCHANGE } else { refusal.error } } }
+    fail .Failed { status: got.status, why: "Market API ${got.status}: ${refusal.error}" }
+}
+
+@derive(std.Json)
+priv struct MarketRefused { error: str = "", reason: str = "" }
+
+priv fn market_answer<T: std.Json>(body: str) -> T fails { MarketError } {
+    try { std.json.decode<T>(body)? } catch { std.json.Bad { .. } => fail not_json(200) }
+}
+
+priv fn not_json(status: i32) -> MarketError { .Failed { status, why: "Market API $status: expected JSON from the game HTTP origin." } }

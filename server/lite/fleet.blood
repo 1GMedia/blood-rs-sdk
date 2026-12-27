@@ -1,0 +1,172 @@
+namespace lite
+
+/// The logins of a fleet. Logging in takes seconds, so tasks do it that run beside the
+/// game. The members of a fleet are numbered by the caller.
+pub shareable service Gate {
+    /// Asks for a login, which a task that runs `work` then does.
+    fn ask(member: u64, options: SessionOptions)
+    /// Does one login after another until the task is cancelled. [[Fleet.admit]] tells how they went.
+    fn work()
+    /// A login that finished.
+    fn arrival() -> Option<Arrival>
+}
+
+pub layer Gate.Live: Gate needs { Link, GameFiles, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded<Order>()
+    defer drop_orders(move orders)
+    let arrivals: std.sync.Channel<Arrival> = std.sync.Channel.unbounded<Arrival>()
+    defer turn_all_away(move arrivals)
+
+    // The channels have no limit and close with the gate, so nothing sent here is refused.
+    fn ask(member: u64, options: SessionOptions) { let _ = orders.send(Order { member, options: options.clone() }) }
+
+    fn work() {
+        while !std.tasks.scope_cancelled() {
+            let .Ok(order) = orders.recv_timeout(WORK_WAIT_NS) else { continue }
+            let outcome = try start_session(order.options)
+            match move arrivals.send(Arrival { member: order.member, outcome: move outcome }) {
+                .Ok(_) => (),
+                .Err(.Full(arrival)) | .Err(.Closed(arrival)) => Arrival.turn_away(move arrival),
+            }
+        }
+    }
+
+    fn arrival() -> Option<Arrival> {
+        match move arrivals.try_recv() {
+            .Ok(a) => Option.Some(move a),
+            .Err(_) => Option.None,
+        }
+    }
+}
+
+/// How often a task without orders looks whether it is cancelled.
+priv const WORK_WAIT_NS: u64 = 100_000_000
+
+priv struct Order {
+    member: u64
+    options: SessionOptions
+}
+
+priv fn drop_orders(move orders: std.sync.Channel<Order>) { std.sync.Channel.release(move orders) }
+
+/// Ends the sessions nobody admitted.
+priv fn turn_all_away(move arrivals: std.sync.Channel<Arrival>) needs { Link } {
+    std.sync.Channel.close_drain(move arrivals, { move a => Arrival.turn_away(move a) })
+}
+
+/// A finished login.
+pub linear struct Arrival {
+    priv member: u64
+    priv outcome: Result<Started, SessionError>
+}
+
+/// The members of a fleet that are in the game, all stepped by one thread.
+pub linear struct Fleet {
+    priv playing: Vec<Playing>
+}
+
+priv linear struct Playing {
+    member: u64
+    started: Started
+}
+
+/// What became of a login.
+pub struct Entered {
+    pub member: u64
+    /// Why it failed, or nothing when the member is in the game.
+    pub failure: Option<SessionError>
+}
+
+priv fn Arrival.turn_away(move a: Arrival) needs { Link } {
+    let Arrival { member: _, outcome } = move a
+    match move outcome {
+        .Ok(started) => Started.run(move started, { _, _ => () }),
+        .Err(_) => (),
+    }
+}
+
+pub fn Fleet.new() -> Fleet { Fleet { playing: [] } }
+
+/// Takes in the logins that finished since the last call.
+pub fn Fleet.admit(mut f: Fleet) -> Vec<Entered> needs { Gate } {
+    let out: Vec<Entered> = []
+    while move Gate.arrival() is .Some(arrival) {
+        let Arrival { member, outcome } = move arrival
+        match move outcome {
+            .Ok(started) => {
+                f.playing.push(Playing { member, started: move started })
+                out.push(Entered { member, failure: .None })
+            }
+            .Err(err) => out.push(Entered { member, failure: .Some(err) }),
+        }
+    }
+    out
+}
+
+/// Moves every session on by a cycle, and calls `on_tick` for each game tick of a member. Returns
+/// the members whose session ended, which leave the fleet. Sleep for [[CYCLE_MS]] between calls.
+pub fn Fleet.step(mut f: Fleet, on_tick: |u64, mut Session, Game| -> ()) -> Vec<(u64, EndReason)>
+    needs { Link, std.sys.Clock, std.sys.Stdio } {
+        let over: Vec<(u64, EndReason)> = []
+        for p in move std.mem.take(mut f.playing) {
+            let Playing { member, started } = move p
+            let Started { session, game } = move started
+            let ended = step_one(member, mut session, game, on_tick)
+            let started = Started { session: move session, game: move game }
+            match ended {
+                .None => f.playing.push(Playing { member, started: move started }),
+                .Some(reason) => {
+                    over.push((member, reason))
+                    Started.run(move started, { _, _ => () })
+                }
+            }
+        }
+        over
+    }
+
+priv fn step_one(member: u64, mut session: Session, game: std.sync.Shared<Game>, on_tick: |u64, mut Session, Game| -> ()) -> Option<EndReason>
+    needs { Link, std.sys.Clock, std.sys.Stdio } {
+        let ended: Option<EndReason> = .None
+        game.with({ g =>
+            loop {
+                match session.step(g) {
+                    .Tick => on_tick(member, mut session, g),
+                    .Quiet => break,
+                    .Ended(reason) => {
+                        ended = .Some(reason)
+                        break
+                    }
+                }
+            }
+        })
+        ended
+    }
+
+/// What each member sees now.
+pub fn Fleet.states(mut f: Fleet) -> Vec<(u64, sdk.WorldState)> {
+    let out: Vec<(u64, sdk.WorldState)> = []
+    for p in move std.mem.take(mut f.playing) {
+        let Playing { member, started } = move p
+        let Started { session, game } = move started
+        out.push((member, look(mut session, game)))
+        f.playing.push(Playing { member, started: Started { session: move session, game: move game } })
+    }
+    out
+}
+
+priv fn look(mut session: Session, game: std.sync.Shared<Game>) -> sdk.WorldState {
+    let state: Option<sdk.WorldState> = .None
+    game.with({ g => state = .Some(session.client.collect(g, 0)) })
+    state ?? sdk.WorldState {}
+}
+
+/// How many members are in the game.
+pub fn Fleet.size(f: Fleet) -> u64 { f.playing.len() }
+
+pub fn Fleet.close(move f: Fleet) needs { Link } {
+    let Fleet { playing } = move f
+    for p in move playing {
+        let Playing { member: _, started } = move p
+        Started.run(move started, { _, _ => () })
+    }
+}
