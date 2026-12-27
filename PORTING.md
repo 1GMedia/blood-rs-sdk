@@ -272,7 +272,14 @@ reference output. Print reference values from the original code and put them in 
     `Outcome` with the original's reasons. `Halt` ends a program when the connection is gone, the time is
     over, or the script says so (`Halt.Stopped`).
   - Name patterns are strings: regular expressions without regard to case. A target is always given, and
-    `""` means any where the original took none.
+    `""` means what the original takes without one: any tree, logs, door or amulet.
+  - The lookups take `reachable` as an argument, and `new_chat` takes the same `ChatFilter` as the other chat
+    calls. `screenshot` returns why there is no picture.
+  - There are no listeners for states or for the connection. A stored function can't use anything around it
+    in Blood, and a bot changes only during its own calls. To act on something in the middle of a task, send
+    the step with a `send_` call and wait with `wait_until`. To watch while a program works, a second one with
+    `mode: .Observe` gets every state (`next_state`) and sees its connection (`connection`).
+  - A refused first connection isn't tried again in the background. `connect` can be called again.
   - `interact_loc`, `interact_npc` and `smith_at_anvil` take no option numbers or component ids. The
     `send_` calls do.
   - Waits return `false` or `.None` when their time is up, where the original threw an error. Without a

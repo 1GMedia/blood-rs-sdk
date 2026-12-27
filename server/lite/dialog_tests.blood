@@ -313,3 +313,66 @@ test "a special attack needs its energy" {
     c.vars[300] = 755
     assert bridge.special_energy(c, game) == 75
 }
+
+// What the client knows of special attacks agrees with the game's content.
+
+priv const CONTENT: str = "server/content"
+
+/// The files anywhere under a folder of the content whose name ends in `ending`.
+priv fn content_files(folder: str, ending: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.fs_ops.walk_dir("$CONTENT/$folder")?.map({ e => e.path.clone() }).filter({ p => p.ends_with(ending) })
+}
+
+/// The sections of a content file, each from its `[name]` on.
+priv fn content_sections(path: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Vec<str>> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()).split("\n") {
+        if line.starts_with("[") { out.push([]) }
+        if !out.is_empty() { out[out.len() - 1].push(line.trim().clone()) }
+    }
+    out
+}
+
+test "every weapon with a special attack has the cost that the content gives it" {
+    provide { std.sys.SystemFs } {
+        let ids: std.Map<str, i32> = {}
+        for line in std.sys.Fs.read_text("$CONTENT/pack/obj.pack")?.split("\n") {
+            let at: Option<u64> = try line.find("=")
+            match at { .Some(i) => { ids.insert(line[i + 1..line.len()].clone(), std.num.parse_i32(line[0..i])?) } .None => () }
+        }
+        let found: Vec<(i32, i32)> = []
+        for file in content_files("scripts", ".obj")? {
+            for section in content_sections(file)? {
+                if !section.contains("param=specwep,^true") { continue }
+                let energy: i32 = 1000
+                for line in section { if line.starts_with("param=sa_energy,") { energy = std.num.parse_i32(line[16..line.len()])? } }
+                let name = section[0][1..section[0].len() - 1].clone()
+                found.push((ids.get_cloned(name) ?? -1, energy / 10))
+            }
+        }
+        found.sort()
+        assert found == bridge.SPECIAL_WEAPONS.to_vec().map({ w => (w.item, w.cost) })
+        // The script turns these two on without the bar ever showing it.
+        let script = std.sys.Fs.read_text("$CONTENT/scripts/skill_combat/scripts/player/specwep.rs2")?
+        assert script.contains("$$weapon = dragon_battleaxe") && script.contains("$$weapon = excalibur")
+        assert bridge.SPECIAL_WEAPONS.to_vec().filter({ w => w.instant }).map({ w => w.item }) == [35, 1377]
+    }
+}
+
+test "the special attack bar of every weapon tab is found by its option" {
+    provide { std.sys.SystemFs } {
+        let bars: u64 = 0
+        for file in content_files("scripts/skill_combat/interfaces", ".if")? {
+            for section in content_sections(file)? {
+                if section[0] != "[specbar]" { continue }
+                bars += 1
+                let option = section.find({ l => l.starts_with("option=") }) ?? ""
+                let game = combat_game(false)
+                game.define(button(BAR, "", option.replace("option=", "")))
+                let c = armed(game, 1215, 1000, false)
+                assert "$file ${bridge.special_bar(c, game, TAB) == .Some((BAR, true))}" == "$file true"
+            }
+        }
+        assert bars >= 14
+    }
+}

@@ -100,6 +100,16 @@ test "chat is kept across states and read once" {
         let texts = b.new_chat().map({ m => m.text.clone() })
         assert texts == ["m1", "m2"]
         assert b.new_chat().is_empty()
+        let said = r#"{"type":2,"text":"mine","sender":"Me","fromSelf":true,"tick":8,"observationId":3}"#
+        let game = r#"{"type":0,"text":"You get some logs.","sender":"","tick":8,"observationId":4}"#
+        FakeCtl.say([says_state("{\"tick\":8,\"gameMessages\":[$said,$game]}")])
+        assert b.wait_for_update()?
+        assert b.new_chat(ChatFilter { kinds: [0] }).map({ m => m.text.clone() }) == ["You get some logs."]
+        // What was left out counts as read.
+        assert b.new_chat(ChatFilter { include_self: true }).is_empty()
+        FakeCtl.say([says_state("{\"tick\":9,\"gameMessages\":[${said.replace("\"observationId\":3", "\"observationId\":5")}]}")])
+        assert b.wait_for_update()?
+        assert b.new_chat(ChatFilter { include_self: true }).map({ m => m.text.clone() }) == ["mine"]
     }
 }
 
@@ -108,8 +118,31 @@ test "a screenshot for another session is not ours" {
     let ours = r#"{"type":"sdk_screenshot_response","screenshotId":"$ID","dataUrl":"data:ours"}"#
     provide { Link.Fake([rule_login(), Rule { on: "sdk_screenshot_request", say: [theirs, ours] }], "") } {
         let b = connect(test_config())?
-        assert b.screenshot()? == .Some("data:ours")
-        assert b.screenshot(100)? is .None
+        assert b.screenshot()? == .Ok("data:ours")
+    }
+}
+
+test "a screenshot that fails says why" {
+    let refusal = r#"{"type":"sdk_error","screenshotId":"$ID","error":"Bot not connected"}"#
+    let rules = [
+        rule_login(), Rule { on: "sdk_screenshot_request", say: [refusal] }, Rule { on: "sdk_screenshot_request", say: ["!wait 200"] },
+        Rule { on: "sdk_screenshot_request", say: ["!close"] },
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.screenshot()? == .Err("Bot not connected")
+        assert b.screenshot(100)? == .Err("Screenshot request timed out")
+        assert b.screenshot()? == .Err("Connection closed")
+    }
+}
+
+test "a program can go on trying after a refused first connection" {
+    provide { Link.Fake([rule_login()], "") } {
+        FakeCtl.refuse_next(2)
+        let b = Bot.new(test_config())
+        let tries: i32 = 1
+        while (try b.connect()) is .Err(_) { tries += 1; Link.sleep(5_000) }
+        assert tries == 3 && b.is_connected() && b.state.tick == 5
     }
 }
 

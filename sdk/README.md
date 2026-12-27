@@ -172,9 +172,9 @@ bots on a private gateway don't appear in the server's public `/status`.
 the server accepted it.
 
 ```blood
-let _ = bot.send_walk(x, z)?
-let _ = bot.send_interact_loc(x, z, loc_id, option)?
-let _ = bot.send_shop_buy(slot, amount)?
+let _ = bot.send_walk(3222, 3218)?
+let _ = bot.send_interact_loc(3201, 3201, 1276, 1)?  // The place, the loc's id, and its first option
+let _ = bot.send_shop_buy(3, 5)?  // Five of what is in slot 3
 ```
 
 The others see a task through and return an `Outcome` once its **effect** shows. `success`, `reason` and
@@ -203,8 +203,37 @@ let furnace = bot.loc("furnace", "smelt")  // The one that offers to smelt
 let full = bot.wait_until(30_000, { s => s.inventory.len() == 28 })?
 ```
 
+The newest state may show things that can't be reached, such as an npc behind a fence. A lookup prefers what
+can be, and with a last argument of `true` it finds nothing else: `bot.npc("chicken", true)`.
+
+To react in the middle of a task, take the step with a `send_` call and wait for either end:
+
+```blood
+let _ = bot.send_walk(3222, 3218)?
+let _ = bot.wait_until(20_000, { s =>
+    s.player is .Some(me) && (me.hp < 5 || (me.world_x == 3222 && me.world_z == 3218))
+})?
+```
+
+A second program can watch the same bot while the first one plays. As an observer it can only look and talk,
+and it doesn't take the bot over:
+
+```blood
+let bot = sdk.connect(sdk.Config { username: "mybot", password: "secret", mode: .Observe })?
+loop {
+    // False if none came within the time, for example without a game client.
+    if bot.next_state(sdk.Link.now() + 10_000)? { sdk.Link.log("Tick ${bot.state.tick}") }
+}
+```
+
 A lost connection comes back by itself, and calls that wait go on after it. `bot.connection` tells how it
-stands, and `bot.wait_for_connection()` waits for it.
+stands, and `bot.wait_for_connection()` waits for it. Only the first connection is not repeated, so that a
+wrong password shows at once. To wait for a gateway that is still starting, try again:
+
+```blood
+let bot = sdk.Bot.new(sdk.Config { username: "mybot", password: "secret" })
+while (try bot.connect()) is .Err(_) { sdk.Link.sleep(5_000) }
+```
 
 ## Architecture
 

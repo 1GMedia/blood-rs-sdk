@@ -14,11 +14,13 @@ let system = bot.recent_chat(sdk.ChatFilter { kinds: [0] }) // system/game messa
 let mine = bot.recent_chat(sdk.ChatFilter { include_self: true }) // include your own lines
 let friend = bot.recent_chat(sdk.ChatFilter { from: "partner" }) // lines from a specific sender (substring match)
 let new = bot.new_chat() // only lines since your last new_chat() call
+let private = bot.new_chat(sdk.ChatFilter { kinds: [3, 7] }) // the same for private messages only
 for m in friend { log("${m.sender}: ${m.text}") }
 ```
 
 `new_chat()` keeps an internal cursor — poll it in a loop and you'll see each
-message exactly once, even if dozens of lines scrolled past between polls.
+message exactly once, even if dozens of lines scrolled past between polls. A
+filter picks from the new lines, and the cursor moves past the others too.
 
 ## Waiting for a message
 
@@ -44,7 +46,9 @@ by default, and doesn't disturb the `new_chat()` cursor.
   see `bot.max_message_length`); the result's `data` reports
   `truncated`, `filtered` and `final_text` so you know if it was clipped/censored.
 - `bot.say(text)` — auto-chunks onto word boundaries and sends in order.
-  Use this for anything that might exceed the cap.
+  Use this for anything that might exceed the cap. A
+  `sdk.SayOptions { max_length: 60, delay_ticks: 2 }` makes the lines shorter or slower.
+- `bot.dm(name, text)` — the same as a private message.
 
 ## Message anatomy
 
