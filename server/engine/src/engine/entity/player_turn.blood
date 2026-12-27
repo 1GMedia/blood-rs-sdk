@@ -1,0 +1,288 @@
+// A player's turn: where it goes, and what it does to what it is after.
+
+namespace engine
+
+/// Whether the player is after something it means to use. Following someone is no such thing.
+pub fn Player.has_interaction(p: Player) -> bool { p.mob.target != .None && !p.is_following() }
+
+priv fn Player.is_following(p: Player) -> bool { p.mob.target_op == engine.trigger.APPLAYER1 + 2 || p.mob.target_op == engine.trigger.OPPLAYER1 + 2 }
+
+/// Makes a target what the player is after. False when it is not there to be used.
+pub fn World.set_interaction(mut w: World, d: GameData, p: u64, target: Target, op: i32, com: i32) -> bool {
+    if !w.is_target_valid(target, w.players[p].name37) { return false }
+    let .Some(spot) = w.spot(d.cache, target) else { return false }
+    w.players[p].mob.set_target(target, spot, op, com)
+    true
+}
+
+/// Forgets what the player is after.
+pub fn Player.clear_interaction(mut p: Player) { p.mob.clear_interaction() }
+
+/// Whether the player is where it can use a target.
+pub fn World.in_operable_distance(w: World, d: GameData, p: u64, target: Target) -> bool {
+    if w.spot(d.cache, target) is .Some(s) { w.ground.is_operable_by_player(w.players[p].mob, s) } else { false }
+}
+
+/// Moves the player to a tile. Only staff get to where there is no map.
+pub fn World.teleport(mut w: World, p: u64, to: Coord) {
+    let anywhere = w.players[p].staff_level >= 3
+    if !w.ground.teleport(mut w.players[p].mob, to, .Player(w.players[p].slot), anywhere) { w.players[p].message_game("Invalid teleport!") }
+}
+
+/// The same, and clients draw the player at its new place at once.
+pub fn World.tele_jump(mut w: World, p: u64, to: Coord) {
+    w.teleport(p, to)
+    w.players[p].mob.speed = .Instant
+    w.players[p].mob.jump = true
+}
+
+/// Moves the player to the end of a line that clients see it go along.
+pub fn World.exact_move(mut w: World, p: u64, line: ExactMove) {
+    w.teleport(p, Coord { level: w.players[p].mob.at.level, x: line.end_x, z: line.end_z })
+    w.players[p].exact_move = .Some(line)
+    w.players[p].mob.masks |= engine.player_mask.EXACT_MOVE
+}
+
+/// The script for using the target from where it can be touched, or else for doing so from afar.
+priv fn Player.interaction_script(p: Player, scripts: Scripts, s: Spot, touching: bool) -> Option<ScriptRef> {
+    let kind = if p.mob.target_com != -1 { p.mob.target_com } else { s.kind }
+    scripts.by_trigger(p.mob.target_op + (if touching { 7 } else { 0 }), kind, s.category)
+}
+
+/// Runs the script that waits for the player's next step. It may send the player elsewhere, so it
+/// runs both when the client asks for a walk and before the player goes after something.
+pub fn World.walk_trigger(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    let id = w.players[p].mob.walktrigger
+    if id == -1 || w.players[p].protect || w.players[p].mob.delayed { return }
+    w.players[p].mob.walktrigger = -1
+    let .Some(script) = d.scripts.by_id(id) else { return }
+    let s = w.new_script(d, script, .Player(w.player_ref(p)), .None, [])
+    let _ = w.run_script(d, p, mut s, true, false)
+}
+
+/// Sets out for the player or npc it is after, once it has walked as far as it last meant to.
+priv fn World.path_to_target(mut w: World, d: GameData, p: u64) needs { std.sys.Random } {
+    let target = w.players[p].mob.target
+    let (follow_x, follow_z) = match target {
+        .Player(r) => if w.player(r) is .Some(o) { (w.players[o].mob.follow_x, w.players[o].mob.follow_z) } else { return }
+        .Npc(r) => if w.npc(r) is .Some(n) { (w.npcs[n].mob.follow_x, w.npcs[n].mob.follow_z) } else { return }
+        _ => return
+    }
+    if w.players[p].mob.is_last_waypoint() && w.players[p].is_following() {
+        w.players[p].mob.queue_waypoint(follow_x, follow_z)
+        return
+    }
+    if !w.can_access(p) { return }
+    let .Some(s) = w.spot(d.cache, target) else { return }
+    if w.players[p].mob.strategy == .Naive && w.players[p].mob.footprint().intersects(s.area) {
+        w.players[p].mob.random_walk(mut w.dice)
+        return
+    }
+    if !w.players[p].mob.is_last_waypoint() { return }
+    if w.players[p].mob.strategy == .Naive {
+        // One that heads straight there goes on to where it was going while that is still near.
+        let end = Coord.unpack(w.players[p].mob.waypoints[0])
+        if w.players[p].mob.has_waypoints() && square_distance(s.area.x, s.area.z, end.x, end.z) <= 1 { return }
+        let goal = w.ground.naive_end(w.players[p].mob, s, mut w.dice)
+        w.players[p].mob.queue_waypoint(goal.x, goal.z)
+        return
+    }
+    w.ground.path_to(mut w.finder, mut w.dice, mut w.players[p].mob, w.players[p].gait(), s)
+}
+
+/// Walks on. A player with an interface open and a script in line stays where it is.
+@overflow(wrap)
+priv fn World.move_player(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    let me = w.players[p]
+    if me.move_click_request && me.is_busy() && (!me.queue.is_empty() || !me.engine_queue.is_empty()) { return }
+    if me.mob.walktrigger != -1 && me.mob.has_waypoints() {
+        // Freezes and stuns wait here, and nobody walks past one that could not run.
+        w.walk_trigger(d, p)
+        if w.players[p].mob.walktrigger != -1 && (w.players[p].protect || w.players[p].mob.delayed) { return }
+    }
+    if w.players[p].mob.speed != .Instant {
+        let running = w.players[p].run_anim != -1 && (w.players[p].run || w.players[p].temp_run)
+        w.players[p].mob.speed = if running { .Run } else { .Walk }
+    }
+    let gait = w.players[p].gait()
+    if !w.ground.walk(mut w.players[p].mob, gait, .Player(w.players[p].slot)) { w.players[p].temp_run = false }
+    if w.players[p].mob.steps_taken > 0 { w.players[p].mob.last_movement = w.tick + 1 }
+}
+
+/// What a player is told about a target that has no script for what it does there.
+priv fn World.nothing_happens(mut w: World, d: GameData, p: u64, s: Spot, has_script: bool) {
+    if !d.config.node.production && !has_script {
+        let me = w.players[p].mob
+        let name = match me.target {
+            .Npc(_) => if d.cache.npcs.get(s.kind) is .Some(kind) { kind.debugname.clone() } else { "" }
+            .Loc(_) => if d.cache.locs.get(s.kind) is .Some(kind) { kind.debugname.clone() } else { "" }
+            .Obj(_) => if d.cache.objs.get(s.kind) is .Some(kind) { kind.debugname.clone() } else { "" }
+            _ => if me.target_op == engine.trigger.APPLAYERT && d.cache.components.get(me.target_com) is .Some(com) { com.name.clone() } else { "_" }
+        }
+        let shown = if name.is_empty() { "${s.kind}" } else { name }
+        w.players[p].message_game("No trigger for [${engine.trigger.name(me.target_op + 7)},$shown]")
+    }
+    w.players[p].message_game("Nothing interesting happens.")
+    w.players[p].mob.clear_waypoints()
+}
+
+/// Runs the script for the target, which stays the target. One the script chose is for the next tick.
+priv fn World.run_interaction(mut w: World, d: GameData, p: u64, script: ScriptRef)
+    needs { ScriptServices } {
+    let target = w.players[p].mob.target
+    w.players[p].mob.target = .None
+    w.players[p].mob.clear_waypoints()
+    let s = w.new_script(d, script, .Player(w.player_ref(p)), target, [])
+    w.run_player_script(d, p, move s, true, false)
+    w.players[p].next_target = w.players[p].mob.target
+    w.players[p].mob.target = target
+}
+
+/// Uses the target if it is near enough. `standing` says whether the player may use something that
+/// does not move, for which it has to stand still. False when it has to go on.
+priv fn World.try_interact(mut w: World, d: GameData, p: u64, standing: bool) -> bool
+    needs { ScriptServices } {
+    if !w.players[p].has_interaction() || !w.can_access(p) { return false }
+    let op = w.players[p].mob.target_op
+    if op == engine.trigger.APPLAYERU || op == engine.trigger.APNPCU || op == engine.trigger.APLOCU || op == engine.trigger.APOBJU {
+        // The item it wants to use may be gone by now.
+        let slot = w.players[p].last_use_slot
+        let item = w.players[p].last_use_item
+        let holds = if w.find_inv(d, p, d.cache.inv) is .Some(at) { w.inv_at(p, at).has_at(slot, item) } else { false }
+        if !holds {
+            w.players[p].mob.clear_interaction()
+            return false
+        }
+    }
+    let .Some(s) = w.spot(d.cache, w.players[p].mob.target) else { return false }
+    let near = w.players[p].interaction_script(d.scripts, s, true)
+    let far = w.players[p].interaction_script(d.scripts, s, false)
+    let may_touch = (s.moves || standing) && w.ground.is_operable_by_player(w.players[p].mob, s)
+    if near is .Some(script) && may_touch {
+        w.run_interaction(d, p, script)
+        return true
+    }
+    let in_range = w.ground.is_approachable(w.players[p].mob, w.players[p].mob.ap_range, s, false)
+    if in_range && far is .Some(script) {
+        let waypoint = w.players[p].mob.waypoint
+        w.players[p].mob.ap_range_called = false
+        w.run_interaction(d, p, script)
+        if w.players[p].next_target != .None {
+            w.players[p].mob.clear_waypoints()
+        } else if w.players[p].mob.ap_range_called {
+            // The script only asked to come closer.
+            w.players[p].mob.waypoint = waypoint
+            return false
+        }
+        return true
+    }
+    if in_range {
+        w.players[p].mob.ap_range = -1
+        return false
+    }
+    if may_touch {
+        w.nothing_happens(d, p, s, near.is_some() || far.is_some())
+        return true
+    }
+    false
+}
+
+/// Whether what the player is after is still what it chose, and on its level.
+priv fn World.is_interaction_valid(w: World, d: GameData, p: u64) -> bool {
+    let me = w.players[p].mob
+    let .Some(s) = w.spot(d.cache, me.target) else { return false }
+    if s.level != me.at.level { return false }
+    if (me.target is .Npc(_) || me.target is .Loc(_)) && s.kind != me.target_kind { return false }
+    w.is_target_valid(me.target, w.players[p].name37)
+}
+
+/// Lets the player walk, and use what it is after before or after that.
+pub fn World.process_interaction(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    w.players[p].mob.follow_x = w.players[p].mob.last_step_x
+    w.players[p].mob.follow_z = w.players[p].mob.last_step_z
+    w.players[p].next_target = .None
+    let following = w.players[p].is_following()
+    let interacted = false
+    if w.players[p].mob.target != .None && w.can_access(p) {
+        if !w.is_interaction_valid(d, p) {
+            w.players[p].mob.clear_interaction()
+            w.players[p].unset_map_flag()
+            return
+        }
+        if d.config.node.client_routefinder && !following { w.walk_trigger(d, p) }
+        interacted = w.try_interact(d, p, false)
+    }
+    if !interacted {
+        w.path_to_target(d, p)
+        if w.players[p].mob.has_waypoints() && w.can_access(p) { w.walk_trigger(d, p) }
+        if !w.players[p].mob.has_waypoints() && following { w.players[p].mob.clear_interaction() }
+        w.move_player(d, p)
+        if w.players[p].mob.target != .None && w.can_access(p) && !following {
+            let still = w.players[p].mob.steps_taken == 0
+            interacted = w.try_interact(d, p, still)
+            if !interacted && !w.players[p].mob.ap_range_called && !w.players[p].mob.has_waypoints() && w.players[p].mob.steps_taken == 0 {
+                w.players[p].message_game("I can't reach that!")
+                w.players[p].mob.clear_interaction()
+            }
+        }
+    }
+    if w.players[p].next_target != .None {
+        w.players[p].mob.target = w.players[p].next_target
+    } else if interacted && !w.players[p].mob.ap_range_called {
+        w.players[p].mob.clear_interaction()
+    }
+    if !w.players[p].mob.has_waypoints() && w.players[p].mob.steps_taken > 0 { w.players[p].unset_map_flag() }
+}
+
+/// Tires the player as it runs, and lets it recover otherwise.
+pub fn Player.update_energy(mut p: Player, d: GameData) {
+    if d.config.extra.infinite_run {
+        p.run_energy = 10000
+        return
+    }
+    if p.mob.delayed { return }
+    if p.mob.steps_taken < 2 {
+        p.run_energy = std.num.min(p.run_energy + p.base_levels[engine.stat.AGILITY] / 6 + 8, 10000)
+    } else {
+        let kg = std.f64.min(std.f64.max(p.run_weight.to_f64() / 1000.0, 0.0), 64.0)
+        p.run_energy = std.num.max(p.run_energy - std.f64.to_i32_sat(67.0 + 67.0 * kg / 64.0), 0)
+    }
+    if p.run_energy == 0 {
+        p.run = false
+        p.set_var(d.cache, d.cache.run_varp, 0)
+    }
+    if p.run_energy < 100 { p.temp_run = false }
+}
+
+/// A player's turn, once a tick.
+pub fn World.player_turn(mut w: World, d: GameData, p: u64)
+    needs { ScriptServices } {
+    if w.players[p].mob.delayed && w.tick >= w.players[p].mob.delayed_until { w.players[p].mob.delayed = false }
+    let waits = if w.players[p].active_script is .Some(s) { s.execution == .Suspended } else { false }
+    if waits && !w.players[p].mob.delayed {
+        let script = std.mem.take(mut w.players[p].active_script)
+        if move script is .Some(s) { w.run_player_script(d, p, move s, true, true) }
+    }
+    w.process_queues(d, p)
+    if !w.players[p].logging_out {
+        w.process_timers(d, p, false)
+        w.process_timers(d, p, true)
+    }
+    w.process_engine_queue(d, p)
+
+    // Before the interaction, which can end what it was after when it came here.
+    w.players[p].mob.set_face_entity()
+    let ahead = w.spot(d.cache, w.players[p].mob.target)
+    w.players[p].mob.face_moving(ahead)
+    w.process_interaction(d, p)
+    w.players[p].mob.face_still()
+
+    if !w.players[p].is_busy() && !w.players[p].logging_out { w.recover_items(d, p) }
+    if d.config.extra.exchange { w.tick_exchange(d, p) }
+    w.players[p].update_energy(d)
+    if w.players[p].mob.masks & engine.player_mask.EXACT_MOVE == 0 { w.players[p].mob.jump_if_far() }
+    if !w.players[p].mob.delayed { w.players[p].safe_at = w.players[p].mob.at }
+}

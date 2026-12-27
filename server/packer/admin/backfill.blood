@@ -1,0 +1,219 @@
+/// One-off fills of hiscore columns, from the saves of players who have not played since the login
+/// server began to write them.
+namespace packer.admin
+
+/// The hiscore that ranks quest points.
+priv const QUEST_POINTS: i64 = 100
+priv const PROFILE: str = "main"
+/// An hour at the tick rate of the time.
+priv const LEAST_PLAYTIME: i64 = 12_000
+priv const LEAST_TOTAL_LEVEL: i64 = 100
+/// Worn ammunition is left out of the equipment ranking.
+priv const AMMO_SLOT: u64 = 13
+
+pub struct BackfillPaths {
+    pub database: str = "db.sqlite"
+    pub ledger: str = LEDGER_PATH
+    /// The directory of the players' profiles.
+    pub players: str = "data/players"
+    pub pack: str = "data/pack"
+    pub content: str = "../content"
+}
+
+/// The save the login server would load: the ledger's copy when there is one. `.None` when the
+/// player has no file.
+priv fn BackfillPaths.save(paths: BackfillPaths, profile: str, user: str) -> Option<SaveFile>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { packer.PackError } {
+    let path = "${paths.players}/$profile/$user.sav"
+    if !packer.exists(path)? { return .None }
+    let bytes = ledger_save(paths.ledger, user)? ?? packer.read_bytes(path)?
+    check_save(bytes)?
+    .Some(SaveFile.parse(bytes)?)
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackfillRun {
+    Fill
+    /// Only says what filling would do.
+    DryRun
+    /// Only compares what is there.
+    Verify
+}
+
+/// Fills the quest point ranking for players without a row in it. To verify, it only compares the
+/// count with the total in saves that hold one, and answers whether they agree.
+pub fn backfill_quest_points(paths: BackfillPaths, run: BackfillRun) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { packer.PackError } {
+    let quests = Quests.load(paths.content, paths.pack)?
+    packer.say(quests.summary())
+    let varps = packer.load_split_from<rscache.VarPlayerType>(paths.pack, "varp")?
+    let qp = varps.id_of("qp")
+    let db = accounts.open_account_db(paths.database) catch { e => fail db_error(paths.database, e) }
+    defer bsqlite.Database.close(move db)
+    if run == .Verify { return verify_quest_points(mut db, paths, quests, qp)? }
+    fill_quest_points(mut db, paths, quests, qp, run == .DryRun)?
+    true
+}
+
+priv fn verify_quest_points(mut db: bsqlite.Database, paths: BackfillPaths, quests: Quests, qp: i32) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { packer.PackError } {
+    let rows = accounts.db_query(mut db, "SELECT a.username FROM hiscore h JOIN account a ON a.id = h.account_id WHERE h.profile = ? AND h.type = ?",
+        [accounts.sql_text(PROFILE), .Int(QUEST_POINTS)]) catch { e => fail db_error(paths.database, e) }
+    let (checked, mismatched) = (0i64, 0i64)
+    for i in 0..rows.len() {
+        let user = accounts.cell_text(rows, i, 0)
+        let save = paths.save(PROFILE, user)? ?? continue
+        let saved = save.varp(qp)
+        if saved == 0 { continue }
+        checked += 1
+        let counted = quests.points(save)
+        if counted != saved {
+            mismatched += 1
+            packer.say("MISMATCH $user: saved %qp=$saved, recounted $counted")
+        }
+    }
+    packer.say("[verify] $checked saves with %qp checked, $mismatched mismatched")
+    mismatched == 0
+}
+
+priv const QUEST_CANDIDATES: str = """
+    SELECT a.id, a.username, a.banned_until FROM hiscore_large l
+    JOIN account a ON a.id = l.account_id
+    LEFT JOIN hiscore h ON h.account_id = l.account_id AND h.profile = ? AND h.type = ?
+    WHERE l.profile = ? AND l.type = 0 AND a.staffmodlevel <= 1 AND h.account_id IS NULL
+      AND (l.playtime >= ? OR l.level >= ?)
+    """
+
+priv fn fill_quest_points(mut db: bsqlite.Database, paths: BackfillPaths, quests: Quests, qp: i32, dry_run: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { packer.PackError } {
+    let profile = accounts.sql_text(PROFILE)
+    let rows = accounts.db_query(mut db, QUEST_CANDIDATES,
+        [profile.clone(), .Int(QUEST_POINTS), profile.clone(), .Int(LEAST_PLAYTIME), .Int(LEAST_TOTAL_LEVEL)]) catch { e => fail db_error(paths.database, e) }
+    let now = std.sys.Clock.wall().ns
+    let (filled, banned, no_save, no_quests, failed) = (0i64, 0i64, 0i64, 0i64, 0i64)
+    let spread: Map<i32, i64> = Map.new()
+    for i in 0..rows.len() {
+        if rows.cell(i, 2) is .Some(cell) && accounts.parse_db_date(cell) is .Some(until) && until.ns >= now {
+            banned += 1
+            continue
+        }
+        let user = accounts.cell_text(rows, i, 1)
+        let found = paths.save(PROFILE, user) catch {
+            e => {
+                failed += 1
+                std.sys.Stdio.eprintln("$user ${e.message}")
+                continue
+            }
+        }
+        let .Some(save) = found else {
+            no_save += 1
+            continue
+        }
+        let points = if save.varp(qp) != 0 { save.varp(qp) } else { quests.points(save) }
+        if points < 1 {
+            no_quests += 1
+            continue
+        }
+        filled += 1
+        spread.insert(points, (spread.get_cloned(points) ?? 0) + 1)
+        if dry_run { continue }
+        // A total the login server wrote meanwhile stays.
+        let _ = accounts.db_run(mut db, "INSERT OR IGNORE INTO hiscore (account_id, profile, type, level, value, playtime, playtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            .Int(accounts.cell_int(rows, i, 0)), profile.clone(), .Int(QUEST_POINTS), .Int(points.to_i64()), .Int(points.to_i64()),
+            .Int(save.playtime.to_i64()), .Int(save.playtime_ms),
+        ]) catch { e => fail db_error(paths.database, e) }
+    }
+    let totals: Vec<i32> = [points for points in spread.keys()]
+    totals.sort()
+    totals.reverse()
+    let top: Vec<str> = []
+    for points in totals { if top.len() < 8 { top.push("${points}qp x${spread.get_cloned(points) ?? 0}") } }
+    let (mark, verb) = if dry_run { ("[dry run] ", "would be filled") } else { ("", "filled") }
+    packer.say("$mark${rows.len()} candidates without a quest row: $filled $verb (top: ${std.text.join(top, ", ")}), $no_quests with no quests, $no_save without a save, $banned banned, $failed failed")
+}
+
+/// The outfit as it looks on the player: for each of twelve parts 0, 0x100 and an identity kit, or
+/// 0x200 and a worn object. A worn object can hide other parts.
+pub fn outfit_appearance(save: SaveFile, objs: rscache.Configs<rscache.ObjType>) -> str {
+    let hidden: Vec<i32> = []
+    let worn: Vec<Option<SaveItem>> = if save.inv(WORN) is .Some(inv) { inv.slots.clone() } else { [] }
+    for slot in worn {
+        let .Some(item) = slot else { continue }
+        let obj = objs.get(item.obj) ?? continue
+        for part in [obj.wearpos2, obj.wearpos3] { if part != -1 { hidden.push(part) } }
+    }
+    // The body part drawn in each place without an object, in the order the save keeps them.
+    let kits: [i32; 7] = [8, 11, 4, 6, 9, 7, 10]
+    let parts: Vec<str> = []
+    for place in 0i32..12 {
+        let look: i32 = 0
+        if !hidden.contains(place) {
+            if worn.get_cloned(place.to_u64()) is .Some(.Some(item)) {
+                look = 0x200 + item.obj
+            } else {
+                for i in 0..kits.len() { if kits[i] == place && save.body[i] != -1 { look = 0x100 + save.body[i] } }
+            }
+        }
+        parts.push("$look")
+    }
+    let colours = std.text.join(["$colour" for colour in save.colours], ",")
+    "{\"gender\":${save.gender},\"colors\":[$colours],\"slots\":[${std.text.join(parts, ",")}]}"
+}
+
+/// Whether the ranking row's list of items is what the save wears.
+priv fn wears(save: SaveFile, listed: str) -> bool fails { std.json.Bad } {
+    let worn: Vec<i64> = []
+    if save.inv(WORN) is .Some(inv) {
+        for at in 0..inv.slots.len() { if at != AMMO_SLOT && inv.slots[at] is .Some(item) { worn.push(item.obj.to_i64()) } }
+    }
+    let list = std.json.Value.parse(listed)?
+    if list.len() != worn.len() { return false }
+    for i in 0..worn.len() {
+        let entry = list.at_view(i) ?? return false
+        if accounts.json_int(entry, "id") != .Some(worn[i]) { return false }
+    }
+    true
+}
+
+/// Fills the looks of the outfits in the equipment ranking that have none. A row whose items the
+/// player no longer wears is left alone, so that a picture never disagrees with the list beside it.
+pub fn backfill_outfits(paths: BackfillPaths, dry_run: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { packer.PackError } {
+    let objs = load_objs(paths.pack)?
+    let db = accounts.open_account_db(paths.database) catch { e => fail db_error(paths.database, e) }
+    defer bsqlite.Database.close(move db)
+    let rows = accounts.db_query(mut db, "SELECT o.account_id, o.profile, o.items, a.username FROM hiscore_outfit o JOIN account a ON a.id = o.account_id WHERE o.appearance IS NULL", []) catch { e => fail db_error(paths.database, e) }
+    let (filled, stale, no_save, failed) = (0i64, 0i64, 0i64, 0i64)
+    for i in 0..rows.len() {
+        let profile = accounts.cell_text(rows, i, 1)
+        let user = accounts.cell_text(rows, i, 3)
+        let look = try {
+            let save = paths.save(profile, user)? ?? {
+                no_save += 1
+                continue
+            }
+            if !wears(save, accounts.cell_text(rows, i, 2))? {
+                stale += 1
+                continue
+            }
+            outfit_appearance(save, objs)
+        } catch {
+            packer.PackError { message } => {
+                failed += 1
+                std.sys.Stdio.eprintln("$user $message")
+                continue
+            }
+            e => {
+                failed += 1
+                std.sys.Stdio.eprintln("$user $e")
+                continue
+            }
+        }
+        filled += 1
+        if dry_run { continue }
+        let _ = accounts.db_run(mut db, "UPDATE hiscore_outfit SET appearance = ? WHERE account_id = ? AND profile = ? AND appearance IS NULL",
+            [accounts.sql_text(look), .Int(accounts.cell_int(rows, i, 0)), accounts.sql_text(profile)]) catch { e => fail db_error(paths.database, e) }
+    }
+    let mark = if dry_run { "[dry run] " } else { "" }
+    packer.say("$mark${rows.len()} rows without appearance: $filled filled, $stale stale (items changed since), $no_save without a save, $failed failed")
+}

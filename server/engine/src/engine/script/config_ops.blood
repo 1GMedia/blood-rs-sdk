@@ -1,0 +1,114 @@
+// Commands that read the configs: enums, structs, and the types of npcs, locs and items.
+
+namespace engine
+
+/// Pushes the param `id` of something, or what the param holds when it does not say.
+priv fn push_param(mut s: ScriptState, params: Map<i32, rscache.Value>, param: rscache.ParamType) {
+    match param.read(params) {
+        .Int(n) => s.push_int(n)
+        .Str(t) => s.push_text(move t)
+    }
+}
+
+/// The name of a config, or what scripts call it, or `null`.
+priv fn shown_name(name: Option<str>, debugname: str) -> str {
+    if name is .Some(n) { n.clone() } else { debugname_of(debugname) }
+}
+
+priv fn debugname_of(debugname: str) -> str { if debugname.is_empty() { "null" } else { debugname.clone() } }
+
+priv fn push_enum(cache: rscache.Cache, mut s: ScriptState) fails { ScriptFault } {
+    let (input, output, id, key) = s.pop4()
+    let e = check_type(cache.enums, id, "Enum")?
+    if e.input_type != input || e.output_type != output {
+        fail ScriptFault {
+            why: "Type validation error: ${debugname_of(e.debugname)} key: $key. Expected input: $input got: ${e.input_type}. Expected output: $output got: ${e.output_type}"
+        }
+    }
+    match e.values.get_view(key) {
+        .Some(.Str(t)) => s.push_text(t.clone())
+        .Some(.Int(n)) => s.push_int(n)
+        // Also when the enum gives text: compiled scripts count on it.
+        .None => s.push_int(e.default_int)
+    }
+}
+
+/// Runs the config command `op`. False when it is none.
+priv fn run_config_op(cache: rscache.Cache, op: i32, mut s: ScriptState) -> bool fails { ScriptFault } {
+    match op {
+        engine.op.ENUM => push_enum(cache, mut s)?
+        engine.op.ENUM_GETOUTPUTCOUNT => s.push_int(check_type(cache.enums, s.pop_int(), "Enum")?.values.len().to_i32())
+        engine.op.STRUCT_PARAM => {
+            let (id, param) = s.pop2()
+            let p = check_param(cache, param)?
+            push_param(mut s, check_type(cache.structs, id, "Struct")?.params, p)
+        }
+
+        engine.op.NC_NAME => {
+            let npc = check_npc(cache, s.pop_int())?
+            s.push_text(shown_name(npc.name, npc.debugname))
+        }
+        engine.op.NC_PARAM => {
+            let (id, param) = s.pop2()
+            let npc = check_npc(cache, id)?
+            push_param(mut s, npc.params, check_param(cache, param)?)
+        }
+        engine.op.NC_CATEGORY => s.push_int(check_npc(cache, s.pop_int())?.category)
+        engine.op.NC_DESC => s.push_text(check_npc(cache, s.pop_int())?.desc.clone() ?? "null")
+        engine.op.NC_DEBUGNAME => s.push_text(debugname_of(check_npc(cache, s.pop_int())?.debugname))
+        engine.op.NC_OP => {
+            let (id, option) = s.pop2()
+            let npc = check_npc(cache, id)?
+            let _ = check_not_null(option)?
+            s.push_text(if option < 1 { "" } else { (npc.op.get_cloned((option - 1).to_u64()) ?? .None) ?? "" })
+        }
+        engine.op.NC_SIZE => s.push_int(check_npc(cache, s.pop_int())?.size)
+        engine.op.NC_VISLEVEL => s.push_int(check_npc(cache, s.pop_int())?.vislevel)
+
+        engine.op.LC_NAME => {
+            let loc = check_loc(cache, s.pop_int())?
+            s.push_text(shown_name(loc.name, loc.debugname))
+        }
+        engine.op.LC_PARAM => {
+            let (id, param) = s.pop2()
+            let loc = check_loc(cache, id)?
+            push_param(mut s, loc.params, check_param(cache, param)?)
+        }
+        engine.op.LC_CATEGORY => s.push_int(check_loc(cache, s.pop_int())?.category)
+        engine.op.LC_DESC => s.push_text(check_loc(cache, s.pop_int())?.desc.clone() ?? "null")
+        engine.op.LC_DEBUGNAME => s.push_text(debugname_of(check_loc(cache, s.pop_int())?.debugname))
+        engine.op.LC_WIDTH => s.push_int(check_loc(cache, s.pop_int())?.width)
+        engine.op.LC_LENGTH => s.push_int(check_loc(cache, s.pop_int())?.length)
+
+        engine.op.OC_NAME => {
+            let obj = check_obj(cache, s.pop_int())?
+            s.push_text(shown_name(obj.name, obj.debugname))
+        }
+        engine.op.OC_PARAM => {
+            let (id, param) = s.pop2()
+            let obj = check_obj(cache, id)?
+            push_param(mut s, obj.params, check_param(cache, param)?)
+        }
+        engine.op.OC_CATEGORY => s.push_int(check_obj(cache, s.pop_int())?.category)
+        engine.op.OC_DESC => s.push_text(check_obj(cache, s.pop_int())?.desc.clone() ?? "null")
+        engine.op.OC_MEMBERS => s.push_bool(check_obj(cache, s.pop_int())?.members)
+        engine.op.OC_WEIGHT => s.push_int(check_obj(cache, s.pop_int())?.weight)
+        engine.op.OC_WEARPOS => s.push_int(check_obj(cache, s.pop_int())?.wearpos)
+        engine.op.OC_WEARPOS2 => s.push_int(check_obj(cache, s.pop_int())?.wearpos2)
+        engine.op.OC_WEARPOS3 => s.push_int(check_obj(cache, s.pop_int())?.wearpos3)
+        engine.op.OC_COST => s.push_int(check_obj(cache, s.pop_int())?.cost)
+        engine.op.OC_TRADEABLE => s.push_bool(check_obj(cache, s.pop_int())?.tradeable)
+        engine.op.OC_DEBUGNAME => s.push_text(debugname_of(check_obj(cache, s.pop_int())?.debugname))
+        engine.op.OC_CERT => {
+            let obj = check_obj(cache, s.pop_int())?
+            s.push_int(if obj.certtemplate == -1 && obj.certlink >= 0 { obj.certlink } else { obj.id })
+        }
+        engine.op.OC_UNCERT => {
+            let obj = check_obj(cache, s.pop_int())?
+            s.push_int(if obj.certtemplate >= 0 && obj.certlink >= 0 { obj.certlink } else { obj.id })
+        }
+        engine.op.OC_STACKABLE => s.push_bool(check_obj(cache, s.pop_int())?.stackable)
+        _ => return false
+    }
+    true
+}

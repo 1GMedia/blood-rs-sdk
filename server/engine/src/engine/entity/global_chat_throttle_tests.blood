@@ -1,0 +1,33 @@
+namespace engine
+
+priv const MINUTE: i64 = 60_000
+priv const DAY: i64 = 86_400_000
+
+/// A hundred messages by alice, one a minute.
+priv fn busy_day() -> GlobalChatThrottle {
+    let t = GlobalChatThrottle.new()
+    for i in 0i64..100 { assert t.check("alice", i * MINUTE) == .Everyone }
+    t
+}
+
+test "messages up to the daily limit reach everyone" {
+    let t = busy_day()
+    // The oldest is a day old then.
+    assert t.check("alice", 100 * MINUTE) == .NearbyFrom { wait_ms: DAY - 100 * MINUTE }
+    assert t.check("alice", 100 * MINUTE + 1) == .Nearby
+    assert t.check("bob", 100 * MINUTE) == .Everyone
+}
+
+test "each message makes room for another a day later" {
+    let t = busy_day()
+    assert t.check("alice", DAY - 1) != .Everyone
+    assert t.check("alice", DAY) == .Everyone
+    // Having had a message through, it is told again.
+    assert t.check("alice", DAY + 1) is .NearbyFrom { .. }
+    assert t.check("alice", DAY + MINUTE) == .Everyone
+}
+
+test "a message every half hour never reaches the limit" {
+    let t = GlobalChatThrottle.new()
+    for i in 0i64..336 { assert t.check("alice", i * 30 * MINUTE) == .Everyone }
+}

@@ -1,0 +1,265 @@
+namespace sdk
+
+priv fn held(slot: i32, id: i32, name: str, options: str = "", count: i32 = 1) -> str {
+    "{\"slot\":$slot,\"id\":$id,\"name\":\"$name\",\"count\":$count,\"optionsWithIndex\":[$options]}"
+}
+priv fn option(op: i32, text: str) -> str { "{\"text\":\"$text\",\"opIndex\":$op}" }
+priv fn skill(name: str, xp: i32, level: i32 = 10) -> str { "{\"name\":\"$name\",\"level\":$level,\"baseLevel\":$level,\"experience\":$xp}" }
+priv fn said(tick: i32, text: str) -> str { ",\"gameMessages\":[{\"type\":0,\"tick\":$tick,\"text\":\"$text\"}]" }
+
+/// The character next to `locs` (a tree if empty), with items, skills and more fields.
+priv fn view(tick: i32, items: str = "", skills: str = "", locs: str = "", more: str = "") -> str {
+    let around = if locs.is_empty() { r#"{"id":1276,"name":"Tree","x":3201,"z":3201,"distance":1}"# } else { locs.clone() }
+    standing_at(3200, 3201, tick, ",\"nearbyLocs\":[$around],\"inventory\":[$items],\"skills\":[$skills]$more")
+}
+
+priv fn cow(options: str) -> str { ",\"nearbyNpcs\":[{\"index\":5,\"name\":\"Cow\",\"x\":3201,\"z\":3201,\"distance\":1,\"reachable\":true,\"optionsWithIndex\":[$options]}]" }
+
+test "gear goes on and comes off, and food is found by its option" {
+    let axe = held(0, 1351, "Bronze axe", option(2, "Wield"))
+    let beer = held(1, 1917, "Beer", option(1, "Drink"))
+    let cake = held(2, 1891, "Cake", option(1, "Eat"))
+    let worn = ",\"equipment\":[${held(3, 1351, "Bronze axe")}]"
+    let rules = [
+        rule_start(view(1, "$axe,$beer,$cake", skill("Hitpoints", 1000, 7))),
+        rule_on("useInventoryItem", [view(2, "$beer,$cake", skill("Hitpoints", 1000, 7), "", worn)]),
+        rule_on("useEquipmentItem", [view(3, "$axe,$beer,$cake", skill("Hitpoints", 1000, 7))]),
+        rule_on("useInventoryItem", [view(4, "$axe,$beer", skill("Hitpoints", 1000, 10))]),
+        rule_on("useInventoryItem", [view(5, axe, skill("Hitpoints", 1000, 10))]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.equip_item("beer")?.reason == "no_matching_option"
+        assert b.equip_item("axe")? == did("Equipped Bronze axe")
+        let off = b.unequip_item("axe")?
+        assert off.success && off.item is .Some { .. }
+        let ate = b.eat_food("")?
+        assert (ate.message, ate.hp_gained) == ("Ate Cake", 3)
+        assert b.eat_food("beer")?.success
+        assert b.eat_food("")?.message == "No edible item in inventory"
+    }
+}
+
+test "an attack needs proof, and says why it failed" {
+    let near = cow(option(2, "Attack"))
+    let cases = [
+        (r#","combatEvents":[{"tick":3,"type":"damage_dealt","damage":1,"sourceType":"player","targetType":"npc","targetIndex":5}]"#, ""),
+        (r#","combatEvents":[{"tick":3,"type":"damage_dealt","damage":1,"sourceType":"player","targetType":"npc","targetIndex":6}]"#, "timeout"),
+        (said(3, "I'm already under attack."), "already_in_combat"),
+        (said(3, "I can't reach that!"), "out_of_reach"),
+    ]
+    for (more, reason) in cases {
+        let rules = [rule_start(view(1, "", "", "", near)), rule_on("interactNpc", [view(3, "", "", "", "$near$more")])].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            assert b.attack("cow")?.reason == reason
+        }
+    }
+    let gone = [rule_start(view(1, "", "", "", near)), rule_on("interactNpc", [view(3)])].to_vec()
+    provide { Link.Fake(gone, "") } {
+        let b = connect(test_config())?
+        assert b.attack("dragon")?.reason == "npc_not_found"
+        assert b.attack("cow")?.message == "Cow disappeared before combat was observed"
+        assert b.attack_player("nobody")?.reason == "npc_not_found"
+    }
+}
+
+test "a cast shows by experience or by the runes" {
+    let runes = held(0, 558, "Mind rune", "", 5)
+    let fewer = held(0, 558, "Mind rune", "", 4)
+    let near = cow(option(2, "Attack"))
+    let cases = [
+        (view(3, fewer, skill("Magic", 106), "", near), true, "", Option.Some(true)),
+        (view(3, fewer, skill("Magic", 100), "", near), true, "", Option.Some(false)),
+        (view(3, runes, skill("Magic", 100), "", near), false, "out_of_reach", Option.None),
+        (view(3, runes, skill("Magic", 100), "", "$near${said(3, "You do not have enough mind runes.")}"), false, "no_runes", Option.None),
+    ]
+    for (after, success, reason, hit) in cases {
+        let rules = [rule_start(view(1, runes, skill("Magic", 100), "", near)), rule_on("spellOnNpc", [after.clone()])].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            let how = b.cast_spell("cow", "wind strike")?
+            assert (how.success, how.reason, how.hit) == (success, reason.clone(), hit)
+            assert b.cast_spell("cow", "wind")?.reason == "unknown_spell"
+            assert b.cast_spell("dragon", sdk.spell.WIND_STRIKE)?.reason == "npc_not_found"
+        }
+    }
+    assert sdk.spell.by_name(" Fire_Strike") == .Some(sdk.spell.FIRE_STRIKE)
+}
+
+priv fn prayers(on: bool, points: i32 = 5) -> str {
+    let flags = std.text.join([if i == 0 { "$on" } else { "false" } for i in 0..15], ",")
+    ",\"prayers\":{\"activePrayers\":[$flags],\"prayerPoints\":$points,\"prayerLevel\":5}"
+}
+
+test "prayers switch on and off" {
+    let rules = [
+        rule_start(view(1, "", "", "", prayers(false))),
+        rule_on("togglePrayer", [view(2, "", "", "", prayers(true))]),
+        rule_on("togglePrayer", [view(3, "", "", "", prayers(false, 0))]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.activate_prayer(.ProtectFromMelee)?.reason == "level_too_low"
+        assert b.activate_prayer(.ThickSkin)? == did("Activated thick_skin")
+        assert b.activate_prayer(.ThickSkin)?.reason == "already_active"
+        assert b.deactivate_all_prayers()?.amount == 1
+        assert b.deactivate_prayer(.ThickSkin)?.reason == "already_inactive"
+        assert b.activate_prayer(.ThickSkin)?.reason == "no_prayer_points"
+    }
+}
+
+test "mining ends with ore and experience" {
+    let rock = "{\"id\":2090,\"name\":\"Rocks copper ore\",\"x\":3201,\"z\":3201,\"distance\":1,\"optionsWithIndex\":[${option(1, "Mine")}]}"
+    let ore = held(0, 436, "Copper ore")
+    let rules = [
+        rule_start(view(1, "", skill("Mining", 0), rock)),
+        // Another ore, or experience alone, is not enough.
+        rule_on("interactLoc", [view(2, held(1, 440, "Iron ore"), skill("Mining", 0), rock), view(4, ore, skill("Mining", 17), rock)]),
+        rule_on("interactLoc", [view(6, ore, skill("Mining", 17), rock, said(6, "You need a pickaxe to mine this rock."))]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.mine_rock("copper ore")?
+        assert (how.message, how.amount, how.xp_gained) == ("Mined Copper ore", 1, 17)
+        let refused = b.mine_rock("")?
+        assert (refused.reason, refused.message) == ("rejected", "You need a pickaxe to mine this rock.")
+        assert b.mine_rock("runite")?.reason == "loc_not_found"
+    }
+}
+
+test "any option of scenery or an npc" {
+    let ladder = "{\"id\":1747,\"name\":\"Ladder\",\"x\":3201,\"z\":3201,\"distance\":1,\"optionsWithIndex\":[${option(1, "Climb-up")}]}"
+    let near = cow(option(3, "Milk"))
+    let talk = r#","dialog":{"isOpen":true,"options":[]}"#
+    let rules = [
+        rule_start(view(1, "", "", ladder, near)),
+        rule_on("interactNpc", [view(2, "", "", ladder, "$near$talk"), view(3, "", "", ladder, near)]),
+        rule_on("interactLoc", [view(4, "", "", ladder, near), view(6, "", "", ladder, near)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.interact_npc("cow", "shear")?.reason == "no_matching_option"
+        assert b.interact_npc("cow", "milk")? == did("Interacted with Cow")
+        assert b.interact_loc("ladder", "climb-down")?.reason == "no_matching_option"
+        assert b.interact_loc("ladder", "climb-up")?.message == "Nothing happened interacting with Ladder"
+        assert b.interact_loc("well")?.reason == "loc_not_found"
+    }
+}
+
+test "a pocket is picked, or the thief is stunned" {
+    let near = cow(option(3, "Pickpocket"))
+    let cases = [
+        (view(3, "", skill("Thieving", 8), "", near), ""),
+        (view(3, "", skill("Thieving", 0), "", "$near${said(3, "You've been stunned!")}"), "stunned"),
+        (view(5, "", skill("Thieving", 0), "", near), "not_started"),
+    ]
+    for (after, reason) in cases {
+        let rules = [rule_start(view(1, "", skill("Thieving", 0), "", near)), rule_on("interactNpc", [after.clone()])].to_vec()
+        provide { Link.Fake(rules, "") } {
+            let b = connect(test_config())?
+            assert b.pickpocket("cow")?.reason == reason
+        }
+    }
+}
+
+test "fletching picks the button with the product's name" {
+    let kit = "${held(0, 946, "Knife")},${held(1, 1511, "Logs")}"
+    let menu = r#","dialog":{"isOpen":true,"options":[{"index":1,"text":"Make X"},{"index":2,"text":"Make 10"},{"index":3,"text":"Make 5"},{"index":4,"text":"15 Arrow Shafts"},{"index":5,"text":"Make X"},{"index":6,"text":"Make 10"},{"index":7,"text":"Make 5"},{"index":8,"text":"Short Bow"}]}"#
+    let done = "${held(0, 946, "Knife")},${held(1, 50, "Shortbow (u)")}"
+    let rules = [
+        rule_start(view(1, kit, skill("Fletching", 0))),
+        rule_on("useItemOnItem", [view(2, kit, skill("Fletching", 0), "", menu)]),
+        rule_on("\"optionIndex\":8", [view(4, done, skill("Fletching", 5))]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.fletch_logs("shortbow")?
+        assert (how.message, how.xp_gained) == ("Fletched Short Bow", 5)
+        assert (how.item ?? InventoryItem {}).name == "Shortbow (u)"
+        assert b.fletch_logs()?.reason == "no_logs"
+    }
+    let wrong = [rule_start(view(1, kit)), rule_on("useItemOnItem", [view(2, kit, "", "", menu)])].to_vec()
+    provide { Link.Fake(wrong, "") } {
+        let b = connect(test_config())?
+        assert b.fletch_logs("crossbow")?.message == "No fletching product matched \"crossbow\". Available: \"15 Arrow Shafts\", \"Short Bow\""
+    }
+}
+
+test "leather, anvil and furnace menus" {
+    let locs = r#"{"id":2783,"name":"Anvil","x":3201,"z":3201,"distance":1},{"id":2781,"name":"Furnace","x":3201,"z":3201,"distance":1}"#
+    let kit = "${held(0, 1733, "Needle")},${held(1, 1734, "Thread")},${held(2, 1741, "Leather")},${held(3, 2347, "Hammer")},${held(4, 2349, "Bronze bar")},${held(5, 2359, "Mithril bar")},${held(6, 2357, "Gold bar")},${held(7, 1592, "Ring mould")}"
+    let leather = r#","interface":{"isOpen":true,"interfaceId":2311,"options":[{"index":1,"text":"","componentId":11},{"index":2,"text":"","componentId":12},{"index":3,"text":"","componentId":13}]}"#
+    let anvil = r#","interface":{"isOpen":true,"interfaceId":994,"options":[]}"#
+    let furnace = r#","interface":{"isOpen":true,"interfaceId":4161,"options":[]}"#
+    let rules = [
+        rule_start(view(1, kit, "", locs)),
+        rule_on("useItemOnItem", [view(2, kit, "", locs, leather)]),
+        rule_on("\"componentId\":12", [view(3, "$kit,${held(9, 1059, "Leather gloves")}", skill("Crafting", 13), locs)]),
+        // The mithril bar is in slot 5, and a longsword in the first column and the fourth row.
+        rule_on("\"itemSlot\":5", [view(4, kit, skill("Crafting", 13), locs, anvil)]),
+        rule_on("\"componentId\":1119,\"optionIndex\":1,\"slot\":3", [view(5, kit, skill("Crafting", 13), locs, said(5, "You need a Smithing level of 56 to do that."))]),
+        rule_on("\"itemSlot\":6", [view(6, kit, skill("Crafting", 13), locs, furnace)]),
+        rule_on("\"componentId\":4233,\"optionIndex\":1,\"slot\":0", [view(7, "$kit,${held(9, 1635, "Gold ring")}", skill("Crafting", 28), locs)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let gloves = b.craft_leather()?
+        assert (gloves.success, gloves.xp_gained, (gloves.item ?? InventoryItem {}).name) == (true, 13, "Leather gloves")
+        assert b.smith_at_anvil("mithril longsword")?.reason == "level_too_low"
+        assert b.smith_at_anvil("steel dagger")?.message == "No steel bars in inventory"
+        assert b.smith_at_anvil("teapot")?.reason == "unknown_product"
+        assert b.craft_jewelry("ring", "opal")?.reason == "no_gem"
+        let ring = b.craft_jewelry()?
+        assert (ring.xp_gained, (ring.item ?? InventoryItem {}).name) == (15, "Gold ring")
+    }
+}
+
+test "enchanting and stringing" {
+    let ring = held(0, 1637, "Sapphire ring")
+    let wool = held(1, 1759, "Ball of wool")
+    let amulet = held(2, 1673, "Gold amulet")
+    let recoil = held(0, 2550, "Ring of recoil")
+    let rules = [
+        rule_start(view(1, "$ring,$wool,$amulet")),
+        rule_on("\"spellComponent\":1155", [view(2, "$recoil,$wool,$amulet", skill("Magic", 17))]),
+        rule_on("useItemOnItem", [view(3, "$recoil,${held(2, 1692, "Gold amulet")}", "${skill("Magic", 17)},${skill("Crafting", 4)}")]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.enchant_item("sapphire ring", 6)?.reason == "invalid_level"
+        assert (b.enchant_item("sapphire ring", 1)?.item ?? InventoryItem {}).name == "Ring of recoil"
+        assert (b.string_amulet("amulet")?.item ?? InventoryItem {}).id == 1692
+        assert b.string_amulet("amulet")?.reason == "no_string"
+    }
+}
+
+test "waits and dialogs" {
+    let page = r#","dialog":{"isOpen":true,"options":[{"index":1,"text":"Yes please."},{"index":2,"text":"No thanks."}]}"#
+    let rules = [
+        rule_start(view(1, "", skill("Attack", 0, 3), "", page)),
+        rule_on("\"optionIndex\":2", [view(3, held(0, 995, "Coins"), skill("Attack", 0, 4)), view(4), view(5, held(0, 995, "Coins"), skill("Attack", 0, 4))]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.navigate_dialog(["maybe", "no thanks"])?
+        assert (how.success, how.requested, how.amount, how.reason) == (false, 2, 1, "no_match")
+        assert b.wait_for_dialog_close()?
+        assert b.wait_for_level("attack", 4)? && !b.wait_for_level("attack", 5, 100)?
+        assert (b.wait_for_item("coins")? ?? InventoryItem {}).id == 995
+        FakeCtl.say([says_state(view(6)), says_state(view(7))])
+        assert b.wait_for_idle()?
+    }
+}
+
+test "products by their labels" {
+    let labels = ["Make X", "Oak Short Bow", "make 5", "Oak Long Bow", "Click here to continue"]
+    let options = [DialogOption { index: i.to_i32(), text: labels[i].clone() } for i in 0..5]
+    for (product, index) in [("", 1i32), ("oak long", 3), ("longbow", 3), ("shaft", -1), ("make 5", -1)] {
+        assert product_button(options, product).map_or(-1, { move o => o.index }) == index
+    }
+    for (product, place) in [("longsword", (1119i32, 3i32)), ("bronze pickaxe", (1120, 0)), ("full helmet", (1122, 1))] {
+        assert smithing_place(product) == .Some(place)
+    }
+    assert smithing_place("") is .None && smithing_place("teapot") is .None
+}
