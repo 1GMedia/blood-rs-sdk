@@ -1,0 +1,60 @@
+// A world whose exchange is switched off.
+
+namespace engine
+
+test "without the exchange the old table stands, nobody trades, and no ledger is made" {
+    provide { Bench } {
+        let g = Play.bare()?
+        g.d.config.extra.exchange = false
+        g.w = World.new(g.d)
+        g.w.boot_id = 1_000_000
+        g.set_tick(1)
+        g.w.load_maps(g.d)?
+        let corner = Coord { level: 0, x: 3180, z: 3443 }
+        let plain = id_in(g.d.cache.locs, "banktable")
+        assert g.w.ground.find_loc(corner, id_in(g.d.cache.locs, "grand_exchange_booth")).is_none()
+        assert g.w.ground.find_loc(corner, plain).is_some()
+        for z in [3443i32, 3444] { assert g.is_blocked(3180, z) }
+        for (x, z) in [(3180i32, 3439i32), (3181, 3439), (3180, 3440), (3181, 3440)] { assert !g.is_blocked(x, z) }
+        let teller = id_in(g.d.cache.npcs, "grand_exchange_teller")
+        assert !g.w.npcs.any({ n => n.kind == teller })
+
+        // Clients have the exchange's table in their map, so they are told of the old one.
+        let told = g.w.ground.full_zone(zone_index(corner), 0, 3180, 3443)
+        assert told.any({ m => m is .Zone { change: .LocAddChange { loc, .. } } && loc == plain })
+
+        provide { std.sys.Fs = std.sys.MemFs() } {
+            assert !accounts.market_store_wanted(LEDGER_PATH, false)
+            let p = g.trader("disabledtest", [("coins", 100)])
+            g.w.players[p].mob.at = Coord { level: 0, x: 3182, z: 3439 }
+            g.open(p)
+            assert g.told(p).any({ t => t.text == "Grand Exchange is not available on this server." })
+            assert g.w.players[p].modal_main == -1
+            assert g.w.exchange_button(g.d, p, g.com("grand_exchange:buy"))
+            assert !g.number(p, 10) && !g.seek(p, "logs", 0)
+            g.w.tick_exchange(g.d, p)
+            g.w.checkpoint(g.d, .None)?
+            let sent = g.w.players[p].save_bytes(g.d.cache)
+            assert g.reload(sent)?.mob.at.x == 3182
+            assert !std.sys.Fs.exists(LEDGER_PATH)?
+
+            // Whoever once used the exchange has their newest save in its ledger, on or off.
+            {
+                let seed = accounts.MarketStore.open(LEDGER_PATH)?
+                defer accounts.MarketStore.close(move seed)
+                g.w.players[p].mob.at.x = 3200
+                seed.checkpoint("disabledtest", g.w.players[p].save_bytes(g.d.cache), true)?
+            }
+            assert accounts.market_store_wanted(LEDGER_PATH, false)
+            let book = ExchangeBook.open(LEDGER_PATH)?
+            defer book.release()
+            provide { ExchangeLedger.Open(book) } {
+                assert g.back("disabledtest", sent)?.mob.at.x == 3200
+                g.w.players[p].mob.at.x = 3210
+                g.w.checkpoint(g.d, .Some(p))?
+                g.d.config.extra.exchange = true
+                assert g.back("disabledtest", sent)?.mob.at.x == 3210
+            }
+        }
+    }
+}
