@@ -6,17 +6,32 @@ pub struct LedgerReader { priv inner: std.sync.Shared<LedgerState> }
 
 priv struct LedgerState {
     store: std.sync.Mutex<accounts.MarketStore>
+    goods: std.sync.Mutex<Goods>
+}
+
+/// What the exchange trades.
+priv struct Goods {
     search: accounts.ItemSearch
     items: std.Map<i64, accounts.MarketItem>
+}
+
+priv fn Goods.of(items: [accounts.MarketItem]) -> Goods {
+    let known: std.Map<i64, accounts.MarketItem> = std.Map.new()
+    for item in items { known.insert(item.id, item.clone()) }
+    Goods { search: accounts.ItemSearch.new(items), items: known }
 }
 
 /// Opens the ledger at `path`. `items` are the items the exchange trades.
 pub fn LedgerReader.open(path: str, items: [accounts.MarketItem]) -> LedgerReader
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    let known: std.Map<i64, accounts.MarketItem> = std.Map.new()
-    for item in items { known.insert(item.id, item.clone()) }
     let store = accounts.MarketStore.open(path)?
-    LedgerReader { inner: std.sync.Shared.new(LedgerState { store: std.sync.Mutex.new(move store), search: accounts.ItemSearch.new(items), items: known }) }
+    LedgerReader { inner: std.sync.Shared.new(LedgerState { store: std.sync.Mutex.new(move store), goods: std.sync.Mutex.new(Goods.of(items)) }) }
+}
+
+/// Replaces the items the exchange trades, after the packed data was read again.
+pub fn LedgerReader.renew(r: LedgerReader, items: [accounts.MarketItem]) {
+    let fresh = Goods.of(items)
+    r.inner.with { s => std.sync.Mutex.with(s.goods) { mut goods => std.mem.swap(mut goods, mut fresh) } }
 }
 
 pub fn LedgerReader.release(move r: LedgerReader) needs { std.sys.Fs } {
@@ -28,8 +43,12 @@ pub fn LedgerReader.release(move r: LedgerReader) needs { std.sys.Fs } {
 }
 
 pub layer Market.Ledger(r: LedgerReader): Market needs { std.sys.Fs, std.sys.Clock } {
-    fn catalog(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem> { r.inner.with { s => s.search.find(query, sort) } }
-    fn item(id: i64) -> Option<accounts.MarketItem> { r.inner.with { s => s.items.lookup(id) } }
+    fn catalog(query: str, sort: accounts.MarketSort) -> Vec<accounts.MarketItem> {
+        r.inner.with { s => std.sync.Mutex.with(s.goods) { goods => goods.search.find(query, sort) } }
+    }
+    fn item(id: i64) -> Option<accounts.MarketItem> {
+        r.inner.with { s => std.sync.Mutex.with(s.goods) { goods => goods.items.lookup(id) } }
+    }
     fn overview(since: i64, now: i64) -> Option<Vec<MarketRow>> {
         r.inner.with { s => std.sync.Mutex.with(s.store) { mut store =>
             let .Ok(rows) = (try store.overview(since, now)) else { return .None }
