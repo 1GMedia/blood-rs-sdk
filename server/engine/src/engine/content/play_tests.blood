@@ -27,12 +27,15 @@ priv fn engine_dir() -> str needs { std.sys.Fs } {
 }
 
 /// The content without its map: no ground, no npcs.
-pub fn Play.bare() -> Play needs { std.sys.Fs, std.sys.Stdio } fails { LoadFault } {
+pub fn Play.bare() -> Play needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { LoadFault } {
     let dir = engine_dir()
     let config = WorldConfig {}
     config.build.src_dir = "$dir/../content"
     let d = GameData.load(config, "$dir/data/pack", Scripts.new()) catch {
-        e => fail LoadFault { why: "this test needs the packed data, which does not load (run `packer build` in server/engine first): ${e.why}" }
+        e => {
+            std.test.fail_msg("this test needs the packed data, which does not load (run `packer build` in server/engine first): ${e.why}")
+            fail e
+        }
     }
     let w = World.new(d)
     // The clock stands still at 0, which would stand for a world that was never asked when it began.
@@ -44,7 +47,7 @@ pub fn Play.bare() -> Play needs { std.sys.Fs, std.sys.Stdio } fails { LoadFault
 }
 
 /// The content with its map and everyone who lives there.
-pub fn Play.full() -> Play needs { std.sys.Fs, std.sys.Stdio } fails { LoadFault } {
+pub fn Play.full() -> Play needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { LoadFault } {
     let g = Play.bare()?
     g.w.load_maps(g.d)?
     g
@@ -93,7 +96,7 @@ pub fn Play.join_at(mut g: Play, name: str, at: Coord) -> u64 { g.bring(name, ac
 pub fn Play.bring(mut g: Play, name: str, saved: accounts.SavedPlayer, at: Coord) -> u64 {
     let slot = 1u64
     while g.w.players[slot].slot != -1 { slot += 1 }
-    let me = Player.restore(g.d.cache, name, saved)
+    let me = Player.restore(g.d, name, saved)
     me.mob.at = at
     me.mob.active = true
     me.safe_at = at
@@ -113,7 +116,7 @@ pub fn Play.bring(mut g: Play, name: str, saved: accounts.SavedPlayer, at: Coord
 
 /// A client that has just logged in as `name`, at connection `socket`.
 pub fn Play.arrive(mut g: Play, name: str, socket: u64, reconnecting: bool) {
-    let me = Player.restore(g.d.cache, name, accounts.SavedPlayer.fresh())
+    let me = Player.restore(g.d, name, accounts.SavedPlayer.fresh())
     me.client = .Some(Client { socket, reader: PacketReader.new(), writer: PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0])) })
     me.session = "session $socket"
     me.address = "127.0.0.1"
@@ -374,7 +377,7 @@ pub fn Play.start_dying(mut g: Play, p: u64) -> u64 needs { ScriptServices } {
 
 /// The player that a save makes.
 pub fn Play.reload(g: Play, bytes: [u8]) -> Player fails { accounts.SaveError } {
-    Player.restore(g.d.cache, "reloaded", accounts.read_save(bytes, g.d.cache.invs, g.d.cache.varps)?)
+    Player.restore(g.d, "reloaded", accounts.read_save(bytes, g.d.cache.invs, g.d.cache.varps)?)
 }
 
 /// Queues a script for a player.

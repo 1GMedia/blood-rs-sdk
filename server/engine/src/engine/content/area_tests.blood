@@ -1,0 +1,137 @@
+namespace engine
+
+/// Whether finding the player's zones anew changed what its client is to know.
+priv fn Play.area_changes(mut g: Play, p: u64) -> bool {
+    g.w.players[p].area.zones_changed = false
+    g.w.update_map(g.d, p)
+    g.w.players[p].area.zones_changed
+}
+
+priv fn Play.go(mut g: Play, p: u64, dx: i32, dz: i32, level: i32) {
+    let at = g.w.players[p].mob.at
+    g.w.players[p].mob.at = Coord { level, x: at.x + dx, z: at.z + dz }
+}
+
+/// Sends a player its zones with a new client, so that only what is sent now is there to see.
+priv fn Play.see_zones(mut g: Play, p: u64) {
+    g.connect(p)
+    g.w.ground.compute_shared()
+    g.w.update_zones(p)
+}
+
+/// Whether the client knows the zones it should, and no others.
+priv fn Play.knows_area(g: Play, p: u64) -> bool {
+    if g.w.players[p].area.active.len() != g.w.players[p].area.loaded.len() { return false }
+    g.w.players[p].area.active.all({ zone => g.w.players[p].area.loaded.contains(zone) })
+}
+
+test "areas: the zones around a player are found anew only when it is in another or its map is" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("surveyor", 3210, 3210)
+        assert g.area_changes(p)
+        assert g.w.players[p].area.active.len() == 49
+        assert !g.area_changes(p)
+        g.go(p, 1, 0, 0)
+        assert !g.area_changes(p)
+        g.go(p, 8, 0, 0)
+        assert g.area_changes(p)
+        assert !g.area_changes(p)
+        // The map reaches six zones from its centre, and the client can know nothing past that.
+        g.w.players[p].origin_x -= 24
+        g.go(p, 0, 8, 0)
+        assert g.area_changes(p)
+        assert g.w.players[p].area.active.len() == 42
+        g.go(p, 0, 0, 1)
+        assert g.area_changes(p)
+        for zone in g.w.players[p].area.active { assert zone_corner(zone).level == 1 }
+
+        g.w.players[p].area.clear()
+        assert g.w.players[p].area.active.is_empty() && g.w.players[p].area.zones_changed
+        g.w.players[p].last_zone = -1
+        assert g.area_changes(p)
+        assert !g.w.players[p].area.active.is_empty()
+    }
+}
+
+test "areas: a client is sent whole zones once, and then what happens in them to it or to all" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("watcher", 3240, 3240)
+        g.w.update_map(g.d, p)
+        g.see_zones(p)
+        assert g.w.players[p].area.loaded.len() == 49
+        assert !g.w.players[p].area.zones_changed
+        let first = if g.w.players[p].client is .Some(c) { c.out.len() } else { 0 }
+        assert first > 49
+        g.see_zones(p)
+        assert g.was_sent(p, [])
+
+        let at = Coord { level: 0, x: 3240, z: 3240 }
+        let zone = ZoneRef { zone_x: 405, zone_z: 405, origin_x: 3240, origin_z: 3240 }
+        let mine = g.w.players[p].name37
+        let logs = g.obj("logs")
+        g.w.ground.animate_tile(at, 5, 0, 0)
+        let _ = g.w.ground.add_obj(g.d.cache, Obj.new(at, .Despawn, logs, 1), mine, 100)
+        let _ = g.w.ground.add_obj(g.d.cache, Obj.new(at, .Despawn, logs, 7), rsio.to_base37("another"), 100)
+        // Of no concern to it, being too far away.
+        g.w.ground.animate_tile(Coord { level: 0, x: 3400, z: 3400 }, 5, 0, 0)
+        g.see_zones(p)
+        let news = g.w.ground.zone_news(zone_index(at), mine, 3240, 3240)
+        assert news.len() == 3
+        assert news[0] is .ZonePartialEnclosed { .. }
+        assert news[1] == .ZonePartialFollows { zone }
+        assert news[2] == .Zone { change: .ObjAdd { coord: pack_zone_coord(3240, 3240), obj: logs, count: 1 } }
+        assert g.was_sent(p, news)
+
+        // As much is sent when more zones have news than it knows.
+        for i in 0i32..60 { g.w.ground.animate_tile(Coord { level: 0, x: 4000 + i * 8, z: 4000 }, 5, 0, 0) }
+        assert g.w.ground.tracked_zones().len() == 62
+        g.see_zones(p)
+        assert g.was_sent(p, news)
+        g.w.ground.end_tick()
+        g.see_zones(p)
+        assert g.was_sent(p, [])
+
+        g.w.players[p].area.active.clear()
+        g.w.players[p].area.zones_changed = true
+        g.see_zones(p)
+        assert g.w.players[p].area.loaded.is_empty()
+    }
+}
+
+test "areas: moving, changing floors and coming back load the zones that are needed" {
+    provide { Quiet } {
+        let g = Play.bare()?
+        let p = g.join("traveller", 3240, 3240)
+        g.w.update_map(g.d, p)
+        g.see_zones(p)
+        assert g.knows_area(p)
+        let before = g.w.players[p].area.active.clone()
+        g.go(p, 8, 0, 0)
+        g.w.update_map(g.d, p)
+        assert g.w.players[p].area.zones_changed
+        g.see_zones(p)
+        assert g.knows_area(p)
+        assert before.count({ zone => !g.w.players[p].area.loaded.contains(zone) }) == 7
+
+        g.go(p, 0, 0, 1)
+        g.w.update_map(g.d, p)
+        g.see_zones(p)
+        assert g.knows_area(p)
+        for zone in g.w.players[p].area.active { assert zone_corner(zone).level == 1 }
+
+        g.w.rebuild_map(p, true)
+        assert g.w.players[p].area.loaded.is_empty()
+        assert g.w.players[p].area.zones_changed
+        g.see_zones(p)
+        assert g.w.players[p].area.loaded.len() == 49 && g.knows_area(p)
+        assert !g.w.players[p].area.zones_changed
+
+        g.w.players[p].area.clear()
+        g.w.players[p].last_zone = -1
+        g.w.update_map(g.d, p)
+        g.see_zones(p)
+        assert g.w.players[p].area.loaded.len() == 49 && g.knows_area(p)
+    }
+}

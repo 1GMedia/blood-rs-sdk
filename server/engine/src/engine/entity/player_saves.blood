@@ -10,9 +10,9 @@ priv const RECOVERABLE: [str; 8] = [
 ]
 
 /// A player as it was saved, not yet in the world.
-pub fn Player.restore(cache: rscache.Cache, name: str, save: accounts.SavedPlayer) -> Player {
-    let p = Player.new(cache, name, .Smart)
-    if save.x != 0 || save.z != 0 { p.mob = Mob.new(Coord { level: save.level, x: save.x, z: save.z }, .Player, .Smart) }
+pub fn Player.restore(d: GameData, name: str, save: accounts.SavedPlayer) -> Player {
+    let p = Player.new(d.cache, name, MoveStrategy.of_players(d.config))
+    if save.x != 0 || save.z != 0 { p.mob = Mob.new(Coord { level: save.level, x: save.x, z: save.z }, .Player, p.mob.strategy) }
     for i in 0..p.body.len() { p.body[i] = save.body[i] }
     for i in 0..p.colors.len() { p.colors[i] = save.colors[i] }
     p.gender = save.gender
@@ -30,7 +30,7 @@ pub fn Player.restore(cache: rscache.Cache, name: str, save: accounts.SavedPlaye
     p.relogs = save.relogs
     for (id, value) in save.vars { if id >= 0 && id.to_u64() < p.vars.len() { p.vars[id.to_u64()] = value } }
     for saved in save.invs {
-        let .Some(kind) = cache.invs.get(saved.type_id) else { continue }
+        let .Some(kind) = d.cache.invs.get(saved.type_id) else { continue }
         let v = Inventory.of(kind)
         for i in 0..std.num.min(saved.slots.len(), v.items.len()) {
             if saved.slots[i] is .Some(obj) { v.set(i, .Some(Item { id: obj.id, count: obj.count })) }
