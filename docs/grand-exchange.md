@@ -105,7 +105,7 @@ blood run sdk.api_docs.main -- --check
 
 The packer compares the result with the original game's checksums, and this repository's content passes. If
 content you changed is refused with "checksum mismatch", set `"verify": false` in the `build` section of
-`server/engine/data/config/world.json`. For the game server alone, `BUILD_VERIFY=false` does the same.
+`server/engine/data/config/world.json`, or `BUILD_VERIFY=false` in the environment.
 
 The tests of `server/engine` create a temporary ledger and disposable in-memory
 players. They load the real packed map and scripts, check the actual table,

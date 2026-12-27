@@ -1,7 +1,7 @@
 namespace packer
 
 /// Writes every sound effect over the file of its name, and new ones to `synth`.
-pub fn unpack_sounds() needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { PackError } {
+pub fn unpack_sounds() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { PackError } {
     let u = Unpack.open()?
     let src = u.settings.src.clone()
     let ids = Ids.load("synth", src)?
@@ -23,8 +23,8 @@ pub fn unpack_sounds() needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { 
 }
 
 /// Gives sound effect `id` and its file another name.
-pub fn rename_sound(id: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
-    let src = Settings.load()?.src
+pub fn rename_sound(id: str, to: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
+    let src = Settings.load().src
     let ids = Ids.load("synth", src)?
     let number = (leading_number(id) ?? -1).to_i32()
     let from = ids.name_of(number)
@@ -58,8 +58,8 @@ priv fn SoundNames.add(mut s: SoundNames, bytes: [u8], name: str) {
 
 /// Renames the content's sound effects after the same effects in `data/pack/osrs-synth`, whose files
 /// are called by id and named in `osrs-synth.pack`.
-pub fn match_sounds() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
-    let s = Settings.load()?
+pub fn match_sounds() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()
     let other_ids = Ids.load("osrs-synth", s.src)?
     let others = SoundNames {}
     for id in 0..other_ids.max {
@@ -125,16 +125,16 @@ priv fn read_sound_folders(s: Settings) -> Vec<PlacedSound> needs { std.sys.Fs }
 priv fn PlacedSound.path(p: PlacedSound) -> str { "${p.folder.strip_prefix("/") ?? ""}/${p.name}.synth" }
 
 /// Writes the folder of each effect to `data/pack/dir.txt`, folder by folder.
-pub fn list_sound_folders() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
-    let s = Settings.load()?
+pub fn list_sound_folders() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()
     let out = ""
     for sound in read_sound_folders(s)? { out.push("${sound.id}=${sound.path()}\n") }
     write_bytes("${s.out}/dir.txt", out)?
 }
 
 /// Writes the folder of each effect to `data/pack/dir2.txt`, in the order the client's file has them.
-pub fn list_sounds_in_order() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
-    let s = Settings.load()?
+pub fn list_sounds_in_order() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()
     let paths: Map<str, str> = Map.new()
     for sound in read_sound_folders(s)? { paths.insert(sound.name.clone(), sound.path()) }
     let ids = Ids.load("synth", s.src)?
@@ -148,8 +148,8 @@ pub fn list_sounds_in_order() needs { std.sys.Fs, std.sys.Stdio } fails { PackEr
 }
 
 /// Moves the effects that lie directly in `synth` into their folders.
-pub fn move_sounds() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
-    let s = Settings.load()?
+pub fn move_sounds() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()
     for sound in read_sound_folders(s)? {
         let from = "${s.src}/synth/${sound.name}.synth"
         if !exists(from)? { continue }

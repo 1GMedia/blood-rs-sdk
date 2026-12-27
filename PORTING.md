@@ -310,7 +310,6 @@ reference output. Print reference values from the original code and put them in 
     in its table of checksums, and `main_file_cache.*` and `ondemand.zip` in their compressed bytes.
   - An image with more than 255 colours is refused. The original merged colours until they fitted.
   - Errors in a config name the right line. The original's number was one too high.
-  - A `.env` file is read but not turned into `world.json`, and environment variables do not count.
   - `worldmap.jag` is also made again when a loc, npc or floor changes.
   - A map line that is not of the expected form is an error. The original skipped or misread some.
 - `packer` commands that unpack:
