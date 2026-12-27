@@ -1,13 +1,11 @@
-namespace engine
+namespace app.game
 
 priv const USAGE: str = """
-    usage: engine [login | friend | logger | pack]
+    usage: game [pack]
 
-    Runs the game server in the engine's directory, as data/config/world.json and the environment say,
-    or one of the servers it works with on its own. `pack` packs the content that changed.
+    Runs the game server in the engine's directory, as data/config/world.json and the environment say.
+    `pack` packs the content that changed instead.
     """
-
-priv const ACCOUNTS_DB: str = "db.sqlite"
 
 /// How long the login server has to come up before it hears of this world.
 priv const ANNOUNCE_MS: u64 = 2000
@@ -18,100 +16,42 @@ bundle AppServices = { GameServices, std.sys.Env, std.sys.Signals, std.sys.TlsRo
 
 /// What the threads of the game may use.
 bundle GameServices = {
-    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, SocketNames,
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, engine.SocketNames,
     std.sys.Stdio, std.tasks.Tasks
 }
 
 pub fn main() -> u8 {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live
-        std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.os.Libc, SocketNames, std.sys.Signals.Live, std.tasks.Tasks = std.tasks.PoolTasks
+        std.sys.Poll.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.os.Libc, engine.SocketNames, std.sys.Signals.Live, std.tasks.Tasks = std.tasks.PoolTasks
     } {
-        let config = WorldConfig.load()
+        let config = engine.WorldConfig.load()
         let args = std.os.args()
         if args.is_empty() { return run_game(config) }
         match args[0] {
-            "login" => run_side_server("login", side_servers(config))
-            "friend" => run_side_server("friend", side_servers(config))
-            "logger" => run_side_server("logger", side_servers(config))
             "pack" => {
-                pack_content(config.build) catch { e => {
+                app.pack_content(config.build) catch { e => {
                     std.sys.Stdio.eprintln(e.message)
                     return 1
                 } }
-                return 0
+                0
             }
             _ => {
                 std.sys.Stdio.eprintln(USAGE)
-                return 2
+                2
             }
         }
-        1
     }
 }
 
-priv fn number_from_env(name: str, other: i32) -> i32 needs { std.sys.Env } { leading_int(std.sys.Env.var(name) ?? "") ?? other }
-
-priv fn port_of(n: i32) -> u16 { std.num.clamp(n, 0, 65535).to_u16() }
-
-/// How the servers beside the game are to run.
-priv struct SideServers {
-    login: accounts.LoginServerConfig
-    logger: accounts.LoggerConfig
-    friend_port: u16
-    profile: str
-}
-
-/// Only the main thread may read the environment.
-priv fn side_servers(c: WorldConfig) -> SideServers needs { std.sys.Env } {
-    SideServers {
-        login: accounts.LoginServerConfig {
-            port: port_of(c.login.port), database: ACCOUNTS_DB, members: c.node.members, website_registration: c.website.registration
-            banned_words: c.extra.banned_words.clone(), auto_subscribe: c.node.auto_subscribe_members, hop_ms: c.node.hop_time.to_i64()
-            takeover_ms: number_from_env("LOGIN_TAKEOVER_MIN_MS", 10_000).to_i64()
-        }
-        logger: accounts.LoggerConfig {
-            port: port_of(c.logger.port), database: ACCOUNTS_DB, log_dir: std.sys.Env.var("LOG_DB_DIR") ?? ""
-            compact_age_hours: number_from_env("TELEMETRY_COMPACT_MIN_AGE_HOURS", 1).to_f64()
-            compact_delay_ms: number_from_env("TELEMETRY_COMPACT_STARTUP_DELAY_MS", 900_000).to_i64()
-        }
-        friend_port: port_of(c.friend.port)
-        profile: c.node.profile.clone()
-    }
-}
-
-/// Runs one of the servers beside the game until its task is cancelled or it fails.
-priv fn run_side_server(name: str, s: SideServers)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
-    try {
-        match name {
-            "login" => run_login(s.login)?
-            "friend" => accounts.run_friend_server(s.friend_port, ACCOUNTS_DB, s.profile)?
-            _ => accounts.run_logger(s.logger)?
-        }
-    } catch {
-        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$name server error: $path: $kind")
-        e => std.sys.Stdio.eprintln("$name server error: $e")
-    }
-}
-
-priv fn run_login(c: accounts.LoginServerConfig)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
-    accounts.run_login_server(c) catch {
-        rscache.CacheError.Truncated { .. } | rscache.CacheError.BadCode { .. } | rscache.CacheError.Missing { .. } | rscache.CacheError.BadArchive(_) =>
-            fail std.sys.IoError { path: PACK_DIR, kind: .Invalid }
-        e => fail e
-    }
-}
-
-priv fn run_game(config: WorldConfig) -> u8 needs { AppServices } {
+priv fn run_game(config: engine.WorldConfig) -> u8 needs { AppServices } {
     // Before any thread starts, because threads take over which signals are held back.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => {
         std.sys.Stdio.eprintln("Cannot listen for signals: $e")
         return 1
     } }
     defer { let _ = (try std.sys.Signals.close(move signals)) }
-    pack_if_missing(config.build) catch { e => {
+    app.pack_if_missing(config.build) catch { e => {
         std.sys.Stdio.eprintln(e.message)
         return 1
     } }
@@ -119,16 +59,16 @@ priv fn run_game(config: WorldConfig) -> u8 needs { AppServices } {
     let board = web.Switchboard.new()
     defer board.release()
     let site = web_config(config).with_env()
-    let side = side_servers(config)
+    let side = app.SideServers.of(config)
     let ledger_path = accounts.market_database_path()
     provide {
         http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), web.Sockets.On(board)
         web.World.None, web.SpritePainter.None, web.Mounts.None
     } {
         if !accounts.market_store_wanted(ledger_path, config.extra.exchange) {
-            return provide { web.Market.None, web.Site.Live(site), ExchangeLedger.Closed } { run_threads(config, side, bell, site) }
+            return provide { web.Market.None, web.Site.Live(site), engine.ExchangeLedger.Closed } { run_threads(config, side, bell, site) }
         }
-        let book = ExchangeBook.open(ledger_path) catch { e => {
+        let book = engine.ExchangeBook.open(ledger_path) catch { e => {
             std.sys.Stdio.eprintln("Cannot open $ledger_path: $e")
             return 1
         } }
@@ -139,13 +79,13 @@ priv fn run_game(config: WorldConfig) -> u8 needs { AppServices } {
             return 1
         } }
         defer pages.release()
-        provide { web.Market.Ledger(pages), web.Site.Live(site), ExchangeLedger.Open(book) } { run_threads(config, side, bell, site) }
+        provide { web.Market.Ledger(pages), web.Site.Live(site), engine.ExchangeLedger.Open(book) } { run_threads(config, side, bell, site) }
     }
 }
 
 /// Runs the world, and the web server beside it.
-priv fn run_threads(config: WorldConfig, side: SideServers, bell: i32, site: web.Config) -> u8
-    needs { AppServices, ExchangeLedger, web.Sockets, web.Site, web.World, web.Market, web.Mounts, http.Client } {
+priv fn run_threads(config: engine.WorldConfig, side: app.SideServers, bell: i32, site: web.Config) -> u8
+    needs { AppServices, engine.ExchangeLedger, web.Sockets, web.Site, web.World, web.Market, web.Mounts, http.Client } {
     scope {
         let game = fork { run_world(config, side, bell) }
         // The web server needs this thread, and ends when the world does.
@@ -154,21 +94,21 @@ priv fn run_threads(config: WorldConfig, side: SideServers, bell: i32, site: web
     }
 }
 
-priv fn web_config(c: WorldConfig) -> web.Config {
+priv fn web_config(c: engine.WorldConfig) -> web.Config {
     web.Config {
-        port: port_of(c.web.port), management_port: port_of(c.web.management_port), revision: c.engine.revision, node_id: c.node.id
+        port: app.port_of(c.web.port), management_port: app.port_of(c.web.management_port), revision: c.engine.revision, node_id: c.node.id
         node_port: c.node.port, members: c.node.members, debug: c.node.debug, ge_enabled: c.extra.exchange
         max_message_length: c.node.max_message_length, profanity_filter: c.extra.profanity_filter, ws_ondemand: c.extra.ws_ondemand
         feed: web.FeedConfig {
             enabled: c.extra.world_feed, token: c.extra.world_feed_token.clone()
             max_clients: std.num.max(c.extra.world_feed_max_clients, 0).to_u64()
         }
-        logger_host: c.logger.host.clone(), logger_port: port_of(c.logger.port)
+        logger_host: c.logger.host.clone(), logger_port: app.port_of(c.logger.port)
     }
 }
 
 /// Runs the world and everything that helps it, and returns the exit code of the server.
-priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 needs { GameServices, ExchangeLedger, web.Sockets, web.Site, web.Market } {
+priv fn run_world(config: engine.WorldConfig, side: app.SideServers, signals: i32) -> u8 needs { GameServices, engine.ExchangeLedger, web.Sockets, web.Site, web.Market } {
     let login_orders: std.sync.Channel<accounts.LoginOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move login_orders)
     let login_answers: std.sync.Channel<accounts.LoginAnswer> = std.sync.Channel.unbounded()
@@ -181,20 +121,20 @@ priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 ne
     defer std.sync.Channel.release(move logger_orders)
     let pack_requests: std.sync.Channel<()> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move pack_requests)
-    let pack_news: std.sync.Channel<PackNews> = std.sync.Channel.unbounded()
+    let pack_news: std.sync.Channel<app.PackNews> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move pack_news)
     let times = std.sync.Shared.new(std.sync.Mutex.new(accounts.LoginTimes {}))
     defer times.release_mutex()
     let login = accounts.LoginLinkConfig {
-        enabled: config.login.enabled, host: config.login.host.clone(), port: port_of(config.login.port), node_id: config.node.id.to_i64()
+        enabled: config.login.enabled, host: config.login.host.clone(), port: app.port_of(config.login.port), node_id: config.node.id.to_i64()
         node_members: config.node.members, profile: config.node.profile.clone()
     }
     let friend = accounts.FriendLinkConfig {
-        enabled: config.friend.enabled, host: config.friend.host.clone(), port: port_of(config.friend.port), node_id: config.node.id.to_i64()
+        enabled: config.friend.enabled, host: config.friend.host.clone(), port: app.port_of(config.friend.port), node_id: config.node.id.to_i64()
         profile: config.node.profile.clone()
     }
     let logger = accounts.LoggerLinkConfig {
-        enabled: config.logger.enabled, host: config.logger.host.clone(), port: port_of(config.logger.port), node_id: config.node.id.to_i64()
+        enabled: config.logger.enabled, host: config.logger.host.clone(), port: app.port_of(config.logger.port), node_id: config.node.id.to_i64()
         profile: config.node.profile.clone()
     }
     let ticks: std.sync.Atomic<i32> = std.sync.Atomic.new(0)
@@ -203,22 +143,22 @@ priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 ne
         let helpers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         defer { for task in move helpers { task.cancel() } }
         if config.easy_startup {
-            for name in ["login", "friend", "logger"] { helpers.push(fork { run_side_server(name, side) }) }
+            for name in ["login", "friend", "logger"] { helpers.push(fork { let _ = side.run(name) }) }
         }
         std.sys.Stdio.eprintln("Starting world")
-        let d = GameData.load(config, PACK_DIR, Scripts.new()) catch { e => return stop_start(e.why) }
+        let d = engine.GameData.load(config, engine.PACK_DIR, engine.Scripts.new()) catch { e => return stop_start(e.why) }
         web.Market.renew(web.exchange_items(d.cache.objs))
-        let w = World.new(d)
+        let w = engine.World.new(d)
         w.load_maps(d) catch { e => return stop_start(e.why) }
 
         helpers.push(fork { report("login link", try accounts.run_login_link(login, login_orders, login_answers, times)) })
         helpers.push(fork { report("friend link", try accounts.run_friend_link(friend, friend_orders, friend_news)) })
         helpers.push(fork { report("logger link", try accounts.run_logger_link(logger, logger_orders)) })
-        helpers.push(fork { report("game port", try serve_raw_clients(port_of(config.node.port))) })
+        helpers.push(fork { report("game port", try serve_raw_clients(app.port_of(config.node.port))) })
         helpers.push(fork { report("signal", try wait_for_signal(signals, stop)) })
-        helpers.push(fork { watch_world({ => ticks.load(.Relaxed) }, { => std.tasks.scope_cancelled() }, { => std.sys.Process.exit(1) }) })
+        helpers.push(fork { engine.watch_world({ => ticks.load(.Relaxed) }, { => std.tasks.scope_cancelled() }, { => std.sys.Process.exit(1) }) })
         if !config.node.production && config.build.live_reload {
-            helpers.push(fork { watch_content(config.build, pack_requests, pack_news) })
+            helpers.push(fork { app.watch_content(config.build, pack_requests, pack_news) })
             if config.build.startup { w.rebuild_wanted = true }
         }
         let port_text = if config.web.port == 80 { "" } else { ":${config.web.port}" }
@@ -259,8 +199,8 @@ priv fn wait_for_signal(fd: i32, stop: std.sync.Atomic<bool>) needs { std.sys.Po
     }
 }
 
-priv fn serve_raw_clients(port: u16) needs { web.Sockets, std.sys.Net, std.sys.Poll, SocketNames } fails { std.sys.IoError } {
-    let open = GamePort.open(port)?
+priv fn serve_raw_clients(port: u16) needs { web.Sockets, std.sys.Net, std.sys.Poll, engine.SocketNames } fails { std.sys.IoError } {
+    let open = engine.GamePort.open(port)?
     open.serve({ => std.tasks.scope_cancelled() }, take_raw_client)?
 }
 
@@ -286,12 +226,12 @@ priv fn run_web(site: web.Config) needs { AppServices, web.Sockets, web.Site, we
 
 /// Runs the world until it has shut down, or cannot go on.
 priv fn run_ticks(
-    mut w: World, mut d: GameData, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
+    mut w: engine.World, mut d: engine.GameData, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
     login_orders: std.sync.Channel<accounts.LoginOrder>, login_answers: std.sync.Channel<accounts.LoginAnswer>,
     friend_orders: std.sync.Channel<accounts.FriendOrder>, friend_news: std.sync.Channel<accounts.FriendNews>, logger_orders: std.sync.Channel<accounts.LoggerOrder>,
-    pack_requests: std.sync.Channel<()>, pack_news: std.sync.Channel<PackNews>
+    pack_requests: std.sync.Channel<()>, pack_news: std.sync.Channel<app.PackNews>
 ) -> u8
-    needs { CycleServices, web.Market } {
+    needs { engine.CycleServices, web.Market } {
     let started = std.sys.Clock.now() / 1_000_000
     let announced = false
     let next = started + w.tick_ms.to_u64()
@@ -300,7 +240,7 @@ priv fn run_ticks(
         w.meet_clients(d)
         while login_answers.try_recv() is .Ok(answer) { w.take_login_answer(d, answer) }
         while friend_news.try_recv() is .Ok(news) { w.take_friend_news(d, news) }
-        while pack_news.try_recv() is .Ok(news) { w.take_pack_news(d, news) }
+        while pack_news.try_recv() is .Ok(news) { take_pack_news(mut w, d, news) }
         if !stopping && stop.load(.Relaxed) {
             stopping = true
             w.reboot_timer(0)
@@ -327,26 +267,26 @@ priv fn run_ticks(
             if (try w.cycle(d)) is .Err(e) {
                 std.sys.Stdio.eprintln("eep eep cabbage! An unhandled error occurred during the cycle: ${e.why}")
                 w.abandon(d)
-                w.send_orders(login_orders, friend_orders, logger_orders)
+                send_orders(mut w, login_orders, friend_orders, logger_orders)
                 std.sys.Stdio.eprintln("Closing the server.")
                 return 1
             }
             next += w.tick_ms.to_u64()
             ticks.store(w.tick, .Relaxed)
             if w.is_done() {
-                w.send_orders(login_orders, friend_orders, logger_orders)
+                send_orders(mut w, login_orders, friend_orders, logger_orders)
                 std.sys.Stdio.eprintln("Server shutdown complete")
                 return 0
             }
         }
-        w.send_orders(login_orders, friend_orders, logger_orders)
+        send_orders(mut w, login_orders, friend_orders, logger_orders)
         let left = std.u64.saturating_sub(next, std.sys.Clock.now() / 1_000_000)
         if left > 0 { web.Sockets.wait(std.num.min(left, WAIT_MS)) }
     }
 }
 
-priv fn World.send_orders(
-    mut w: World, login_orders: std.sync.Channel<accounts.LoginOrder>, friend_orders: std.sync.Channel<accounts.FriendOrder>,
+priv fn send_orders(
+    mut w: engine.World, login_orders: std.sync.Channel<accounts.LoginOrder>, friend_orders: std.sync.Channel<accounts.FriendOrder>,
     logger_orders: std.sync.Channel<accounts.LoggerOrder>
 ) {
     let login = std.mem.replace(mut w.login_orders, [])
@@ -357,7 +297,7 @@ priv fn World.send_orders(
     for order in move logger { let _ = logger_orders.send(move order) }
 }
 
-priv fn World.take_pack_news(mut w: World, d: GameData, news: PackNews) needs { std.sys.Stdio } {
+priv fn take_pack_news(mut w: engine.World, d: engine.GameData, news: app.PackNews) needs { std.sys.Stdio } {
     match news {
         .Started => {
             std.sys.Stdio.eprintln("Packing changes")
