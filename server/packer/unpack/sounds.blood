@@ -1,0 +1,180 @@
+namespace packer
+
+/// Writes every sound effect over the file of its name, and new ones to `synth`.
+pub fn unpack_sounds() needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { PackError } {
+    let u = Unpack.open()?
+    let src = u.settings.src.clone()
+    let ids = Ids.load("synth", src)?
+    let known = u.by_name("synth", ".synth")
+    let dat = read_entry(read_cache_jag(u.cache, 8)?, "sounds.dat")?
+    let order = ""
+    while dat.available() > 0 {
+        let id = dat.g2()
+        if id == 65535 { break }
+        order.push("$id\n")
+        let start = dat.pos
+        // Only reading an effect tells where it ends.
+        let _ = rsaudio.Effect.parse(mut dat) catch { e => fail PackError { message: "Sound effect $id in the cache ends too early" } }
+        let name = ids.name_or_set(id, "sound_$id")
+        write_bytes(known.get_cloned_str(name) ?? "$src/synth/$name.synth", dat.data.view_of()[start..dat.pos])?
+    }
+    ids.save(src)?
+    write_bytes("$src/pack/synth.order", order)?
+}
+
+/// Gives sound effect `id` and its file another name.
+pub fn rename_sound(id: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let src = Settings.load()?.src
+    let ids = Ids.load("synth", src)?
+    let number = (leading_number(id) ?? -1).to_i32()
+    let from = ids.name_of(number)
+    if from.is_empty() { fail PackError { message: "There is no sound effect $id" } }
+    let path = "$src/synth/$to.synth"
+    if exists(path)? { fail PackError { message: "$path is already there" } }
+    rename_file("$src/synth/$from.synth", path)?
+    ids.set(number, to)
+    ids.save(src)?
+}
+
+/// Names by checksum. Effects that several names share are left out, as none of them is the right one.
+priv struct SoundNames {
+    by_crc: Map<u32, str> = Map.new()
+    shared: Set<u32> = Set.new()
+    /// Every checksum, in the order they came.
+    order: Vec<u32> = []
+}
+
+priv fn SoundNames.add(mut s: SoundNames, bytes: [u8], name: str) {
+    let crc = std.hash.crc32(bytes)
+    if s.shared.contains(crc) { return }
+    if s.by_crc.contains(crc) {
+        s.shared.insert(crc)
+        let _ = s.by_crc.remove(crc) ?? ""
+    } else {
+        s.order.push(crc)
+        s.by_crc.insert(crc, name.clone())
+    }
+}
+
+/// Renames the content's sound effects after the same effects in `data/pack/osrs-synth`, whose files
+/// are called by id and named in `osrs-synth.pack`.
+pub fn match_sounds() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()?
+    let other_ids = Ids.load("osrs-synth", s.src)?
+    let others = SoundNames {}
+    for id in 0..other_ids.max {
+        let path = "${s.out}/osrs-synth/$id.dat"
+        if exists(path)? { others.add(read_bytes(path)?, other_ids.name_of(id)) }
+    }
+    let ids = Ids.load("synth", s.src)?
+    let ours = SoundNames {}
+    for id in 0..ids.max {
+        let path = "${s.src}/synth/${ids.name_of(id)}.synth"
+        if exists(path)? { ours.add(read_bytes(path)?, ids.name_of(id)) } else { std.sys.Stdio.eprintln("synth: missing $path") }
+    }
+    for crc in ours.order {
+        let old = ours.by_crc.get_cloned(crc) ?? ""
+        let new = others.by_crc.get_cloned(crc) ?? ""
+        if old.is_empty() || new.is_empty() || old == new { continue }
+        say("$old=$new")
+        let to = "${s.src}/synth/$new.synth"
+        if exists(to)? { continue }
+        rename_file("${s.src}/synth/$old.synth", to)?
+        ids.set(ids.id_of(old), new)
+    }
+    ids.save(s.src)?
+}
+
+/// A folder of sound effects, as `data/pack/synths.json` nests them below `synth`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SoundFolder {
+    name: str
+    synths: Vec<SoundEntry>
+    child_directories: Vec<SoundFolder>
+}
+
+@derive(std.Json)
+priv struct SoundEntry {
+    id: i32
+    name: str
+}
+
+/// One effect and the folder it belongs in, with a slash before each part.
+priv struct PlacedSound {
+    id: i32
+    name: str
+    folder: str
+}
+
+priv fn SoundFolder.place(f: SoundFolder, at: str, mut out: Vec<PlacedSound>) {
+    for child in f.child_directories { child.place("$at/${child.name}", mut out) }
+    for sound in f.synths { out.push(PlacedSound { id: sound.id, name: sound.name.clone(), folder: at.clone() }) }
+}
+
+priv fn read_sound_folders(s: Settings) -> Vec<PlacedSound> needs { std.sys.Fs } fails { PackError } {
+    let path = "${s.out}/synths.json"
+    let text = read_text(path)?
+    let root = std.json.decode<SoundFolder>(text) catch { e => fail PackError { message: "$path is not a tree of sound folders: $e" } }
+    let out: Vec<PlacedSound> = []
+    root.place("", mut out)
+    out
+}
+
+/// The path of a sound within the `synth` folder.
+priv fn PlacedSound.path(p: PlacedSound) -> str { "${p.folder.strip_prefix("/") ?? ""}/${p.name}.synth" }
+
+/// Writes the folder of each effect to `data/pack/dir.txt`, folder by folder.
+pub fn list_sound_folders() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()?
+    let out = ""
+    for sound in read_sound_folders(s)? { out.push("${sound.id}=${sound.path()}\n") }
+    write_bytes("${s.out}/dir.txt", out)?
+}
+
+/// Writes the folder of each effect to `data/pack/dir2.txt`, in the order the client's file has them.
+pub fn list_sounds_in_order() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()?
+    let paths: Map<str, str> = Map.new()
+    for sound in read_sound_folders(s)? { paths.insert(sound.name.clone(), sound.path()) }
+    let ids = Ids.load("synth", s.src)?
+    let out = ""
+    for line in read_text("${s.src}/pack/synth.order")?.lines() {
+        let .Some(id) = leading_number(line) else { continue }
+        let name = ids.name_of(id.to_i32())
+        out.push("$id=${paths.get_cloned_str(name) ?? "$name.synth"}\n")
+    }
+    write_bytes("${s.out}/dir2.txt", out)?
+}
+
+/// Moves the effects that lie directly in `synth` into their folders.
+pub fn move_sounds() needs { std.sys.Fs, std.sys.Stdio } fails { PackError } {
+    let s = Settings.load()?
+    for sound in read_sound_folders(s)? {
+        let from = "${s.src}/synth/${sound.name}.synth"
+        if !exists(from)? { continue }
+        let dir = "${s.src}/synth${sound.folder}"
+        make_dir(dir)?
+        rename_file(from, "$dir/${sound.name}.synth")?
+        say("$dir/${sound.name}.synth")
+    }
+}
+
+/// Writes a WAV file beside each sound effect in `dir` that has none.
+pub fn render_sounds(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { PackError } {
+    let entries = std.os.list_dir(dir) catch { e => fail io_error(std.sys.io_of(e.code, dir)) }
+    for entry in entries {
+        let path = "$dir/${entry.name}"
+        if entry.kind is .Dir || path.ends_with(".wav") || exists("$path.wav")? { continue }
+        let sounds = rsaudio.Sounds.new(1)
+        let dat = rsio.Packet.from_vec(read_bytes(path)?)
+        let effect = rsaudio.Effect.parse(mut dat) catch {
+            e => {
+                std.sys.Stdio.eprintln(entry.name)
+                continue
+            }
+        }
+        sounds.set(0, move effect)
+        write_bytes("$path.wav", sounds.wav(0, 0) ?? [])?
+    }
+}
