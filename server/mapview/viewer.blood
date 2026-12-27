@@ -103,38 +103,11 @@ pub fn Viewer.icon(mut v: Viewer, id: i32, count: i32 = 1, outline: i32 = 0) -> 
     }
 }
 
-/// Pictures of single objects in rows of `columns`, `cell` pixels apart, on a canvas of `width` by
-/// `height`.
-pub fn Viewer.grid(mut v: Viewer, ids: [i32], columns: i32, cell: i32, width: i32, height: i32) -> client.Canvas {
-    let c = client.Canvas.new(width, height)
-    let across = std.num.max(columns, 1)
-    for i in 0..ids.len() {
-        let at = i.to_i32()
-        if v.icon(ids[i]) is .Some(p) { p.plot(mut c, at % across * cell, at / across * cell) }
-    }
-    c
-}
-
 /// A standing person from head to foot. `yaw` 0 faces the camera; a full turn is 2048.
 pub fn Viewer.person(mut v: Viewer, look: Look, width: i32 = 78, height: i32 = 130, yaw: i32 = 128) -> Option<client.Pix32> {
-    let m = v.body(look, -1, 0, true)?
+    let m = v.body(look)?
     let eye_z = std.num.max((m.height.to_f64() * 512.0 / (height.to_f64() * 0.92)).to_i32(), 1)
     v.picture(m, width, height, yaw, 0, m.height / 2, eye_z, 0)
-}
-
-/// A person in a frame of animation `seq`, or standing for -1. Frames start over after the last.
-pub fn Viewer.pose(mut v: Viewer, seq: i32, frame: i32, look: Look = NEWCOMER, width: i32 = 128, height: i32 = 128, yaw: i32 = 128, background: i32 = 0) -> Option<client.Pix32> {
-    let at = 0i32
-    if seq >= 0 {
-        let count = v.frame_count(seq)
-        if count == 0 { return .None }
-        at = (frame % count + count) % count
-    }
-    let m = v.body(look, seq, at, false)?
-    let tall = m.height.to_f64() * 512.0 / (height.to_f64() * 0.85)
-    let wide = m.radius.to_f64() * 1024.0 / (width.to_f64() * 0.85)
-    let eye_z = std.num.max(std.f64.ceil(std.num.max(tall, wide)).to_i32(), 1)
-    v.picture(m, width, height, yaw, 0, m.height / 2, eye_z, background)
 }
 
 /// A piece of scenery in its first shape. `pitch` 0 is head on; 128 is much like the game.
@@ -165,15 +138,8 @@ pub fn see_through(on_black: client.Pix32, on_white: Option<client.Pix32> = .Non
     out
 }
 
-/// How many frames animation `seq` has, or 0 when there is no such animation.
-pub fn Viewer.frame_count(v: Viewer, seq: i32) -> i32 {
-    if v.lib.kinds.seqs.has(seq) { v.lib.kinds.seqs.at(seq).len() } else { 0 }
-}
-
-priv fn Viewer.body(mut v: Viewer, look: Look, seq: i32, frame: i32, still: bool) -> Option<client.Model> {
-    let p = client.Player { gender: look.gender & 1, appearance: look.slots, colours: look.colours, ready: true, low_memory: still }
-    p.body.anim = seq
-    p.body.frame = frame
+priv fn Viewer.body(mut v: Viewer, look: Look) -> Option<client.Model> {
+    let p = client.Player { gender: look.gender & 1, appearance: look.slots, colours: look.colours, ready: true, low_memory: true }
     p.set_look()
     loop {
         match move v.lib.player_model(v.raster, mut p) {

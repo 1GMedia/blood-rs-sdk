@@ -97,11 +97,20 @@ test "coords pack a level and a tile" {
     assert read_coord("4_50_50_1_2") == .None && read_coord("0_50_50_64_2") == .None && read_coord("0_50_50_1") == .None && read_coord("0_a_50_1_2") == .None
 }
 
-test "settings come from world.json, or from an old .env" {
-    let s = Settings.from_json("{\"build\":{\"verify\":\"false\",\"verifyPack\":false,\"srcDir\":\"c\"}}")?
-    assert !s.verify && !s.verify_pack && s.verify_folder && s.src == "c"
-    let old = Settings.from_env("# x\nexport BUILD_VERIFY=false\nBUILD_SRC_DIR=\"../c\"\nBUILD_VERIFY_FOLDER=what\n")
-    assert !old.verify && old.verify_folder && old.src == "../c"
+test "settings come from world.json, with this process's variables over them" {
+    let vars = std.sys.EnvMap.from([("BUILD_VERIFY", "false"), ("BUILD_SRC_DIR", "../d"), ("BUILD_VERIFY_FOLDER", "what")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(vars), std.sys.SystemStdio } {
+        let bare = Settings.load()
+        assert !bare.verify && bare.verify_pack && bare.verify_folder && bare.src == "../d"
+        write_bytes("data/config/world.json", "{\"build\":{\"verify\":true,\"verifyFolder\":\"false\",\"verifyPack\":false,\"srcDir\":\"c\"}}")?
+        let s = Settings.load()
+        assert !s.verify && !s.verify_pack && !s.verify_folder && s.src == "../d"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemStdio } {
+        write_bytes("data/config/world.json", "{\"build\":{\"verify\":\"false\",\"srcDir\":\"c\"}}")?
+        let s = Settings.load()
+        assert !s.verify && s.verify_pack && s.src == "c"
+    }
 }
 
 test "scripts get their last line feed" {
