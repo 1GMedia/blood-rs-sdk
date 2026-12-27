@@ -139,6 +139,8 @@ pub struct Turn {
 
 /// How many received bytes a game connection may leave unread.
 priv const MAX_UNREAD: u64 = 65535
+/// How much an empty buffer of a line may keep.
+priv const MAX_SPARE: u64 = 4096
 /// How many upgrades may be on their way at once.
 priv const MAX_EXPECTED: u64 = 4096
 
@@ -216,7 +218,10 @@ pub layer Sockets.On(x: Switchboard): Sockets {
             let _ = b.lines.modify(id) { mut l =>
                 if l.unread.len() < count { return }
                 out = .Some(l.unread[..count].to_vec())
-                l.unread = l.unread[count..].to_vec()
+                let left = l.unread.len() - count
+                l.unread.copy_within(0, count, left)
+                l.unread.truncate(left)
+                spare(mut l.unread)
             }
             out
         }
@@ -338,9 +343,19 @@ priv fn give_order(mut b: Board, id: u64, move order: Order) {
     ring(b)
 }
 
+/// Gives back the memory of an empty buffer that a burst made large.
+priv fn spare(mut buffer: Vec<u8>) { if buffer.is_empty() && buffer.cap() > MAX_SPARE { buffer = [] } }
+
+/// Hands over a copy, and keeps the line's own buffer for what comes next. Handing over the buffer
+/// itself would have one thread allocate and the other free for every client and tick, and the memory
+/// of blocks freed that way comes back only when a whole slab of them is free.
 priv fn release_pending(mut b: Board, id: u64) {
     let bytes: Vec<u8> = []
-    let _ = b.lines.modify(id) { mut l => bytes = std.mem.replace(mut l.pending, []) }
+    let _ = b.lines.modify(id) { mut l =>
+        bytes = l.pending.clone()
+        l.pending.clear()
+        spare(mut l.pending)
+    }
     if !bytes.is_empty() { b.orders.push((id, .Bytes(bytes))) }
 }
 
