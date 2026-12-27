@@ -98,8 +98,6 @@ pub struct Infos {
     priv player_blocks: BlockCache
     priv npcs: Vec<Shown>
     priv npc_kinds: Vec<i32>
-    /// The npcs that were taken in this tick.
-    priv moved: Vec<u64>
     /// How many clients know of each npc.
     priv observers: Vec<i32>
     priv npc_blocks: BlockCache
@@ -118,7 +116,6 @@ pub fn Infos.new() -> Infos {
         player_blocks: BlockCache.new(PLAYER_SLOTS)
         npcs: [Shown {} for _ in 0..NPC_SLOTS]
         npc_kinds: Vec.filled(NPC_SLOTS, -1)
-        moved: []
         observers: Vec.filled(NPC_SLOTS, 0)
         npc_blocks: BlockCache.new(NPC_SLOTS)
         zones: std.Map.new()
@@ -204,16 +201,6 @@ pub fn Infos.update_player(mut f: Infos, slot: i32, state: PlayerState) {
     f.tiles.push_entry(at.pack(), i)
 }
 
-/// Whether an npc did nothing this tick, so that taking it in would change nothing. Most of the world's
-/// npcs stand still at any time, and asking is much cheaper than describing them.
-pub fn Infos.has_npc_as(f: Infos, slot: i32, kind: i32, m: Mob) -> bool {
-    let .Some(i) = occupied(f.npcs, slot) else { return true }
-    let s = f.npcs[i]
-    m.masks == 0 && m.walk_dir == -1 && m.run_dir == -1 && !m.tele && !m.jump && m.face_x == -1 && m.face_z == -1
-        && m.at == s.at && m.active == s.active && m.face_entity == s.face_entity
-        && m.facing_x == s.orientation_x && m.facing_z == s.orientation_z && f.npc_kinds[i] == kind
-}
-
 /// Takes in what an npc of type `kind` did this tick.
 pub fn Infos.update_npc(mut f: Infos, slot: i32, kind: i32, state: Appearance) {
     let .Some(i) = occupied(f.npcs, slot) else { return }
@@ -224,7 +211,6 @@ pub fn Infos.update_npc(mut f: Infos, slot: i32, kind: i32, state: Appearance) {
         f.enter_zone(state.at, i, .Npc)
     }
     f.npcs[i].update(state)
-    f.moved.push(i)
     f.npc_kinds[i] = kind
     if state.masks != 0 { f.npc_blocks.add_npc(i, kind, state) }
 }
@@ -235,8 +221,7 @@ pub fn Infos.end_tick(mut f: Infos) {
     f.player_blocks.end_tick()
     f.npc_blocks.end_tick()
     for s in mut f.players { s.end_tick() }
-    for i in f.moved { f.npcs[i].end_tick() }
-    f.moved.clear()
+    for s in mut f.npcs { s.end_tick() }
 }
 
 /// Makes a client start over, as when it logs in again.
