@@ -83,17 +83,18 @@ pub struct PlayerSave {
     pub bytes: Vec<u8>,
 }
 
-/// A player's inventory and save, as the ledger needs them.
-pub trait MarketAccount {
+/// A player's inventory and save, as the ledger needs them. `about` is what else it takes to change
+/// them, such as the game's configs.
+pub trait MarketAccount<C> {
     fn owner(a: Self) -> str
     /// Removes exactly `quantity` from the inventory, or refuses and removes nothing.
-    fn take(mut a: Self, item: i64, quantity: i64) fails { MarketError }
+    fn take(mut a: Self, about: C, item: i64, quantity: i64) fails { MarketError }
     /// Adds up to `quantity` and returns how many fitted.
-    fn give(mut a: Self, item: i64, quantity: i64) -> i64
+    fn give(mut a: Self, about: C, item: i64, quantity: i64) -> i64
     /// This player's save and that of everyone else in the world, or a refusal. The ledger stores
     /// them all with the transfer: an ordinary trade since the last checkpoint could otherwise
     /// survive a crash on one side only.
-    fn saves(mut a: Self) -> Vec<PlayerSave> fails { MarketError }
+    fn saves(mut a: Self, about: C) -> Vec<PlayerSave> fails { MarketError }
     /// Puts the inventory back as it was before the transfer that just failed.
     fn rollback(mut a: Self)
 }
@@ -333,9 +334,10 @@ priv fn free_slot(taken: Vec<Offer>, wanted: Option<i64>) -> i64 fails { MarketE
 
 /// Takes the goods for a new offer, trades it against the book (best price first, then oldest) and
 /// returns it as it then stands. `coins` is the coin item's id.
-pub fn MarketStore.place<A: MarketAccount>(
+pub fn MarketStore.place<C, A: MarketAccount<C>>(
     mut s: MarketStore,
     mut account: A,
+    about: C,
     item: i64,
     side: Side,
     quantity: i64,
@@ -350,8 +352,8 @@ pub fn MarketStore.place<A: MarketAccount>(
     if quantity * price > MAX_GP { fail refuse("The total price of an offer cannot be more than 2,147,483,647 gp.") }
     let ran = try {
         let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
-        let offer = post_offer(mut s, mut account, item, side, quantity, price, coins, slot)?
-        for save in account.saves()? { s.checkpoint(save.owner, save.bytes, true)? }
+        let offer = post_offer(mut s, mut account, about, item, side, quantity, price, coins, slot)?
+        for save in account.saves(about)? { s.checkpoint(save.owner, save.bytes, true)? }
         let _ = market_run(mut s, "COMMIT", [])?
         offer
     }
@@ -365,9 +367,10 @@ pub fn MarketStore.place<A: MarketAccount>(
     }
 }
 
-priv fn post_offer<A: MarketAccount>(
+priv fn post_offer<C, A: MarketAccount<C>>(
     mut s: MarketStore,
     mut account: A,
+    about: C,
     item: i64,
     side: Side,
     quantity: i64,
@@ -378,8 +381,8 @@ priv fn post_offer<A: MarketAccount>(
     let owner = account.owner()
     let at = free_slot(s.offers(owner)?, slot)?
     match side {
-        .Buy => account.take(coins, quantity * price)?,
-        .Sell => account.take(item, quantity)?,
+        .Buy => account.take(about, coins, quantity * price)?,
+        .Sell => account.take(about, item, quantity)?,
     }
     let _ = market_run(mut s, "INSERT INTO offers(owner,slot,item,side,quantity,price,remaining,created) VALUES(?,?,?,?,?,?,?,?)",
         [sql_text(owner), .Int(at), .Int(item), sql_text(side.text()), .Int(quantity), .Int(price), .Int(quantity), .Int(now_ms())])?
@@ -421,7 +424,7 @@ pub fn MarketStore.cancel(mut s: MarketStore, owner: str, id: i64) needs { std.s
 
 /// Hands over what fits of every claimed offer in one transaction with one save, and frees the slots
 /// of finished offers that are now empty. What doesn't fit stays.
-pub fn MarketStore.collect<A: MarketAccount>(mut s: MarketStore, mut account: A, claims: [Claim], coins: i64) -> Collected
+pub fn MarketStore.collect<C, A: MarketAccount<C>>(mut s: MarketStore, mut account: A, about: C, claims: [Claim], coins: i64) -> Collected
     needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
     let owner = account.owner()
     let offers: Vec<Offer> = []
@@ -433,9 +436,9 @@ pub fn MarketStore.collect<A: MarketAccount>(mut s: MarketStore, mut account: A,
     if !offers.any({ o => o.items != 0 || o.coins != 0 || !(o.state is .Open) }) { return total }
     let ran = try {
         let _ = market_run(mut s, "BEGIN IMMEDIATE", [])?
-        total = hand_over(mut s, mut account, offers, claims, coins)?
+        total = hand_over(mut s, mut account, about, offers, claims, coins)?
         if total.items > 0 || total.coins > 0 {
-            for save in account.saves()? { s.checkpoint(save.owner, save.bytes, true)? }
+            for save in account.saves(about)? { s.checkpoint(save.owner, save.bytes, true)? }
         }
         let _ = market_run(mut s, "COMMIT", [])?
     }
@@ -447,13 +450,13 @@ pub fn MarketStore.collect<A: MarketAccount>(mut s: MarketStore, mut account: A,
     total
 }
 
-priv fn hand_over<A: MarketAccount>(mut s: MarketStore, mut account: A, offers: [Offer], claims: [Claim], coins: i64) -> Collected
+priv fn hand_over<C, A: MarketAccount<C>>(mut s: MarketStore, mut account: A, about: C, offers: [Offer], claims: [Claim], coins: i64) -> Collected
     needs { std.sys.Fs, std.sys.Clock } fails { MarketError } {
     let total = Collected { items: 0, coins: 0 }
     for i in 0..offers.len() {
         let o = offers[i].clone()
-        let items = if o.items != 0 { account.give(claims[i].item ?? o.item, o.items) } else { 0 }
-        let paid = if o.coins != 0 { account.give(coins, o.coins) } else { 0 }
+        let items = if o.items != 0 { account.give(about, claims[i].item ?? o.item, o.items) } else { 0 }
+        let paid = if o.coins != 0 { account.give(about, coins, o.coins) } else { 0 }
         if items < 0 || items > o.items || paid < 0 || paid > o.coins { fail refuse("Invalid inventory transfer.") }
         o.items -= items
         o.coins -= paid

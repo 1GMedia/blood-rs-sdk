@@ -16,6 +16,7 @@ same commit that finishes the replacement.
 | `app` | `server/app` | the programs: engine `src/app.ts`, `login.ts`, `friend.ts`, `logger.ts`, `hiscores.ts` |
 | `web` | `server/web` | engine `src/web` (except hiscores and `worldfeed.ts`), `public`, `src/engine/OnDemand*` |
 | `engine` | `server/engine` | the rest of engine `src` |
+| `engine.config` | `server/engine/config` | engine `src/util/Environment.ts`, `WorldConfig.ts` |
 | `packer` | `server/packer` | engine `tools`, web client `rsa.ts`, the content's Git hook script |
 | `setup` | `server/setup` | engine `src/setup.ts`, `view/setup.ejs` |
 | `sdk.wire` | `sdk/wire` | `sdk/types.ts`, `ge-types.d.ts`, `chunking.ts`, `chat-history.ts`, `server/gateway/types.ts` |
