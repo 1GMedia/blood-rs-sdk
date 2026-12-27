@@ -109,7 +109,7 @@ priv fn World.heard(w: World, p: u64, messages: [ServerMessage]) -> bool {
     if w.players[p].client is .Some(c) { c.out == bytes } else { false }
 }
 
-priv fn World.told(w: World, p: u64, text: str) -> bool { w.heard(p, [.MessageGame { text: text.clone() }]) }
+priv fn World.reads(w: World, p: u64, text: str) -> bool { w.heard(p, [.MessageGame { text: text.clone() }]) }
 
 /// Gives a player a script that waits.
 priv fn World.keep_waiting_for(mut w: World, d: GameData, p: u64, what: Execution) {
@@ -177,7 +177,7 @@ test "the script for two items finds its own as the one clicked last" {
     assert (w.players[1].last_item, w.players[1].last_slot, w.players[1].last_use_item, w.players[1].last_use_slot) == (1, 3, 0, 0)
     // No script is for this item alone.
     assert w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(0, 0, BAG) })
-    assert w.told(1, "Nothing interesting happens.")
+    assert w.reads(1, "Nothing interesting happens.")
     // The item is gone by now: the player stops what they do all the same.
     w.players[1].mob.target = .Player(w.player_ref(1))
     assert !w.ask(d, 1, .OpHeldU { item: item(1, 0, BAG), used: item(0, 0, BAG) })
@@ -191,7 +191,7 @@ test "members' items stay unused in a free world" {
     w.invite(d, 1, "ann", HALL)
     let _ = w.ground.place_loc(Loc.new(HALL, 1, 1, .Respawn, 1, 10, 0))
     assert !w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(1, 3, BAG) })
-    assert w.told(1, "To use this item please login to a members' server.")
+    assert w.reads(1, "To use this item please login to a members' server.")
     assert w.players[1].vars == [0, 0]
     assert !w.ask(d, 1, .OpLocU { x: HALL.x, z: HALL.z, loc: 1, used: item(1, 3, BAG) })
     assert w.heard(1, [.MessageGame { text: "To use this item please login to a members' server." }, .UnsetMapFlag])
@@ -406,7 +406,7 @@ test "far players stop hearing one who has said too much, and the player is told
         for other in [2u64, 4] {
             assert if i < GLOBAL_CHAT_LIMIT { w.heard(other, [.MessagePublic { from: w.players[1].name37, text: packed("Hello there") }]) } else { w.heard(other, []) }
         }
-        assert if i == GLOBAL_CHAT_LIMIT { w.told(1, "You've sent a lot of messages today, so only nearby players will see your chat for about 24 hours.") } else { w.heard(1, []) }
+        assert if i == GLOBAL_CHAT_LIMIT { w.reads(1, "You've sent a lot of messages today, so only nearby players will see your chat for about 24 hours.") } else { w.heard(1, []) }
     }
     // Staff may go on.
     w.players[1].staff_level = 1
@@ -467,7 +467,7 @@ test "reports" {
         let bob = rsio.to_base37("bob")
         for reason in [-1i32, 12] { assert !w.ask(d, 1, .ReportAbuse { offender: bob, reason, moderator_mute: true }) }
         assert w.ask(d, 1, .ReportAbuse { offender: bob, reason: 11, moderator_mute: true })
-        assert w.told(1, "Thank-you, your abuse report has been received")
+        assert w.reads(1, "Thank-you, your abuse report has been received")
         assert !w.ask(d, 1, .ReportAbuse { offender: bob, reason: 0, moderator_mute: true })
         assert w.logger_orders.len() == 1
         assert w.mutes() == muted
@@ -491,13 +491,13 @@ test "staff kick and ban whether or not the world is live, and nobody else does"
         }
         w.players[1].staff_level = 2
         assert w.ask(d, 1, .Cheat { input: "Kick Target" })
-        assert w.told(1, "Player 'target' has been kicked from the game.")
+        assert w.reads(1, "Player 'target' has been kicked from the game.")
         assert w.players[2].logging_out
         assert !w.players[2].is_connected() || w.players[2].client is .Some(c) && c.closing
         assert w.journal.sessions[0].text == "Ran cheat Kick Target"
         assert !w.ask(d, 1, .Cheat { input: "ban target" })
         assert w.ask(d, 1, .Cheat { input: "ban target 60" })
-        assert w.told(1, "Player 'target' has been banned for 60 minutes.")
+        assert w.reads(1, "Player 'target' has been banned for 60 minutes.")
         assert w.bans() == [("moderator", "target")]
         let _ = w.ask(d, 1, .Cheat { input: "mute target 60" })
         assert w.mutes() == if production { 1 } else { 0 }
@@ -546,6 +546,6 @@ test "commands with bad arguments change nothing" {
     // A protected variable waits until the player is free.
     w.players[1].mob.delayed = true
     assert !w.ask(d, 1, .Cheat { input: "setvar guarded 1" })
-    assert w.told(1, "Please finish what you are doing first.")
+    assert w.reads(1, "Please finish what you are doing first.")
     assert w.players[1].vars[1] == 0
 }

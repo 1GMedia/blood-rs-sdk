@@ -118,14 +118,16 @@ priv fn run_game(config: WorldConfig) -> u8 needs { AppServices } {
     let bell = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let board = web.Switchboard.new()
     defer board.release()
+    let window = WorldWindow.new(MemoryLog.new("engine"))
+    defer window.release()
     let site = web_config(config).with_env()
     let side = side_servers(config)
     provide {
         http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), web.Sockets.On(board)
-        web.World.None, web.Market.None, web.SpritePainter.None, web.Site.Live(site), web.Mounts.None
+        Window(window), web.Market.None, web.SpritePainter.None, web.Site.Live(site), web.Mounts.None
     } {
         scope {
-            let game = fork { provide { ExchangeLedger.Closed } { run_world(config, side, bell) } }
+            let game = fork { provide { ExchangeLedger.Closed } { run_world(config, side, window, bell) } }
             // The web server needs this thread, and ends when the world does.
             run_web(site)
             game.join_ok()
@@ -147,7 +149,7 @@ priv fn web_config(c: WorldConfig) -> web.Config {
 }
 
 /// Runs the world and everything that helps it, and returns the exit code of the server.
-priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 needs { GameServices, ExchangeLedger, web.Sockets, web.Site } {
+priv fn run_world(config: WorldConfig, side: SideServers, window: WorldWindow, signals: i32) -> u8 needs { GameServices, ExchangeLedger, web.Sockets, web.Site } {
     let login_orders: std.sync.Channel<accounts.LoginOrder> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move login_orders)
     let login_answers: std.sync.Channel<accounts.LoginAnswer> = std.sync.Channel.unbounded()
@@ -201,7 +203,9 @@ priv fn run_world(config: WorldConfig, side: SideServers, signals: i32) -> u8 ne
         }
         let port_text = if config.web.port == 80 { "" } else { ":${config.web.port}" }
         std.sys.Stdio.eprintln("World ready: Visit http://localhost$port_text/rs2.cgi")
-        let code = run_ticks(mut w, mut d, ticks, stop, login_orders, login_answers, friend_orders, friend_news, logger_orders, pack_requests, pack_news)
+        window.open()
+        let code = run_ticks(mut w, mut d, window, { => times.with { t => std.sync.Mutex.with(t) { it => it.metrics() } } }, ticks, stop, login_orders, login_answers, friend_orders, friend_news, logger_orders, pack_requests, pack_news)
+        window.close()
         // The links send what they were given before they end.
         login_orders.close()
         friend_orders.close()
@@ -264,18 +268,21 @@ priv fn run_web(site: web.Config) needs { AppServices, web.Sockets, web.Site, we
 
 /// Runs the world until it has shut down, or cannot go on.
 priv fn run_ticks(
-    mut w: World, mut d: GameData, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
+    mut w: World, mut d: GameData, window: WorldWindow, login_metrics: () -> str, ticks: std.sync.Atomic<i32>, stop: std.sync.Atomic<bool>,
     login_orders: std.sync.Channel<accounts.LoginOrder>, login_answers: std.sync.Channel<accounts.LoginAnswer>,
     friend_orders: std.sync.Channel<accounts.FriendOrder>, friend_news: std.sync.Channel<accounts.FriendNews>, logger_orders: std.sync.Channel<accounts.LoggerOrder>,
     pack_requests: std.sync.Channel<()>, pack_news: std.sync.Channel<PackNews>
 ) -> u8
     needs { CycleServices } {
+    w.note_for_web(window)
     let started = std.sys.Clock.now() / 1_000_000
     let announced = false
     let next = started + w.tick_ms.to_u64()
     let stopping = false
     loop {
         w.meet_clients(d)
+        w.hear_viewers(d)
+        w.serve_web(d, window, login_metrics)
         while login_answers.try_recv() is .Ok(answer) { w.take_login_answer(d, answer) }
         while friend_news.try_recv() is .Ok(news) { w.take_friend_news(d, news) }
         while pack_news.try_recv() is .Ok(news) { w.take_pack_news(d, news) }
@@ -310,6 +317,7 @@ priv fn run_ticks(
             }
             next += w.tick_ms.to_u64()
             ticks.store(w.tick, .Relaxed)
+            w.note_for_web(window)
             if w.is_done() {
                 w.send_orders(login_orders, friend_orders, logger_orders)
                 std.sys.Stdio.eprintln("Server shutdown complete")
