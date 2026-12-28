@@ -16,6 +16,7 @@
 
 [![Discord](docs/media/discord.svg)](https://discord.gg/3DcuU5cMJN)
 [![Hiscores](docs/media/hiscores.svg)](https://rs-sdk.maxbittker.com/hiscores)
+[![Listed on blood.so](https://blood.so/badges/1gmedia--blood-rs-sdk.svg)](https://blood.so/project/1gmedia--blood-rs-sdk/?utm_source=github&utm_medium=badge)
 
 ## What is RS-SDK?
 
