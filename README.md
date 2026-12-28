@@ -3,9 +3,9 @@
 [RS-SDK](https://github.com/MaxBittker/rs-sdk) by Max Bittker, rewritten in [Blood](https://github.com/anomalyco/blood): the game engine, the servers, the browser client, the SDK and all the tools. Works out of the box - tell it what to automate!
 
 <div align="center">
-    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@6435f2fa4cea97a61ccd6cdf785f9342718e762f/docs/media/blood-rs-sdk.mp4"><img src="docs/media/blood-rs-sdk.jpg" alt="Watch the Blood RS SDK video, 90 seconds with sound" width="800"></a>
+    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@6435f2fa4cea97a61ccd6cdf785f9342718e762f/docs/media/blood-rs-sdk.mp4"><img src="docs/media/blood-rs-sdk.webp" alt="The Blood RS SDK video, playing without sound" width="800"></a>
     <br>
-    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@6435f2fa4cea97a61ccd6cdf785f9342718e762f/docs/media/blood-rs-sdk.mp4">Watch the Blood RS SDK video (90 seconds, with sound)</a>
+    <a href="https://cdn.jsdelivr.net/gh/1GMedia/blood-rs-sdk@6435f2fa4cea97a61ccd6cdf785f9342718e762f/docs/media/blood-rs-sdk.mp4">Watch it with sound (90 seconds)</a>
 </div>
 
 <div align="center">
