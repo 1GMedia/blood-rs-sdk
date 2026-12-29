@@ -52,13 +52,19 @@ pub fn Inbox.take(mut b: Inbox, n: u64) -> Option<rsio.Packet> {
     .Some(p)
 }
 
-/// The next whole packet: its opcode, one of `lite.server_prot`, and its body.
-pub fn Inbox.next(mut b: Inbox) -> Option<(i32, rsio.Packet)> {
+/// What the next packet is, one of `lite.server_prot`, once its first byte has arrived.
+pub fn Inbox.next_opcode(mut b: Inbox) -> Option<i32> {
     if b.opcode == -1 {
         let .Some(p) = b.take(1) else { return .None }
         b.opcode = p.g1().wrapping_sub(next_key(mut b.cipher)) & 0xff
         b.size = lite.server_prot.SIZES[b.opcode.to_u64()]
     }
+    .Some(b.opcode)
+}
+
+/// The next whole packet: its opcode and its body.
+pub fn Inbox.next(mut b: Inbox) -> Option<(i32, rsio.Packet)> {
+    if b.next_opcode() is .None { return .None }
     if b.size < 0 {
         let .Some(p) = b.take(if b.size == -1 { 1 } else { 2 }) else { return .None }
         b.size = if b.size == -1 { p.g1() } else { p.g2() }

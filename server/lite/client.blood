@@ -119,20 +119,25 @@ pub fn Client.new(username: str, seed: u64) -> Client {
     Client { username: username.clone(), watch: bridge.Watch.new(prefix), warnings: bridge.Warnings.new(), random: move random }
 }
 
-/// Handles the packets that have arrived, stopping after one that ends a game tick so the caller can
-/// act on every tick. True when it did. `now_ms` is any clock that only goes forward.
+/// Handles the packets that have arrived, up to the end of a game tick so the caller can act on every
+/// tick. True when it got there. `now_ms` is any clock that only goes forward.
+///
+/// A tick starts with where the players are. Characters, items, levels and dialogs follow in the same
+/// message, so the tick is over with the last packet at hand, or before the next tick.
 pub fn Client.receive(mut c: Client, game: Game, mut inbox: Inbox, now_ms: i64) -> bool {
+    let ticked = false
     while !c.logged_out && c.broken is .None {
+        if ticked && (inbox.next_opcode() is .Some(next) && (next == lite.server_prot.PLAYER_INFO || next == lite.server_prot.REBUILD_NORMAL)) { break }
         let .Some((opcode, body)) = inbox.next() else { break }
         c.packets_received += 1
         let ticks = c.ticks
         if !c.handle(game, opcode, mut body) { c.count_bad_packet(opcode) }
         if c.ticks != ticks {
             c.measure_tick(now_ms)
-            return true
+            ticked = true
         }
     }
-    false
+    ticked
 }
 
 /// The framing already took the whole packet, so a bad one is dropped and the next one is fine.
