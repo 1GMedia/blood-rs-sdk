@@ -156,6 +156,13 @@ a time, because a server refuses an address that logs in too often: 50 bots take
 after a restart of the server too. A script goes on after such a break if its `RunOptions` have
 `on_disconnect: .Ignore`.
 
+Many bots with different scripts can also share one process, which takes a small part of the memory:
+```sh
+blood build bots.crew.main -o crew
+./crew list.txt
+```
+[server/crew](server/crew/README.md) tells what goes into the list and how to add your scripts.
+
 ## Agent API and knowledge
 
 The exact generated API surface is documented in

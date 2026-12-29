@@ -1,0 +1,72 @@
+/// Who plays what: the crew's list and the folder through which a running crew gets more.
+namespace crew
+
+/// One line of a list, such as `cook anna --minutes=60`.
+@derive(std.Eq, std.Show)
+pub struct Round {
+    pub program: str
+    pub bot: str
+    /// What follows the program's name: the bot's own name among them.
+    pub words: Vec<str> = []
+}
+
+pub struct BadList { pub why: str }
+
+/// Reads a list with one line for each bot. Empty lines and lines with `#` don't count.
+pub fn parse_list(text: str, programs: [str]) -> Vec<Round> fails { BadList } {
+    let out: Vec<Round> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let all = [w.clone() for w in line.split_whitespace()]
+        let program = all[0].clone()
+        if !programs.any({ p => p == program }) { fail BadList { why: "there is no program \"$program\", only ${std.text.join(programs.to_vec(), ", ")}" } }
+        let words = all[1..].to_vec()
+        let bot = words.find({ w => !w.starts_with("-") }) ?? fail BadList { why: "no bot in \"$line\"" }
+        if bot.contains("/") || bot == "." || bot == ".." { fail BadList { why: "\"$bot\" is no bot's name" } }
+        let known = bot.lower()
+        if out.any({ r => r.bot.lower() == known }) { fail BadList { why: "$bot is there twice, and an account plays once" } }
+        out.push(Round { program, bot: bot.clone(), words })
+    }
+    out
+}
+
+/// A folder that hands a running crew its next rounds.
+pub struct Inbox {
+    pub folder: str
+    /// Rounds of bots that were still at work, in the order they came.
+    priv waiting: Vec<Round> = []
+}
+
+pub fn Inbox.new(folder: str) -> Inbox { Inbox { folder: folder.clone() } }
+
+/// Whether the folder says that no more rounds come.
+pub fn Inbox.is_over(i: Inbox) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("${i.folder}/end")) == .Ok(true) }
+
+/// Takes in every `*.go` file, and returns the rounds that may start now. `is_busy` knows who is still
+/// at work. A file that makes no sense becomes `*.go.bad`.
+pub fn Inbox.next(mut i: Inbox, programs: [str], is_busy: (str) -> bool) -> Vec<Round> needs { std.sys.Fs, std.sys.Stdio } {
+    let files = std.sys.Fs.list(i.folder) catch { err => { lite.complain("[crew] ${i.folder}: $err"); return [] } }
+    for f in files {
+        if !f.name.ends_with(".go") { continue }
+        let path = "${i.folder}/${f.name}"
+        let read: Result<Vec<Round>, BadList> = try parse_list(lite.read_text(path) ?? "", programs)
+        let done = match read {
+            .Ok(rounds) => { i.waiting.append_cloned(rounds); try std.sys.Fs.remove(path) }
+            .Err(BadList { why }) => {
+                lite.complain("[crew] $path is set aside: $why")
+                try std.sys.Fs.rename(path, "$path.bad")
+            }
+        }
+        if done is .Err(err) { lite.complain("[crew] $path: $err") }
+    }
+    let go: Vec<Round> = []
+    let held: Vec<str> = []
+    for r in std.mem.take(mut i.waiting) {
+        let known = r.bot.lower()
+        // A bot's rounds stay in order, so one that waits holds up those after it.
+        if is_busy(known) || held.contains(known) { i.waiting.push(r.clone()) } else { go.push(r.clone()) }
+        held.push(known)
+    }
+    go
+}

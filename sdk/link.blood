@@ -45,8 +45,9 @@ pub service Link default Link.Live {
     fn log(line: str);
     /// Opens an address in the person's web browser. False if no browser could be started.
     fn browse(url: str) -> bool;
-    /// The text of `collision-data.json`, the map that `sdk.fetch_map` downloads.
-    fn map_file() -> str fails { LinkError };
+    /// Lets `f` look something up on the world map, which is read the first time from the file that
+    /// `RS_MAP_FILE` names or else from `sdk/collision-data.json`.
+    fn with_map(f: |mut WorldMap| -> ()) fails { LinkError };
 }
 
 /// The largest message the gateway may send: a full state is about 100 KB, a screenshot a few MB.
@@ -56,7 +57,7 @@ priv const LINK_MAX_MESSAGE: u64 = 32u64 * 1024u64 * 1024u64
 /// usual gateway runs on the same machine.
 pub layer Link.Live: Link needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
-    std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs
+    std.sys.Env, std.sys.Stdio, std.sys.Process, Atlas
 } {
     let slot: std.sync.Mutex<LinkSlot> = std.sync.Mutex.new(LinkSlot { conn: .None })
     defer link_shutdown(move slot)
@@ -109,7 +110,7 @@ pub layer Link.Live: Link needs {
 
     fn browse(url: str) -> bool { link_browse(url) }
 
-    fn map_file() -> str fails { LinkError } { link_map_file()? }
+    fn with_map(f: |mut WorldMap| -> ()) fails { LinkError } { link_map(f)? }
 }
 
 /// The part of `Link.Live` that a task of a program with many can provide for itself: web requests, the
@@ -131,21 +132,7 @@ pub layer Link.Web: Link needs {
     fn env(_name: str) -> Option<str> { .None }
     fn log(line: str) { link_log(line) }
     fn browse(_url: str) -> bool { false }
-    fn map_file() -> str fails { LinkError } { fail LinkError { why: "no map without a gateway" } }
-}
-
-pub const MAP_FILE: str = "sdk/collision-data.json"
-
-/// Reads the file that `RS_MAP_FILE` names, or else `sdk/collision-data.json` in this folder or the
-/// nearest one above it, so that a bot can start anywhere in the repository.
-priv fn link_map_file() -> str needs { std.sys.Fs, std.sys.Env } fails { LinkError } {
-    let asked = std.sys.Env.var("RS_MAP_FILE") ?? ""
-    let places: Vec<str> = if asked.is_empty() { ["${std.text.repeat("../", up)}$MAP_FILE" for up in 0..6] } else { [asked] }
-    for place in places {
-        let text: Option<str> = try std.sys.Fs.read_text(place)
-        match text { .Some(t) => return t, .None => () }
-    }
-    fail LinkError { why: "no $MAP_FILE here or in the folders above" }
+    fn with_map(_f: |mut WorldMap| -> ()) fails { LinkError } { fail LinkError { why: "no map without a gateway" } }
 }
 
 priv linear struct LinkSlot {
@@ -281,7 +268,11 @@ priv fn link_sleep(ms: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(std.num.min(ms, 86_400_000).to_i64()))
 }
 
+priv fn link_map(f: |mut WorldMap| -> ()) needs { std.sys.Env, Atlas } fails { LinkError } {
+    Atlas.with_map(std.sys.Env.var("RS_MAP_FILE") ?? "", f)?
+}
+
 priv fn link_env(name: str) -> Option<str> needs { std.sys.Env } { std.sys.Env.var(name) }
 
 /// Everything a program with a bot provides: `provide { sdk.Online } { .. }`.
-pub bundle Online = { std.sys.Host, dotenv.Files, http.DnsLookup, Link.Live }
+pub bundle Online = { std.sys.Host, dotenv.Files, http.DnsLookup, Atlas.Live, Link.Live }

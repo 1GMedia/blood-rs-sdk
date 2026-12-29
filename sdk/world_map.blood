@@ -36,17 +36,6 @@ pub struct BadMap {
     pub why: str
 }
 
-/// The rows of `collision-data.json`.
-@derive(std.Json)
-priv struct MapFile {
-    /// `level, x, z, flags`
-    tiles: Vec<Vec<i64>> = []
-    /// `level, x, z` of a zone's south-west corner
-    zones: Vec<Vec<i64>> = []
-    /// `level, x, z, shape, angle, blocks sight`
-    doors: Vec<Vec<i64>> = []
-}
-
 /// Doors that open from one side only. A walk through one would trap the character, so they count
 /// as walls: the front door of Draynor Manor and three in the cellar of Melzar's Maze.
 priv const ONE_WAY_DOORS: [(i32, i32); 5] = [(3108, 3353), (3109, 3353), (2924, 9654), (2927, 9649), (2931, 9640)]
@@ -61,35 +50,57 @@ pub fn place(level: i32, x: i32, z: i32) -> i64 {
 }
 
 /// A map cell as `i32`s, or `.None` for a row that no map has.
-priv fn cell(row: Vec<i64>, columns: u64) -> Option<(i32, i32, i32)> {
-    if row.len() < columns { return .None }
-    let (level, x, z) = (row[0], row[1], row[2])
+priv fn cell(row: Row, columns: u64) -> Option<(i32, i32, i32)> {
+    if row.count < columns { return .None }
+    let (level, x, z) = (row.n[0], row.n[1], row.n[2])
     if level < 0 || level > 3 || x < 0 || x > 16383 || z < 0 || z > 16383 { return .None }
     .Some((level.to_i32(), x.to_i32(), z.to_i32()))
 }
 
-/// Reads the text of `collision-data.json`.
-pub fn WorldMap.parse(text: str) -> WorldMap fails { BadMap } {
-    let file = try { std.json.decode<MapFile>(text)? } catch { err => fail BadMap { why: "$err" } }
+/// Reads the text of `collision-data.json`:
+///
+/// - `tiles`: `level, x, z, flags`
+/// - `zones`: `level, x, z` of the zone's south-west corner
+/// - `doors`: `level, x, z, shape, angle, blocks sight`
+///
+/// It holds over a million rows, so they go straight into the map.
+pub fn WorldMap.parse(text: str) -> WorldMap fails { BadMap } { WorldMap.of_bytes(std.bytes.of_str(text))? }
+
+pub fn WorldMap.of_bytes(d: [u8]) -> WorldMap fails { BadMap } {
     let m = WorldMap {
         collision: routefinder.Collision.new(), finder: routefinder.PathFinder.long(), doors: std.Map.new(), land: std.Map.new(),
     }
-    for row in file.zones {
-        let (level, x, z) = cell(row, 3) ?? fail BadMap { why: "a zone is off the map" }
-        m.collision.allocate(x, z, level)
+    let doors: Vec<Row> = []
+    let r = Reading {}
+    r.need(d, '{')?
+    while !r.has(d, '}') {
+        let part = r.name(d)?
+        r.need(d, ':')?
+        match part {
+            "tiles" => while r.row(d)? is .Some(row) {
+                let (level, x, z) = cell(row, 4) ?? fail BadMap { why: "a tile is off the map" }
+                m.collision.set(x, z, level, (row.n[3] & 0xffff_ffff).to_u32())
+                m.land.insert(place(level, x & ~7, z & ~7), true)
+            },
+            "zones" => while r.row(d)? is .Some(row) {
+                let (level, x, z) = cell(row, 3) ?? fail BadMap { why: "a zone is off the map" }
+                m.collision.allocate(x, z, level)
+            },
+            "doors" => while r.row(d)? is .Some(row) { doors.push(row) },
+            _ => r.skip(d)?,
+        }
+        if !r.has(d, ',') {
+            r.need(d, '}')?
+            break
+        }
     }
     // Open ground with nothing on it is missing from the file. Without this the mainland would be
     // islands to the pathfinder.
     for i in 0i32..137 { for j in 0i32..81 { m.collision.allocate(2304 + i * 8, 2944 + j * 8, 0) } }
-    for row in file.tiles {
-        let (level, x, z) = cell(row, 4) ?? fail BadMap { why: "a tile is off the map" }
-        m.collision.set(x, z, level, (row[3] & 0xffff_ffff).to_u32())
-        m.land.insert(place(level, x & ~7, z & ~7), true)
-    }
-    for row in file.doors {
+    for row in doors {
         let (level, x, z) = cell(row, 6) ?? fail BadMap { why: "a door is off the map" }
         if level == 0 && is_one_way(x, z) { continue }
-        let door = Door { level, x, z, shape: (row[3] & 31).to_i32(), angle: (row[4] & 3).to_i32(), blocks_sight: row[5] != 0 }
+        let door = Door { level, x, z, shape: (row.n[3] & 31).to_i32(), angle: (row.n[4] & 3).to_i32(), blocks_sight: row.n[5] != 0 }
         m.swing(door, .Remove)
         m.doors.insert(place(level, x, z), door)
     }
@@ -147,4 +158,105 @@ pub fn WorldMap.doors_along(m: WorldMap, path: [Waypoint]) -> Vec<Door> {
         }
     }
     found
+}
+
+/// One `[0,3096,3352,2]` of the map's file.
+@derive(Copy)
+priv struct Row {
+    n: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    count: u64 = 0
+}
+
+/// How far the map's file is read.
+@derive(Copy)
+priv struct Reading {
+    at: u64 = 0
+    /// Whether the rows of the current part have begun.
+    inside: bool = false
+}
+
+priv fn Reading.bad(r: Reading) -> BadMap { BadMap { why: "it makes no sense at character ${r.at}" } }
+
+/// The next character that isn't a space, or 0 at the end.
+priv fn Reading.next(mut r: Reading, d: [u8]) -> u8 {
+    while r.at < d.len() && (d[r.at] == ' ' || d[r.at] == '\n' || d[r.at] == '\r' || d[r.at] == '\t') { r.at += 1 }
+    if r.at < d.len() { d[r.at] } else { 0 }
+}
+
+/// Goes past `c` if it comes next.
+priv fn Reading.has(mut r: Reading, d: [u8], c: u8) -> bool {
+    if r.next(d) != c { return false }
+    r.at += 1
+    true
+}
+
+priv fn Reading.need(mut r: Reading, d: [u8], c: u8) fails { BadMap } { if !r.has(d, c) { fail r.bad() } }
+
+/// A text in quotes, without anything escaped in it.
+priv fn Reading.name(mut r: Reading, d: [u8]) -> str fails { BadMap } {
+    r.need(d, '"')?
+    let from = r.at
+    while r.at < d.len() && d[r.at] != '"' { r.at += 1 }
+    let name = std.text.from_utf8_lossy(d[from..r.at])
+    r.need(d, '"')?
+    name
+}
+
+priv fn Reading.number(mut r: Reading, d: [u8]) -> i64 fails { BadMap } {
+    let minus = r.has(d, '-')
+    let from = r.at
+    let n: i64 = 0
+    while r.at < d.len() && d[r.at] >= '0' && d[r.at] <= '9' {
+        n = n * 10 + (d[r.at] - '0').to_i64()
+        r.at += 1
+        if r.at - from > 15 { fail r.bad() }
+    }
+    if r.at == from { fail r.bad() }
+    if minus { -n } else { n }
+}
+
+/// The next row of a part, or `.None` once it is over. Of a longer row the first six numbers count.
+priv fn Reading.row(mut r: Reading, d: [u8]) -> Option<Row> fails { BadMap } {
+    if !r.inside {
+        r.need(d, '[')?
+        r.inside = true
+        if r.has(d, ']') { r.inside = false; return .None }
+    } else if !r.has(d, ',') {
+        r.need(d, ']')?
+        r.inside = false
+        return .None
+    }
+    r.need(d, '[')?
+    let row = Row {}
+    if r.has(d, ']') { return .Some(row) }
+    loop {
+        let n = r.number(d)?
+        if row.count < 6 { row.n[row.count] = n }
+        row.count += 1
+        if !r.has(d, ',') { break }
+    }
+    r.need(d, ']')?
+    .Some(row)
+}
+
+/// Goes past a value that this program doesn't know.
+priv fn Reading.skip(mut r: Reading, d: [u8]) fails { BadMap } {
+    let depth: u64 = 0
+    loop {
+        match r.next(d) {
+            0 => fail r.bad(),
+            '"' => { let _ = r.name(d)? }
+            '[' | '{' => { depth += 1; r.at += 1 }
+            ']' | '}' => {
+                if depth == 0 { return }
+                depth -= 1
+                r.at += 1
+            }
+            ',' => {
+                if depth == 0 { return }
+                r.at += 1
+            }
+            _ => r.at += 1,
+        }
+    }
 }

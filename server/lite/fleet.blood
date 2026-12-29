@@ -142,6 +142,28 @@ priv fn step_one(member: u64, mut session: Session, game: std.sync.Shared<Game>,
         ended
     }
 
+/// Calls `f` for each member once.
+pub fn Fleet.each(mut f: Fleet, act: |u64, mut Session, Game| -> ()) {
+    for p in move std.mem.take(mut f.playing) {
+        let Playing { member, started } = move p
+        let Started { session, game } = move started
+        game.with({ g => act(member, mut session, g) })
+        f.playing.push(Playing { member, started: Started { session: move session, game: move game } })
+    }
+}
+
+/// Takes a member out of the game, if it is there.
+pub fn Fleet.leave(mut f: Fleet, gone: u64) needs { Link } {
+    for p in move std.mem.take(mut f.playing) {
+        if p.member != gone {
+            f.playing.push(move p)
+            continue
+        }
+        let Playing { member: _, started } = move p
+        Started.run(move started, { _, _ => () })
+    }
+}
+
 /// What each member sees now.
 pub fn Fleet.states(mut f: Fleet) -> Vec<(u64, sdk.WorldState)> {
     let out: Vec<(u64, sdk.WorldState)> = []

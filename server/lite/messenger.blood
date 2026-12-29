@@ -1,0 +1,81 @@
+/// A client's connection to the gateway.
+namespace lite
+
+priv const RECONNECT_MS: u64 = 3_000
+priv const CONNECT_TIMEOUT_MS: u64 = 30_000
+priv const PROBE_TIMEOUT_MS: u64 = 3_000
+
+/// How long the task that talks to the gateway waits for a message before it looks for one to send.
+priv const RELAY_WAIT_MS: u64 = 5
+
+/// What the task that talks to the gateway has to tell.
+pub enum FromGateway {
+    Connected
+    Text(str)
+    Closed
+}
+
+/// The gateway's own port, for the servers known to have one. It spares the detour through the
+/// game server. It is looked for on every connect, as it can come and go.
+priv fn best_gateway(url: str, direct: bool) -> str needs { Link } {
+    if !direct || url != "wss://rs-sdk.maxbittker.com/gateway" { return url.clone() }
+    let page = Link.get("https://rs-sdk.maxbittker.com:7443/", PROBE_TIMEOUT_MS) catch { LinkError { .. } => return url.clone() }
+    if page.status >= 200 && page.status < 300 { "wss://rs-sdk.maxbittker.com:7443" } else { url.clone() }
+}
+
+/// Keeps a connection to the gateway until `over` says so. Connecting can take seconds, and the game
+/// must go on meanwhile, so this wants a task of its own. `hear` gets what comes in, and `next` has
+/// what goes out by now. Lines for the user begin with `who`.
+pub fn keep_connected(who: str, url: str, direct: bool, over: () -> bool, hear: (move FromGateway) -> (), next: () -> Vec<str>)
+    needs { Link, std.tasks.Tasks, std.sys.Stdio } {
+        while !over() {
+            let best = best_gateway(url, direct)
+            say("$who Connecting to gateway $best")
+            if (try Link.open(best, .None, CONNECT_TIMEOUT_MS)) is .Ok(socket) {
+                hear(.Connected)
+                relay(socket, over, hear, next)
+                Link.close(socket)
+                hear(.Closed)
+            }
+            if over() { return }
+            complain("$who Gateway closed, reconnecting in ${RECONNECT_MS}ms")
+            std.tasks.sleep(std.time.millis(RECONNECT_MS.to_i64())) catch { std.tasks.Cancelled { .. } => return }
+        }
+    }
+
+/// Carries messages both ways until the connection or the task ends.
+priv fn relay(socket: u64, over: () -> bool, hear: (move FromGateway) -> (), next: () -> Vec<str>) needs { Link } {
+    while !over() {
+        for text in next() {
+            if (try Link.send_text(socket, text)) is .Err(_) { return }
+        }
+        match move Link.receive(socket, RELAY_WAIT_MS) {
+            .Text(text) => hear(.Text(text)),
+            .Closed { .. } => return,
+            .Bytes(_) | .Quiet => (),
+        }
+    }
+}
+
+/// Lets a client act on what came from the gateway. True if it was asked to leave the game.
+pub fn heed(who: str, mut c: Client, mut link: bridge.Gateway, event: FromGateway, password: str, now: i64) -> bool
+    needs { std.sys.Clock, std.sys.Stdio } {
+        match event {
+            .Connected => {
+                say("$who Gateway connected, registering as '${c.username}'")
+                c.introduce(mut link, password, std.sys.Clock.wall().ns / 1_000_000)
+            }
+            .Text(text) => match link.on_message(text, now) {
+                .Nothing | .Queued => (),
+                .Unreadable => say("$who Bad gateway message"),
+                // There is no picture to send, but whoever asked should not wait for one.
+                .Screenshot { id } => link.show(id, ""),
+                .Leave { reason } => {
+                    say("$who save_and_disconnect: $reason")
+                    return true
+                }
+            },
+            .Closed => link.on_closed(),
+        }
+        false
+    }

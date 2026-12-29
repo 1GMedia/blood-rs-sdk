@@ -1,0 +1,117 @@
+namespace crew
+
+test "a crew's list" {
+    let list = "# the farm\n\n  cook anna \n chop bert --minutes=60 slowly\n"
+    assert parse_list(list, ["cook", "chop"])? == [
+        Round { program: "cook", bot: "anna", words: ["anna"] },
+        Round { program: "chop", bot: "bert", words: ["bert", "--minutes=60", "slowly"] },
+    ]
+    for (text, why) in [
+        ("fish anna", "there is no program \"fish\", only cook, chop"),
+        ("cook --minutes=60", "no bot in \"cook --minutes=60\""),
+        ("cook ../x", "\"../x\" is no bot's name"),
+        ("cook anna\nchop Anna", "Anna is there twice, and an account plays once"),
+    ] {
+        let said = try { let _ = parse_list(text, ["cook", "chop"])?; "" } catch { BadList { why } => why }
+        assert said == why
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+priv fn bots(rounds: Vec<Round>) -> str { std.text.join([std.text.join(r.words, " ") for r in rounds], ", ") }
+
+priv fn refused(round: Round, process: Map<str, str>) -> str needs { std.sys.Fs } {
+    try { let _ = admit(1, round, "", process, lite.Machine {})?; "" } catch { err => err.text() }
+}
+
+test "an inbox hands out rounds, and keeps those of a bot at work" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("in")?
+        put("in/1.go", "cook anna\ncook bert\n")?
+        put("in/2.go", "cook anna --again\ncook carl\n")?
+        put("in/3.go", "dance anna\n")?
+        put("in/note.txt", "cook dora\n")?
+        let inbox = Inbox.new("in")
+        assert bots(inbox.next(["cook"], { b => b == "bert" })) == "anna, carl"
+        assert std.sys.Fs.exists("in/3.go.bad")? && !std.sys.Fs.exists("in/1.go")? && !std.sys.Fs.exists("in/2.go")?
+        assert std.sys.Fs.exists("in/note.txt")?
+        assert bots(inbox.next(["cook"], { b => b == "anna" })) == "bert"
+        assert bots(inbox.next(["cook"], { _ => false })) == "anna --again"
+        assert inbox.next(["cook"], { _ => false }).is_empty()
+        assert !inbox.is_over()
+        put("in/end", "")?
+        assert inbox.is_over()
+    }
+}
+
+test "a bot's login comes from its file, or by name from the process" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("bots/an-na1")?
+        let round = Round { program: "cook", bot: "an-na1", words: ["an-na1"] }
+        let process: Map<str, str> = Map.new()
+        process.insert("BOT_USERNAME", "somebody")
+        process.insert("SERVER", "elsewhere")
+        process.insert("RS_RUN_FOLDER", "/run")
+        process.insert("RS_MAP_FILE", "/map")
+        put("bots/an-na1/bot.env", "SERVER=localhost:8888\n")?
+        assert refused(round, process) == "bot.env has no BOT_USERNAME, and there is no variable BOT_ANNA1_USERNAME"
+        process.insert("BOT_ANNA1_USERNAME", "anna")
+        process.insert("BOT_ANNA1_PASSWORD", "secret")
+        let m = admit(1, round, "", process, lite.Machine {})?
+        assert m.login.username == "anna" && m.login.password == "secret" && m.login.host == "localhost:8888"
+        assert m.seat.log == "./bots/an-na1/crew.log"
+        assert m.seat.settings.get_cloned("GATEWAY_URL") == .Some("ws://localhost:8888")
+        // What belongs to the process alone doesn't reach the bot's program.
+        assert m.seat.settings.get_cloned("BOT_USERNAME") == .Some("anna")
+        assert m.seat.settings.get_cloned("SERVER") == .Some("localhost:8888")
+        assert m.seat.settings.get_cloned("RS_RUN_FOLDER") == .None && m.seat.settings.get_cloned("RS_MAP_FILE") == .Some("/map")
+        assert admit(1, round, "logs", process, lite.Machine {})?.seat.log == "logs/an-na1.log"
+        put("bots/an-na1/bot.env", "BOT_USERNAME=x\nPASSWORD=y\n")?
+        assert refused(round, process) == "bot.env has no SERVER"
+    }
+}
+
+test "a client waits longer after each failure, and starts over after a good session" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("bots/anna")?
+        put("bots/anna/bot.env", "BOT_USERNAME=anna\nPASSWORD=y\nSERVER=localhost\n")?
+        let m = admit(1, Round { program: "cook", bot: "anna" }, "", Map.new(), lite.Machine {})?
+        let waits: Vec<i64> = []
+        for _ in 0..6 {
+            m.plan(0, 0.0)
+            waits.push(m.due ?? 0)
+        }
+        assert waits == [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]
+        m.entered(7, 100_000)
+        assert m.online && m.line == 7
+        m.plan(130_000, 0.0)
+        assert !m.online && m.due == .Some(190_000)
+        m.entered(8, 200_000)
+        m.plan(300_000, 0.0)
+        assert m.due == .Some(305_000)
+    }
+}
+
+test "a seat has its own settings, words and log" {
+    provide { std.sys.MemFs() } {
+        let settings: Map<str, str> = Map.new()
+        settings.insert("SERVER", "localhost")
+        let seat = Seat { round: Round { program: "cook", bot: "anna", words: ["anna", "--minutes=5"] }, log: "anna.log", settings }
+        assert seat.option("minutes") == .Some("5") && seat.option("site") == .None
+        provide { OwnEnv(seat), OwnLog(seat) } {
+            assert std.sys.Env.var("SERVER") == .Some("localhost") && std.sys.Env.var("PATH") == .None
+            assert std.sys.Env.arg(1) == .Some("--minutes=5") && std.sys.Env.arg(2) == .None
+            std.sys.Stdio.eprintln("one")
+            std.sys.Stdio.write_out(std.bytes.of_str("two\n").view_of())?
+        }
+        assert std.sys.Fs.read_text("anna.log")? == "one\ntwo\n"
+    }
+}
+
+test "lateness" {
+    let l = Lateness {}
+    assert l.text() == "late by 0.0 ms on average, 0 at most, 50 or more in 0.00%"
+    for ms in [-3.0f64, 1.0, 2.0, 81.0] { l.add(ms) }
+    assert l.text() == "late by 21.0 ms on average, 81 at most, 50 or more in 25.00%"
+}

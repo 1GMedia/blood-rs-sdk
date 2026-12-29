@@ -39,8 +39,14 @@ test "a map knows its zones and which of them are land" {
 }
 
 test "a broken map file is refused" {
-    for text in ["", "{", r#"{"tiles":[[0,1]]}"#, r#"{"zones":[[4,0,0]]}"#, r#"{"tiles":[[0,-1,0,1]]}"#, r#"{"doors":[[0,1,20000,0,0,0]]}"#] {
+    for text in ["", "{", r#"{"tiles":[[0,1]]}"#, r#"{"zones":[[4,0,0]]}"#, r#"{"tiles":[[0,-1,0,1]]}"#, r#"{"doors":[[0,1,20000,0,0,0]]}"#, r#"{"tiles":[[0,1,1,2]"#, r#"{"tiles":[[0,1,1,x]]}"#] {
         let refused = try { let _ = WorldMap.parse(text)?; false } catch { BadMap { .. } => true }
         assert "$refused $text" == "true $text"
     }
+}
+
+test "spaces and unknown parts of a map file don't matter" {
+    let m = WorldMap.parse(r#"{ "made": {"by": ["a, b]", 1]}, "zones": [ [0, 80, 80],
+ [0,88,80] ], "tiles": [], "size": 4 }"#)?
+    assert m.is_known(0, 81, 81) && m.is_known(0, 90, 81) && !m.is_known(0, 100, 81)
 }

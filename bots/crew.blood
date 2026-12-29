@@ -1,0 +1,47 @@
+/// Many bots with different programs in one process: `blood run bots.crew.main -- list.txt`, where the
+/// list has lines such as `chop anna --minutes=60`.
+///
+/// To add a program, name it in `Programs` and in `play`.
+namespace bots.crew
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, sdk.Atlas.Live, lite.Link.Live, lite.GameFiles.Live, lite.Gate.Live,
+        crew.Desk.Live, Programs
+    } { crew.run() }
+}
+
+priv layer Programs: crew.Cast needs { crew.Room } {
+    fn programs() -> Vec<str> { ["chop"] }
+    // Every bot has its own settings and its own log.
+    fn play(seat: crew.Seat) -> u8 { sit(seat) }
+}
+
+priv fn sit(seat: crew.Seat) -> u8 needs { crew.Room } { provide { crew.OwnEnv(seat), crew.OwnLog(seat) } { attend(seat) } }
+
+priv fn attend(seat: crew.Seat) -> u8 needs { crew.Room, std.sys.Env } {
+    provide { sdk.Link.Live } {
+        let run = seat.run()
+        let bot = crew.connect(mut run) ?? return 1
+        run.finish(try play(seat, mut bot), mut bot)
+    }
+}
+
+priv fn play(seat: crew.Seat, mut bot: sdk.Bot) needs { sdk.Link } fails { sdk.Halt } {
+    match seat.round.program {
+        "chop" => chop(mut bot, std.num.parse_i64(seat.option("minutes") ?? "") ?? 10)?,
+        other => sdk.Link.log("No program $other"),
+    }
+}
+
+/// Fells trees nearby, and drops the logs when there is no room for more.
+priv fn chop(mut bot: sdk.Bot, minutes: i64) needs { sdk.Link } fails { sdk.Halt } {
+    // Nothing works before the tutorial is over.
+    let ready = bot.skip_tutorial()?
+    if !ready.success { fail .Stopped { why: ready.message } }
+    let end = sdk.Link.now() + (minutes * 60_000).to_u64()
+    while sdk.Link.now() < end {
+        let felled = bot.chop_tree("tree")?
+        if !felled.success { sdk.Link.log(felled.message) }
+    }
+}

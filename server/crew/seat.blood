@@ -1,0 +1,87 @@
+/// The place of one bot in a process that holds several: its own settings, its own words and its own
+/// log, where a program alone has the process's.
+///
+/// ```
+/// priv fn sit(seat: crew.Seat) -> u8 needs { crew.Room } { provide { crew.OwnEnv(seat), crew.OwnLog(seat) } { attend(seat) } }
+///
+/// priv fn attend(seat: crew.Seat) -> u8 needs { crew.Room, std.sys.Env } {
+///     provide { sdk.Link.Live } {
+///         let run = seat.run()
+///         let bot = crew.connect(mut run) ?? return 1
+///         run.finish(try play(seat, mut bot), mut bot)
+///     }
+/// }
+/// ```
+namespace crew
+
+pub struct Seat {
+    pub round: Round
+    /// The file that gets everything the bot's program says.
+    pub log: str
+    /// What `Env` answers for this bot: its `bot.env`, and the process's variables.
+    pub settings: Map<str, str> = Map.new()
+}
+
+/// The value of `--name=value` among the bot's words.
+pub fn Seat.option(s: Seat, name: str) -> Option<str> { lite.Flags.parse(s.round.words).value(name) }
+
+/// What all the bots of a crew can use at the same time. A seat provides the rest for itself.
+pub bundle Room = {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Process, std.sys.Fs, sdk.Atlas
+}
+
+pub layer OwnEnv(seat: Seat): std.sys.Env {
+    fn var(name: str) -> Option<str> { seat.settings.get_cloned(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { seat.settings.get_cloned(name).map({ move v => as_bytes(v) }) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { seat.round.words.get_cloned(i) }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "crew" }
+}
+
+priv fn as_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+pub layer OwnLog(seat: Seat): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { append(seat.log, bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { append(seat.log, bytes)? }
+    fn eprintln(s: str) { append_line(seat.log, s) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// As on a real error stream, a line that can't be written is lost.
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    append(path, std.bytes.of_str("$line\n").view_of()) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    let written = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file)?
+    match written { .Ok(_) => (), .Err(err) => fail err }
+}
+
+/// How often a program tries to get hold of its client.
+priv const ATTEMPTS: i32 = 6
+priv const ATTEMPT_WAIT_MS: u64 = 5_000
+/// How long a program waits for its client when the game or the gateway is gone.
+priv const PATIENCE_MS: u64 = 180_000
+
+/// The bot's run, as `sdk.Run.new` makes it for a program alone.
+pub fn Seat.run(s: Seat) -> sdk.Run {
+    sdk.Run.new(s.round.bot, sdk.RunOptions { on_disconnect: .Wait { timeout_ms: PATIENCE_MS } })
+}
+
+/// Connects to the bot's client, which may be out of the game for a moment. If that fails for good, the
+/// bot's log says why.
+pub fn connect(mut run: sdk.Run) -> Option<sdk.Bot> needs { sdk.Link, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    for n in 1..ATTEMPTS + 1 {
+        if run.connect() is .Some(bot) { return .Some(bot) }
+        if n < ATTEMPTS { sdk.Link.sleep(ATTEMPT_WAIT_MS) }
+    }
+    .None
+}

@@ -791,8 +791,6 @@ struct Bot {
     chat: ChatHistory
     /// Doors that didn't open lately, which paths avoid.
     shut_doors: Vec<ShutDoor> = []
-    /// The map of the whole world, read when it is first needed.
-    map: Option<WorldMap> = .None
 }
 ```
 
@@ -1362,7 +1360,8 @@ struct BotEnv {
 | Call | What it does |
 |---|---|
 | `sdk.place(level: i32, x: i32, z: i32) -> i64` |  |
-| `sdk.WorldMap.parse(text: str) -> WorldMap fails { BadMap }` | Reads the text of `collision-data.json`. |
+| `sdk.WorldMap.parse(text: str) -> WorldMap fails { BadMap }` | Reads the text of `collision-data.json`: - `tiles`: `level, x, z, flags` - `zones`: `level, x, z` of the zone's south-west corner - `doors`: `level, x, z, shape, angle, blocks sight` It holds over a million rows, so they go straight into the map. |
+| `sdk.WorldMap.of_bytes(d: [u8]) -> WorldMap fails { BadMap }` |  |
 | `world_map.is_known(level: i32, x: i32, z: i32) -> bool` | Whether the map knows the zone around a tile. |
 | `world_map.is_walkable(level: i32, x: i32, z: i32) -> bool` | Whether one can stand on the tile. |
 | `world_map.is_land(level: i32, x: i32, z: i32) -> bool` | Whether anything is known around the tile. If not, it is most likely sea. |
@@ -1415,8 +1414,6 @@ struct BadMap {
 ```
 
 ## What a bot needs from outside
-
-`sdk.MAP_FILE`
 
 ### LinkEvent
 
@@ -1481,8 +1478,9 @@ service Link default Link.Live {
     fn log(line: str);
     /// Opens an address in the person's web browser. False if no browser could be started.
     fn browse(url: str) -> bool;
-    /// The text of `collision-data.json`, the map that `sdk.fetch_map` downloads.
-    fn map_file() -> str fails { LinkError };
+    /// Lets `f` look something up on the world map, which is read the first time from the file that
+    /// `RS_MAP_FILE` names or else from `sdk/collision-data.json`.
+    fn with_map(f: |mut WorldMap| -> ()) fails { LinkError };
 }
 ```
 
@@ -1491,7 +1489,7 @@ service Link default Link.Live {
 Everything a program with a bot provides: `provide { sdk.Online } { .. }`.
 
 ```blood
-bundle Online = { std.sys.Host, dotenv.Files, http.DnsLookup, Link.Live }
+bundle Online = { std.sys.Host, dotenv.Files, http.DnsLookup, Atlas.Live, Link.Live }
 ```
 
 ## The world state
@@ -2557,3 +2555,7 @@ struct BotStatus {
     player: Option<BotStatus.Player> = .None
 }
 ```
+
+## atlas
+
+`sdk.MAP_FILE`

@@ -1,0 +1,81 @@
+namespace crew
+
+/// The waits before a client logs in again: the first one, and the longest.
+priv const RELOGIN_MS: i64 = 5_000
+priv const RELOGIN_MAX_MS: i64 = 60_000
+/// How many logins may fail before a bot that was never in the game gives up.
+priv const MOST_FAILURES: i32 = 10
+
+/// A bot of the crew, from its first login until its program is over and its client is out.
+pub struct Member {
+    pub id: u64
+    pub seat: Seat
+    login: lite.SessionOptions
+    gateway: str
+    /// When to log in next, or nothing while the bot is in the game or on its way there.
+    due: Option<i64> = .None
+    delay: i64 = RELOGIN_MS
+    failures: i32 = 0
+    online: bool = false
+    /// When the last login worked.
+    since: i64 = 0
+    /// This session's connection to the gateway. Every session has its own number.
+    line: u64 = 0
+    link: bridge.Gateway = bridge.Gateway.new()
+    /// Whether the bot's program has begun.
+    seated: bool = false
+}
+
+pub fn Member.name(m: Member) -> str { m.seat.round.bot.clone() }
+
+/// The bot's login: its `bot.env`, and what that leaves out from `BOT_NAME_USERNAME` and
+/// `BOT_NAME_PASSWORD`, with the bot's name in capitals, letters and digits only.
+///
+/// Server and gateway come from the file alone, so that no bot ends up in the wrong game.
+priv fn fill_in(name: str, mut env: lite.BotEnv, process: Map<str, str>) fails { lite.SessionError } {
+    let short = ""
+    for c in std.bytes.of_str(name.upper()) { if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { short.push_byte(c) } }
+    for (key, ending) in [("BOT_USERNAME", "USERNAME"), ("PASSWORD", "PASSWORD")] {
+        let other = "BOT_${short}_$ending"
+        if env.non_empty(key) is .Some(_) { continue }
+        let value = process.get_cloned(other) ?? ""
+        if value.is_empty() { fail .Failed { message: "bot.env has no $key, and there is no variable $other" } }
+        env.values.insert(key.clone(), value)
+    }
+    if env.non_empty("SERVER") is .None { fail .Failed { message: "bot.env has no SERVER" } }
+}
+
+/// Finds a bot's files and gives it a seat.
+pub fn admit(id: u64, round: Round, logs: str, process: Map<str, str>, machine: lite.Machine) -> Member
+    needs { std.sys.Fs } fails { lite.SessionError } {
+        let env = lite.BotEnv.find(round.bot)?
+        fill_in(round.bot, mut env, process)?
+        let login = env.session()?
+        login.machine = machine.clone()
+        login.censor = !lite.says_no(env.get("PROFANITY_FILTER") ?? process.get_cloned("PROFANITY_FILTER") ?? "")
+        let gateway = env.non_empty("GATEWAY_URL") ?? lite.gateway_url(login.host)
+        let settings = process.clone()
+        env.values.for_each({ key, value => settings.insert(key.clone(), value.clone()) })
+        settings.insert("GATEWAY_URL", gateway.clone())
+        for key in [sdk.RUN_FOLDER_VARIABLE, sdk.RUN_LIMIT_VARIABLE] { let _ = settings.remove(key) }
+        let log = if logs.is_empty() { "${env.root}/bots/${round.bot}/crew.log" } else { "$logs/${round.bot}.log" }
+        Member { id, seat: Seat { round: round.clone(), log, settings }, login, gateway }
+    }
+
+/// The client is in the game.
+fn Member.entered(mut m: Member, line: u64, now: i64) {
+    m.online = true
+    m.since = now
+    m.failures = 0
+    m.line = line
+    m.link = bridge.Gateway.new()
+}
+
+/// The client is not in the game. After a session of a minute the waits start over. A random part
+/// spreads the logins, as a server that restarts drops the whole crew at once.
+fn Member.plan(mut m: Member, now: i64, random: f64) {
+    if m.online && now - m.since > 60_000 { m.delay = RELOGIN_MS }
+    m.online = false
+    m.due = .Some(now + m.delay + lite.login_jitter_ms(m.delay.to_f64() / 2.0, random).to_i64())
+    m.delay = std.num.min(m.delay * 2, RELOGIN_MAX_MS)
+}

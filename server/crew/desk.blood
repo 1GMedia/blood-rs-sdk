@@ -1,0 +1,90 @@
+/// What the tasks of a crew leave for its one thread that plays the game, and the other way round.
+namespace crew
+
+pub shareable service Desk {
+    /// Asks for a client's connection to the gateway at `url`, which a task that runs [[Desk.keep]] then
+    /// makes. `who` begins the lines about it.
+    fn dial(line: u64, who: str, url: str)
+    /// Keeps the connection until [[Desk.hang_up]].
+    fn keep(line: u64)
+    /// What came in on a line since the last call.
+    fn heard(line: u64) -> Vec<lite.FromGateway>
+    fn tell(line: u64, texts: Vec<str>)
+    fn hang_up(line: u64)
+    /// Has a bot's program run by one of the tasks that wait for work.
+    fn call(member: u64, seat: Seat)
+    /// The next bot to play, or nothing once the task is cancelled.
+    fn wait() -> Option<(u64, Seat)>
+    /// How a bot's program ended.
+    fn finish(member: u64, code: u8)
+    fn finished() -> Vec<(u64, u8)>
+}
+
+pub layer Desk.Live: Desk needs { lite.Link, std.tasks.Tasks, std.sys.Stdio } {
+    let papers: std.sync.Mutex<Papers> = std.sync.Mutex.new(Papers {})
+    let calls: std.sync.Channel<(u64, Seat)> = std.sync.Channel.unbounded<(u64, Seat)>()
+    defer drop_calls(move calls)
+
+    fn dial(line: u64, who: str, url: str) { papers.with { mut p => p.lines.insert(line, Line { who: who.clone(), url: url.clone() }) } }
+    fn keep(line: u64) {
+        let (who, url) = papers.with({ mut p => match p.lines.get_view(line) { .Some(l) => (l.who.clone(), l.url.clone()), .None => ("", "") } })
+        lite.keep_connected(who, url, true,
+            { => std.tasks.scope_cancelled() || papers.with({ mut p => p.lines.get_view(line) is .None }) },
+            { move event => papers.with({ mut p => p.hear(line, event) }) },
+            { => papers.with({ mut p => p.take(line) }) },
+        )
+    }
+    fn heard(line: u64) -> Vec<lite.FromGateway> { papers.with({ mut p => p.heard(line) }) }
+    fn tell(line: u64, texts: Vec<str>) { papers.with({ mut p => p.tell(line, texts) }) }
+    fn hang_up(line: u64) { papers.with { mut p => { let _ = p.lines.remove(line) } } }
+    // It has no limit, so nothing is refused.
+    fn call(member: u64, seat: Seat) { let _ = calls.send((member, seat.clone())) }
+    fn wait() -> Option<(u64, Seat)> { match try calls.recv() { .Ok(c) => .Some(c), .Err(_) => .None } }
+    fn finish(member: u64, code: u8) { papers.with { mut p => p.ends.push((member, code)) } }
+    fn finished() -> Vec<(u64, u8)> { papers.with({ mut p => std.mem.take(mut p.ends) }) }
+}
+
+priv fn drop_calls(move calls: std.sync.Channel<(u64, Seat)>) { std.sync.Channel.release(move calls) }
+
+priv struct Line {
+    who: str
+    url: str
+    came: Vec<lite.FromGateway> = []
+    leaving: Vec<str> = []
+}
+
+priv struct Papers {
+    lines: Map<u64, Line> = Map.new()
+    ends: Vec<(u64, u8)> = []
+}
+
+// A line that was hung up hears and says nothing any more.
+
+priv fn Papers.hear(mut p: Papers, line: u64, event: lite.FromGateway) {
+    let l = p.lines.remove(line) ?? return
+    // What was meant for the connection before is of no use on this one.
+    if event is .Connected { l.leaving.clear() }
+    l.came.push(event.clone())
+    p.lines.insert(line, l)
+}
+
+priv fn Papers.heard(mut p: Papers, line: u64) -> Vec<lite.FromGateway> {
+    let l = p.lines.remove(line) ?? return []
+    let came = std.mem.take(mut l.came)
+    p.lines.insert(line, l)
+    came
+}
+
+priv fn Papers.tell(mut p: Papers, line: u64, texts: Vec<str>) {
+    let l = p.lines.remove(line) ?? return
+    l.leaving.append_cloned(texts)
+    p.lines.insert(line, l)
+}
+
+/// Everything that waits to leave.
+priv fn Papers.take(mut p: Papers, line: u64) -> Vec<str> {
+    let l = p.lines.remove(line) ?? return []
+    let texts = std.mem.take(mut l.leaving)
+    p.lines.insert(line, l)
+    texts
+}

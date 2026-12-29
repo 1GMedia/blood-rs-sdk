@@ -2,14 +2,9 @@
 /// browser tab would.
 namespace lite.runner
 
-priv const RECONNECT_MS: u64 = 3_000
-priv const CONNECT_TIMEOUT_MS: u64 = 30_000
-priv const PROBE_TIMEOUT_MS: u64 = 3_000
+priv const WHO: str = "[lite-runner]"
 /// How many messages of the gateway one cycle takes in at the most.
 priv const MAX_MESSAGES: i32 = 64
-
-/// How long the gateway task waits for a message before it looks for one to send.
-priv const RELAY_WAIT_MS: u64 = 5
 
 /// The exit code when the server runs another revision. Starting again won't help.
 pub const EXIT_OUTDATED: u8 = 3
@@ -167,11 +162,11 @@ priv fn one_session(move started: lite.Started, options: lite.SessionOptions, pl
         lite.say("[lite-runner] '${options.username}' logged into ${options.host}")
         if place.fast { lite.say("[lite-runner] in-process KBD op2 enabled") }
         let link = bridge.Gateway.new()
-        let incoming = std.sync.Channel.unbounded<FromGateway>()
+        let incoming = std.sync.Channel.unbounded<lite.FromGateway>()
         let outgoing = std.sync.Channel.unbounded<str>()
         let code: Result<u8, std.sys.IoError> = .Ok(1)
         scope {
-            let talker = fork { keep_connected(place.gateway, place.direct, incoming, outgoing) }
+            let talker = fork { talk(place, incoming, outgoing) }
             lite.Started.run(move started, { mut session, g =>
                 if place.fast { session.client.fast_kbd = .Some(lite.FastKbd.new()) }
                 code = try play(mut session, g, mut link, options.password, interrupts, incoming, outgoing)
@@ -186,58 +181,21 @@ priv fn one_session(move started: lite.Started, options: lite.SessionOptions, pl
         }
     }
 
-/// The gateway's own port, for the servers known to have one. It spares the detour through the
-/// game server. It is looked for on every connect, as it can come and go.
-priv fn best_gateway(url: str, direct: bool) -> str needs { lite.Link } {
-    if !direct || url != "wss://rs-sdk.maxbittker.com/gateway" { return url.clone() }
-    let page = lite.Link.get("https://rs-sdk.maxbittker.com:7443/", PROBE_TIMEOUT_MS) catch { lite.LinkError { .. } => return url.clone() }
-    if page.status >= 200 && page.status < 300 { "wss://rs-sdk.maxbittker.com:7443" } else { url.clone() }
-}
-
-/// What the task that talks to the gateway has to tell.
-priv enum FromGateway {
-    Connected
-    Text(str)
-    Closed
-}
-
-/// Keeps a connection to the gateway until the task is cancelled. Connecting can take seconds, and
-/// the game must go on meanwhile.
-priv fn keep_connected(url: str, direct: bool, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>)
+priv fn talk(place: Place, incoming: std.sync.Channel<lite.FromGateway>, outgoing: std.sync.Channel<str>)
     needs { lite.Link, std.tasks.Tasks, std.sys.Stdio } {
-        while !std.tasks.scope_cancelled() {
-            let best = best_gateway(url, direct)
-            lite.say("[lite-runner] Connecting to gateway $best")
-            if (try lite.Link.open(best, .None, CONNECT_TIMEOUT_MS)) is .Ok(socket) {
-                // What was meant for the connection before is of no use on this one.
-                while outgoing.try_recv() is .Ok(_) {}
-                let _ = incoming.send(.Connected)
-                relay(socket, incoming, outgoing)
-                lite.Link.close(socket)
-                let _ = incoming.send(.Closed)
-            }
-            if std.tasks.scope_cancelled() { return }
-            lite.complain("[lite-runner] Gateway closed, reconnecting in ${RECONNECT_MS}ms")
-            std.tasks.sleep(std.time.millis(RECONNECT_MS.to_i64())) catch { std.tasks.Cancelled { .. } => return }
-        }
+        lite.keep_connected(WHO, place.gateway, place.direct, { => std.tasks.scope_cancelled() }, { move event =>
+            // What was meant for the connection before is of no use on this one.
+            if event is .Connected { while outgoing.try_recv() is .Ok(_) {} }
+            let _ = incoming.send(event)
+        }, { =>
+            let texts: Vec<str> = []
+            while outgoing.try_recv() is .Ok(text) { texts.push(text) }
+            texts
+        })
     }
-
-/// Carries messages both ways until the connection or the task ends.
-priv fn relay(socket: u64, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>) needs { lite.Link } {
-    while !std.tasks.scope_cancelled() {
-        while outgoing.try_recv() is .Ok(text) {
-            if (try lite.Link.send_text(socket, text)) is .Err(_) { return }
-        }
-        match move lite.Link.receive(socket, RELAY_WAIT_MS) {
-            .Text(text) => { let _ = incoming.send(.Text(text)) }
-            .Closed { .. } => return,
-            .Bytes(_) | .Quiet => (),
-        }
-    }
-}
 
 /// Plays until the session ends, and returns the exit code.
-priv fn play(mut session: lite.Session, game: lite.Game, mut link: bridge.Gateway, password: str, interrupts: std.sys.SignalWatcher, incoming: std.sync.Channel<FromGateway>, outgoing: std.sync.Channel<str>) -> u8
+priv fn play(mut session: lite.Session, game: lite.Game, mut link: bridge.Gateway, password: str, interrupts: std.sys.SignalWatcher, incoming: std.sync.Channel<lite.FromGateway>, outgoing: std.sync.Channel<str>) -> u8
     needs { lite.Link, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
         let stopping = false
         loop {
@@ -260,24 +218,8 @@ priv fn play(mut session: lite.Session, game: lite.Game, mut link: bridge.Gatewa
             let now = (std.sys.Clock.now() / 1_000_000).to_i64()
             for _ in 0..MAX_MESSAGES {
                 let .Ok(event) = incoming.try_recv() else { break }
-                match event {
-                    .Connected => {
-                        lite.say("[lite-runner] Gateway connected, registering as '${session.client.username}'")
-                        session.client.introduce(mut link, password, std.sys.Clock.wall().ns / 1_000_000)
-                    }
-                    .Text(text) => match link.on_message(text, now) {
-                        .Nothing | .Queued => (),
-                        .Unreadable => lite.say("[lite-runner] Bad gateway message"),
-                        // There is no picture to send, but whoever asked should not wait for one.
-                        .Screenshot { id } => link.show(id, ""),
-                        .Leave { reason } => {
-                            lite.say("[lite-runner] save_and_disconnect: $reason")
-                            // The server saves the player when the game's socket closes.
-                            stopping = true
-                        }
-                    },
-                    .Closed => link.on_closed(),
-                }
+                // The server saves the player when the game's socket closes.
+                if lite.heed(WHO, mut session.client, mut link, event, password, now) { stopping = true }
             }
             link.on_cycle(mut session.client, game, now)
             post(mut link, outgoing)

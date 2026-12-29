@@ -25,6 +25,7 @@ downloads the Blood packages that `package.lock` names, and nothing builds witho
 | `server/content/` | Game assets - maps, models, scripts, sprites, music |
 | `server/webclient/` | The web client, compiled to WebAssembly |
 | `server/lite/` | The headless client |
+| `server/crew/` | Many bots with different programs in one process |
 | `server/gateway/` | WebSocket relay for bot clients to connect to SDK agents |
 | `server/launcher/` | The menu that starts and builds everything |
 

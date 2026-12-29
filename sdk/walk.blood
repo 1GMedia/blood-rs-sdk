@@ -16,14 +16,6 @@ pub struct Route {
 /// goal is on another floor or underground: caves lie 6400 tiles north of the land above them.
 priv const FARTHEST_SHORTFALL: i64 = 100
 
-/// Reads the world map if that hasn't happened yet. Returns what went wrong, or nothing.
-priv fn Bot.need_map(mut b: Bot) -> str needs { Link } {
-    if b.map is .Some { .. } { return "" }
-    let text = try { Link.map_file()? } catch { LinkError { why } => return "The world map is missing: $why" }
-    b.map = .Some(try { WorldMap.parse(text)? } catch { BadMap { why } => return "The world map is broken: $why" })
-    ""
-}
-
 /// Finds the way from the character to a tile on the same floor. It goes through closed doors, but
 /// not through those in `shut_doors`.
 pub fn Bot.route(mut b: Bot, x: i32, z: i32, max_corners: u64 = 500) -> Route needs { Link } {
@@ -31,17 +23,18 @@ pub fn Bot.route(mut b: Bot, x: i32, z: i32, max_corners: u64 = 500) -> Route ne
         .Some(p) => p.clone(),
         .None => return Route { problem: "No player state available" },
     }
-    let trouble = b.need_map()
-    if !trouble.is_empty() { return Route { problem: trouble } }
-    let map = std.mem.replace(mut b.map, .None) ?? return Route { problem: "The world map is missing" }
     b.drop_old_doors()
-    let shut: Vec<Door> = []
-    for d in b.shut_doors {
-        match map.door_at(d.level, d.x, d.z) { .Some(door) => shut.push(door), .None => () }
-    }
     let from = Waypoint { x: player.world_x, z: player.world_z, level: player.level }
-    let found = route_on(mut map, from, x, z, shut, max_corners)
-    b.map = .Some(map)
+    let found = Route {}
+    try {
+        Link.with_map({ mut map =>
+            let shut: Vec<Door> = []
+            for d in b.shut_doors {
+                match map.door_at(d.level, d.x, d.z) { .Some(door) => shut.push(door), .None => () }
+            }
+            found = route_on(mut map, from, x, z, shut, max_corners)
+        })?
+    } catch { LinkError { why } => return Route { problem: "The world map is missing: $why" } }
     found
 }
 
@@ -76,7 +69,8 @@ priv fn axis_steps(x1: i32, z1: i32, x2: i32, z2: i32) -> i64 {
 
 /// Makes routes avoid a door for a while. False if the map has no door there.
 pub fn Bot.avoid_door(mut b: Bot, level: i32, x: i32, z: i32, ms: u64 = 30_000) -> bool needs { Link } {
-    let known = match b.map { .Some(m) => m.door_at(level, x, z) is .Some { .. }, .None => false }
+    let known = false
+    try { Link.with_map({ mut m => known = m.door_at(level, x, z) is .Some { .. } })? } catch { LinkError { .. } => return false }
     if !known { return false }
     b.shut_doors.retain({ d => !(d.level == level && d.x == x && d.z == z) })
     b.shut_doors.push(ShutDoor { level, x, z, until: Link.now().saturating_add(ms) })
@@ -366,7 +360,8 @@ priv fn Bot.note_failure(mut b: Bot, mut w: Walk, level: i32, x: i32, z: i32) ne
 
 /// Follows a route until the walk is over, which it returns, or until a new route is needed.
 priv fn Bot.walk_corners(mut b: Bot, mut w: Walk, corners: [Waypoint]) -> Option<Outcome> needs { Link } fails { Halt } {
-    let doors = match b.map { .Some(m) => m.doors_along(corners), .None => [] }
+    let doors: Vec<Door> = []
+    try { Link.with_map({ mut m => doors = m.doors_along(corners) })? } catch { LinkError { why } => Link.log("[walk_to] The map is gone: $why") }
     let stuck: u64 = 0
     for i in 0..corners.len() {
         let c = corners[i]

@@ -49,6 +49,7 @@ The paths under "Replaces" are those of the original.
 | `previews` | `server/previews` | engine `test/market-preview.ts`, `market-location-preview.ts`, `market-protocol.ts`, and the part of `market-integration.ts` where bots trade: server and client in one program |
 | `wiki` | `wiki` | `wiki` |
 | `bots` | `bots` | `bots` |
+| `crew` | `server/crew` | nothing of the original: many bots with different programs in one process |
 
 `server/content` holds the game's own data (RuneScript, maps, models, configs). It is input to the
 packer and stays as it is.
@@ -401,7 +402,7 @@ variables and messages.
   - Waits return `false` or `.None` when their time is up, where the original threw an error. Without a
     connection they fail at once if none can come back.
   - The world map is read when a bot first looks for a way, from `RS_MAP_FILE` or
-    `sdk/collision-data.json` in this folder or one above it.
+    `sdk/collision-data.json` in this folder or one above it. All bots of a program share it.
   - `trade_if` and `serve_trades_until` take the rule for accepting as an argument. `Served.trades` replaces
     the callback `onTrade`. A trade that opens with another player than the one asked for is turned down.
   - Crafting finds what was made by comparing the inventory before and after, not by the item's name. An

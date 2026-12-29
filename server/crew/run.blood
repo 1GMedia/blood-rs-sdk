@@ -1,0 +1,352 @@
+/// The thread that plays the game for all bots of a crew, while their programs run in tasks.
+namespace crew
+
+priv const USAGE: str = """
+    Many bots with different programs in one process, each with its own game client.
+
+    Usage: <crew> <list> [--inbox=folder] [--logs=folder] [--no-clients] [--gap=1500]
+
+    <list> is a file with one line for each bot: a program, the bot and the program's own words.
+      cook anna
+      cook bert --minutes=60
+    Empty lines and lines with # don't count. With an inbox, - stands for a list without anyone.
+
+    --inbox=folder  More rounds without a restart. A file with the ending .go and such lines starts those
+                    bots; one that is still at work starts when its round is over. Write the file under
+                    another name first and rename it. When a bot is out of the game, <bot>.done has its
+                    exit code. A file named end ends the crew after the running rounds.
+    --logs=folder   Where each bot's log goes. By default it is bots/<bot>/crew.log.
+    --no-clients    The bots' clients run elsewhere already.
+    --gap=ms        Between two logins.
+    """
+
+priv const REPORT_MS: i64 = 60_000
+priv const INBOX_MS: i64 = 2_000
+/// How many log in at the same time.
+priv const MOST_LOGINS: u64 = 4
+/// How many bots a crew with an inbox can have at work at the same time.
+priv const MOST_SEATS: u64 = 64
+/// How long the programs may take to end after a signal.
+priv const GRACE_MS: i64 = 5_000
+
+priv struct Options {
+    list: str
+    inbox: str
+    logs: str
+    clients: bool
+    gap: i64
+}
+
+/// The programs of a crew. Its `main` provides them.
+pub shareable service Cast {
+    /// The names that a list may use.
+    fn programs() -> Vec<str>
+    /// Plays one round of one bot, in a task of its own, and returns its exit code.
+    fn play(seat: Seat) -> u8
+}
+
+/// Runs a crew as the command line says, and returns the process's exit code: 1 if any bot's program
+/// ended badly.
+pub fn run() -> u8
+    needs {
+        Cast, lite.Link, lite.Gate, Desk, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio,
+        std.sys.Signals, std.sys.Process
+    } {
+        let flags = lite.Flags.parse(std.os.args())
+        let o = Options {
+            list: flags.plain.get_cloned(0) ?? "-", inbox: flags.text("inbox", ""), logs: flags.text("logs", ""),
+            clients: !flags.has("no-clients"), gap: 0,
+        }
+        if o.list == "-" && o.inbox.is_empty() {
+            lite.complain(USAGE)
+            return 2
+        }
+        o.gap = (flags.number("gap", 1_500.0) catch { err => { lite.complain("[crew] ${err.text()}"); return 2 } }).to_i64()
+        let programs = Cast.programs()
+        let first: Vec<Round> = []
+        if o.list != "-" {
+            first = first_list(o.list, programs) catch { BadList { why } => { lite.complain("[crew] ${o.list}: $why"); return 2 } }
+        }
+        for folder in [o.inbox.clone(), o.logs.clone()] {
+            if folder.is_empty() { continue }
+            if (try std.sys.Fs.make_dir_all(folder)) is .Err(err) { lite.complain("[crew] $folder: $err"); return 2 }
+        }
+        if !o.inbox.is_empty() { remove_if_there("${o.inbox}/end") }
+        let interrupts = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+            err => { lite.complain("[crew] could not watch for signals: $err"); return 2 }
+        }
+        let crew = Crew { options: o.clone(), machine: lite.Machine.from_env(), process: variables(), began: now_ms() }
+        // The turns spread the logins out already.
+        crew.machine.login_jitter_ms = .Some(0.0)
+        let fleet = lite.Fleet.new()
+        for r in first { crew.start(r) }
+        scope {
+            let tasks = [fork { lite.Gate.work() } for _ in 0..(if o.clients { MOST_LOGINS } else { 0 })]
+            let most = if o.inbox.is_empty() { first.len() } else { MOST_SEATS }
+            let seats = [fork { play_rounds() } for _ in 0..most]
+            let inbox = Inbox.new(o.inbox)
+            let next_look: i64 = 0
+            let next_report = crew.began + REPORT_MS
+            let late = Lateness {}
+            let used = processor_ms()
+            loop {
+                let woke = std.sys.Clock.now()
+                let now = now_ms()
+                if (try std.sys.Signals.try_recv(interrupts)) is .Ok(.Some(_)) {
+                    crew.say("told to stop, with ${crew.members.len()} at work")
+                    crew.bad += 1
+                    break
+                }
+                let over = o.inbox.is_empty() || inbox.is_over()
+                if !over && now >= next_look {
+                    next_look = now + INBOX_MS
+                    let busy = crew.busy()
+                    for r in inbox.next(programs, { bot => busy.contains(bot) }) { crew.start(r) }
+                }
+                if over && crew.members.is_empty() { break }
+
+                crew.log_in(now)
+                for entered in fleet.admit() {
+                    if crew.enter(entered, now) is .Some(line) {
+                        tasks.push(fork { Desk.keep(line) })
+                    } else if entered.failure is .None { fleet.leave(entered.member) }
+                }
+                for (id, reason) in fleet.step({ id, mut session, game => crew.on_tick(id, mut session, game) }) { crew.lost(id, reason, now) }
+                for id in crew.on_cycle(mut fleet, now) { fleet.leave(id); crew.lost(id, .Stopped, now) }
+                crew.begin_rounds()
+                for (id, code) in Desk.finished() { crew.finish(mut fleet, id, code) }
+
+                if now >= next_report {
+                    next_report = now + REPORT_MS
+                    let spent = processor_ms()
+                    crew.say("${crew.at_work()} of ${crew.members.len()} at work, ${megabytes()} MB, processor ${(spent - used) * 100 / REPORT_MS}%, ${late.text()}")
+                    used = spent
+                    late = Lateness {}
+                    tasks = sweep(move tasks)
+                }
+                std.sys.Clock.sleep(std.time.millis(lite.CYCLE_MS.to_i64()))
+                late.add((std.sys.Clock.now() - woke).to_f64() / 1e6 - lite.CYCLE_MS.to_f64())
+            }
+            // The server saves the characters when their sockets close.
+            lite.Fleet.close(move fleet)
+            for t in move tasks { t.cancel() }
+            for t in move seats { t.cancel() }
+            let end = now_ms() + GRACE_MS
+            while crew.at_work() > 0 {
+                for (id, _) in Desk.finished() { crew.members.retain({ m => m.id != id }) }
+                if now_ms() > end { std.sys.Process.exit(1) }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+        std.sys.SignalWatcher.close(move interrupts) catch { err => lite.complain("[crew] could not stop watching for signals: $err") }
+        crew.say("all over: ${crew.good} well, ${crew.bad} not")
+        if crew.bad > 0 { 1 } else { 0 }
+    }
+
+/// Plays one round after another until the task is cancelled.
+priv fn play_rounds() needs { Cast, Desk } {
+    while Desk.wait() is .Some((id, seat)) { Desk.finish(id, Cast.play(seat)) }
+}
+
+priv struct Crew {
+    options: Options
+    machine: lite.Machine
+    process: Map<str, str>
+    began: i64
+    members: Vec<Member> = []
+    next_id: u64 = 1
+    next_line: u64 = 1
+    /// When the next login may begin.
+    door: i64 = 0
+    good: i32 = 0
+    bad: i32 = 0
+}
+
+priv fn first_list(path: str, programs: [str]) -> Vec<Round> needs { std.sys.Fs } fails { BadList } {
+    parse_list(lite.read_text(path) ?? fail BadList { why: "no such file" }, programs)?
+}
+
+priv fn Crew.say(c: Crew, line: str) needs { std.sys.Clock, std.sys.Stdio } { lite.say("[crew ${(now_ms() - c.began) / 1000}s] $line") }
+
+priv fn Crew.busy(c: Crew) -> Vec<str> { [m.seat.round.bot.lower() for m in c.members] }
+
+priv fn Crew.at_work(c: Crew) -> u64 { c.members.filter({ m => m.seated }).len() }
+
+priv fn Crew.find(c: Crew, id: u64) -> Option<u64> {
+    for i in 0..c.members.len() { if c.members[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Takes in a bot, or says why not.
+priv fn Crew.start(mut c: Crew, r: Round) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !c.options.inbox.is_empty() { remove_if_there("${c.options.inbox}/${r.bot}.done") }
+    let now = now_ms()
+    match try admit(c.next_id, r, c.options.logs, c.process, c.machine) {
+        .Ok(m) => {
+            let new = m
+            c.door = std.num.max(c.door, now)
+            new.due = .Some(c.door)
+            c.door += c.options.gap
+            c.members.push(new)
+            c.next_id += 1
+        }
+        .Err(err) => {
+            c.say("${r.bot}: ${err.text()}")
+            c.end(r.bot, 1)
+        }
+    }
+}
+
+/// A round is over, and its bot is out of the game.
+priv fn Crew.end(mut c: Crew, bot: str, code: u8) needs { std.sys.Fs, std.sys.Stdio } {
+    if code == 0 { c.good += 1 } else { c.bad += 1 }
+    if c.options.inbox.is_empty() { return }
+    let path = "${c.options.inbox}/$bot.done"
+    let text = std.bytes.of_str("$code\n")
+    if (try std.sys.Fs.write_atomic(path, text.view_of())) is .Err(err) { lite.complain("[crew] $path: $err") }
+}
+
+/// Sends those to the login whose time has come.
+priv fn Crew.log_in(mut c: Crew, now: i64) needs { lite.Gate, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !c.options.clients { return }
+    for m in mut c.members {
+        if !(m.due is .Some(at) && now >= at) { continue }
+        let wait = lite.take_turn(m.login)
+        if wait > 0 {
+            m.due = .Some(now + wait + (lite.random_fraction() * 1_000.0).to_i64())
+            continue
+        }
+        m.due = .None
+        lite.Gate.ask(m.id, m.login)
+    }
+}
+
+/// A login is answered. Returns the line for a new connection to the gateway.
+priv fn Crew.enter(mut c: Crew, e: lite.Entered, now: i64) -> Option<u64>
+    needs { Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+        // Its program may have ended meanwhile.
+        let i = c.find(e.member)?
+        let name = c.members[i].name()
+        match e.failure {
+            .None => {
+                let line = c.next_line
+                c.next_line += 1
+                c.members[i].entered(line, now)
+                c.say("$name: in the game")
+                Desk.dial(line, "[$name]", c.members[i].gateway)
+                .Some(line)
+            }
+            .Some(err) => {
+                c.say("$name: no login: ${err.text()}")
+                if err is .Refused { code, .. } && code == lite.REFUSED_TOO_MANY { lite.turn_refused(c.members[i].login) }
+                c.members[i].failures += 1
+                c.members[i].plan(now, lite.random_fraction())
+                let hopeless = err is .Outdated { .. }
+                if hopeless { c.members[i].due = .None }
+                if !c.members[i].seated && (hopeless || c.members[i].failures >= MOST_FAILURES) {
+                    c.members.retain({ m => m.id != e.member })
+                    c.say("$name: over, NOT well: it never got into the game")
+                    c.end(name, 1)
+                }
+                .None
+            }
+        }
+    }
+
+priv fn Crew.on_tick(mut c: Crew, id: u64, mut session: lite.Session, game: lite.Game) needs { Desk } {
+    let .Some(i) = c.find(id) else { return }
+    session.client.publish_tick(game, mut c.members[i].link)
+    c.post(i)
+}
+
+priv fn Crew.post(mut c: Crew, i: u64) needs { Desk } {
+    let texts = std.mem.take(mut c.members[i].link.out)
+    if !texts.is_empty() { Desk.tell(c.members[i].line, texts) }
+}
+
+/// Carries out what the bots' programs asked for. Returns those that have to leave the game.
+priv fn Crew.on_cycle(mut c: Crew, mut fleet: lite.Fleet, now: i64) -> Vec<u64> needs { Desk, std.sys.Clock, std.sys.Stdio } {
+    let leaving: Vec<u64> = []
+    fleet.each({ id, mut session, game =>
+        if c.find(id) is .Some(i) {
+            for event in Desk.heard(c.members[i].line) {
+                let who = "[${c.members[i].name()}]"
+                let password = c.members[i].login.password.clone()
+                if lite.heed(who, mut session.client, mut c.members[i].link, event, password, now) { leaving.push(id) }
+            }
+            c.members[i].link.on_cycle(mut session.client, game, now)
+            c.post(i)
+        }
+    })
+    leaving
+}
+
+/// The client is out of the game, and tries to get back in.
+priv fn Crew.lost(mut c: Crew, id: u64, reason: lite.EndReason, now: i64) needs { Desk, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(i) = c.find(id) else { return }
+    Desk.hang_up(c.members[i].line)
+    c.members[i].plan(now, lite.random_fraction())
+    c.say("${c.members[i].name()}: out of the game (${reason.text()})")
+}
+
+/// Begins the programs of the bots whose clients are in the game and at the gateway.
+priv fn Crew.begin_rounds(mut c: Crew) needs { Desk, std.sys.Clock, std.sys.Stdio } {
+    let now = now_ms()
+    let begun: Vec<str> = []
+    for m in mut c.members {
+        let up = if c.options.clients { m.online && m.link.tick > 0 } else { m.due is .Some(at) && now >= at }
+        if m.seated || !up { continue }
+        m.seated = true
+        Desk.call(m.id, m.seat)
+        begun.push("${m.name()}: at work, its log is ${m.seat.log}")
+    }
+    for line in begun { c.say(line) }
+}
+
+/// A bot's program is over: its client leaves the game too.
+priv fn Crew.finish(mut c: Crew, mut fleet: lite.Fleet, id: u64, code: u8)
+    needs { lite.Link, Desk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+        let .Some(i) = c.find(id) else { return }
+        let name = c.members[i].name()
+        Desk.hang_up(c.members[i].line)
+        fleet.leave(id)
+        c.members.retain({ m => m.id != id })
+        c.say("$name: over, ${if code == 0 { "well" } else { "NOT well, see its log" }}")
+        c.end(name, code)
+    }
+
+/// Lets go of the tasks that are over.
+priv fn sweep(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let left: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+    for t in move tasks { if t.is_finished() { std.tasks.Task.join_ok(move t) } else { left.push(move t) } }
+    left
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn remove_if_there(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.exists(path)) != .Ok(true) { return }
+    if (try std.sys.Fs.remove(path)) is .Err(err) { lite.complain("[crew] $path: $err") }
+}
+
+/// The process's variables, those that are text.
+priv fn variables() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    for e in std.sys.Env.vars_bytes() {
+        let key: Option<str> = try e.key.to_str()
+        let value: Option<str> = try e.value.to_str()
+        if key is .Some(k) && value is .Some(v) { out.insert(k.clone(), v.clone()) }
+    }
+    out
+}
+
+priv fn megabytes() -> u64 { (std.perf.rss_bytes() ?? 0) / 1_048_576 }
+
+/// The processor time of the process so far. On systems without `/proc` it stays 0.
+priv fn processor_ms() -> i64 needs { std.sys.Fs } {
+    let text = lite.read_text("/proc/self/stat") ?? ""
+    let .Ok(pair) = try text.rsplit_once(") ") else { return 0 }
+    let fields = [f.clone() for f in pair.after.split(" ")]
+    if fields.len() < 13 { return 0 }
+    ((std.num.parse_i64(fields[11]) ?? 0) + (std.num.parse_i64(fields[12]) ?? 0)) * 10
+}

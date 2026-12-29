@@ -21,6 +21,9 @@ when told to, with 3 when the server runs another revision, and with 1 when the 
 ./lite-bench [number of bots, 8 by default]    # plays as litetest1, litetest2, ...
 ```
 
+They are in `server/lite/programs`. For many bots with different scripts in one process, see
+[server/crew](../crew/README.md).
+
 ## Use from Blood
 
 `lite.start_session` logs in; `Session.step` moves the game on by whatever has arrived and says when a
@@ -38,7 +41,8 @@ out, so it also compiles to WebAssembly. Sockets, clocks and files are in `sessi
 | `client`, `entity`, `scene`, `ui`, `chat` | what is known of the world |
 | `actions`, `say`, `market`, `fast_kbd` | what a bot can do |
 | `avatar`, `view` | what `server/bridge` needs to play the client |
-| `bot_env`, `runner` | the gateway |
+| `bot_env`, `messenger` | the gateway |
+| `fleet`, `turns` | many clients in one process, and their turns to log in |
 
 `server/bridge` holds what this client shares with the browser client: the state a bot is told, how its
 actions are carried out and queued, what it can reach, and the talk with the gateway.

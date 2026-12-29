@@ -71,7 +71,11 @@ pub layer Link.Fake(rules: Vec<Rule>, page: str): Link, FakeCtl {
     fn env(_name: str) -> Option<str> { .None }
     fn log(line: str) { slot.with { mut s => s.logged.push(line.clone()) } }
     fn browse(_url: str) -> bool { false }
-    fn map_file() -> str fails { LinkError } { slot.with { mut s => if s.map.is_empty() { open_ground() } else { s.map.clone() } } }
+    fn with_map(f: |mut WorldMap| -> ()) fails { LinkError } {
+        let text = slot.with { mut s => if s.map.is_empty() { open_ground() } else { s.map.clone() } }
+        let map = try { WorldMap.parse(text)? } catch { BadMap { why } => fail LinkError { why } }
+        f(mut map)
+    }
 
     fn use_map(text: str) { slot.with { mut s => s.map = text.clone() } }
     fn opened() -> Vec<str> { slot.with { mut s => s.opened.clone() } }

@@ -1,0 +1,41 @@
+namespace sdk
+
+pub const MAP_FILE: str = "sdk/collision-data.json"
+
+/// The world map, which takes about 75 MB. All bots of a program share it, and look things up one after
+/// another.
+pub shareable service Atlas {
+    /// Lets `f` look something up on the map. The first caller has it read from `file`, or, if that is
+    /// empty, from `sdk/collision-data.json` in this folder or the nearest one above it, so that a bot
+    /// can start anywhere in the repository.
+    fn with_map(file: str, f: |mut WorldMap| -> ()) fails { LinkError };
+}
+
+pub layer Atlas.Live: Atlas needs { std.sys.Fs } {
+    let shelf: std.sync.Mutex<Option<WorldMap>> = std.sync.Mutex.new(.None)
+
+    fn with_map(file: str, f: |mut WorldMap| -> ()) fails { LinkError } {
+        shelf.with { mut kept =>
+            let map = std.mem.replace(mut kept, .None) ?? read_map(file)?
+            f(mut map)
+            kept = .Some(map)
+        }
+    }
+}
+
+priv fn read_map(file: str) -> WorldMap needs { std.sys.Fs } fails { LinkError } {
+    let places: Vec<str> = if file.is_empty() { ["${std.text.repeat("../", up)}$MAP_FILE" for up in 0..6] } else { [file.clone()] }
+    for place in places {
+        // The file's 28 MB are only looked at, not taken into memory.
+        let opened = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(place))
+        match move opened {
+            .Ok(mapped) => {
+                let read = try WorldMap.of_bytes(mapped.view_of())
+                if (try std.ReadMap.close(move mapped)) is .Err(err) { fail LinkError { why: "$place: $err" } }
+                return match move read { .Ok(map) => map, .Err(BadMap { why }) => fail LinkError { why: "it is broken: $why" } }
+            }
+            .Err(_) => (),
+        }
+    }
+    fail LinkError { why: "no $MAP_FILE here or in the folders above" }
+}
