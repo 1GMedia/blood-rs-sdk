@@ -57,8 +57,14 @@ priv fn refresh(server: str, force: bool) needs { sdk.Link, http.Client, std.sys
     let answer = http.Client.get(url, options) catch { err => fail sdk.LinkError { why: "$err" } }
     if !answer.is_ok() { fail sdk.LinkError { why: "$url returned ${answer.status}" } }
     if answer.body.is_empty() { fail sdk.LinkError { why: "$url returned an empty body" } }
-    let problem = find_problem(std.text.from_utf8_lossy(answer.body))
+    let text = std.text.from_utf8_lossy(answer.body)
+    let read: Option<Rows> = try std.json.decode<Rows>(text)
+    let rows = read ?? Rows {}
+    let problem = find_problem(text, rows)
     if !problem.is_empty() { fail sdk.LinkError { why: "$url $problem" } }
+    if !rows.tiles.any({ t => (t.get_cloned(3) ?? 0) & STOPS_SHOTS != 0 }) {
+        sdk.Link.log("Note: this map does not say what stops arrows and spells, so bots will think they can shoot through rock. A server of this repository exports that too.")
+    }
     // At once, so that an interrupted download can't leave half a map behind.
     std.sys.Fs.write_atomic(path, answer.body) catch { err => fail sdk.LinkError { why: "could not write $path: $err" } }
     sdk.Link.log("Wrote $path (${megabytes(answer.body.len())})")
@@ -66,19 +72,20 @@ priv fn refresh(server: str, force: bool) needs { sdk.Link, http.Client, std.sys
 
 /// Diagonal doors have this shape.
 priv const DIAGONAL_DOOR: i64 = 9
+/// The flags of walls and objects that stop arrows and spells.
+priv const STOPS_SHOTS: i64 = 0x3fe00
 
 @derive(std.Json)
-priv struct Doors {
+priv struct Rows {
+    tiles: Vec<Vec<i64>> = []
     doors: Vec<Vec<i64>> = []
 }
 
 /// What is wrong with a map, or empty text.
-priv fn find_problem(text: str) -> str {
+priv fn find_problem(text: str, rows: Rows) -> str {
     let map: Option<sdk.WorldMap> = try sdk.WorldMap.parse(text)
     if map is .None { return "is not a map that walk_to can read" }
-    let read: Option<Doors> = try std.json.decode<Doors>(text)
-    let found = read ?? Doors {}
-    if found.doors.any({ d => (d.get_cloned(3) ?? 0) == DIAGONAL_DOOR }) { return "" }
+    if rows.doors.any({ d => (d.get_cloned(3) ?? 0) == DIAGONAL_DOOR }) { return "" }
     // Without them there would be walls in the way, as in the Wizards' Tower.
     "exported no diagonal doors - that server predates the diagonal-door export; refresh from one running current main"
 }
