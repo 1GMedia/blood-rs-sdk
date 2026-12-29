@@ -45,7 +45,8 @@ blood run lite.runner.main -- {username}
 ```
 
 It logs `Gateway connected, registering as '{username}'` once it's ready. One
-process per bot; it exits non-zero if the game session ends. Without it, a
+process per bot; it exits non-zero if the game session ends, or logs in again by
+itself if `--stay` follows the username. Without the client, a
 script exits with `No game client is attached`. MCP `execute_code` doesn't need
 this step; it opens a browser client itself.
 

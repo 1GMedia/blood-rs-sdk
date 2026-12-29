@@ -91,19 +91,24 @@ priv fn Bot.send_close(mut b: Bot, what: str) -> ActionResult needs { Link } fai
 priv const DESIGN_WINDOW: i32 = 3559
 
 /// Whether the character is on Tutorial Island or in the caves below it.
-pub fn Bot.on_tutorial_island(b: Bot) -> bool {
-    let (x, z) = (b.x(), b.z())
+pub fn Bot.on_tutorial_island(b: Bot) -> bool { on_island(b.x(), b.z()) }
+
+priv fn on_island(x: i32, z: i32) -> bool {
     (x >= 3053 && x <= 3156 && z >= 3056 && z <= 3136) || (x >= 3072 && x <= 3118 && z >= 9492 && z <= 9535)
 }
 
 /// Gets a new character off Tutorial Island by talking to the guide, and does nothing anywhere else.
 /// `randomize` gives it a random look when the game asks for one. This repository's own server takes
-/// new characters past the tutorial by itself.
+/// new characters past the tutorial by itself. It fails with `still_there` on a server whose guide
+/// doesn't offer to skip the tutorial.
 pub fn Bot.skip_tutorial(mut b: Bot, randomize: bool = true) -> Outcome needs { Link } fails { Halt } {
     if !b.state.in_game { return did_not("", "Not in game") }
     if !b.on_tutorial_island() { return did("Not on Tutorial Island") }
     b.accept_design(randomize)?
-    if b.state.dialog.is_open { return b.click_through("Dialog completed", randomize)? }
+    if b.state.dialog.is_open {
+        let done = b.click_through("Dialog completed", randomize)?
+        if b.leaves_island()? { return done }
+    }
 
     let guide = b.npc("runescape guide|guide|tutorial") ?? return did_not("npc_not_found", "No tutorial NPC found")
     let talk = option_with(guide.options_with_index, "talk") ?? return did_not("no_matching_option", "No Talk option on tutorial NPC")
@@ -127,7 +132,14 @@ pub fn Bot.skip_tutorial(mut b: Bot, randomize: bool = true) -> Outcome needs { 
         return did_not("timeout", "Timed out waiting for the tutorial guide's dialog after 3 attempts$last")
     }
     let _ = b.wait_ticks(1)?
-    b.click_through("Tutorial skipped", randomize)?
+    let done = b.click_through("Tutorial skipped", randomize)?
+    if b.leaves_island()? { return done }
+    did_not("still_there", "The guide's dialog is over, but the character is still on Tutorial Island. This server may not offer to skip the tutorial.")
+}
+
+/// Whether the character is off the island, or gets off it in the next moments.
+priv fn Bot.leaves_island(mut b: Bot) -> bool needs { Link } fails { Halt } {
+    b.wait_until(3_000, { s => s.player is .Some(p) && !on_island(p.world_x, p.world_z) })?
 }
 
 priv fn Bot.accept_design(mut b: Bot, randomize: bool) needs { Link } fails { Halt } {

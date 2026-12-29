@@ -36,6 +36,9 @@ priv const GUIDE: str = r#","nearbyNpcs":[{"index":1,"name":"RuneScape Guide","x
 priv const DESIGN: str = r#","modalOpen":true,"modalInterface":3559"#
 priv const NO_REACH: str = r#","gameMessages":[{"type":0,"tick":2,"text":"I can't reach that!"}]"#
 
+/// In Lumbridge, where the guide sends the character.
+priv fn past(tick: i32) -> str { standing_at(3222, 3222, tick, "") }
+
 /// What the tutorial made the bot do, in order.
 priv fn steps_sent() -> Vec<str> needs { FakeCtl } {
     let steps: Vec<str> = []
@@ -52,7 +55,7 @@ test "the look that is asked for late is accepted before the talk" {
         rule_start(seen(1, GUIDE)),
         rule_on("acceptCharacterDesign", [seen(3, GUIDE)]),
         rule_on("interactNpc", [seen(4, "$GUIDE${page_with([1])}")]),
-        rule_on("clickDialogOption", [seen(6, GUIDE)]),
+        rule_on("clickDialogOption", [past(6)]),
     ].to_vec()
     provide { Link.Fake(rules, "") } {
         let b = connect(test_config())?
@@ -66,7 +69,7 @@ test "the guide is asked three times before giving up" {
     let refused = rule_on("interactNpc", [seen(2, "$GUIDE$NO_REACH")])
     let rules = [
         rule_start(seen(1, GUIDE)), refused, rule_on("interactNpc", [seen(4, "$GUIDE${page_with([1])}")]),
-        rule_on("clickDialogOption", [seen(6, GUIDE)]),
+        rule_on("clickDialogOption", [past(6)]),
     ].to_vec()
     provide { Link.Fake(rules, "") } {
         let b = connect(test_config())?
@@ -79,6 +82,34 @@ test "the guide is asked three times before giving up" {
         let how = b.skip_tutorial(false)?
         assert !how.success && how.message.contains("I can't reach that!")
         assert steps_sent() == ["talk", "talk", "talk"]
+    }
+}
+
+test "a dialog that is open at the start isn't the end of the tutorial" {
+    let rules = [
+        rule_start(seen(1, "$GUIDE${page_with([1])}")),
+        rule_on("clickDialogOption", [seen(2, GUIDE)]),
+        rule_on("interactNpc", [seen(4, "$GUIDE${page_with([1])}")]),
+        rule_on("clickDialogOption", [past(6)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        assert b.skip_tutorial(false)?.success
+        assert steps_sent() == ["click", "talk", "click"]
+    }
+}
+
+test "a guide who doesn't let the character off the island is no success" {
+    let rules = [
+        rule_start(seen(1, GUIDE)),
+        rule_on("interactNpc", [seen(4, "$GUIDE${page_with([1])}")]),
+        rule_on("clickDialogOption", [seen(6, GUIDE)]),
+    ].to_vec()
+    provide { Link.Fake(rules, "") } {
+        let b = connect(test_config())?
+        let how = b.skip_tutorial(false)?
+        assert !how.success && how.reason == "still_there"
+        assert steps_sent() == ["talk", "click"]
     }
 }
 

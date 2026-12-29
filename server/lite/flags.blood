@@ -1,9 +1,11 @@
 namespace lite
 
-/// A program's arguments: plain ones, and flags such as `--minutes=10`.
+/// A program's arguments: plain ones, and flags such as `--minutes=10` or `--stay`.
 pub struct Flags {
     pub plain: Vec<str> = []
     priv named: Map<str, str> = Map.new()
+    /// The flags without a value.
+    priv bare: Vec<str> = []
 }
 
 pub fn Flags.parse(args: [str]) -> Flags {
@@ -14,12 +16,18 @@ pub fn Flags.parse(args: [str]) -> Flags {
             continue
         }
         if !arg.starts_with("--") { continue }
-        if (try arg[2..].split_once("=")) is .Ok(pair) { flags.named.insert(pair.before.clone(), pair.after.clone()) }
+        if (try arg[2..].split_once("=")) is .Ok(pair) {
+            flags.named.insert(pair.before.clone(), pair.after.clone())
+        } else {
+            flags.bare.push(arg[2..].clone())
+        }
     }
     flags
 }
 
 pub fn Flags.text(f: Flags, name: str, default: str) -> str { f.named.get_cloned(name) ?? default.clone() }
+
+pub fn Flags.has(f: Flags, name: str) -> bool { f.bare.contains(name) }
 
 /// A number that is at least 0. Anything else fails with a message for the user.
 pub fn Flags.number(f: Flags, name: str, default: f64) -> f64 fails { SessionError } {

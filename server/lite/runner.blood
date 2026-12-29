@@ -14,16 +14,22 @@ priv const RELAY_WAIT_MS: u64 = 5
 /// The exit code when the server runs another revision. Starting again won't help.
 pub const EXIT_OUTDATED: u8 = 3
 
-/// Plays as a bot: `lite-runner NAME` in the repository reads `bots/NAME/bot.env`.
+/// The waits before logging in again with `--stay`: the first one, and the longest. The server may
+/// be starting up, and a restart drops every bot at once.
+priv const RELOGIN_MS: i64 = 5_000
+priv const RELOGIN_MAX_MS: i64 = 60_000
+
+/// Plays as a bot: `lite-runner NAME` in the repository reads `bots/NAME/bot.env`. With `--stay` it
+/// logs in again when the session is lost, until it is told to stop.
 pub fn main() -> u8 {
     provide { std.sys.Host, dotenv.Files } {
-        let args = std.os.args()
-        if args.is_empty() {
-            lite.complain("Usage: lite-runner <botname>")
+        let flags = lite.Flags.parse(std.os.args())
+        if flags.plain.is_empty() {
+            lite.complain("Usage: lite-runner <botname> [--stay]")
             return 1
         }
         provide { std.tasks.PoolTasks, http.DnsLookup, lite.Link.Live, lite.GameFiles.Live } {
-            match try run(args[0]) {
+            match try run(flags.plain[0], flags.has("stay")) {
                 .Ok(code) => code,
                 .Err(err) => {
                     lite.complain("[lite-runner] ${err.text()}")
@@ -34,7 +40,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(name: str) -> u8
+priv fn run(name: str, stay: bool) -> u8
     needs { lite.Link, lite.GameFiles, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Signals }
     fails { lite.SessionError } {
         let env = lite.BotEnv.find(name)?
@@ -43,15 +49,15 @@ priv fn run(name: str) -> u8
         options.machine = lite.Machine.from_env()
         options.censor = !lite.says_no(filter)
 
-        let started = lite.start_session(options)?
-        lite.say("[lite-runner] '${options.username}' logged into ${options.host}")
-
         let gateway = env.non_empty("GATEWAY_URL") ?? std.sys.Env.var_non_empty("GATEWAY_URL") ?? lite.gateway_url(options.host)
         let mode = lite.read_text("${env.root}/bots/logs/fleet-runtime.mode") ?? ""
-        let fast = mode.trim() == lite.FAST_KBD_MODE
-        if fast { lite.say("[lite-runner] in-process KBD op2 enabled") }
-        let link = bridge.Gateway.new()
-        let direct = std.sys.Env.var("GATEWAY_DIRECT") != .Some("false")
+        let place = Place {
+            gateway,
+            direct: std.sys.Env.var("GATEWAY_DIRECT") != .Some("false"),
+            fast: mode.trim() == lite.FAST_KBD_MODE,
+        }
+        // A first login that fails is for the user to look at, `--stay` or not.
+        let started = lite.start_session(options)?
         // Threads take over which signals are watched when they start, so this comes before them.
         let watching = try std.sys.Signals.open([.Int])
         let interrupts = match move watching {
@@ -61,19 +67,69 @@ priv fn run(name: str) -> u8
                 fail .Failed { message: "could not watch for Ctrl-C: $err" }
             }
         }
+        let result = try one_session(move started, options, place, interrupts)
+        let wait = RELOGIN_MS
+        while stay && result is .Ok(1) {
+            let pause = wait + lite.login_jitter_ms(wait.to_f64(), lite.random_fraction()).to_i64()
+            lite.say("[lite-runner] Logging in again in ${pause / 1000}s")
+            if stopped_within(pause, interrupts) {
+                result = .Ok(0)
+                break
+            }
+            match move try lite.start_session(options) {
+                .Ok(again) => {
+                    wait = RELOGIN_MS
+                    result = try one_session(move again, options, place, interrupts)
+                }
+                .Err(err) => {
+                    lite.complain("[lite-runner] ${err.text()}")
+                    if err is .Outdated { .. } { result = .Err(err) }
+                    wait = std.num.min(wait * 2, RELOGIN_MAX_MS)
+                }
+            }
+        }
+        std.sys.SignalWatcher.close(move interrupts) catch {
+            std.sys.IoError { .. } => lite.complain("[lite-runner] could not stop watching for Ctrl-C")
+        }
+        match move result {
+            .Ok(code) => code,
+            .Err(err) => fail err,
+        }
+    }
+
+/// Whether Ctrl-C comes within `ms` milliseconds.
+priv fn stopped_within(ms: i64, interrupts: std.sys.SignalWatcher) -> bool needs { std.sys.Clock, std.sys.Signals } {
+    let end = (std.sys.Clock.now() / 1_000_000).to_i64() + ms
+    while (std.sys.Clock.now() / 1_000_000).to_i64() < end {
+        if (try std.sys.Signals.try_recv(interrupts)) is .Ok(.Some(_)) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+/// Where a session reports to, and how it plays.
+priv struct Place {
+    gateway: str
+    direct: bool
+    fast: bool
+}
+
+/// Plays one session from its login to its end, and returns the exit code.
+priv fn one_session(move started: lite.Started, options: lite.SessionOptions, place: Place, interrupts: std.sys.SignalWatcher) -> u8
+    needs { lite.Link, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { lite.SessionError } {
+        lite.say("[lite-runner] '${options.username}' logged into ${options.host}")
+        if place.fast { lite.say("[lite-runner] in-process KBD op2 enabled") }
+        let link = bridge.Gateway.new()
         let incoming = std.sync.Channel.unbounded<FromGateway>()
         let outgoing = std.sync.Channel.unbounded<str>()
         let code: Result<u8, std.sys.IoError> = .Ok(1)
         scope {
-            let talker = fork { keep_connected(gateway, direct, incoming, outgoing) }
+            let talker = fork { keep_connected(place.gateway, place.direct, incoming, outgoing) }
             lite.Started.run(move started, { mut session, g =>
-                if fast { session.client.fast_kbd = .Some(lite.FastKbd.new()) }
+                if place.fast { session.client.fast_kbd = .Some(lite.FastKbd.new()) }
                 code = try play(mut session, g, mut link, options.password, interrupts, incoming, outgoing)
             })
             talker.cancel()
-        }
-        std.sys.SignalWatcher.close(move interrupts) catch {
-            std.sys.IoError { .. } => lite.complain("[lite-runner] could not stop watching for Ctrl-C")
         }
         std.sync.Channel.release(move incoming)
         std.sync.Channel.release(move outgoing)
