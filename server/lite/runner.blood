@@ -56,8 +56,9 @@ priv fn run(name: str, stay: bool) -> u8
             direct: std.sys.Env.var("GATEWAY_DIRECT") != .Some("false"),
             fast: mode.trim() == lite.FAST_KBD_MODE,
         }
-        // A first login that fails is for the user to look at, `--stay` or not.
-        let started = lite.start_session(options)?
+        // Turns spread the logins out already.
+        if stay { options.machine.login_jitter_ms = .Some(0.0) }
+        let started = first_login(options, stay)?
         // Threads take over which signals are watched when they start, so this comes before them.
         let watching = try std.sys.Signals.open([.Int])
         let interrupts = match move watching {
@@ -72,7 +73,7 @@ priv fn run(name: str, stay: bool) -> u8
         while stay && result is .Ok(1) {
             let pause = wait + lite.login_jitter_ms(wait.to_f64(), lite.random_fraction()).to_i64()
             lite.say("[lite-runner] Logging in again in ${pause / 1000}s")
-            if stopped_within(pause, interrupts) {
+            if stopped_within(pause, interrupts) || stopped_before_turn(options, interrupts) {
                 result = .Ok(0)
                 break
             }
@@ -83,8 +84,8 @@ priv fn run(name: str, stay: bool) -> u8
                 }
                 .Err(err) => {
                     lite.complain("[lite-runner] ${err.text()}")
+                    if is_too_many(err) { lite.turn_refused(options) } else { wait = std.num.min(wait * 2, RELOGIN_MAX_MS) }
                     if err is .Outdated { .. } { result = .Err(err) }
-                    wait = std.num.min(wait * 2, RELOGIN_MAX_MS)
                 }
             }
         }
@@ -96,6 +97,52 @@ priv fn run(name: str, stay: bool) -> u8
             .Err(err) => fail err,
         }
     }
+
+priv fn is_too_many(err: lite.SessionError) -> bool { err is .Refused { code, .. } && code == lite.REFUSED_TOO_MANY }
+
+/// The first login. One that fails is for the user to look at, `--stay` or not, unless there were only
+/// too many of them.
+priv fn first_login(options: lite.SessionOptions, stay: bool) -> lite.Started
+    needs { lite.Link, lite.GameFiles, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { lite.SessionError } {
+        if !stay { return lite.start_session(options)? }
+        loop {
+            let told = false
+            loop {
+                let wait = lite.take_turn(options)
+                if wait == 0 { break }
+                if !told { lite.say(waiting(wait)) }
+                told = true
+                std.sys.Clock.sleep(std.time.millis(nap(wait)))
+            }
+            match move try lite.start_session(options) {
+                .Ok(started) => return move started,
+                .Err(err) => {
+                    if !is_too_many(err) { fail err }
+                    lite.complain("[lite-runner] ${err.text()}")
+                    lite.turn_refused(options)
+                }
+            }
+        }
+    }
+
+/// Waits for this client's turn to log in, and returns whether Ctrl-C came first.
+priv fn stopped_before_turn(options: lite.SessionOptions, interrupts: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+        let told = false
+        loop {
+            let wait = lite.take_turn(options)
+            if wait == 0 { return false }
+            if !told { lite.say(waiting(wait)) }
+            told = true
+            if stopped_within(nap(wait), interrupts) { return true }
+        }
+    }
+
+priv fn waiting(ms: i64) -> str { "[lite-runner] Waiting for a turn to log in, ${ms / 1000 + 1}s or more" }
+
+/// How long to sleep before asking for a turn again. The random part keeps the clients of a machine
+/// from all asking at once.
+priv fn nap(wait: i64) -> i64 needs { std.sys.Random } { wait + (lite.random_fraction() * 1_000.0).to_i64() }
 
 /// Whether Ctrl-C comes within `ms` milliseconds.
 priv fn stopped_within(ms: i64, interrupts: std.sys.SignalWatcher) -> bool needs { std.sys.Clock, std.sys.Signals } {

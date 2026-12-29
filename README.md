@@ -151,7 +151,9 @@ blood build lite.runner.main -o lite-runner
 ./lite-runner {username}
 ```
 The client ends when it loses the game, as when the server restarts. With `./lite-runner {username} --stay`
-it logs in again by itself until you stop it. A script goes on after such a break if its `RunOptions` have
+it logs in again by itself until you stop it. The clients of one machine then also take turns to log in, 4 at
+a time, because a server refuses an address that logs in too often: 50 bots take about 5 minutes to get in,
+after a restart of the server too. A script goes on after such a break if its `RunOptions` have
 `on_disconnect: .Ignore`.
 
 ## Agent API and knowledge

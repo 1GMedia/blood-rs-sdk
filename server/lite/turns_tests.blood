@@ -1,0 +1,66 @@
+namespace lite
+
+/// What a production server does with tries at these times: true for each that it takes.
+priv fn answers(tries: [i64]) -> Vec<bool> {
+    let taken: Vec<bool> = []
+    let (last, device, address): (i64, i64, i64) = (0, 0, 0)
+    for at in tries {
+        device = if at - last < 15_000 { device + 1 } else { 1 }
+        address = if at - last < 60_000 { address + 1 } else { 1 }
+        last = at
+        taken.push(device < 5 && address < 30)
+    }
+    taken
+}
+
+test "a hundred logins by turns stay within the server's limits" {
+    let t = Turns {}
+    let tries: Vec<i64> = []
+    let now: i64 = 1_000_000
+    for i in 0..100i64 {
+        now = std.num.max(now + 5, t.next() + i % 3)
+        t.take(now)
+        tries.push(now)
+    }
+    assert answers(tries).all({ ok => ok })
+    // Without turns the server takes only the first few.
+    assert answers([1_000_000 + i * 5_000 for i in 0..100i64]).filter({ ok => ok }).len() == 4
+    assert now - 1_000_000 < 11 * 60_000
+}
+
+test "after a refusal everyone waits until the server has forgotten" {
+    let t = Turns {}
+    t.take(500_000)
+    assert t.next() <= 500_000
+    t.refuse(510_000)
+    assert t.next() == 576_000
+    t.take(576_000)
+    assert t.group == 1 && t.window == 1 && t.refused == 510_000
+}
+
+test "the shared file reads back, and nonsense counts as no logins" {
+    let t = Turns { last: 1_798_505_567_472, group: 3, window: 17, refused: 5 }
+    assert Turns.parse(t.text()) == t
+    for text in ["", "abc", "1 2 3", "1 2 3 4 5"] { assert Turns.parse(text) == Turns {} }
+}
+
+test "only a server elsewhere, or one that refused, makes clients take turns" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("turns")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.sleep(std.time.millis(10_000_000))
+            let machine = Machine { cache_dir: "${temp.path()}/new" }
+            let far = SessionOptions { host: "example.org", username: "a", password: "b", machine }
+            let near = SessionOptions { host: "localhost:8888", ..far.clone() }
+            for _ in 0..4 { assert take_turn(far) == 0 }
+            assert take_turn(far) > 19_000
+            for _ in 0..40 { assert take_turn(near) == 0 }
+            turn_refused(near)
+            assert take_turn(near) > 65_000
+            std.sys.Clock.sleep(std.time.millis(67_000))
+            for _ in 0..4 { assert take_turn(near) == 0 }
+            assert take_turn(near) > 19_000 && take_turn(far) == 0
+        }
+    }
+}

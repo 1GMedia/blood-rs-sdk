@@ -1,0 +1,97 @@
+/// Logins by turns. A production server refuses an address that logs in too often, and each refused
+/// try makes it wait longer. Clients of one machine that log in on their own accord would so keep
+/// each other out for good after a restart of the server. They share a file instead, one per server.
+namespace lite
+
+/// By default a server takes 4 tries of one machine until 15 seconds pass without any, and 29 of one
+/// address until 60 seconds do. Tries arrive a little later than they are sent, so both waits here
+/// are longer.
+priv const GROUP: i64 = 4
+priv const GROUP_WAIT_MS: i64 = 20_000
+priv const WINDOW: i64 = 28
+priv const WINDOW_WAIT_MS: i64 = 66_000
+
+/// How long a server on this machine counts as one with limits after it refused someone.
+priv const STRICT_MS: i64 = 3_600_000
+
+/// The answer of a server that had too many logins.
+pub const REFUSED_TOO_MANY: i32 = 16
+
+/// The logins of this machine at one server, in milliseconds since 1970.
+@derive(Copy, std.Eq, std.Show)
+pub struct Turns {
+    /// The newest login.
+    pub last: i64 = 0
+    /// The logins since the last long enough wait of either kind.
+    pub group: i64 = 0
+    pub window: i64 = 0
+    /// When the server last refused one for being too many.
+    pub refused: i64 = 0
+}
+
+/// When the next login may happen.
+pub fn Turns.next(t: Turns) -> i64 {
+    if t.window >= WINDOW { t.last + WINDOW_WAIT_MS } else if t.group >= GROUP { t.last + GROUP_WAIT_MS } else { t.last }
+}
+
+/// Counts a login at `now`.
+pub fn Turns.take(mut t: Turns, now: i64) {
+    let quiet = now - t.last
+    t.group = if quiet >= GROUP_WAIT_MS { 1 } else { t.group + 1 }
+    t.window = if quiet >= WINDOW_WAIT_MS { 1 } else { t.window + 1 }
+    t.last = now
+}
+
+/// Makes everyone wait until the server has forgotten the logins so far.
+pub fn Turns.refuse(mut t: Turns, now: i64) { t = Turns { last: now, group: GROUP, window: WINDOW, refused: now } }
+
+/// What the file holds. Anything unreadable counts as no logins yet.
+pub fn Turns.parse(text: str) -> Turns {
+    let n = [std.num.parse_i64(w) ?? 0 for w in text.trim().split(" ")]
+    if n.len() != 4 { return Turns {} }
+    Turns { last: n[0], group: n[1], window: n[2], refused: n[3] }
+}
+
+pub fn Turns.text(t: Turns) -> str { "${t.last} ${t.group} ${t.window} ${t.refused}\n" }
+
+/// Takes a turn to log in if there is one now, or tells how many milliseconds to wait before asking
+/// again. A server on this machine has no limits until it refuses someone.
+pub fn take_turn(o: SessionOptions) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let wait: i64 = 0
+    let local = is_local(o.host)
+    with_turns(o, { mut t, now =>
+        // A clock that was set back must not keep anyone waiting.
+        if t.last > now { t = Turns {} }
+        let strict = !local || now - t.refused < STRICT_MS
+        wait = if strict { std.num.max(t.next() - now, 0i64) } else { 0 }
+        if wait == 0 { t.take(now) }
+    })
+    wait
+}
+
+/// Tells the other clients that the server refused one for too many logins.
+pub fn turn_refused(o: SessionOptions) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } { with_turns(o, { mut t, now => t.refuse(now) }) }
+
+/// Lets `f` change the shared state. If that fails the client goes ahead on its own.
+priv fn with_turns(o: SessionOptions, f: |mut Turns, i64| -> ()) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    open_and_change(o, f) catch { err => complain("[lite] ${o.username} can't take turns with this machine's other clients: $err") }
+}
+
+priv fn open_and_change(o: SessionOptions, f: |mut Turns, i64| -> ()) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(o.machine.cache_dir)?
+    let fd = std.sys.Fs.open("${o.machine.cache_dir}/logins-${o.host.replace(":", "-").replace("/", "-")}", .ReadWriteCreate)?
+    let changed = try change(fd, f)
+    std.sys.Fs.close(move fd)?
+    changed?
+}
+
+priv fn change(fd: std.os.Fd, f: |mut Turns, i64| -> ()) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Closing the file gives the lock back.
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let held = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 200, mut held)?
+    let t = Turns.parse(std.text.from_utf8_lossy(held))
+    f(mut t, std.sys.Clock.wall().ns / 1_000_000)
+    std.sys.Fs.truncate(fd, 0)?
+    let _ = std.sys.Fs.write_at(fd, 0, std.bytes.of_str(t.text()).view_of())?
+}
