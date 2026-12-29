@@ -312,6 +312,12 @@ test "errors point at the lines of the code as it was sent" {
     assert !shown.contains("Hint")
 }
 
+test "code is built with the version of Blood that the repository names" {
+    let text = pinned_workspace("Workspace {\n    members: [\"sdk\"]\n    toolchain: \"1.2.3\"\n}\n")
+    assert text.contains("\n    ]\n    toolchain: \"1.2.3\"\n}")
+    assert pinned_workspace("Workspace {}") == WORKSPACE
+}
+
 test "the code starts on the line that errors are counted from" {
     assert std.text.split(BEFORE_CODE, "\n").len() == CODE_LINE
     assert BEFORE_CODE.ends_with("\n")
@@ -386,11 +392,13 @@ test "a workspace holds the code, and a program's folder without its tests" {
         let shop = Workshop { root: "$base/repo", folder: "$base/shop", workspace: "$base/build", compiler: "blood" }
         for part in PARTS { std.sys.Fs.make_dir_all("${shop.root}/$part")? }
         std.sys.Fs.write("${shop.root}/package.lock", std.bytes.of_str("Lock {}\n"))?
+        std.sys.Fs.write("${shop.root}/workspace.blood", std.bytes.of_str("Workspace {\n    toolchain: \"1.2.3\"\n}\n"))?
         std.sys.Fs.write("${shop.root}/sdk/bot.blood", std.bytes.of_str("namespace sdk\n"))?
         std.sys.Fs.write("${shop.root}/sdk/bot_tests.blood", std.bytes.of_str("namespace sdk\n"))?
 
         assert shop.lay_out(.Code { text: "log(1)" })? == "job.main"
         let place = shop.workspace.clone()
+        assert std.sys.Fs.read_text("$place/workspace.blood")?.contains("toolchain: \"1.2.3\"")
         let code = std.sys.Fs.read_text("$place/job/code.blood")?
         assert code.contains("\nlog(1)\n")
         assert std.sys.Fs.exists("$place/sdk/bot.blood")? && !std.sys.Fs.exists("$place/sdk/bot_tests.blood")?

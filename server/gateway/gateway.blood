@@ -363,7 +363,7 @@ priv fn Gateway.can_send(mut g: Gateway, id: u64) -> bool {
 pub fn Gateway.send_plain(mut g: Gateway, id: u64, text: str) {
     if !g.can_send(id) { return }
     let .Some(s) = g.slot(id) else { return }
-    g.push_frame(s, text_frame(text, g.links[s].packs))
+    g.push_frame(s, wsdeflate.text_frame(text, g.links[s].packs))
 }
 
 priv fn Gateway.send_error(mut g: Gateway, id: u64, kind: str, error: str) {
@@ -376,7 +376,7 @@ pub fn Gateway.send_bot(mut g: Gateway, bot: u64, message: sdk.SyncToBotMessage)
     let .Some(s) = g.slot(id) else { return }
     let text = std.json.encode(message)
     g.traffic.record(.BotOut, g.bots[bot].name, "", g.links[s].label, text.len())
-    g.push_frame(s, text_frame(text, g.links[s].packs))
+    g.push_frame(s, wsdeflate.text_frame(text, g.links[s].packs))
 }
 
 priv fn Gateway.send_sdk(mut g: Gateway, id: u64, message: sdk.SyncToSdkMessage) {
@@ -403,10 +403,10 @@ priv fn Gateway.send_text(mut g: Gateway, id: u64, text: str, mut plain: Option<
     let .Some(session) = g.sdks.get_view(id) else { return }
     g.traffic.record(.SdkOut, session.bot, mode_name(session.mode), g.links[s].label, text.len())
     if g.links[s].packs {
-        if packed.is_none() { packed = .Some(text_frame(text, true)) }
+        if packed.is_none() { packed = .Some(wsdeflate.text_frame(text, true)) }
         if packed is .Some(frame) { g.push_frame(s, frame) }
     } else {
-        if plain.is_none() { plain = .Some(text_frame(text, false)) }
+        if plain.is_none() { plain = .Some(wsdeflate.text_frame(text, false)) }
         if plain is .Some(frame) { g.push_frame(s, frame) }
     }
 }

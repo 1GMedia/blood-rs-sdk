@@ -101,7 +101,7 @@ sockets, storage and sound. It holds no game logic. The game's own content in `s
 
 ## Getting Started:
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.23, the version that `workspace.blood` names. There is nothing else to install.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26, the version that `workspace.blood` names. There is nothing else to install. If you have another version, add this one with `blood toolchain install 0.0.26`. `blood` then uses it in this repository by itself.
 
 ```sh
 git clone https://git.cafe/rs-sdk/blood-rs-sdk

@@ -140,22 +140,19 @@ priv fn answer_client(office: Office, inbox: std.sync.Channel<Inbound>, jobs: st
     let line = std.bytes.Bytes.new()
     let open: Vec<OpenCall> = []
     loop {
-        let item = match inbox.recv_timeout(SIGNAL_LOOK_NS) {
-            .Ok(item) => item,
+        match move inbox.recv_timeout(SIGNAL_LOOK_NS) {
             .Err(.Timeout) => {
                 let asked: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(signals)
                 if (asked ?? .None) is .Some(_) { return }
                 continue
             }
             .Err(.Closed) => return,
-        }
-        match move item {
-            .Quit => return,
-            .Answer { call, reply } => {
+            .Ok(.Quit) => return,
+            .Ok(.Answer { call, reply }) => {
                 open.retain({ o => o.call != call })
                 let _ = session.reply_tool(call, reply.clone())
             }
-            .Bytes(chunk) => {
+            .Ok(.Bytes(chunk)) => {
                 let from: u64 = 0
                 loop {
                     match framer.feed(chunk[from..chunk.len()], mut line) {

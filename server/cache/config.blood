@@ -62,7 +62,7 @@ priv fn read_codes<T: Config>(mut c: T, id: i32, mut dat: rsio.Packet) fails { C
 }
 
 /// Reads a count and that many records.
-pub fn parse_configs<T: Config>(move dat: rsio.Packet) -> Configs<T> fails { CacheError } {
+pub fn parse_configs<T: Config + std.Storable>(move dat: rsio.Packet) -> Configs<T> fails { CacheError } {
     let out = Configs.new<T>()
     for id in 0..dat.g2() {
         let c: T = Config.blank(id)
@@ -75,7 +75,7 @@ pub fn parse_configs<T: Config>(move dat: rsio.Packet) -> Configs<T> fails { Cac
 
 /// Reads records whose fields are split between a server file and the client's copy of the same
 /// records. The server file's count decides how many there are.
-pub fn parse_split_configs<T: Config>(move server: rsio.Packet, move client: rsio.Packet) -> Configs<T> fails { CacheError } {
+pub fn parse_split_configs<T: Config + std.Storable>(move server: rsio.Packet, move client: rsio.Packet) -> Configs<T> fails { CacheError } {
     let out = Configs.new<T>()
     let _ = client.g2()
     for id in 0..server.g2() {
@@ -89,7 +89,7 @@ pub fn parse_split_configs<T: Config>(move server: rsio.Packet, move client: rsi
 }
 
 /// Reads the records in `dir/server`. A missing file gives none.
-pub fn load_configs<T: Config>(dir: str) -> Configs<T> needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+pub fn load_configs<T: Config + std.Storable>(dir: str) -> Configs<T> needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
     let kind = blank_kind<T>()
     let path = "$dir/server/$kind.dat"
     if !std.sys.Fs.exists(path)? { return Configs.new<T>() }
@@ -98,7 +98,7 @@ pub fn load_configs<T: Config>(dir: str) -> Configs<T> needs { std.sys.Fs } fail
 
 /// Reads the records in `dir/server` together with their client halves in `jag`, the client's
 /// `config` archive. A missing server file gives none.
-pub fn load_split_configs<T: Config>(dir: str, jag: rsio.Jagfile) -> Configs<T> needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
+pub fn load_split_configs<T: Config + std.Storable>(dir: str, jag: rsio.Jagfile) -> Configs<T> needs { std.sys.Fs } fails { std.sys.IoError, CacheError } {
     let kind = blank_kind<T>()
     let path = "$dir/server/$kind.dat"
     if !std.sys.Fs.exists(path)? { return Configs.new<T>() }

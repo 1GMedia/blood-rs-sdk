@@ -7,7 +7,7 @@ An SDK for writing automation scripts in [Blood](https://github.com/anomalyco/bl
 By default you can build bots by only writing scripts that use the package `sdk`, without modifying the server or client code, 
 but if you want to develop deeper changes to the stack or host your own server, all the source code is included in this repo to do so.
 
-You need Blood 0.0.23, the version `workspace.blood` names, and nothing else. The Java client is the exception: it is
+You need Blood 0.0.26, the version `workspace.blood` names, and nothing else. The Java client is the exception: it is
 cloned and built with Gradle, which needs a JDK. After cloning, run `blood pkg fetch` once in the repository. It
 downloads the Blood packages that `package.lock` names, and nothing builds without them.
 

@@ -6,7 +6,7 @@ MCP (Model Context Protocol) server for controlling RS-Agent bots. Supports mult
 
 Claude Code auto-discovers the MCP server via `.mcp.json`. Just:
 
-1. **Install [Blood](https://github.com/anomalyco/blood)** 0.0.23, so that `blood` is on your `PATH`.
+1. **Install [Blood](https://github.com/anomalyco/blood)** 0.0.26, so that `blood` is on your `PATH`.
 
 2. **Prepare the server, from the project root:**
 

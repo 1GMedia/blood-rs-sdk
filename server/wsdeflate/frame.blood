@@ -1,0 +1,27 @@
+namespace wsdeflate
+
+/// Appends an unmasked frame, as a server sends them. `first` is its first byte: the flags and the opcode.
+pub fn put_frame(mut out: std.bytes.Bytes, first: u8, payload: [u8]) {
+    out.push_byte(first)
+    let n = payload.len()
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u32_be(0)
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_bytes(payload)
+}
+
+/// A text message as the bytes of a frame, plain or compressed. A connection gets all its messages one
+/// way: WebKit drops one that mixes them.
+pub fn text_frame(text: str, packed: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let payload: [u8] = text
+    if packed { put_frame(mut out, 0xc1, pack(payload)) } else { put_frame(mut out, 0x81, payload) }
+    out
+}

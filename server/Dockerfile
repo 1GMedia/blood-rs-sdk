@@ -2,7 +2,7 @@
 
 # The program that runs the game world.
 ARG WORLD=app.game.main
-ARG BLOOD_VERSION=0.0.23
+ARG BLOOD_VERSION=0.0.26
 
 # === BUILD ===
 

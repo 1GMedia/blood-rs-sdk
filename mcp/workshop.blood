@@ -75,12 +75,28 @@ pub fn Workshop.open(root: str, workspace: str) -> Workshop needs { std.sys.Env,
         _ => (),
     }
     std.sys.Fs.create_dir_mode(folder, 0o700) catch { err => fail Trouble { kind: .Exception, message: "$folder: $err" } }
-    let environment: Vec<(str, str)> = []
-    for e in std.sys.Env.vars_bytes() {
-        environment.push((std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of())))
-    }
     let place = if workspace.is_empty() { "$folder/workspace" } else { workspace.clone() }
-    Workshop { root: root.clone(), folder, workspace: place, compiler: find_compiler(), environment }
+    Workshop { root: root.clone(), folder, workspace: place, compiler: find_compiler(), environment: inherited_environment() }
+}
+
+/// This program's environment without the mark that `blood` leaves on what it starts. With it, the
+/// compiler would not change to the version that the workspace names.
+priv fn inherited_environment() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(e.key.view_of())
+        if name != "BLOOD_TOOLCHAIN_ACTIVE" { out.push((name, std.text.from_utf8_lossy(e.value.view_of()))) }
+    }
+    out
+}
+
+/// The compiler with `args`, to run in the workspace.
+pub fn Workshop.command(w: Workshop, args: Vec<str>) -> std.sys.Command {
+    let out = std.sys.command(w.compiler)
+    out.args = args.clone()
+    out.cwd = w.workspace.clone()
+    out.env = .Some(["${v.0}=${v.1}" for v in w.environment])
+    out
 }
 
 pub fn Workshop.close(w: Workshop) needs { std.sys.Fs, std.sys.Stdio } {
@@ -117,7 +133,7 @@ pub fn Workshop.lay_out(w: Workshop, source: Source) -> str needs { std.sys.Fs }
     let place = w.workspace.clone()
     let main = try {
         for part in PARTS { copy_sources("${w.root}/$part", "$place/$part")? }
-        put_file("$place/workspace.blood", WORKSPACE)?
+        put_file("$place/workspace.blood", pinned_workspace(std.sys.Fs.read_text("${w.root}/workspace.blood")?))?
         put_file("$place/package.lock", cut_lock(std.sys.Fs.read_text("${w.root}/package.lock")?))?
         clear_folder("$place/job")?
         match source {
@@ -243,10 +259,22 @@ priv const WORKSPACE: str = """
     }
     """
 
+/// `WORKSPACE` with the version of Blood that the repository names, given the text of its
+/// `workspace.blood`. Without one, the build would use whichever version is this computer's default.
+priv fn pinned_workspace(repository: str) -> str {
+    for line in repository.lines() {
+        if line.trim().starts_with("toolchain:") { return WORKSPACE.replace("    ]\n}", "    ]\n    ${line.trim()}\n}") }
+    }
+    WORKSPACE
+}
+
 priv const JOB: str = """
     Package {
         name: "job"
-        deps: [Dep { name: "sdk", caps: [.Net, .Clock, .Env, .Fs, .Stdio, .Random, .Process, .Scheduler] }]
+        deps: [
+            Dep { name: "sdk", caps: [.Net, .Clock, .Env, .Fs, .Stdio, .Random, .Process, .Scheduler] }
+            Dep { name: "sdk.wire" }
+        ]
         caps: [.Net, .Clock, .Env, .Fs, .Stdio, .Random, .Process, .Scheduler, .Tty]
     }
     """

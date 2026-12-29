@@ -140,9 +140,9 @@ priv fn is_close_code(code: u16) -> bool {
 priv fn put_message(p: WsPeer, mut out: std.bytes.Bytes, is_text: bool, payload: [u8], compress: bool) {
     let opcode: u8 = if is_text { 1 } else { 2 }
     if compress && p.deflate {
-        put_frame(mut out, 0xc0 | opcode, wsdeflate.pack(payload))
+        wsdeflate.put_frame(mut out, 0xc0 | opcode, wsdeflate.pack(payload))
     } else {
-        put_frame(mut out, 0x80 | opcode, payload)
+        wsdeflate.put_frame(mut out, 0x80 | opcode, payload)
     }
 }
 
@@ -151,23 +151,7 @@ priv fn put_close(mut out: std.bytes.Bytes, code: u16, reason: str) {
     let bytes: [u8] = reason
     // A longer reason would not fit in a control frame.
     if bytes.len() <= 123 { body.push_bytes(bytes) }
-    put_frame(mut out, 0x88, body)
-}
-
-priv fn put_frame(mut out: std.bytes.Bytes, first: u8, payload: [u8]) {
-    out.push_byte(first)
-    let n = payload.len()
-    if n < 126 {
-        out.push_byte(n.to_u8())
-    } else if n < 65536 {
-        out.push_byte(126)
-        out.push_u16_be(n.to_u16())
-    } else {
-        out.push_byte(127)
-        out.push_u32_be(0)
-        out.push_u32_be(n.to_u32())
-    }
-    out.push_bytes(payload)
+    wsdeflate.put_frame(mut out, 0x88, body)
 }
 
 /// Whether the client's `Sec-WebSocket-Extensions` offers compression on terms we can keep.

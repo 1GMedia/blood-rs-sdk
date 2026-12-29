@@ -5,7 +5,7 @@
 > [!NOTE]
 > Learn about our history and ethos on our forum: https://lostcity.rs/t/faq-what-is-lost-city/16
 
-The game client, compiled to WebAssembly. It needs [Blood](https://github.com/anomalyco/blood) 0.0.23.
+The game client, compiled to WebAssembly. It needs [Blood](https://github.com/anomalyco/blood) 0.0.26.
 
 ## Building
 

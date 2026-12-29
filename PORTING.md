@@ -1,7 +1,7 @@
 # Porting to Blood
 
 Every program of RS-SDK was written in TypeScript or JavaScript, and is now written in
-[Blood](https://github.com/anomalyco/blood) 0.0.23. This file says what replaced what, what is gone, and where the
+[Blood](https://github.com/anomalyco/blood) 0.0.26. This file says what replaced what, what is gone, and where the
 programs behave differently on purpose. "The original" is the source in the commit `d2bdcffea`, the last one before
 the port, and names of files that end in `.ts` are its files.
 

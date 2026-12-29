@@ -156,9 +156,7 @@ priv fn compile_now(desk: Desk, shop: Workshop, id: u64, bot: str, source: Sourc
     let first = build_program(desk, shop, id, main, place, source)
     if !(first is .Some(.Refused(t)) && t.message.contains("blood pkg fetch")) { return first }
     // The compiler has never fetched these packages on this machine.
-    let fetch = std.sys.command(shop.compiler)
-    fetch.args = ["pkg", "fetch"]
-    fetch.cwd = shop.workspace.clone()
+    let fetch = shop.command(["pkg", "fetch"])
     let console = Console { first_most: 60, last_most: 0 }
     match run_command(desk, id, fetch, BUILD_LIMIT_MS, mut console) {
         .Stopped(reason) => .Some(.Stopped(reason.clone())),
@@ -169,9 +167,7 @@ priv fn compile_now(desk: Desk, shop: Workshop, id: u64, bot: str, source: Sourc
 
 /// Runs the compiler once.
 priv fn build_program(desk: Desk, shop: Workshop, id: u64, main: str, place: str, source: Source) -> Option<CompileEnd> needs { sdk.Link, std.sys.Process } {
-    let build = std.sys.command(shop.compiler)
-    build.args = ["--db", shop.store(), "build", "--dev", main.clone(), "-o", "$place/program"]
-    build.cwd = shop.workspace.clone()
+    let build = shop.command(["--db", shop.store(), "build", "--dev", main.clone(), "-o", "$place/program"])
     let console = Console { first_most: 60, last_most: 0 }
     let end = run_command(desk, id, build, BUILD_LIMIT_MS, mut console)
     if end is .Stopped(reason) { return .Some(.Stopped(reason.clone())) }

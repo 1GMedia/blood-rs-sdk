@@ -20,7 +20,7 @@ The upstream project organizes historical versions into branches. This engine an
 
 ### Manual Setup
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.23. This repository has the engine and the content that belong together, in `server/engine` and `server/content`:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.26. This repository has the engine and the content that belong together, in `server/engine` and `server/content`:
 
 ```sh
 git clone https://git.cafe/rs-sdk/blood-rs-sdk
@@ -46,7 +46,7 @@ Be aware it may have compatibility issues (that are addressed in the Client-Java
 
 ## Dependencies
 
-- [Blood 0.0.23](https://github.com/anomalyco/blood)
+- [Blood 0.0.26](https://github.com/anomalyco/blood)
 
 > [!TIP]
 > If you're using VS Code (recommended), [we have an extension to install on the marketplace.](https://marketplace.visualstudio.com/items?itemName=2004scape.runescriptlanguage)

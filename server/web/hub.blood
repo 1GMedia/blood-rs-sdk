@@ -262,7 +262,7 @@ priv fn on_message(mut h: Hub, id: u64, m: WsMessage) needs { std.sys.Net, std.s
     match m {
         .Ping(payload) => {
             let pong = std.bytes.Bytes.new()
-            put_frame(mut pong, 0x8a, payload)
+            wsdeflate.put_frame(mut pong, 0x8a, payload)
             if !closing { queue(mut h, id, pong.view_of()) }
             return
         }
@@ -273,7 +273,7 @@ priv fn on_message(mut h: Hub, id: u64, m: WsMessage) needs { std.sys.Net, std.s
                 return
             }
             let frame = std.bytes.Bytes.new()
-            if code == 1005 { put_frame(mut frame, 0x88, []) } else { put_close(mut frame, code, reason) }
+            if code == 1005 { wsdeflate.put_frame(mut frame, 0x88, []) } else { put_close(mut frame, code, reason) }
             let _ = h.links.modify(id) { mut link =>
                 link.closing = true
                 link.finish = true
@@ -567,7 +567,7 @@ priv fn run_timers(mut h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random
     for id in pings {
         let _ = h.links.modify(id) { mut l => l.pinged = true }
         let ping = std.bytes.Bytes.new()
-        put_frame(mut ping, 0x89, [])
+        wsdeflate.put_frame(mut ping, 0x89, [])
         queue(mut h, id, ping.view_of())
     }
     for id in closes { say_goodbye(mut h, id, 1000, "") }

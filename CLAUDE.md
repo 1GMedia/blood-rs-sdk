@@ -5,7 +5,7 @@ It is strongly recommended to get started and make the first step towards your g
 
 ## First Time Setup
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.23 (`blood --version`). There is nothing else to install. Run `blood pkg fetch` once after cloning. Run the commands below from the repo root.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26 (`blood --version`). There is nothing else to install. Run `blood pkg fetch` once after cloning. Run the commands below from the repo root.
 
 **Create a new bot using the setup script:**
 

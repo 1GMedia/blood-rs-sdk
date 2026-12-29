@@ -54,9 +54,7 @@ priv fn check_samples(shop: Workshop) -> (u64, str) needs { std.sys.Fs, std.sys.
             std.sys.Fs.write("$place/job/$name.blood", std.bytes.of_str(sample_file(sample, name)))?
         }
     }
-    let check = std.sys.command(shop.compiler)
-    check.args = ["--db", shop.store(), "check", "job"]
-    check.cwd = place
+    let check = shop.command(["--db", shop.store(), "check", "job"])
     let errors: str = try { let _ = std.sys.Process.run(check)?; "" } catch {
         std.sys.Nonzero { output } => "${std.text.from_utf8_lossy(output.stdout)}${std.text.from_utf8_lossy(output.stderr)}",
         std.sys.IoError { kind, .. } => "could not start ${shop.compiler}: $kind",
@@ -69,7 +67,7 @@ priv fn check_samples(shop: Workshop) -> (u64, str) needs { std.sys.Fs, std.sys.
 test "the code samples in the docs compile" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let folder = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/rs-docs-test-${std.os.current_pid()}"
-        let shop = Workshop { root: ".", folder, workspace: "$folder/workspace", compiler: find_compiler() }
+        let shop = Workshop { root: ".", folder, workspace: "$folder/workspace", compiler: find_compiler(), environment: inherited_environment() }
         let (count, errors): (u64, str) = check_samples(shop) catch {
             Trouble { message, .. } => (0u64, message)
             std.sys.IoError { kind, path } => (0u64, "$path: $kind")
