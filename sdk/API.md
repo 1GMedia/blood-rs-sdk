@@ -734,6 +734,7 @@ trait Named {
 | `bot.wait_for_ready(timeout_ms: u64 = 15_000) -> bool` | Waits until the character is in the game with something around it. |
 | `bot.wait_for_connection(timeout_ms: u64 = 60_000) -> bool` | Waits for a lost connection to come back. False if it didn't in time. |
 | `bot.send_action(action: Action) -> ActionResult` | Sends one action and waits for the game client to carry it out. A dropped action comes back as a failed result, so a script can try again. It fails only without a connection. |
+| `bot.send_together(actions: Vec<Action>) -> Vec<ActionResult>` | Sends several actions at once and waits until the game client has carried out all of them, which is much quicker than one after another. The results come in the same order. The game server takes in only the first few clicks of a tick, five in the original game, and drops the rest. |
 | `bot.screenshot(timeout_ms: u64 = 10_000) -> Result<str, str>` | A picture of the game as a `data:image/png;base64,` address, or why there is none. Only the browser client can make one. |
 | `bot.status() -> BotStatus` | Asks the gateway whether the bot is online and who controls it. Reads as offline if the gateway doesn't answer. |
 | `bot.launch_browser()` | Opens the game page in the person's web browser. |
@@ -1364,6 +1365,9 @@ struct BotEnv {
 | `sdk.WorldMap.of_bytes(d: [u8]) -> WorldMap fails { BadMap }` |  |
 | `world_map.is_known(level: i32, x: i32, z: i32) -> bool` | Whether the map knows the zone around a tile. |
 | `world_map.is_walkable(level: i32, x: i32, z: i32) -> bool` | Whether one can stand on the tile. |
+| `world_map.sees(level: i32, from: (i32, i32), to: (i32, i32)) -> bool` | Whether an arrow or a spell gets from one tile to another. A closed door stops it in the game, but counts as open here. |
+| `world_map.can_walk_straight(level: i32, from: (i32, i32), to: (i32, i32)) -> bool` | Whether one can walk straight from one tile to another. Closed doors count as open. |
+| `world_map.piece(level: i32, from: (i32, i32), to: (i32, i32)) -> routefinder.Collision` | A copy of a small part of the map, corners included, for a program that asks about the same place all the time. No walk and no sight leads out of it. |
 | `world_map.is_land(level: i32, x: i32, z: i32) -> bool` | Whether anything is known around the tile. If not, it is most likely sea. |
 | `world_map.door_at(level: i32, x: i32, z: i32) -> Option<Door>` |  |
 | `world_map.path(from: Waypoint, x: i32, z: i32, shut: [Door], max_corners: u64 = 500) -> Vec<Waypoint>` | The corners of the shortest walk, or of the walk that ends nearest if there is none. `shut` are doors to go around. |

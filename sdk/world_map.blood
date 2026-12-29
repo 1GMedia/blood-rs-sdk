@@ -130,6 +130,30 @@ pub fn WorldMap.is_walkable(m: WorldMap, level: i32, x: i32, z: i32) -> bool {
     !m.collision.is_flagged(x, z, level, routefinder.flag.WALK_BLOCKED)
 }
 
+/// Whether an arrow or a spell gets from one tile to another. A closed door stops it in the game, but
+/// counts as open here.
+pub fn WorldMap.sees(m: WorldMap, level: i32, from: (i32, i32), to: (i32, i32)) -> bool {
+    m.collision.has_sight(level, routefinder.Area { x: from.0, z: from.1 }, routefinder.Area { x: to.0, z: to.1 }, 0)
+}
+
+/// Whether one can walk straight from one tile to another. Closed doors count as open.
+pub fn WorldMap.can_walk_straight(m: WorldMap, level: i32, from: (i32, i32), to: (i32, i32)) -> bool {
+    m.collision.has_walk(level, routefinder.Area { x: from.0, z: from.1 }, routefinder.Area { x: to.0, z: to.1 }, 0)
+}
+
+/// A copy of a small part of the map, corners included, for a program that asks about the same place all the
+/// time. No walk and no sight leads out of it.
+pub fn WorldMap.piece(m: WorldMap, level: i32, from: (i32, i32), to: (i32, i32)) -> routefinder.Collision {
+    let part = routefinder.Collision.new()
+    for x in from.0..to.0 + 1 {
+        for z in from.1..to.1 + 1 {
+            if !part.is_allocated(x, z, level) { part.allocate(x, z, level) }
+            part.set(x, z, level, m.collision.get(x, z, level))
+        }
+    }
+    part
+}
+
 /// Whether anything is known around the tile. If not, it is most likely sea.
 pub fn WorldMap.is_land(m: WorldMap, level: i32, x: i32, z: i32) -> bool { m.land.contains(place(level, x & ~7, z & ~7)) }
 

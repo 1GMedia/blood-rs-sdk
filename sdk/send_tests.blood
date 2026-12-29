@@ -111,3 +111,19 @@ test "a button of an interface is found by its text or its place" {
         assert b.send_click_interface_option(0)?.reason == .Some("no_interface")
     }
 }
+
+test "actions sent together are answered each on its own" {
+    let ok = r#"{"type":"sdk_action_result","actionId":"$ID","result":{"success":true,"message":"dropped"}}"#
+    let no = r#"{"type":"sdk_action_result","actionId":"$ID","result":{"success":false,"message":"empty"}}"#
+    let rules: Vec<Rule> = [
+        login_with("{\"tick\":1}"),
+        Rule { on: "\"slot\":2", say: [no] },
+        Rule { on: "\"slot\":1", say: [ok] },
+    ]
+    provide { Link.Fake(rules, "") } {
+        let b = connect(quick())?
+        let results = b.send_together([.DropItem { slot: 1 }, .DropItem { slot: 2 }, .DropItem { slot: 3 }])?
+        assert [r.message.clone() for r in results] == ["dropped", "empty", "Action timed out"]
+        assert b.send_together([])?.is_empty()
+    }
+}

@@ -49,9 +49,8 @@ pub struct Bot {
     priv handshake_end: u64 = 0
     priv last_error: str = ""
     priv next_id: u64 = 0
-    /// The request being waited for, and its answer.
-    priv asked: str = ""
-    priv answer: Option<Answer> = .None
+    /// The requests being waited for.
+    priv asked: Vec<Request> = []
     /// When everything has to stop, as `Link.now`.
     priv time_limit: Option<u64> = .None
 }
@@ -63,6 +62,11 @@ pub struct ShutDoor {
     pub x: i32
     pub z: i32
     pub until: u64
+}
+
+priv struct Request {
+    id: str
+    answer: Option<Answer> = .None
 }
 
 priv enum Answer {
@@ -157,7 +161,7 @@ priv fn Bot.lost(mut b: Bot, why: str) needs { Link } {
     Link.close()
     b.authenticated = false
     if b.last_error.is_empty() || b.may_reconnect { b.last_error = why.clone() }
-    if !b.asked.is_empty() && b.answer is .None { b.answer = .Some(.Failed { why: "Connection closed" }) }
+    for q in mut b.asked { if q.answer is .None { q.answer = .Some(.Failed { why: "Connection closed" }) } }
     if b.connection is .Connecting && b.reconnect_attempt == 0 {
         // The first connection. `connect` reports it instead of trying again.
         b.connection = .Disconnected
@@ -284,18 +288,22 @@ priv fn Bot.take(mut b: Bot, text: str) -> Step needs { Link } {
         }
         "sdk_state" => return b.take_state(m),
         "sdk_action_result" => {
-            if !b.asked.is_empty() && m.action_id == .Some(b.asked.clone()) {
-                b.answer = .Some(try { Answer.Result(std.json.decode<ActionResult>(m.result)?) } catch {
-                    std.json.Bad { .. } => .Failed { why: "No result in action response" },
-                })
+            for q in mut b.asked {
+                if m.action_id == .Some(q.id.clone()) {
+                    q.answer = .Some(try { Answer.Result(std.json.decode<ActionResult>(m.result)?) } catch {
+                        std.json.Bad { .. } => .Failed { why: "No result in action response" },
+                    })
+                }
             }
         }
         "sdk_screenshot_response" => {
             // The gateway sends every session each picture, so an id of another session isn't ours.
-            let ours = b.asked.starts_with("ss-") && (m.screenshot_id ?? b.asked.clone()) == b.asked
-            match m.data_url {
-                .Some(picture) if ours => { b.answer = .Some(.Screenshot(picture)) }
-                _ => (),
+            for q in mut b.asked {
+                let ours = q.id.starts_with("ss-") && (m.screenshot_id ?? q.id.clone()) == q.id
+                match m.data_url {
+                    .Some(picture) if ours => { q.answer = .Some(.Screenshot(picture.clone())) }
+                    _ => (),
+                }
             }
         }
         "sdk_error" => b.take_error(m),
@@ -311,9 +319,14 @@ priv fn Bot.take_error(mut b: Bot, m: SyncToSdkMessage) needs { Link } {
         b.may_reconnect = false
         b.last_error = why.clone()
     }
-    if !b.asked.is_empty() && (m.action_id == .Some(b.asked.clone()) || m.screenshot_id == .Some(b.asked.clone())) {
-        b.answer = .Some(.Failed { why })
-    } else if !b.authenticated {
+    let known = false
+    for q in mut b.asked {
+        if m.action_id == .Some(q.id.clone()) || m.screenshot_id == .Some(q.id.clone()) {
+            q.answer = .Some(.Failed { why: why.clone() })
+            known = true
+        }
+    }
+    if !known && !b.authenticated {
         // A refused login won't be accepted the next time either.
         b.may_reconnect = false
         b.lost(why)
@@ -399,17 +412,19 @@ priv fn Bot.new_id(mut b: Bot, prefix: str) -> str needs { Link } {
     "$prefix-${Link.unix_ms()}-${Link.now() % 100_000}-${b.next_id}"
 }
 
-/// Sends `text`, whose id is `id`, and waits for the answer. `.None` if none came in time.
-priv fn Bot.ask(mut b: Bot, id: str, text: str, timeout_ms: u64) -> Option<Answer> needs { Link } fails { Halt } {
-    b.asked = id.clone()
-    b.answer = .None
+/// Sends each text, which belongs to the id beside it, and waits for the answers in the same order. `.None`
+/// stands for one that didn't come in time.
+priv fn Bot.ask(mut b: Bot, texts: Vec<(str, str)>, timeout_ms: u64) -> Vec<Option<Answer>> needs { Link } fails { Halt } {
+    b.asked = [Request { id: id.clone() } for (id, _) in texts]
     let end = Link.now().saturating_add(timeout_ms)
-    try { Link.send(text)? } catch { LinkError { why } => b.lost(why) }
-    while b.answer is .None && Link.now() < end {
-        try { b.step(end)? } catch { err => { b.asked = ""; fail err } }
+    for (_, text) in texts {
+        try { Link.send(text)? } catch { LinkError { why } => { b.lost(why); break } }
     }
-    b.asked = ""
-    std.mem.replace(mut b.answer, .None)
+    while b.asked.any({ q => q.answer is .None }) && Link.now() < end {
+        try { b.step(end)? } catch { err => { b.asked = []; fail err } }
+    }
+    let asked = std.mem.replace(mut b.asked, [])
+    [q.answer for q in move asked]
 }
 
 /// Sends one action and waits for the game client to carry it out.
@@ -417,25 +432,43 @@ priv fn Bot.ask(mut b: Bot, id: str, text: str, timeout_ms: u64) -> Option<Answe
 /// A dropped action comes back as a failed result, so a script can try again. It fails only without
 /// a connection.
 pub fn Bot.send_action(mut b: Bot, action: Action) -> ActionResult needs { Link } fails { Halt } {
+    let results = b.send_together([action.clone()])?
+    results[0].clone()
+}
+
+/// Sends several actions at once and waits until the game client has carried out all of them, which is
+/// much quicker than one after another. The results come in the same order.
+///
+/// The game server takes in only the first few clicks of a tick, five in the original game, and drops the
+/// rest.
+pub fn Bot.send_together(mut b: Bot, actions: Vec<Action>) -> Vec<ActionResult> needs { Link } fails { Halt } {
     b.check_time()?
     if !b.is_connected() && !b.wait_for_connection()? { fail .NotConnected { why: b.last_error.clone() } }
-    let id = b.new_id("act")
     let timeout = b.config.action_timeout
-    let m = SdkMessage {
-        kind: "sdk_action",
-        username: b.config.username.clone(),
-        action_id: .Some(id.clone()),
-        action: std.json.encode(action),
-        action_timeout_ms: .Some(timeout.to_i64()),
+    let texts: Vec<(str, str)> = []
+    for action in actions {
+        let id = b.new_id("act")
+        texts.push((id.clone(), std.json.encode(SdkMessage {
+            kind: "sdk_action",
+            username: b.config.username.clone(),
+            action_id: .Some(id),
+            action: std.json.encode(action),
+            action_timeout_ms: .Some(timeout.to_i64()),
+        })))
     }
-    match move b.ask(id, std.json.encode(m), timeout)? {
+    let answers = b.ask(texts, timeout)?
+    if answers.any({ a => a is .None }) { b.check_time()? }
+    [result_of(a) for a in move answers]
+}
+
+priv fn result_of(move answer: Option<Answer>) -> ActionResult {
+    match move answer {
         .Some(.Result(r)) => r,
         .Some(.Failed { why }) => {
             let reason = if why == "Connection closed" { "disconnected" } else { "error" }
             ActionResult { success: false, message: why, reason: .Some(reason), phase: .Some(.Dispatch) }
         }
         .Some(.Screenshot(_)) | .None => {
-            b.check_time()?
             ActionResult { success: false, message: "Action timed out", reason: .Some("timeout"), phase: .Some(.Dispatch) }
         }
     }
@@ -451,7 +484,8 @@ pub fn Bot.screenshot(mut b: Bot, timeout_ms: u64 = 10_000) -> Result<str, str> 
         username: b.config.username.clone(),
         screenshot_id: .Some(id.clone()),
     }
-    match move b.ask(id, std.json.encode(m), timeout_ms)? {
+    let answers = b.ask([(id, std.json.encode(m))], timeout_ms)?
+    match answers.get_cloned(0) ?? .None {
         .Some(.Screenshot(picture)) => .Ok(picture),
         .Some(.Failed { why }) => .Err(why),
         .Some(.Result(_)) | .None => {
