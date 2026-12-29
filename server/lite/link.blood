@@ -39,6 +39,8 @@ pub shareable service Link {
 priv const MAX_BODY: u64 = 128u64 * 1024u64 * 1024u64
 priv const MAX_MESSAGE: u64 = 32u64 * 1024u64 * 1024u64
 priv const SEND_NS: u64 = 10_000_000_000
+/// A socket is only looked at while the time isn't up. One thread may look at dozens in every cycle.
+priv const GLANCE_NS: u64 = 100_000
 
 /// Local addresses and `ws://` are allowed, because a game server often runs on the same machine.
 pub layer Link.Live: Link needs {
@@ -83,7 +85,7 @@ pub layer Link.Live: Link needs {
     }
 
     fn receive(socket: u64, wait_ms: u64) -> LinkEvent {
-        receive_from(sockets, socket, std.sys.Clock.now() + std.num.max(wait_ms, 1u64) * 1_000_000)
+        receive_from(sockets, socket, std.sys.Clock.now() + std.num.max(wait_ms * 1_000_000, GLANCE_NS))
     }
 
     fn close(socket: u64) {

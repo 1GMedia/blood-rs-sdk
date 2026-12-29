@@ -20,6 +20,7 @@ priv const USAGE: str = """
     --gap=ms        Between two logins.
     """
 
+priv const CYCLE_NS: i64 = lite.CYCLE_MS.to_i64() * 1_000_000
 priv const REPORT_MS: i64 = 60_000
 priv const INBOX_MS: i64 = 2_000
 /// How many log in at the same time.
@@ -124,8 +125,10 @@ pub fn run() -> u8
                     late = Lateness {}
                     tasks = sweep(move tasks)
                 }
-                std.sys.Clock.sleep(std.time.millis(lite.CYCLE_MS.to_i64()))
-                late.add((std.sys.Clock.now() - woke).to_f64() / 1e6 - lite.CYCLE_MS.to_f64())
+                // The work is part of the cycle. After too much of it the next one begins at once.
+                let worked = (std.sys.Clock.now() - woke).to_i64()
+                std.sys.Clock.sleep(std.time.nanos(std.num.max(CYCLE_NS - worked, 0i64).to_u64()))
+                late.add(((std.sys.Clock.now() - woke).to_i64() - CYCLE_NS).to_f64() / 1e6)
             }
             // The server saves the characters when their sockets close.
             lite.Fleet.close(move fleet)

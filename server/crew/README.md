@@ -1,8 +1,15 @@
 # Crew
 
 Many bots with different programs in one process, each with its own game client. They share the game's
-files and the world map, so another bot costs a few megabytes. A client and a script in processes of
-their own need about 120 MB per bot.
+files and the world map, so another bot costs little:
+
+| Bots at work in one process | Memory | One processor core |
+| --- | --- | --- |
+| 8 that chop trees | 68 MB | 12% |
+| 8 on a quest, with walks across the map | 110 MB, 130 MB at most | 12% |
+| 30 that chop trees | 92 MB | 47% |
+
+A client and a script in processes of their own take about 55 MB and up to 95 MB for each bot.
 
 ```bash
 blood build bots.crew.main -o crew
