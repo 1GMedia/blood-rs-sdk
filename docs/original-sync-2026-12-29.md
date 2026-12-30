@@ -2,7 +2,8 @@
 
 The original went on in TypeScript after this port began: Desert Treasure, Barrows, Ancient Magicks, some 40 closed
 holes and prayers that are paid for tick by tick. This covers its commits from `d2bdcffea` to `79e9967c`, 50 with
-merges. **Next time:** go on from `79e9967c`.
+merges. Since then came one more, on 30 December: `48ce6555`, at the
+end of the table. **Next time:** go on from `48ce6555`.
 
 `server/content` and the pages of `wiki` are the original's. Two things in the content are ours: the
 login script, because new characters start in Lumbridge ([PORTING.md](../PORTING.md)), and the Git hook.
@@ -22,6 +23,7 @@ also what stops arrows and spells.
 | `3531b00f`, `322e5a44` | Spellbook, models of pictures and buttons, forms of scenery and npcs in the state; outcomes of spells | `server/bridge`, `server/lite`, `server/webclient`, `sdk` |
 | `2797e05f`, `081d8d8f` | No picture of a person who wears an unknown item | `server/mapview` |
 | the rest | Scripts and prices alone | `server/content` |
+| `48ce6555` | Players have their turns in an order by chance, new every 100 to 150 ticks, and no longer by address. Tests that count ticks keep the order of the logins | `engine/turns.blood` |
 
 Nothing had to be done for two changes. The sounds of 2005 have numbers above 1,000, for which the original needed
 a longer table; ours has no such limit. And an unknown item could hang its picture worker, which cannot happen here.
@@ -38,7 +40,8 @@ a longer table; ours has no such limit. And an unknown item could hang its pictu
   One Small Favour, The Feud, Ghosts Ahoy, Roving Elves, Horror from the Deep, and what shops, chests, trails and talks
   hand out.
 
-The recordings hold for the content of 29 December. A change to scripts, maps or ids can move the dice, and then a story
+The recordings hold for the content of 29 December, packed as in a new checkout: `server/content/pack` keeps lists of ids
+that are not in Git, and with older ones two stories fail. Delete the ignored files there and pack again. A change to scripts, maps or ids can move the dice, and then a story
 fails although nothing is wrong. Look at what changed, and take the story out if it was meant: the recorder is a changed
 copy of the original's `test/sim/Sim.ts` and is not kept here. The rules above have tests that do not depend on dice.
 

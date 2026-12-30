@@ -1,0 +1,82 @@
+namespace engine
+
+priv fn filled(n: u64, mut dice: Dice) -> Turns needs { std.sys.Random } {
+    let t = Turns {}
+    for i in 0..n { t.join(i, mut dice) }
+    t
+}
+
+priv fn sorted(t: Turns) -> Vec<u64> {
+    let all = t.order.clone()
+    all.sort()
+    all
+}
+
+test "joining, leaving and shuffling lose nobody and repeat nobody" {
+    provide { std.sys.Random.Live } {
+        let dice = Dice.new()
+        let t = filled(500, mut dice)
+        let all = [i for i in 0u64..500]
+        assert sorted(t) == all
+        for _ in 0..20 { t.shuffle(mut dice) }
+        assert sorted(t) == all
+        for i in 0u64..250 { t.leave(i) }
+        t.shuffle(mut dice)
+        assert sorted(t) == [i for i in 250u64..500]
+        t.join(0, mut dice)
+        t.join(0, mut dice)
+        let expected: Vec<u64> = [0]
+        for i in 250u64..500 { expected.push(i) }
+        assert sorted(t) == expected
+        let none = Turns {}
+        none.shuffle(mut dice)
+        assert none.order.is_empty()
+    }
+}
+
+test "every place is as likely as any other, at a login and at a shuffle" {
+    provide { std.sys.Random.Live } {
+        let dice = Dice.new()
+        let t = filled(4, mut dice)
+        let joined = Vec.filled(4, 0i32)
+        let shuffled = Vec.filled(4, 0i32)
+        for _ in 0..20_000 {
+            t.join(0, mut dice)
+            joined[t.order.find_index({ p => p == 0 }) ?? 0] += 1
+            t.shuffle(mut dice)
+            shuffled[t.order.find_index({ p => p == 0 }) ?? 0] += 1
+        }
+        // 5,000 each are to be expected, with a standard deviation of about 61.
+        for n in joined { assert n > 4_550 && n < 5_450 }
+        for n in shuffled { assert n > 4_550 && n < 5_450 }
+    }
+}
+
+test "the order stays between shuffles, which come 100 to 150 ticks apart" {
+    provide { std.sys.Random.Live } {
+        let dice = Dice.new()
+        let t = filled(50, mut dice)
+        let before = t.order.clone()
+        let last = 0i32
+        let gaps: Vec<i32> = []
+        for tick in 0i32..20_000 {
+            if t.shuffle_if_due(tick, mut dice) {
+                gaps.push(tick - last)
+                last = tick
+            } else { assert t.order == before }
+            before = t.order.clone()
+        }
+        assert gaps.all({ g => g >= 100 && g <= 150 })
+        assert [g for g in 100i32..=150 if gaps.contains(g)].len() > 5
+    }
+}
+
+test "players stay in the order in which they came if a test wants it so" {
+    provide { std.sys.Random.Live } {
+        let dice = Dice.new()
+        let t = Turns { is_fixed: true }
+        for i in 0u64..9 { t.join(i, mut dice) }
+        for tick in 0i32..400 { assert !t.shuffle_if_due(tick, mut dice) }
+        assert t.order == [i for i in 0u64..9]
+    }
+}

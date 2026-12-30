@@ -62,8 +62,7 @@ pub struct World {
     pub infos: Infos
     pub finder: routefinder.PathFinder
     pub dice: Dice
-    /// The players in the world by slot, in eight groups by address. This is the order of their turns.
-    pub turns: Vec<Vec<u64>>
+    pub turns: Turns
     /// The players that join at the end of this tick.
     pub arrivals: Vec<Player> = []
     pub tick: i32 = 0
@@ -147,7 +146,7 @@ pub fn World.new(data: GameData) -> World {
         infos: Infos.new()
         finder: routefinder.PathFinder.new()
         dice: Dice.new()
-        turns: [[] for _ in 0..8]
+        turns: Turns {}
         tick_ms: data.config.extra.tick_ms
     }
     for kind in data.cache.invs.all { if kind.scope == rscache.SCOPE_SHARED { w.invs.push(Inventory.of(kind)) } }
@@ -182,7 +181,7 @@ pub fn World.player_by_uid(w: World, uid: i32) -> Option<u64> { w.player(w.uids.
 
 /// The player in the world with a base-37 name.
 pub fn World.player_by_name(w: World, name: i64) -> Option<u64> {
-    for group in w.turns { for p in group { if w.players[p].name37 == name { return .Some(p) } } }
+    for p in w.turns.order { if w.players[p].name37 == name { return .Some(p) } }
     .None
 }
 
@@ -215,11 +214,7 @@ pub fn World.npc_by_uid(w: World, uid: i32) -> Option<u64> {
 }
 
 /// The slots of the players in the world, in the order of their turns.
-pub fn World.online(w: World) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for group in w.turns { for p in group { out.push(p) } }
-    out
-}
+pub fn World.online(w: World) -> Vec<u64> { w.turns.order.clone() }
 
 pub fn World.player_count(w: World) -> i32 {
     let n = 0i32

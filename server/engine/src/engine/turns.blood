@@ -1,0 +1,45 @@
+/// The order in which players have their turns in a tick. Whoever comes first lands a hit first and wins what several
+/// want in the same tick. It is by chance, and everybody gets a new place every 100 to 150 ticks.
+namespace engine
+
+priv const LEAST_TICKS: i32 = 100
+priv const MOST_TICKS: i32 = 150
+
+pub struct Turns {
+    /// The players in the world by slot.
+    pub order: Vec<u64> = []
+    /// Whether players stay in the order in which they came, for tests that count ticks.
+    pub is_fixed: bool = false
+    /// When everybody gets a new place, or nothing before the first tick.
+    priv next: Option<i32> = .None
+}
+
+/// Lets a player in at a place by chance, so that a login brings neither the first turn nor the last.
+pub fn Turns.join(mut t: Turns, slot: u64, mut dice: Dice) needs { std.sys.Random } {
+    t.leave(slot)
+    let place = if t.is_fixed { t.order.len() } else { dice.below(t.order.len().to_i32() + 1).to_u64() }
+    t.order.push(slot)
+    for i in 0..t.order.len() - 1 - place { t.order.swap(t.order.len() - 1 - i, t.order.len() - 2 - i) }
+}
+
+pub fn Turns.leave(mut t: Turns, slot: u64) { t.order.retain { other => other != slot } }
+
+/// Gives everybody a new place if it is time. Call it once a tick before anybody acts: within a tick the order must stay.
+/// Returns whether it did.
+pub fn Turns.shuffle_if_due(mut t: Turns, tick: i32, mut dice: Dice) -> bool needs { std.sys.Random } {
+    if t.is_fixed { return false }
+    let due = t.next
+    if due is .Some(at) && tick < at { return false }
+    t.next = .Some(tick + LEAST_TICKS + dice.below(MOST_TICKS - LEAST_TICKS + 1))
+    // Whoever is here at first came in at a place by chance.
+    if due is .None { return false }
+    t.shuffle(mut dice)
+    true
+}
+
+pub fn Turns.shuffle(mut t: Turns, mut dice: Dice) needs { std.sys.Random } {
+    for left in 1..t.order.len() {
+        let i = t.order.len() - left
+        t.order.swap(i, dice.below(i.to_i32() + 1).to_u64())
+    }
+}
