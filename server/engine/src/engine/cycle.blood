@@ -36,7 +36,7 @@ pub fn World.cycle(mut w: World, d: GameData) needs { CycleServices } fails { Wo
     if w.tick % AUDIT_TICKS == 0 { w.audit_slots(d)? }
     at = w.figures.end_phase(engine.phase.LOGOUT, at)
     // New players get their first packets at the end of this tick, and nothing can hit them before.
-    w.process_logins(d)
+    w.process_logins(d)?
     at = w.figures.end_phase(engine.phase.LOGIN, at)
     if w.checkpoint_due { w.checkpoint(d, .None)? }
     w.ground.run_timers(d.cache)
@@ -76,7 +76,7 @@ priv fn World.print_profile(w: World) needs { std.sys.Clock, std.sys.Stdio } {
 // ---- the world's own ----
 
 /// Goes on with the scripts that waited long enough.
-priv fn World.run_waiting(mut w: World, d: GameData) needs { ScriptServices } {
+pub fn World.run_waiting(mut w: World, d: GameData) needs { ScriptServices } {
     let all = std.mem.replace(mut w.waiting, [])
     let later: Vec<WaitingScript> = []
     for one in move all {
@@ -96,7 +96,7 @@ priv fn World.run_waiting(mut w: World, d: GameData) needs { ScriptServices } {
 }
 
 /// Lets items appear whose time has come.
-priv fn World.land_objs(mut w: World, d: GameData) {
+pub fn World.land_objs(mut w: World, d: GameData) {
     let all = std.mem.replace(mut w.delayed_objs, [])
     for one in move all {
         let request = move one
@@ -219,7 +219,9 @@ priv fn World.compute_infos(mut w: World, d: GameData) {
     if online.is_empty() { return }
     for p in online {
         w.rebuild_map(p, false)
-        if w.players[p].mob.masks & engine.player_mask.APPEARANCE != 0 || w.players[p].look.is_empty() { w.make_look(d, p) }
+        // A login script that broke off before it asked for a look: whoever sees a player without one is logged out.
+        if w.players[p].look.is_empty() { w.players[p].mob.masks |= engine.player_mask.APPEARANCE }
+        if w.players[p].mob.masks & engine.player_mask.APPEARANCE != 0 { w.make_look(d, p) }
         let me = w.players[p]
         w.infos.update_player(me.slot, PlayerState {
             body: me.mob.appearance(me.levels[engine.stat.HITPOINTS], me.base_levels[engine.stat.HITPOINTS])
@@ -324,7 +326,7 @@ priv fn World.process_shutdown(mut w: World, d: GameData) needs { std.sys.Clock,
 }
 
 /// Whether the server has stopped and everyone's save has arrived.
-pub fn World.is_done(w: World) -> bool { w.is_shut_down() && w.player_count() == 0 && w.logouts.is_empty() }
+pub fn World.is_done(w: World) -> bool { w.is_shut_down() && w.player_count() == 0 && w.logouts.is_empty() && w.owed_saves.is_empty() }
 
 /// Saves whom it can after a failure.
 pub fn World.abandon(mut w: World, d: GameData) needs { std.sys.Clock, ExchangeLedger, std.sys.Stdio } {

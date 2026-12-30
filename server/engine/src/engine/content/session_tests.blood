@@ -107,7 +107,7 @@ test "sessions: slow reconnects take one tick each, and none is lost" {
         // Every look at the clock takes longer than there is.
         std.sys.Clock.Test.set_step(std.time.millis(120))
         for left in 0..185u64 {
-            g.w.process_logins(g.d)
+            g.w.process_logins(g.d)?
             assert g.w.arrivals.len() == 184 - left
         }
         assert g.autosaves() == 185
@@ -123,11 +123,11 @@ test "sessions: ten reconnects fit a tick, and those who hung up are passed over
         let g = Play.bare()?
         g.returning(12)
         g.w.arrivals[0].client = .None
-        g.w.process_logins(g.d)
+        g.w.process_logins(g.d)?
         assert g.w.arrivals.len() == 2
         assert g.autosaves() == 9
         assert g.socket_of(1) == 1
-        g.w.process_logins(g.d)
+        g.w.process_logins(g.d)?
         assert g.w.arrivals.is_empty()
         assert g.autosaves() == 11
     }
@@ -197,7 +197,7 @@ test "sessions: a new login takes over a player in the world, even one that is d
         let serial = g.w.players[1].serial
         let dying = g.start_dying(1)
         g.w.players[1].logging_out = true
-        g.w.process_logins(g.d)
+        g.w.process_logins(g.d)?
 
         assert g.w.players[1].serial == serial
         assert g.w.online().len() == 2
@@ -226,7 +226,7 @@ test "sessions: only a full login after the first counts as another" {
         for (playtime, relogs) in [(0i32, 0i32), (500, 1)] {
             g.arrive("relog$playtime", 7, false)
             g.w.arrivals[0].playtime = playtime
-            g.w.process_logins(g.d)
+            g.w.process_logins(g.d)?
             let p = g.w.online()[0]
             assert g.w.players[p].relogs == relogs
             g.leave(p)
@@ -234,7 +234,7 @@ test "sessions: only a full login after the first counts as another" {
         g.returning(2)
         g.w.arrivals[0].reconnecting = false
         for p in 1..3u64 { g.w.players[p].playtime = 500 }
-        g.w.process_logins(g.d)
+        g.w.process_logins(g.d)?
         assert g.w.arrivals.is_empty()
         assert g.w.players[1].relogs == 0 && g.w.players[2].relogs == 0
     }
@@ -315,7 +315,7 @@ test "sessions: a connection that ends takes its client along, unless the player
     provide { Quiet, Wire(wire) } {
         let g = Play.bare()?
         g.returning(1)
-        g.w.process_logins(g.d)
+        g.w.process_logins(g.d)?
         assert g.socket_of(1) == 1001
         assert g.w.players[1].session == "session 1001"
         assert g.autosaves() == 1
@@ -340,7 +340,7 @@ test "sessions: the log says how each connection ended, also after its player le
         // Four clients whose places nobody takes, and one that another replaces.
         g.returning(5)
         g.w.arrivals.retain({ p => p.username == "budget4" })
-        g.w.process_logins(g.d)
+        g.w.process_logins(g.d)?
         g.w.remove_player(g.d, 2)?
         g.w.players[3].hang_up()
         g.w.flush_clients()
@@ -536,7 +536,7 @@ test "sessions: a new character starts in Lumbridge with what the tutorial gives
         g.d.config.node.production = true
         g.clear_ground(3222, 3222, 0)
         g.arrive("newborn", 1, false)
-        g.w.process_logins(g.d)
+        g.w.process_logins(g.d)?
         assert g.w.players[1].slot == 1
         assert g.w.players[1].mob.at == Coord { level: 0, x: 3222, z: 3222 }
         assert g.var(1, "tutorial") == 1000
@@ -546,5 +546,86 @@ test "sessions: a new character starts in Lumbridge with what the tutorial gives
             must(g.w.players[1].invs.any({ v => v.inv == g.d.cache.inv && v.count(id) == count }), "$item is missing")
         }
         assert complaints() == ""
+    }
+}
+
+/// Lets a client in or turns it away, and says what it is told first.
+priv fn Play.knock(mut g: Play, name: str, socket: u64) -> Vec<u8> needs { ScriptServices } fails { WorldFault } {
+    g.arrive(name, socket, false)
+    g.w.process_logins(g.d)?
+    let said = g.last_words(socket)
+    if said != [0xff] { return said }
+    let p = g.w.player_by_name(rsio.to_base37(name)) ?? 0
+    g.greeting(p, 1)
+}
+
+test "sessions: a new name is let in once the ledger has it, for which all of a tick wait once" {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex(Book {})
+    defer std.sync.Shared.release_mutex(move book)
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, Keeping(book) } {
+        let g = Play.bare()?
+        assert g.knock("known", 1)? == [2]
+        assert kept(book, "known") is .Some(_)
+        let known = g.w.online()[0]
+        g.leave(known)
+
+        change(book, true, false)
+        let before = times_asked(book)
+        for i in 0..10u64 { assert g.knock("crowd$i", 10 + i)? == [13] }
+        assert times_asked(book) == before + 1
+        assert g.w.online().is_empty()
+        // One it knows does not wait.
+        assert g.knock("known", 30)? == [2]
+        g.pass_tick()
+        assert g.knock("crowd0", 31)? == [13]
+        assert times_asked(book) == before + 2
+
+        change(book, false, false)
+        g.pass_tick()
+        assert g.knock("crowd0", 32)? == [2]
+        assert kept(book, "crowd0") == .Some(Player.restore(g.d, "crowd0", accounts.SavedPlayer.fresh()).save_bytes(g.d.cache))
+        // An orderly stop waits for the last saves that a busy ledger has not taken.
+        change(book, true, false)
+        let p = g.w.player_by_name(rsio.to_base37("crowd0")) ?? 0
+        g.w.remove_player(g.d, p)?
+        g.w.remove_player(g.d, g.w.online()[0])?
+        g.w.logouts.clear()
+        g.w.shutdown_tick = 0
+        assert g.w.player_count() == 0 && !g.w.is_done()
+        change(book, false, false)
+        g.w.checkpoint(g.d, .None)?
+        assert g.w.is_done()
+    }
+}
+
+priv fn Play.join_connected(mut g: Play, name: str) -> u64 {
+    let p = g.join(name, 3222, 3222)
+    g.connect(p)
+    p
+}
+
+test "sessions: whoever sees a player whose login script broke off stays in the game" {
+    let board = web.Switchboard.new()
+    defer web.Switchboard.release(move board)
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed
+        web.Sockets.On(board), web.World.None, web.Market.None, web.SpritePainter.None, web.Site.Live(web.Config {})
+    } {
+        let g = Play.bare()?
+        g.clear_ground(3222, 3222, 0)
+        let before = g.join_connected("before")
+        g.w.players[before].build_appearance(id_in(g.d.cache.invs, "worn"))
+        g.w.cycle(g.d)?
+        let broken = g.join_connected("broken")
+        assert g.w.players[broken].look.is_empty()
+        g.w.cycle(g.d)?
+        g.w.cycle(g.d)?
+        let after = g.join_connected("after")
+        g.w.cycle(g.d)?
+        assert !g.w.players[broken].look.is_empty()
+        for p in [before, broken, after] {
+            assert g.w.players[p].is_connected()
+            for q in [before, broken, after] { assert p == q || g.w.infos.sees_player(p.to_i32(), q.to_i32()) }
+        }
     }
 }

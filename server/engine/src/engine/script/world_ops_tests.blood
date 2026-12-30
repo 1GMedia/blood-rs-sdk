@@ -132,6 +132,25 @@ test "items that do not fit fall to the ground" {
     assert w.ground.objs_at(Coord { x: SPOT.x + 1, ..SPOT }).len() == 2
 }
 
+test "what is moved is as much as there was, whatever a script asks for" {
+    // Three things in the second inventory, of which it asks to move this many.
+    for (asked, moved) in [(1i32, 1i32), (3, 3), (4, 3), (1000, 3)] {
+        for full in [false, true] {
+            for code in [engine.op.INV_MOVEITEM, engine.op.INV_MOVEITEM_CERT] {
+                let ops: Vec<ScriptOp> = [int(1), int(0), int(3), op(engine.op.INV_ADD, 0)]
+                if full { for o in [int(0), int(2), int(28), op(engine.op.INV_ADD, 0)] { ops.push(o) } }
+                for o in [int(1), int(0), int(0), int(asked), op(code, 0), int(1), int(0), op(engine.op.INV_TOTAL, 0), int(0), int(0), op(engine.op.INV_TOTAL, 0)] { ops.push(o) }
+                let (w, s, said) = play(move ops)
+                assert said == ""
+                let lying = 0i32
+                for id in w.ground.objs_at(Coord { x: SPOT.x + 1, ..SPOT }) { if w.ground.obj(id) is .Some(o) { lying += o.count } }
+                assert s.ints == [3 - moved, if full { 0 } else { moved }]
+                assert lying == (if full { moved } else { 0 })
+            }
+        }
+    }
+}
+
 test "only protected access changes a protected inventory" {
     let ops: Vec<ScriptOp> = [int(1), int(0), int(1), op(engine.op.INV_ADD, 0), RETURN]
     let d = GameData { cache: full_cache(), ..data_with([ops], []) }

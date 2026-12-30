@@ -24,7 +24,11 @@ pub fn World.run_npc_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) 
 
         engine.op.NPC_TYPE => s.push_int(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.id)
         engine.op.NPC_UID => s.push_int(w.npcs[w.active_npc(s)?].uid)
-        engine.op.NPC_NAME => s.push_text(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.name.clone() ?? "null")
+        // Files call a changing npc by a name of their own. The one to show is that of the form the player sees.
+        engine.op.NPC_NAME => {
+            let kind = check_npc(cache, w.npcs[w.active_npc(s)?].kind)?
+            s.push_text((w.form_shown(cache, s, kind.id) ?? kind).name.clone() ?? "null")
+        }
         engine.op.NPC_CATEGORY => s.push_int(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.category)
         engine.op.NPC_ATTACKRANGE => s.push_int(check_npc(cache, w.npcs[w.active_npc(s)?].kind)?.attackrange)
         engine.op.NPC_PARAM => {
@@ -33,7 +37,8 @@ pub fn World.run_npc_op(mut w: World, d: GameData, op: i32, mut s: ScriptState) 
         }
         engine.op.NPC_HASOP => {
             let option = check_not_null(s.pop_int())?
-            s.push_bool(has_npc_op(cache, w.npcs[w.active_npc(s)?].kind, option))
+            let kind = w.npcs[w.active_npc(s)?].kind
+            s.push_bool(has_npc_op(cache, if w.form_shown(cache, s, kind) is .Some(form) { form.id } else { kind }, option))
         }
         engine.op.NPC_COORD => s.push_int(w.npcs[w.active_npc(s)?].mob.at.pack())
         engine.op.NPC_RANGE => {
@@ -293,3 +298,6 @@ priv fn World.set_npc_mode(mut w: World, d: GameData, mut s: ScriptState) fails 
 }
 
 priv fn World.forget_npc_mode(mut w: World, cache: rscache.Cache, n: u64) { if cache.npcs.get(w.npcs[n].kind) is .Some(kind) { w.npcs[n].reset_mode(kind) } }
+
+/// The form of a changing npc that the script's player sees, if it has one and sees any.
+priv fn World.form_shown(w: World, cache: rscache.Cache, s: ScriptState, npc: i32) -> Option<view rscache.NpcType> { w.players[w.held_player(s, 0)?].visible_npc(cache, npc) }

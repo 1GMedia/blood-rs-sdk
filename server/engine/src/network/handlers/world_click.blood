@@ -39,20 +39,16 @@ priv fn World.errand(w: World, d: GameData, p: u64, message: ClientMessage) -> O
     match message {
         .OpLoc { op, x, z, loc } => {
             let key = w.loc_in_view(p, x, z, loc)?
-            let kind = d.cache.locs.get(w.ground.loc(key)?.look.kind)?
-            // The player may see another loc there, which a variable picks.
-            let state = me.seen_state(d.cache, kind.multivarbit, kind.multivarp)
-            let seen = if state >= 0 { kind.multiloc.get_cloned(state.to_u64()) ?? -1 } else { -1 }
-            if !has_option(d.cache.locs.get(if seen == -1 { kind.id } else { seen })?.op, op) { return .None }
+            if !has_option(me.visible_loc(d.cache, w.ground.loc(key)?.look.kind)?.op, op) { return .None }
             .Some(Errand { on: .Loc(key), trigger: engine.trigger.APLOC1 + op - 1 })
         }
         .OpLocT { x, z, loc, spell_com } => {
             if !me.can_cast(d.cache, spell_com, rscache.com_target.LOC) { return .None }
-            .Some(Errand { on: .Loc(w.loc_in_view(p, x, z, loc)?), trigger: engine.trigger.APLOCT, com: spell_com })
+            .Some(Errand { on: .Loc(w.loc_shown(d, p, x, z, loc)?), trigger: engine.trigger.APLOCT, com: spell_com })
         }
         .OpLocU { x, z, loc, used } => {
             if !w.can_use(d, p, used) { return .None }
-            .Some(Errand { on: .Loc(w.loc_in_view(p, x, z, loc)?), trigger: engine.trigger.APLOCU, used: .Some(used) })
+            .Some(Errand { on: .Loc(w.loc_shown(d, p, x, z, loc)?), trigger: engine.trigger.APLOCU, used: .Some(used) })
         }
 
         .OpObj { op, x, z, obj } => {
@@ -71,22 +67,16 @@ priv fn World.errand(w: World, d: GameData, p: u64, message: ClientMessage) -> O
 
         .OpNpc { op, slot } => {
             let n = w.npc_in_view(p, slot)?
-            let kind = d.cache.npcs.get(w.npcs[n].kind)?
-            let seen = kind.id
-            if !kind.multinpc.is_empty() {
-                let state = me.seen_state(d.cache, kind.multivarbit, kind.multivarp)
-                seen = if state >= 0 { kind.multinpc.get_cloned(state.to_u64()) ?? -1 } else { -1 }
-            }
-            if !has_option(d.cache.npcs.get(seen)?.op, op) { return .None }
+            if !has_option(me.visible_npc(d.cache, w.npcs[n].kind)?.op, op) { return .None }
             .Some(Errand { on: .Npc(w.npc_ref(n)), trigger: engine.trigger.APNPC1 + op - 1 })
         }
         .OpNpcT { slot, spell_com } => {
             if !me.can_cast(d.cache, spell_com, rscache.com_target.NPC) { return .None }
-            .Some(Errand { on: .Npc(w.npc_ref(w.npc_in_view(p, slot)?)), trigger: engine.trigger.APNPCT, com: spell_com })
+            .Some(Errand { on: .Npc(w.npc_ref(w.npc_shown(d, p, slot)?)), trigger: engine.trigger.APNPCT, com: spell_com })
         }
         .OpNpcU { slot, used } => {
             if !w.can_use(d, p, used) { return .None }
-            .Some(Errand { on: .Npc(w.npc_ref(w.npc_in_view(p, slot)?)), trigger: engine.trigger.APNPCU, used: .Some(used) })
+            .Some(Errand { on: .Npc(w.npc_ref(w.npc_shown(d, p, slot)?)), trigger: engine.trigger.APNPCU, used: .Some(used) })
         }
 
         .OpPlayer { op, slot } => .Some(Errand { on: .Player(w.player_ref(w.player_in_view(p, slot)?)), trigger: engine.trigger.APPLAYER1 + op - 1 })
@@ -105,12 +95,7 @@ priv fn World.errand(w: World, d: GameData, p: u64, message: ClientMessage) -> O
 /// Whether a menu has option `op`, counted from 1, and shows it.
 priv fn has_option(ops: [Option<str>], op: i32) -> bool {
     if op < 1 || op.to_u64() > ops.len() { return false }
-    if ops[op.to_u64() - 1] is .Some(text) { text != "hidden" } else { false }
-}
-
-/// The value of the variable that decides which of several locs or npcs a player sees, or -1.
-priv fn Player.seen_state(me: Player, cache: rscache.Cache, varbit: i32, varp: i32) -> i32 {
-    if varbit != -1 { me.get_varbit(cache, varbit) } else if varp != -1 { me.get_var(varp) } else { -1 }
+    if ops[op.to_u64() - 1] is .Some(text) { text.lower() != "hidden" } else { false }
 }
 
 /// Whether the client has the map of a tile.
@@ -119,6 +104,13 @@ priv fn Player.has_map_of(me: Player, x: i32, z: i32) -> bool { (x - me.origin_x
 priv fn World.loc_in_view(w: World, p: u64, x: i32, z: i32, kind: i32) -> Option<LocKey> {
     if !w.players[p].has_map_of(x, z) { return .None }
     w.ground.find_loc(Coord { level: w.players[p].mob.at.level, x, z }, kind)
+}
+
+/// The same, unless this player sees nothing there.
+priv fn World.loc_shown(w: World, d: GameData, p: u64, x: i32, z: i32, kind: i32) -> Option<LocKey> {
+    let key = w.loc_in_view(p, x, z, kind)?
+    let _ = w.players[p].visible_loc(d.cache, w.ground.loc(key)?.look.kind)?
+    .Some(key)
 }
 
 priv fn World.obj_in_view(w: World, p: u64, x: i32, z: i32, kind: i32) -> Option<ObjKey> {
@@ -130,6 +122,13 @@ priv fn World.obj_in_view(w: World, p: u64, x: i32, z: i32, kind: i32) -> Option
 priv fn World.npc_in_view(w: World, p: u64, slot: i32) -> Option<u64> {
     let n = w.npc_at(slot)?
     if w.npcs[n].mob.delayed || !w.infos.sees_npc(w.players[p].slot, slot) { return .None }
+    .Some(n)
+}
+
+/// The same, unless this player sees nobody there.
+priv fn World.npc_shown(w: World, d: GameData, p: u64, slot: i32) -> Option<u64> {
+    let n = w.npc_in_view(p, slot)?
+    let _ = w.players[p].visible_npc(d.cache, w.npcs[n].kind)?
     .Some(n)
 }
 

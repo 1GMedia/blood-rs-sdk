@@ -366,14 +366,18 @@ pub fn Ground.add_obj(mut g: Ground, cache: rscache.Cache, move obj: Obj, receiv
 
     let at = obj.at
     if g.zone(zone_index(at)) is .Some(z) && z.objs.len() >= MAX_OBJS {
-        let oldest: Option<ObjKey> = .None
+        // The pile of the least value goes first, the oldest among equals. Otherwise anyone could wipe away what
+        // others dropped by dropping rubbish.
+        let least: Option<(ObjKey, i64)> = .None
         for id in z.objs {
-            if g.obj(id) is .Some(o) && o.life == .Despawn {
-                oldest = .Some(id)
-                break
-            }
+            let .Some(o) = g.obj(id) else { continue }
+            if o.life != .Despawn { continue }
+            let cost = if cache.objs.get(o.kind) is .Some(kind) { kind.cost } else { 0 }
+            let value = cost.to_i64() * o.count.to_i64()
+            if least is .Some((_, lowest)) && value >= lowest { continue }
+            least = .Some((id, value))
         }
-        if oldest is .Some(id) { g.remove_obj(id, 0) }
+        if least is .Some((id, _)) { g.remove_obj(id, 0) }
     }
     let id = ObjKey { key: g.objs.insert(obj) }
     g.edit_zone(at) { mut z => z.objs.push(id) }

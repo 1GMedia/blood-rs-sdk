@@ -37,5 +37,25 @@ pub fn Player.set_varbit(mut p: Player, cache: rscache.Cache, id: i32, value: i3
     p.set_var(cache, bits.basevar, (at & (fits << bits.startbit)) | (p.get_var(bits.basevar) & (at ^ -1)))
 }
 
+/// The form of changing scenery that this player sees, or none when there is nothing for them to see.
+pub fn Player.visible_loc(me: Player, cache: rscache.Cache, id: i32) -> Option<view rscache.LocType> {
+    let kind = cache.locs.get(id)?
+    if kind.multiloc.is_empty() { return .Some(kind) }
+    cache.locs.get(me.pick_form(cache, kind.multiloc, kind.multivarbit, kind.multivarp))
+}
+
+/// The same for a changing npc.
+pub fn Player.visible_npc(me: Player, cache: rscache.Cache, id: i32) -> Option<view rscache.NpcType> {
+    let kind = cache.npcs.get(id)?
+    if kind.multinpc.is_empty() { return .Some(kind) }
+    cache.npcs.get(me.pick_form(cache, kind.multinpc, kind.multivarbit, kind.multivarp))
+}
+
+/// The form that a variable picks, or -1.
+priv fn Player.pick_form(me: Player, cache: rscache.Cache, forms: [i32], varbit: i32, varp: i32) -> i32 {
+    let value = if varbit != -1 { me.get_varbit(cache, varbit) } else if varp != -1 { me.get_var(varp) } else { -1 }
+    if value < 0 || value.to_u64() >= forms.len() { -1 } else { forms[value.to_u64()] }
+}
+
 @overflow(wrap)
 priv fn bit_mask(bits: i32) -> i32 { if bits >= 32 { -1 } else if bits <= 0 { 0 } else { (1i32 << bits) - 1 } }

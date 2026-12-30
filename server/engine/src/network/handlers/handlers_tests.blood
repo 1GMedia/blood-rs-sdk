@@ -33,7 +33,7 @@ priv fn hall(move node: NodeConfig) -> GameData {
         cache.objs.all[i].iop = [.Some("Eat"), .None, .None, .None, .Some("Drop")]
         cache.objs.all[i].op = [.None, .None, .Some("Take"), .Some("hidden"), .None]
     }
-    cache.locs.all[1].op = [.Some("Open"), .Some("hidden"), .None, .None, .None]
+    cache.locs.all[1].op = [.Some("Open"), .Some("Hidden"), .None, .None, .None]
     cache.npcs.all[0].op = [.Some("Talk-to"), .None, .None, .None, .None]
     let none = rscache.com_button.NONE
     let normal = none + 1
@@ -176,11 +176,14 @@ test "the script for two items finds its own as the one clicked last" {
     assert w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(1, 3, BAG) })
     assert (w.players[1].last_item, w.players[1].last_slot, w.players[1].last_use_item, w.players[1].last_use_slot) == (1, 3, 0, 0)
     // No script is for this item alone.
-    assert w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(0, 0, BAG) })
+    w.players[1].invs[0].set(5, .Some(Item { id: 0, count: 1 }))
+    assert w.ask(d, 1, .OpHeldU { item: item(0, 0, BAG), used: item(0, 5, BAG) })
     assert w.reads(1, "Nothing interesting happens.")
+    // Nor can it be used on itself, which a client never asks for.
+    assert !w.ask(d, 1, .OpHeldU { item: item(1, 3, BAG), used: item(1, 3, BAG) })
     // The item is gone by now: the player stops what they do all the same.
     w.players[1].mob.target = .Player(w.player_ref(1))
-    assert !w.ask(d, 1, .OpHeldU { item: item(1, 0, BAG), used: item(0, 0, BAG) })
+    assert !w.ask(d, 1, .OpHeldU { item: item(1, 5, BAG), used: item(0, 0, BAG) })
     assert w.players[1].mob.target == .None
 }
 
@@ -366,7 +369,7 @@ test "a click means the look of an npc or a loc that the player's variable picks
     let talk = ClientMessage.OpNpc { op: 1, slot }
     let open = ClientMessage.OpLoc { op: 1, x: HALL.x, z: HALL.z, loc: 3 }
     let search = ClientMessage.OpLoc { op: 3, x: HALL.x, z: HALL.z, loc: 3 }
-    for (value, answers) in [(0i32, [true, true, false]), (1, [false, false, true]), (2, [false, false, true])] {
+    for (value, answers) in [(0i32, [true, true, false]), (1, [false, false, false]), (2, [false, false, false])] {
         w.players[1].vars[0] = value
         assert [w.ask(d, 1, talk), w.ask(d, 1, open), w.ask(d, 1, search)] == answers
     }

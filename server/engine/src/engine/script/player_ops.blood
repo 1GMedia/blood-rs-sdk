@@ -735,9 +735,9 @@ priv fn World.run_player_action_op(mut w: World, d: GameData, op: i32, mut s: Sc
         engine.op.P_OPLOC => {
             let option = pop_option(mut s, "oploc")?
             let held = w.active_loc(s)?
-            let can = if d.cache.locs.get(held.last.look.kind) is .Some(kind) { is_offered(kind.op, option) } else { false }
-            if !can { return true }
             let p = w.active_player(s)?
+            let can = if w.players[p].visible_loc(d.cache, held.last.look.kind) is .Some(kind) { is_offered(kind.op, option) } else { false }
+            if !can { return true }
             w.stop_action(d, p)
             if !w.in_operable_distance(d, p, .Loc(held.key)) { w.players[p].mob.queue_waypoint(held.last.at.x, held.last.at.z) }
             let _ = w.set_interaction(d, p, .Loc(held.key), engine.trigger.APLOC1 + option - 1, -1)
@@ -745,7 +745,8 @@ priv fn World.run_player_action_op(mut w: World, d: GameData, op: i32, mut s: Sc
         engine.op.P_OPNPC => {
             let option = pop_option(mut s, "opnpc")?
             let n = w.active_npc(s)?
-            if has_npc_op(d.cache, w.npcs[n].kind, option) { w.player_goes_for(d, s, .Npc(w.npc_ref(n)), engine.trigger.APNPC1 + option - 1, -1)? }
+            let can = if w.players[w.active_player(s)?].visible_npc(d.cache, w.npcs[n].kind) is .Some(kind) { is_offered(kind.op, option) } else { false }
+            if can { w.player_goes_for(d, s, .Npc(w.npc_ref(n)), engine.trigger.APNPC1 + option - 1, -1)? }
         }
         engine.op.P_OPNPCT => {
             let spell = check_not_null(s.pop_int())?

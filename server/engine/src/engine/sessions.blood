@@ -177,6 +177,7 @@ pub fn World.process_logouts(mut w: World, d: GameData) needs { ScriptServices }
         if w.players[p].request_logout || w.players[p].request_idle_logout {
             if w.tick >= w.players[p].prevent_logout_until {
                 std.sys.Stdio.eprintln("[LOGOUT DEBUG] processLogouts: Setting loggingOut=true for $name (requestLogout=${w.players[p].request_logout}, requestIdleLogout=${w.players[p].request_idle_logout})")
+                if !w.players[p].logging_out { w.players[p].asked_to_leave = true }
                 w.players[p].logging_out = true
             } else if w.players[p].request_logout && w.players[p].prevent_logout_message.take() is .Some(why) {
                 w.players[p].message_game(why)
@@ -184,7 +185,16 @@ pub fn World.process_logouts(mut w: World, d: GameData) needs { ScriptServices }
             w.players[p].request_logout = false
             w.players[p].request_idle_logout = false
         }
-        if !w.players[p].logging_out || !force && w.tick < w.players[p].prevent_logout_until { continue }
+        // Struck after they asked, by a shot that was on its way: they have to ask again. Nobody can go for a player
+        // who is leaving, who would otherwise go on striking until the ban is over.
+        if w.players[p].logging_out && w.players[p].asked_to_leave && !force && w.tick < w.players[p].prevent_logout_until {
+            w.players[p].logging_out = false
+            w.players[p].asked_to_leave = false
+            if w.players[p].prevent_logout_message.take() is .Some(why) { w.players[p].message_game(why) }
+        }
+        // Whoever is still leaving here has no ban, or was kicked. A kick does not wait for it: in the arena it lasts
+        // for the whole duel, which the kicked one would win, striking and out of reach.
+        if !w.players[p].logging_out { continue }
         // Whoever has to wait still wants to leave on the next tick.
         if !w.is_shut_down() && budget.is_spent() { continue }
         w.close_modal(d, p, true)
@@ -265,7 +275,7 @@ priv fn Crowd.moves(mut c: Crowd, from: str, to: str, most: i32) -> bool {
 }
 
 /// Lets those in who logged in since the last tick.
-pub fn World.process_logins(mut w: World, d: GameData) needs { ScriptServices } {
+pub fn World.process_logins(mut w: World, d: GameData) needs { ScriptServices } fails { WorldFault } {
     if w.arrivals.is_empty() { return }
     let budget = w.budget()
     let crowd = Crowd.of(w)
@@ -276,11 +286,11 @@ pub fn World.process_logins(mut w: World, d: GameData) needs { ScriptServices } 
             continue
         }
         budget.done += 1
-        if player.is_connected() { w.let_in(d, mut crowd, move player) }
+        if player.is_connected() { w.let_in(d, mut crowd, move player)? }
     }
 }
 
-priv fn World.let_in(mut w: World, d: GameData, mut crowd: Crowd, move player: Player) needs { ScriptServices } {
+priv fn World.let_in(mut w: World, d: GameData, mut crowd: Crowd, move player: Player) needs { ScriptServices } fails { WorldFault } {
     let me = move player
     if w.logouts.contains(me.username) {
         w.log_visit(me.session.clone(), me.mob.at, .Engine, "Tried to log in - old session is mid-logout")
@@ -313,10 +323,35 @@ priv fn World.let_in(mut w: World, d: GameData, mut crowd: Crowd, move player: P
         w.refuse_login(move me, WORLD_FULL)
         return
     }
+    if !w.enroll(d, me)? {
+        w.log_visit(me.session.clone(), me.mob.at, .Engine, "Tried to log in - save database busy")
+        w.refuse_login(move me, LOGIN_FAILED)
+        return
+    }
     crowd.add(me.address, 1)
     w.log_visit(me.session.clone(), me.mob.at, .Moderator, if me.reconnecting { "Logged in (client reports reconnecting)" } else { "Logged in" })
     me.say_welcome()
     w.add_player(d, slot, move me)
+}
+
+/// Stores the state a player came in with, if the ledger has never seen the name. Such a player would come back
+/// from their save file after a crash, and that can be newer than the checkpoint that everybody else comes back
+/// from. False when the ledger is busy. The world stands still while it waits for that, so all new names of a
+/// tick wait once, not each in turn.
+priv fn World.enroll(mut w: World, d: GameData, p: Player) -> bool needs { ExchangeLedger } fails { WorldFault } {
+    let stored = try {
+        if ExchangeLedger.saved(p.username)? is .Some(_) { return true }
+        if w.store_busy_tick == w.tick { return false }
+        ExchangeLedger.checkpoint([accounts.PlayerSave { owner: p.username.clone(), bytes: p.save_bytes(d.cache) }])?
+    }
+    match stored {
+        .Ok(_) => true
+        .Err(.Store(.Busy)) => {
+            w.store_busy_tick = w.tick
+            false
+        }
+        .Err(e) => fail WorldFault { why: "cannot store a new player: $e" }
+    }
 }
 
 /// Tells the client that the login is good. From here on it gets the game's own packets.
@@ -427,6 +462,7 @@ priv fn World.take_over(mut w: World, d: GameData, p: u64, move player: Player) 
     w.players[p].request_logout = false
     w.players[p].request_idle_logout = false
     w.players[p].logging_out = false
+    w.players[p].asked_to_leave = false
     w.players[p].last_connected = w.tick
     w.players[p].last_response = w.tick
     w.players[p].say_welcome()

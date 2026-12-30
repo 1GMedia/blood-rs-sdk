@@ -176,6 +176,28 @@ test "a full zone loses its oldest dropped item, never one of the map" {
     assert g.obj(oldest).is_none() && g.obj(of_map).is_some()
 }
 
+test "a full zone gives up its pile of the least value" {
+    let cache = small_cache()
+    cache.objs.all[1].cost = 3
+    cache.objs.all[2].cost = 100
+    let g = Ground.new(GroundRules {})
+    let bones = g.add_obj(cache, Obj.new(HERE, .Despawn, 1, 1), 77, 500)
+    // Worth more than one that costs more, and more than fits 32 bits.
+    let pile = g.add_obj(cache, Obj.new(HERE, .Despawn, 1, STACK_LIMIT), 78, 500)
+    let some = g.add_obj(cache, Obj.new(HERE, .Despawn, 1, 30), 79, 500)
+    let first = g.add_obj(cache, Obj.new(HERE, .Despawn, 2, 1), NOBODY, 500)
+    for _ in 0..125 { let _ = g.add_obj(cache, Obj.new(HERE, .Despawn, 2, 1), NOBODY, 500) }
+    assert g.counts().1 == 129
+    let kept: Vec<bool> = []
+    for (added, gone) in [(1i32, bones), (2, some), (3, first)] {
+        let _ = g.add_obj(cache, Obj.new(HERE, .Despawn, 2, 1), NOBODY, 500)
+        if g.obj(gone).is_some() { kept.push(true) }
+        assert g.counts().1 == 129 && added > 0
+    }
+    assert kept.is_empty()
+    assert g.obj(pile).is_some()
+}
+
 test "items of the map come back sooner when many are online" {
     provide { std.sys.Host } {
         let cache = small_cache()
