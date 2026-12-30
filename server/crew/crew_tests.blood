@@ -97,11 +97,15 @@ test "a seat has its own settings, words and log" {
     provide { std.sys.MemFs() } {
         let settings: Map<str, str> = Map.new()
         settings.insert("SERVER", "localhost")
-        let seat = Seat { round: Round { program: "cook", bot: "anna", words: ["anna", "--minutes=5"] }, log: "anna.log", settings }
+        let seat = Seat { round: Round { program: "cook", bot: "anna", words: ["anna", "--minutes=5"] }, log: "anna.log", settings, stop_file: stop_file(".", "anna") }
         assert seat.option("minutes") == .Some("5") && seat.option("site") == .None
         provide { OwnEnv(seat), OwnLog(seat) } {
             assert std.sys.Env.var("SERVER") == .Some("localhost") && std.sys.Env.var("PATH") == .None
             assert std.sys.Env.arg(1) == .Some("--minutes=5") && std.sys.Env.arg(2) == .None
+            assert std.sys.Env.var(STOP) == .None
+            std.sys.Fs.make_dir_all("bots/anna")?
+            put(stop_file(".", "anna"), "")?
+            assert std.sys.Env.var(STOP) == .Some("1")
             std.sys.Stdio.eprintln("one")
             std.sys.Stdio.write_out(std.bytes.of_str("two\n").view_of())?
         }

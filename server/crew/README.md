@@ -64,7 +64,8 @@ Give a service manager as long before its `SIGKILL`, `TimeoutStopSec=660` in sys
 ## Your own programs
 
 Blood compiles programs, so a crew knows only those that it was built with. Add yours to `Programs` and
-`play` in `bots/crew.blood`. `goes_home` says whether it ends in a safe place once the stop file is there. A program is a function that takes a `mut sdk.Bot`, so the same one can also
+`play` in `bots/crew.blood`. `goes_home` says whether it ends in a safe place once the stop file is there;
+`sdk.Link.env(crew.STOP)` answers `1` then. A program is a function that takes a `mut sdk.Bot`, so the same one can also
 have a `main` of its own.
 
 ## Inbox

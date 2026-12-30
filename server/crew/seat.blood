@@ -20,6 +20,8 @@ pub struct Seat {
     pub log: str
     /// What `Env` answers for this bot: its `bot.env`, and the process's variables.
     pub settings: Map<str, str> = Map.new()
+    /// The file that appears when the bot should come home and end: `bots/<bot>/farm.stop`.
+    pub stop_file: str = ""
 }
 
 /// The value of `--name=value` among the bot's words.
@@ -33,13 +35,23 @@ pub bundle Room = {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, std.sys.Process, std.sys.Fs, sdk.Atlas
 }
 
-pub layer OwnEnv(seat: Seat): std.sys.Env {
-    fn var(name: str) -> Option<str> { seat.settings.get_cloned(name) }
+/// The variable that is there, `1`, as long as somebody wants the bot to come home and end. For programs with places where they
+/// have no hold of files: `sdk.Link.env(crew.STOP)`.
+pub const STOP: str = "CREW_STOP"
+
+/// The environment of one bot. Besides its settings it answers for [[STOP]].
+pub layer OwnEnv(seat: Seat): std.sys.Env needs { std.sys.Fs } {
+    fn var(name: str) -> Option<str> { if name == STOP { asked_home(seat) } else { seat.settings.get_cloned(name) } }
     fn var_bytes(name: str) -> Option<std.bytes.Bytes> { seat.settings.get_cloned(name).map({ move v => as_bytes(v) }) }
     fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
     fn arg(i: u64) -> Option<str> { seat.round.words.get_cloned(i) }
     fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { "crew" }
+}
+
+priv fn asked_home(seat: Seat) -> Option<str> needs { std.sys.Fs } {
+    if seat.stop_file.is_empty() || (try std.sys.Fs.exists(seat.stop_file)) != .Ok(true) { return .None }
+    .Some("1")
 }
 
 priv fn as_bytes(s: str) -> std.bytes.Bytes {
