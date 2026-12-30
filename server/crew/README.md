@@ -40,6 +40,8 @@ file has to name the `SERVER`.
 - A client that loses the game logs in again, and its program goes on. A bot that was in a fight goes first, after a second, as
   its character stands there with nobody at the controls. While the server is away the others ask every 20 seconds. Give a program that must not wait
   its own rule in `sdk.RunOptions`.
+- A program that has nothing to do for a while in a bad place can take its bot out of the game: `seat.stay_out(ms)`, then the
+  logout button. The crew logs it in again after that time, or at once when it is told to stop.
 - Once a minute a line tells how many are at work, the memory, the processor time and how late the clients
   are. If more than 1% are late by 50 ms or more, the process has too much to do and clicks come late.
 - Never give a crew a bot that has a client or a script somewhere else.

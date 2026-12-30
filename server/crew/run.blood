@@ -252,6 +252,7 @@ priv fn Crew.log_in(mut c: Crew, now: i64) needs { lite.Gate, std.sys.Fs, std.sy
     if !c.options.clients { return }
     for m in mut c.members {
         if !(m.due is .Some(at) && now >= at) { continue }
+        if rest_left(m.seat.rest_file, m.seat.stop_file, std.sys.Clock.wall().ns / 1_000_000) > 0 { m.due = .Some(now + REST_LOOK_MS); continue }
         let wait = lite.take_turn(m.login)
         if wait > 0 {
             // Whoever stands in a fight asks first.
@@ -325,14 +326,15 @@ priv fn Crew.on_cycle(mut c: Crew, mut fleet: lite.Fleet, now: i64) -> Vec<u64> 
 }
 
 /// The client is out of the game, and tries to get back in.
-priv fn Crew.lost(mut c: Crew, id: u64, reason: lite.EndReason, now: i64) needs { Desk, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn Crew.lost(mut c: Crew, id: u64, reason: lite.EndReason, now: i64) needs { Desk, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let .Some(i) = c.find(id) else { return }
     Desk.hang_up(c.members[i].line)
     if c.members[i].given { c.members.retain({ m => m.id != id }); return }
     // Nobody hits a character that is logged out. That gives a program which logged out by itself the time to end before the next login.
     if reason is .LoggedOut { c.members[i].link.in_fight = false }
     c.members[i].plan(now, lite.random_fraction())
-    c.say("${c.members[i].name()}: out of the game (${reason.text()})")
+    let rest = rest_left(c.members[i].seat.rest_file, c.members[i].seat.stop_file, std.sys.Clock.wall().ns / 1_000_000) / 1_000
+    c.say("${c.members[i].name()}: out of the game (${reason.text()})${if rest > 0 { ", for $rest s as its program wants" } else { "" }}")
 }
 
 /// Begins the programs of the bots whose clients are in the game and at the gateway.

@@ -21,6 +21,24 @@ pub fn is_from_crew(path: str) -> bool needs { std.sys.Fs } { lite.read_text(pat
 
 fn stop_file(root: str, bot: str) -> str { "$root/bots/$bot/farm.stop" }
 
+fn rest_file(root: str, bot: str) -> str { "$root/bots/$bot/farm.rest" }
+
+/// Asks the crew not to log the bot in again for `ms` milliseconds, for a program that then leaves the game by its button. A
+/// call to come home and [[Seat.come_back]] end it early.
+pub fn Seat.stay_out(s: Seat, ms: u64) needs { sdk.Link, std.sys.Fs } fails { std.sys.IoError } {
+    let until = "${sdk.Link.unix_ms() + ms.to_i64()}"
+    std.sys.Fs.write_atomic(s.rest_file, std.bytes.of_str(until).view_of())?
+}
+
+/// The crew logs the bot in as soon as it can. Without the file it does so anyway.
+pub fn Seat.come_back(s: Seat) needs { std.sys.Fs } { std.sys.Fs.remove(s.rest_file) catch { std.sys.IoError { .. } => return } }
+
+/// How long the bot of these two files stays out at `now`, both in milliseconds of the calendar.
+fn rest_left(rest: str, stop: str, now: i64) -> i64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(rest)) != .Ok(true) || (try std.sys.Fs.exists(stop)) == .Ok(true) { return 0 }
+    std.num.max(0i64, (std.num.parse_i64(lite.read_text(rest) ?? "") ?? 0) - now)
+}
+
 /// Leaves a stop file, unless a person's is there.
 fn call_home(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     if (try std.sys.Fs.exists(path)) == .Ok(true) { return }
@@ -68,6 +86,7 @@ fn claim(root: str, bot: str, own: str) needs { std.sys.Fs, std.sys.Stdio } {
         if without(lite.read_text(path) ?? "", bot) is .Some(left) { if left.is_empty() { remove_if_there(path) } else { write_note(path, left) } }
     }
     take_back(stop_file(root, bot))
+    remove_if_there(rest_file(root, bot))
 }
 
 // --- The second process ---

@@ -169,6 +169,22 @@ test "a crew takes back only its own stop files" {
     }
 }
 
+test "a bot stays out of the game until its time is over or it is called home" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("bots/anna")?
+        let (rest, stop) = (rest_file(".", "anna"), stop_file(".", "anna"))
+        assert rest_left(rest, stop, 1_000) == 0
+        put(rest, "61000")?
+        assert rest_left(rest, stop, 1_000) == 60_000 && rest_left(rest, stop, 61_500) == 0
+        call_home(stop)
+        assert rest_left(rest, stop, 1_000) == 0
+        take_back(stop)
+        // A new start doesn't wait for what the program before it wanted.
+        claim(".", "anna", "")
+        assert rest_left(rest, stop, 1_000) == 0 && !std.sys.Fs.exists(rest)?
+    }
+}
+
 test "only the program of a rescue ends as soon as its connection is lost" {
     let seat = Seat { round: Round { program: "cook", bot: "anna" }, log: "" }
     assert seat.when_lost() is .Wait { .. }
