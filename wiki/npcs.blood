@@ -17,6 +17,8 @@ priv struct Npc {
     params: Map<str, str>
     source: str
     patrols: bool = false
+    /// What players see in its place, depending on their progress.
+    forms: Vec<str> = []
 }
 
 priv struct Spawn {
@@ -58,7 +60,7 @@ priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fai
     let files = wiki.files_under("$content/scripts", ".npc")?
     let extra: Map<str, Npc> = Map.new()
     for file in files {
-        if file.contains("_unpack") { continue }
+        if file.contains("_unpack/225") { continue }
         for (name, npc) in move parse_npcs(wiki.read_text(file)?, wiki.content_path(file)).into_entries() { extra.insert(name, npc) }
     }
     wiki.say("  Area/quest NPC configs: ${extra.len()} configs from ${files.len().to_i64() - 1} files")?
@@ -74,6 +76,7 @@ priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fai
     let items = wiki.item_names()?
     wiki.say("  Obj display names: ${items.len()}")?
     let spawns = npc_spawns(ids)?
+    add_forms(configs, mut spawns)
     wiki.say("  Map spawns: ${spawns.len()} NPCs with spawn data")?
     let tables = wiki.drop_tables("$content/scripts/drop tables/scripts")?
     wiki.say("  Drop tables: ${tables.len()} tables parsed")?
@@ -82,7 +85,7 @@ priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fai
     let hidden = config_names("$content/scripts/tutorial/configs/tutorial.npc")?
     hidden.append(config_names("$content/scripts/macro events/configs/antimacro.npc")?)
     let before = configs.len()
-    configs.retain { name, npc => !hidden.contains(name) && !npc.category.starts_with("macro_event") && !npc.name.is_empty() }
+    configs.retain { name, npc => !hidden.contains(name) && !npc.category.starts_with("macro_event") && is_named(npc) }
     wiki.say("  Filtered out ${before - configs.len()} NPCs (tutorial, antimacro, unnamed)")?
     wiki.say("  Remaining: ${configs.len()} configs")?
 
@@ -174,6 +177,10 @@ priv fn set_field(mut npc: Npc, key: str, value: str) {
         "op4" => npc.ops[3] = value.clone()
         "op5" => npc.ops[4] = value.clone()
         "param" => if wiki.cut(value, ",") is .Some((name, v)) { npc.params.insert(name, v) }
+        "multinpc" => if wiki.cut(value, ",") is .Some((_, rest)) {
+            let form = rest.split(",")[0].trim()
+            if !form.is_empty() && form != "null" && !npc.forms.contains(form) { npc.forms.push(form) }
+        }
         _ => if key.starts_with("patrol") { npc.patrols = true }
     }
 }
@@ -209,6 +216,20 @@ priv fn npc_spawns(ids: Map<i64, str>) -> Map<str, Vec<Spawn>> needs { std.sys.F
     }
     out
 }
+
+/// Whoever changes with a player's progress stands on the map under a name that nobody sees. Those
+/// they are seen as are found there.
+priv fn add_forms(configs: Map<str, Npc>, mut spawns: Map<str, Vec<Spawn>>) {
+    configs.for_each { name, npc =>
+        for form in npc.forms {
+            if form == name { continue }
+            for spawn in spawns.get_cloned(name) ?? [] { spawns.push_entry(form.clone(), spawn.clone()) }
+        }
+    }
+}
+
+/// Whether it has a name for players. Those who stand in for others have only their internal one.
+priv fn is_named(npc: Npc) -> bool { !npc.name.is_empty() && !(npc.name == npc.config_name && npc.name.contains("_")) }
 
 priv fn resolve(move name: str, move variants: Vec<Npc>, all_spawns: Map<str, Vec<Spawn>>, tables: Vec<wiki.DropTable>) -> Page {
     let page = Page { name, variants }

@@ -48,3 +48,19 @@ test "drop rows lose their count" {
     assert without_count("Coins (x2-12)") == "Coins"
     assert without_count("Amulet (unblessed)") == "Amulet (unblessed)"
 }
+
+test "an item sold for coins and for tickets in one shop has both prices" {
+    let items = parse_items("[boots]\nname=Boots\ncost=50\n", "x.obj")
+    let stock: Map<str, Vec<ShopStock>> = Map.new()
+    stock.push_entry("boots", ShopStock { title: "Exchange", charges: 1000 })
+    for _ in 0..2 { stock.push_entry("boots", ShopStock { title: "Exchange", charges: 1000, tickets: .Some(10) }) }
+    let variants: Vec<Item> = [items.get("boots")?]
+    let page = build(variants, stock, [], Map.new())
+    assert page.sales.len() == 1 && page.sales[0].price == "50 gp or 10 tickets"
+}
+
+test "words are runs of letters, digits and underscores" {
+    let words: Set<str> = Set.new()
+    add_words(std.bytes.of_str("inv_add(inv, fd_2, 1);"), mut words)
+    assert words.len() == 4 && words.contains("fd_2") && words.contains("inv_add")
+}

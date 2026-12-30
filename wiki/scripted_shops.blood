@@ -1,0 +1,49 @@
+namespace wiki
+
+/// A shop that scripts open themselves, so that no NPC names it as its own.
+pub struct ScriptedShop {
+    pub shop: str
+    /// Who keeps it.
+    pub npc: str
+    pub title: str
+    /// Where it is, when its files don't say.
+    pub place: Option<str> = .None
+    /// For the second shop on a page.
+    pub heading: Option<str> = .None
+    /// The enum with what each item costs in tickets, when the shop takes no coins.
+    pub tickets: Option<str> = .None
+}
+
+pub fn scripted_shops() -> Vec<ScriptedShop> {
+    [
+        ScriptedShop { shop: "castlewars_trade_tickets", npc: "castlewars_judge", title: "Castle Wars Ticket Exchange", place: .Some("Castle Wars"), tickets: .Some("castlewars_ticket_exchange") }
+        ScriptedShop { shop: "castlewars_trade_coins", npc: "castlewars_judge", title: "Castle Wars Ticket Exchange", place: .Some("Castle Wars"), heading: .Some("For coins, in the same window") }
+        ScriptedShop { shop: "mm_scimitar_shop2", npc: "mm_daga", title: "Daga's Scimitar Smithy", heading: .Some("After Monkey Madness") }
+    ].to_vec()
+}
+
+pub fn scripted_shop(shop: str) -> Option<ScriptedShop> {
+    for s in wiki.scripted_shops() { if s.shop == shop { return .Some(s.clone()) } }
+    .None
+}
+
+/// What each item of a shop costs in tickets, or none for a shop that takes coins.
+pub fn ticket_prices(shop: str) -> Option<Map<str, i64>> needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(name) = wiki.scripted_shop(shop).and_then({ move s => s.tickets }) else { return .None }
+    let out: Map<str, i64> = Map.new()
+    for file in wiki.files_under("${wiki.CONTENT_DIR}/scripts", ".enum")? { read_prices(wiki.read_text(file)?, name, mut out) }
+    .Some(out)
+}
+
+/// The `val=item,price` lines of the section `name`.
+priv fn read_prices(content: str, name: str, mut out: Map<str, i64>) {
+    let here = false
+    for line in wiki.config_lines(content) {
+        match line {
+            .Section(section) => here = section == name
+            .Entry { key, value } => {
+                if here && key == "val" && wiki.cut(value, ",") is .Some((item, price)) { out.insert(item, wiki.leading_int(price) ?? 0) }
+            }
+        }
+    }
+}

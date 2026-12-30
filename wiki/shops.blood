@@ -64,8 +64,12 @@ priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fai
     for file in wiki.files_under("$content/scripts", ".npc")? {
         for npc in wiki.shop_npcs(wiki.read_text(file)?) {
             if npc.config_name.is_empty() { continue }
-            owner_count += 1
-            owners.push_entry(npc.shop.clone(), owner(npc, wiki.content_path(file)))
+            let keeps: Vec<str> = if npc.shop.is_empty() { [] } else { [npc.shop.clone()] }
+            for s in wiki.scripted_shops() { if s.npc == npc.config_name { keeps.push(s.shop.clone()) } }
+            for shop in keeps {
+                owner_count += 1
+                owners.push_entry(shop.clone(), owner(npc, shop, wiki.content_path(file)))
+            }
         }
     }
     wiki.say("  Found $owner_count shop owners for ${owners.len()} shops")?
@@ -84,7 +88,7 @@ priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fai
         let owned = owners.take_or(name, [])
         let title = if owned.is_empty() { wiki.prettify(name) } else { owned[0].title.clone() }
         let source = if owned.is_empty() { shop.source.clone() } else { owned[0].source.clone() }
-        pages.push(Page { title: wiki.without_full_stop(title), place: place_of(source), shop, owners: owned })
+        pages.push(Page { title: wiki.without_full_stop(title), place: wiki.scripted_shop(name).and_then({ move s => s.place }) ?? place_of(source), shop, owners: owned })
     }
     pages.sort_by { a, b => wiki.collate(a.title, b.title) }
     wiki.say("  Built ${pages.len()} shop pages")?
@@ -92,11 +96,23 @@ priv fn generate(root: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fai
     wiki.say("\nStep 5: Generating markdown...")?
     std.sys.Fs.make_dir_all("$root/shops")?
     let rows: Vec<wiki.IndexRow> = []
-    for page in pages {
+    // Shops with the same title share a file.
+    let texts: Map<str, str> = Map.new()
+    let firsts: Map<str, u64> = Map.new()
+    for i in 0..pages.len() {
+        let page = pages[i]
         let file = "${wiki.slugify(page.title)}.md"
-        std.sys.write_text("$root/shops/$file", markdown(page, items, spawns))?
+        let first = firsts.get_cloned(file)
+        let more = markdown(page, first.map({ move f => pages[f].clone() }), wiki.ticket_prices(page.shop.name)?, items, spawns)
+        if first is .Some(_) {
+            let _ = texts.modify(file, { mut text => text.push("\n$more") })
+            continue
+        }
+        texts.insert(file.clone(), more)
+        firsts.insert(file.clone(), i)
         rows.push(wiki.IndexRow { name: page.title.clone(), file, detail: page.place.clone() })
     }
+    for (file, text) in move texts.into_entries() { std.sys.write_text("$root/shops/$file", text)? }
     wiki.say("  Generated ${rows.len()} shop pages")?
 
     wiki.say("\nStep 6: Updating README...")?
@@ -140,11 +156,11 @@ priv fn set_field(mut shop: Shop, key: str, value: str) {
     }
 }
 
-priv fn owner(npc: wiki.ShopNpc, move source: str) -> Owner {
+priv fn owner(npc: wiki.ShopNpc, shop: str, move source: str) -> Owner {
     Owner {
         npc: npc.config_name.clone()
         name: npc.name.clone()
-        title: wiki.or_text(npc.param("shop_title"), wiki.prettify(npc.shop))
+        title: if wiki.scripted_shop(shop) is .Some(s) { s.title.clone() } else { wiki.or_text(npc.param("shop_title"), wiki.prettify(shop)) }
         charges: npc.multiplier("shop_sell_multiplier", 1000)
         pays: npc.multiplier("shop_buy_multiplier", 600)
         source
@@ -155,7 +171,7 @@ priv fn load_items() -> Map<str, Item> needs { std.sys.Fs, std.os.Libc } fails {
     let out: Map<str, Item> = Map.new()
     let content = wiki.CONTENT_DIR
     let files = wiki.files_under("$content/scripts", ".obj")?
-    files.retain { f => !f.contains("_unpack") }
+    files.retain { f => !f.contains("_unpack/225") }
     let _ = files.insert(0, "$content/${wiki.UNPACKED_OBJ}") ?? ()
     for file in files {
         for (config, item) in move parse_items(wiki.read_text(file)?).into_entries() {
@@ -208,8 +224,36 @@ priv fn place_of(source: str) -> str {
 /// How many exact coordinates one owner lists.
 priv const COORDINATE_SAMPLES: u64 = 6
 
-priv fn markdown(page: Page, items: Map<str, Item>, spawns: Map<str, Set<str>>) -> str {
-    let out = "# ${page.title}\n\n| Detail | |\n|---|---|\n"
+/// `first` is the shop above this one, when they share a page.
+priv fn markdown(page: Page, first: Option<Page>, tickets: Option<Map<str, i64>>, items: Map<str, Item>, spawns: Map<str, Set<str>>) -> str {
+    let heading = wiki.scripted_shop(page.shop.name).and_then({ move s => s.heading })
+    let out = if first is .Some(_) {
+        "## ${heading ?? (if page.owners.is_empty() { wiki.prettify(page.shop.name) } else { page.owners[0].name.clone() })}\n\n"
+    } else {
+        "# ${page.title}\n\n"
+    }
+    let same_owner = first is .Some(above) && keeper(above) == keeper(page)
+    if first is .Some(_) && !same_owner { out.push("Another shop with the same title.\n\n") }
+    if !same_owner { push_details(mut out, page, spawns) }
+    out.push("${if first is .Some(_) { "###" } else { "##" }} Stock\n\n| Item | Stock | Buy Price | Sell Price |\n|------|-------|-----------|------------|\n")
+    let (charges, pays): (i64, i64) = if page.owners.is_empty() { (1000, 600) } else { (page.owners[0].charges, page.owners[0].pays) }
+    for s in page.shop.stock {
+        let item = items.get_cloned(s.item) ?? Item { name: wiki.prettify(s.item), cost: 0 }
+        let prices = if tickets is .Some(all) {
+            let n = all.get_cloned(s.item) ?? 0
+            "$n tickets | $n tickets"
+        } else {
+            "${std.num.max(1, wiki.price(item.cost, charges))} gp | ${wiki.price(item.cost, pays)} gp"
+        }
+        out.push("| [${item.name}](../items/${wiki.slugify(item.name)}.md) | ${s.count} | $prices |\n")
+    }
+    out
+}
+
+priv fn keeper(page: Page) -> str { if page.owners.is_empty() { "" } else { page.owners[0].npc.clone() } }
+
+priv fn push_details(mut out: str, page: Page, spawns: Map<str, Set<str>>) {
+    out.push("| Detail | |\n|---|---|\n")
     let links = [("[${o.name}](../npcs/${wiki.slugify(o.name)}.md)") for o in page.owners]
     out.push("| **Owner** | ${if links.is_empty() { "Unknown" } else { std.text.join(links, ", ") }} |\n")
     out.push("| **Location** | ${page.place} |\n")
@@ -221,12 +265,4 @@ priv fn markdown(page: Page, items: Map<str, Item>, spawns: Map<str, Set<str>>) 
     }
     if !places.is_empty() { out.push("| **Coordinates** | ${std.text.join(places, "; ")} |\n") }
     out.push("| **Type** | ${if page.shop.general { "General Store" } else { "Specialty Shop" }} |\n\n")
-    out.push("## Stock\n\n| Item | Stock | Buy Price | Sell Price |\n|------|-------|-----------|------------|\n")
-    let (charges, pays): (i64, i64) = if page.owners.is_empty() { (1000, 600) } else { (page.owners[0].charges, page.owners[0].pays) }
-    for s in page.shop.stock {
-        let item = items.get_cloned(s.item) ?? Item { name: wiki.prettify(s.item), cost: 0 }
-        let buy = std.num.max(1, wiki.price(item.cost, charges))
-        out.push("| [${item.name}](../items/${wiki.slugify(item.name)}.md) | ${s.count} | $buy gp | ${wiki.price(item.cost, pays)} gp |\n")
-    }
-    out
 }

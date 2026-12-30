@@ -49,13 +49,15 @@ priv fn Kind.label(k: Kind) -> str {
 
 priv struct ShopSale {
     title: str
-    price: i64
+    price: str
 }
 
 /// What one shop stocks and charges, in thousandths of the item's cost.
 priv struct ShopStock {
     title: str
     charges: i64
+    /// What the item costs in a shop that takes no coins.
+    tickets: Option<i64> = .None
 }
 
 priv struct NpcDrop {
@@ -238,6 +240,7 @@ priv fn load_items() -> Map<str, Item> needs { std.sys.Fs, std.sys.Stdio, std.os
     let content = wiki.CONTENT_DIR
     let out = parse_items(wiki.read_text("$content/${wiki.UNPACKED_OBJ}")?, wiki.UNPACKED_OBJ)
     wiki.say("  all.obj: ${out.len()} configs")?
+    add_later(mut out)?
     let files = wiki.files_under("$content/scripts", ".obj")?
     let extra: u64 = 0
     for file in files {
@@ -254,6 +257,34 @@ priv fn load_items() -> Map<str, Item> needs { std.sys.Fs, std.sys.Stdio, std.os
     wiki.say("  Extra .obj files: $extra configs from ${files.len().to_i64() - 1} files")?
     wiki.say("  Total configs: ${out.len()}")?
     out
+}
+
+/// Items of later revisions, but only those that the game's own scripts name: the rest are not in the
+/// game.
+priv fn add_later(mut out: Map<str, Item>) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let scripts = "${wiki.CONTENT_DIR}/scripts"
+    let named: Set<str> = Set.new()
+    for ext in [".rs2", ".inv", ".dbrow", ".enum", ".npc", ".loc"] {
+        for file in wiki.files_under(scripts, ext)? { if !file.contains("_unpack") { add_words(std.sys.Fs.read(file)?, mut named) } }
+    }
+    for version in wiki.dir_names("$scripts/_unpack")? {
+        let file = "$scripts/_unpack/${version.name}/all.obj"
+        if version.name == "225" || !std.sys.Fs.exists(file)? { continue }
+        for (name, item) in move parse_items(wiki.read_text(file)?, wiki.content_path(file)).into_entries() {
+            // One without a description is a picture for a screen.
+            if named.contains(name) && !item.desc.is_empty() { out.insert(name, item) }
+        }
+    }
+}
+
+/// Every run of letters, digits and underscores in `text`.
+priv fn add_words(text: [u8], mut words: Set<str>) {
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '_') { continue }
+        if i > from { let _ = words.insert(std.text.from_utf8_lossy(text[from..i])) }
+        from = i + 1
+    }
 }
 
 priv fn parse_items(content: str, source: str) -> Map<str, Item> {
@@ -324,7 +355,7 @@ priv fn shop_stock() -> Map<str, Vec<ShopStock>> needs { std.sys.Fs, std.os.Libc
     let shops: Map<str, ShopStock> = Map.new()
     for file in wiki.files_under(scripts, ".npc")? {
         for npc in wiki.shop_npcs(wiki.read_text(file)?) {
-            if shops.contains(npc.shop) { continue }
+            if npc.shop.is_empty() || shops.contains(npc.shop) { continue }
             let title = wiki.without_full_stop(wiki.or_text(npc.param("shop_title"), wiki.prettify(npc.shop)))
             shops.insert(npc.shop.clone(), ShopStock { title, charges: npc.multiplier("shop_sell_multiplier", 1000) })
         }
@@ -333,11 +364,13 @@ priv fn shop_stock() -> Map<str, Vec<ShopStock>> needs { std.sys.Fs, std.os.Libc
     for file in wiki.files_under(scripts, ".inv")? {
         let shop = ""
         let open = false
+        let prices: Option<Map<str, i64>> = .None
         for line in wiki.config_lines(wiki.read_text(file)?) {
             match line {
                 .Section(name) => {
                     shop = name.clone()
                     open = false
+                    prices = wiki.ticket_prices(shop)?
                 }
                 .Entry { key, value } => {
                     if key == "restock" && value == "yes" { open = true }
@@ -345,7 +378,10 @@ priv fn shop_stock() -> Map<str, Vec<ShopStock>> needs { std.sys.Fs, std.os.Libc
                     let parts = value.split(",")
                     if !open || !key.starts_with("stock") || parts.len() < 2 { continue }
                     let sold = shops.get_cloned(shop) ?? ShopStock { title: wiki.prettify(shop), charges: 1000 }
-                    out.push_entry(parts[0].trim(), sold)
+                    if wiki.scripted_shop(shop) is .Some(s) { sold.title = s.title.clone() }
+                    let item = parts[0].trim()
+                    if prices is .Some(all) { sold.tickets = all.get_cloned(item) }
+                    out.push_entry(item, sold)
                 }
             }
         }
@@ -456,15 +492,18 @@ priv fn yes_first(a: bool, b: bool) -> Ordering { b.cmp(a) }
 priv fn build(move variants: Vec<Item>, stock: Map<str, Vec<ShopStock>>, move drops: Vec<NpcDrop>, all_spawns: Map<str, Vec<Spawn>>) -> Page {
     variants.sort_by { a, b => better(a, b) }
     let sales: Vec<ShopSale> = []
-    let shops_seen: Set<str> = Set.new()
     let spawns: Vec<Spawn> = []
     let squares_seen: Set<str> = Set.new()
     for v in variants {
         if stock.get_view(v.config_name) is .Some(shops) {
             for shop in shops.view_of() {
-                if !shops_seen.insert(wiki.slugify(shop.title)) { continue }
-                let price = std.num.max(1, wiki.price(variants[0].cost, shop.charges))
-                sales.push(ShopSale { title: shop.title.clone(), price })
+                let price = if shop.tickets is .Some(n) { "$n tickets" } else { "${std.num.max(1, wiki.price(variants[0].cost, shop.charges))} gp" }
+                let file = wiki.slugify(shop.title)
+                let .Some(listed) = sales.find_index({ s => wiki.slugify(s.title) == file }) else {
+                    sales.push(ShopSale { title: shop.title.clone(), price })
+                    continue
+                }
+                if shop.tickets.is_some() && !sales[listed].price.contains(price) { sales[listed].price.push(" or $price") }
             }
         }
         if all_spawns.get_view(v.config_name) is .Some(found) {
@@ -494,7 +533,7 @@ priv fn markdown(page: Page) -> str {
     if !page.spawns.is_empty() { push_spawns(mut out, page.spawns) }
     if !page.sales.is_empty() || !page.drops.is_empty() {
         out.push("## Sources\n\n")
-        for s in page.sales { out.push("- Sold by: [${s.title}](../shops/${wiki.slugify(s.title)}.md) for ${s.price} gp\n") }
+        for s in page.sales { out.push("- Sold by: [${s.title}](../shops/${wiki.slugify(s.title)}.md) for ${s.price}\n") }
         for d in page.drops { out.push("- Dropped by: [${d.npc}](../npcs/${d.file}.md) (${d.rarity})\n") }
         out.push("\n")
     }
