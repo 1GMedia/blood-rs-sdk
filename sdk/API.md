@@ -1902,7 +1902,7 @@ Something in a slot of an open interface, as the pieces of a sliding puzzle or a
 
 ```blood
 struct InterfaceItem {
-    /// `ClickComponentWithOption` takes it with the slot.
+    /// `UseInventoryItem` takes it with the slot, as `interface_id`.
     component_id: i32 = 0
     slot: i32 = 0
     id: i32 = 0
