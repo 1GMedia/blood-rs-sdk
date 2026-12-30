@@ -248,9 +248,11 @@ impl bridge.Avatar<()> for Client {
         if c.spot_of(x, z) is .Some(p) { c.mark(p, ACTION_CROSS) }
         bridge.routed(ok)
     }
-    fn use_item(mut c: Self, slot: i32, option: i32, inventory: i32) -> bool {
-        // Only the backpack's options belong to the object. Others are buttons of the interface.
-        if inventory == bridge.BACKPACK { c.click_item(OP_HELD, inventory, slot, option) } else { bridge.option_ok(option) && c.press_slot(inventory, option, slot) }
+    fn use_item(mut c: Self, _w: (), slot: i32, option: i32, inventory: i32) -> bool {
+        // Elsewhere most options are buttons of the interface, but some leave them to the object, such as the pieces of a puzzle.
+        let com = c.ui.all.at(inventory)
+        let is_own = inventory == bridge.BACKPACK || (com.can_op && option >= 1 && (com.ops.get_cloned((option - 1).to_u64()) ?? "").is_empty())
+        if is_own { c.click_item(OP_HELD, inventory, slot, option) } else { bridge.option_ok(option) && c.press_slot(inventory, option, slot) }
     }
     fn use_equipment(mut c: Self, slot: i32, option: i32) -> bool { c.click_item(OP_INV, bridge.EQUIPMENT, slot, option) }
     fn use_item_on_item(mut c: Self, source: i32, target: i32) -> bool {

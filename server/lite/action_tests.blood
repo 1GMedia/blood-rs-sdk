@@ -114,10 +114,24 @@ test "only the backpack's items have options of their own" {
     let c = test_client(game)
     c.give(game, bridge.BACKPACK, [(2, 385)])
     c.give(game, BANK_SIDE, [(1, 385)])
-    assert c.use_item(2, 4)
+    assert c.use_item(game, 2, 4)
     assert c.out.take() == wire(lite.client_prot.OPHELD4, [385, 2, bridge.BACKPACK])
-    assert c.use_item(1, 4, BANK_SIDE)
+    assert c.use_item(game, 1, 4, BANK_SIDE)
     assert c.out.take() == wire(lite.client_prot.INV_BUTTON4, [385, 1, BANK_SIDE])
+}
+
+test "a piece of a puzzle has its own options, but not where the interface has a button" {
+    let game = test_game()
+    game.define(rscache.Component { operable: true, iop: ["", "", "", "", ""], ..inventory(6980, 5, 5) })
+    game.define(rscache.Component { operable: true, iop: ["Remove", "", "", "", ""], ..inventory(6981, 5, 5) })
+    let c = test_client(game)
+    c.give(game, 6980, [(3, 2749)])
+    c.give(game, 6981, [(3, 2749)])
+    assert c.use_item(game, 3, 5, 6980)
+    assert c.out.take() == wire(lite.client_prot.OPHELD5, [2749, 3, 6980])
+    assert !c.use_item(game, 4, 5, 6980)
+    assert c.use_item(game, 3, 1, 6981)
+    assert c.out.take() == wire(lite.client_prot.INV_BUTTON1, [2749, 3, 6981])
 }
 
 test "a long walk goes to the edge of the build area" {

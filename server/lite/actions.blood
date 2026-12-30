@@ -133,10 +133,15 @@ pub fn Client.use_ground_item(mut c: Client, game: Game, x: i32, z: i32, id: i32
 /// The item in a slot, or 0. Item 0 cannot be told from an empty slot.
 pub fn Client.item_in(c: Client, inventory: i32, slot: i32) -> i32 { std.num.max(c.ui.slot(inventory, slot).item - 1, 0) }
 
-pub fn Client.use_item(mut c: Client, slot: i32, option: i32, inventory: i32 = bridge.BACKPACK) -> bool {
-    // Only the backpack's options belong to the item. Others are buttons of the interface.
-    if inventory != bridge.BACKPACK { return c.press_slot(inventory, option, slot) }
+pub fn Client.use_item(mut c: Client, game: Game, slot: i32, option: i32, inventory: i32 = bridge.BACKPACK) -> bool {
+    // Elsewhere most options are buttons of the interface, but some leave them to the item, such as the pieces of a puzzle.
+    if inventory != bridge.BACKPACK && !leaves_to_item(game, inventory, option) { return c.press_slot(inventory, option, slot) }
     c.send_item(OP_HELD, inventory, slot, option)
+}
+
+priv fn leaves_to_item(game: Game, inventory: i32, option: i32) -> bool {
+    let .Some(com) = game.components.get(inventory) else { return false }
+    com.operable && option >= 1 && (com.iop.get_cloned((option - 1).to_u64()) ?? "").is_empty()
 }
 
 /// Sends option `option` of the item in a slot. False when the slot is empty.
