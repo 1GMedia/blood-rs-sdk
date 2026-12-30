@@ -73,8 +73,8 @@ priv fn has_code(s: [u32], i: u64, code: str) -> bool {
     true
 }
 
-/// Breaks `text` into lines of at most `max_width` pixels, at spaces and at every `|`. A colour
-/// that is still in force carries over to the next line.
+/// Breaks `text` into lines of at most `max_width` pixels, at spaces, after hyphens and at every
+/// `|`. A colour that is still in force carries over to the next line.
 pub fn FontType.split(f: FontType, text: str, max_width: i32) -> Vec<str> {
     if text.is_empty() { return [""] }
     let rest = scalars(text)
@@ -86,12 +86,17 @@ pub fn FontType.split(f: FontType, text: str, max_width: i32) -> Vec<str> {
             break
         }
         let end = rest.len()
+        // A space or a `|` goes with the break, a hyphen stays.
+        let skip: u64 = 1
         for i in 0..rest.len() {
-            if rest[i] == ' ' {
-                if width_of(f, rest.view_of()[..i]) > max_width { break }
-                end = i
+            if rest[i] == ' ' || rest[i] == '-' {
+                let keep: u64 = if rest[i] == '-' { 1 } else { 0 }
+                if width_of(f, rest.view_of()[..i + keep]) > max_width { break }
+                end = i + keep
+                skip = 1 - keep
             } else if rest[i] == '|' {
                 end = i
+                skip = 1
                 break
             }
         }
@@ -108,7 +113,7 @@ pub fn FontType.split(f: FontType, text: str, max_width: i32) -> Vec<str> {
                 i += if has_code(rest.view_of()[..end], i + 5, "@bla@") { 10 } else { 5 }
             }
         }
-        rest.drop_front(std.num.min(end + 1, rest.len()))
+        rest.drop_front(std.num.min(end + skip, rest.len()))
         if colour.is_empty() || rest.is_empty() || rest[0] == '|' { continue }
         let stop: u64 = 0
         while stop < rest.len() && !has_code(rest, stop, "@str@") { stop += 1 }
