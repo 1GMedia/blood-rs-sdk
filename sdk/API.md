@@ -268,6 +268,7 @@ the pyramid has switched them on.
 | `bot.open_bank(timeout_ms: u64 = 10_000) -> Outcome` | Opens the nearest bank, walking there first. |
 | `bot.deposit_item(target: ItemTarget, amount: i32 = -1) -> Outcome` | Puts an item into the open bank, all of it with `-1`. Then a name that matches several kinds of item puts in all of them, so `"^(shark\|burnt shark)"` empties both. |
 | `bot.withdraw_item(target: BankTarget, amount: i32 = 1, as_note: bool = false) -> Outcome` | Takes an item out of the open bank, all of it with `-1`. `as_note` takes it as a banknote. Something that has no note comes as it is. |
+| `bot.arrange_bank(order: Vec<i32>) -> Outcome` | Puts the stacks of the open bank into this order, by item id. Those that it doesn't name come after the others and keep their order among themselves. It counts everything after each step and stops with `bank_changed` if anything but the places is different. `amount` is how many moves it took. |
 
 ### BankTarget
 
@@ -845,6 +846,7 @@ struct ShutDoor {
 | `bot.send_amount(value: i32) -> ActionResult` | Answers an "Enter amount" prompt. |
 | `bot.send_bank_deposit(slot: i32, amount: i32 = 1) -> ActionResult` | An `amount` of -1 deposits all. |
 | `bot.send_bank_withdraw(slot: i32, amount: i32 = 1) -> ActionResult` |  |
+| `bot.send_bank_move(slot: i32, to_slot: i32) -> ActionResult` | Drags the stack in one slot of the open bank to another one. |
 | `bot.send_set_combat_style(style: i32) -> ActionResult` | Picks a style of the combat tab, 0 to 3. |
 | `bot.send_special_attack(on: bool = true) -> ActionResult` | Switches the special attack on or off and waits until it is. Does nothing if it already is. It fails with `no_special_attack` or `insufficient_energy`. The dragon battleaxe and Excalibur act at once and never stay on. |
 | `bot.send_toggle_prayer(prayer: Prayer) -> ActionResult` |  |
@@ -1979,6 +1981,8 @@ struct BankState {
     items: Vec<BankItem> = []
     /// Withdrawals arrive as banknotes. Means nothing while the bank is closed.
     note_mode: bool = false
+    /// A stack that is dragged goes in between the others, instead of changing places with one.
+    insert_mode: Option<bool> = .None
 }
 ```
 
@@ -2344,6 +2348,8 @@ enum Action {
     SetTab { tab_index: i32, reason: str = "SDK" }
     BankDeposit { slot: i32, amount: i32, reason: str = "SDK" }
     BankWithdraw { slot: i32, amount: i32, reason: str = "SDK" }
+    /// Drags a stack in the open bank to another slot.
+    BankMove { slot: i32, to_slot: i32, reason: str = "SDK" }
     SearchGe { query: str, reason: str = "SDK" }
     SubmitCountDialog { value: i32, reason: str = "SDK" }
     ScanNearbyLocs {

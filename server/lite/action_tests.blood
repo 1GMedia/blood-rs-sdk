@@ -20,6 +20,17 @@ test "a spell on an item names the item, then the spell" {
     assert c.out.take() == wire(lite.client_prot.OPHELDT, [1511, 2, bridge.BACKPACK, 1162])
 }
 
+test "a stack that is dragged changes places at once, for the next one in the same tick" {
+    let game = test_game()
+    game.define(inventory(bridge.BANK_ITEMS, 4, 7))
+    let c = test_client(game)
+    c.give(game, bridge.BANK_ITEMS, [(0, 995), (1, 1511), (2, 946)])
+    assert c.move_in_bank(2, 0)
+    assert c.out.take() == [lite.client_prot.INV_BUTTOND.to_u8(), 21, 6, 0, 2, 0, 0, 0]
+    assert c.item_in(bridge.BANK_ITEMS, 0) == 946 && c.item_in(bridge.BANK_ITEMS, 2) == 995
+    assert !c.move_in_bank(1, 1) && !c.move_in_bank(1, 900) && !c.move_in_bank(5, 0) && c.out.take().is_empty()
+}
+
 test "bank amounts pick the bank's own menu options" {
     let game = test_game()
     game.define(inventory(BANK_SIDE, 4, 7))

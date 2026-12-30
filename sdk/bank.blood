@@ -12,6 +12,11 @@ priv const MAX_BANK_AMOUNT: i32 = 2_147_483_646
 /// The buttons in the bank that choose between notes and items.
 priv const NOTE_BUTTON: i32 = 5386
 priv const ITEM_BUTTON: i32 = 5387
+/// The button that makes stacks change places when one is dragged onto another.
+priv const SWAP_BUTTON: i32 = 8130
+priv const INSERT_BUTTON: i32 = 8131
+/// The server takes in so many clicks a tick.
+priv const MOVES_AT_ONCE: u64 = 5
 
 /// The nearest booth or chest that opens the bank. A "Closed bank booth" between the open ones looks
 /// the same but does nothing.
@@ -180,6 +185,79 @@ priv fn Bot.pick_bank_item(b: Bot, c: Choice<BankItem>) -> Option<BankItem> {
             .None => items.find({ i => i.id == x.id }),
         },
     }
+}
+
+/// Puts the stacks of the open bank into this order, by item id. Those that it doesn't name come after the others and
+/// keep their order among themselves. It counts everything after each step and stops with `bank_changed` if anything but
+/// the places is different. `amount` is how many moves it took.
+pub fn Bot.arrange_bank(mut b: Bot, order: Vec<i32>) -> Outcome needs { Link } fails { Halt } {
+    if !b.state.bank.is_open { return did_not("bank_not_open", "Bank is not open") }
+    let had_insert = b.state.bank.insert_mode == .Some(true)
+    if had_insert {
+        let _ = b.send_click_component(SWAP_BUTTON)?
+        if !b.wait_until(3_000, { s => s.bank.insert_mode == .Some(false) })? { return did_not("timeout", "The bank did not switch to swapping") }
+    }
+    let how = b.arrange_by_swaps(order)?
+    if had_insert && b.state.bank.is_open { let _ = b.send_click_component(INSERT_BUTTON)? }
+    how
+}
+
+priv fn Bot.arrange_by_swaps(mut b: Bot, order: Vec<i32>) -> Outcome needs { Link } fails { Halt } {
+    let mine = stacks_of(b.state)
+    let moved: i32 = 0
+    loop {
+        let moves = next_moves(b.state.bank.items, order)
+        if moves.is_empty() { return Outcome { amount: moved, ..did("Bank is in order after $moved moves") } }
+        let wanted = b.state.bank.items.clone()
+        for (from, to) in moves { swap_places(mut wanted, from, to) }
+        let _ = b.send_together([Action.BankMove { slot: from, to_slot: to } for (from, to) in moves])?
+        let came = b.wait_until(5_000, { s => !s.bank.is_open || same_places(s.bank.items, wanted) })?
+        if !b.state.bank.is_open { return Outcome { amount: moved, ..did_not("bank_not_open", "The bank closed after $moved moves") } }
+        if stacks_of(b.state) != mine { return Outcome { amount: moved, ..did_not("bank_changed", "What the bank holds changed while it was arranged") } }
+        if !came { return Outcome { amount: moved, ..did_not("timeout", "The bank did not take a move") } }
+        moved += moves.len().to_i32()
+    }
+}
+
+/// The next swaps on the way to this order, as many as fit into a tick: from which slot to which.
+fn next_moves(items: Vec<BankItem>, order: Vec<i32>) -> Vec<(i32, i32)> {
+    let now = [i.clone() for i in items if i.count > 0]
+    now.sort_by_key({ i => i.slot })
+    let goal: Vec<BankItem> = []
+    for id in order { for i in now { if i.id == id && !goal.any({ g => g.slot == i.slot }) { goal.push(i.clone()) } } }
+    for i in now { if !goal.any({ g => g.slot == i.slot }) { goal.push(i.clone()) } }
+    let moves: Vec<(i32, i32)> = []
+    for n in 0..goal.len() {
+        if moves.len() == MOVES_AT_ONCE { break }
+        let to = n.to_i32()
+        let from = now.find({ i => i.id == goal[n].id && i.slot >= to }).map({ move i => i.slot }) ?? continue
+        if from == to { continue }
+        moves.push((from, to))
+        swap_places(mut now, from, to)
+    }
+    moves
+}
+
+priv fn swap_places(mut items: Vec<BankItem>, from: i32, to: i32) {
+    for n in 0..items.len() {
+        if items[n].slot == from { items[n].slot = to } else if items[n].slot == to { items[n].slot = from }
+    }
+}
+
+priv fn same_places(a: Vec<BankItem>, b: Vec<BankItem>) -> bool { places(a) == places(b) }
+
+priv fn places(items: Vec<BankItem>) -> Vec<(i32, i32, i32)> {
+    let all = [(i.slot, i.id, i.count) for i in items if i.count > 0]
+    all.sort()
+    all
+}
+
+/// What the bank and the pack hold, wherever in them it lies: the item, how many, and whether it is in the pack.
+priv fn stacks_of(s: WorldState) -> Vec<(i32, i32, bool)> {
+    let all = [(i.id, i.count, false) for i in s.bank.items if i.count > 0]
+    for i in s.inventory { all.push((i.id, i.count, true)) }
+    all.sort()
+    all
 }
 
 /// How many of a bank item the inventory holds. A note has another id but the same name.

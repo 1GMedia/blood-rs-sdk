@@ -68,6 +68,40 @@ test "the bank takes and gives, and says how much" {
     }
 }
 
+priv fn banked(ids: [i32]) -> Vec<BankItem> { [BankItem { slot: n.to_i32(), id: ids[n], name: "x", count: 1 } for n in 0..ids.len()] }
+
+test "a bank is put into order, five moves a tick, and what isn't named comes last" {
+    assert next_moves(banked([7, 8, 9]), [9, 7, 8]) == [(2, 0), (2, 1)]
+    assert next_moves(banked([7, 8, 9]), [9]) == [(2, 0), (2, 1)]
+    assert next_moves(banked([7, 8, 9]), [7, 5, 8]).is_empty() && next_moves([], [1]).is_empty()
+    let ids: [i32; 12] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 10]
+    let items = banked(ids)
+    let rounds: i32 = 0
+    loop {
+        let moves = next_moves(items, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        assert moves.len() <= 5
+        if moves.is_empty() { break }
+        for (from, to) in moves { swap_places(mut items, from, to) }
+        rounds += 1
+    }
+    items.sort_by_key({ i => i.slot })
+    assert [i.id for i in items] == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] && rounds == 2
+}
+
+test "arranging stops when the bank holds something else than before" {
+    let swapped = BANK.replace("\"slot\":0,\"id\":995", "\"slot\":1,\"id\":995").replace("\"slot\":1,\"id\":1931", "\"slot\":0,\"id\":1931")
+    provide { Link.Fake([rule_start(holding(1, "", BANK)), rule_on("bankMove", [holding(2, "", swapped)])], "") } {
+        let b = connect(test_config())?
+        let how = b.arrange_bank([1931])?
+        assert how.success && how.amount == 1
+        assert b.arrange_bank([1931])?.amount == 0
+    }
+    provide { Link.Fake([rule_start(holding(1, "", BANK)), rule_on("bankMove", [holding(2, "", swapped.replace("500", "499"))])], "") } {
+        let b = connect(test_config())?
+        assert b.arrange_bank([1931])?.reason == "bank_changed"
+    }
+}
+
 // --- Trades ---
 
 priv const COOK: str = r#","nearbyPlayers":[{"index":7,"name":"Cook","distance":1}]"#
