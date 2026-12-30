@@ -10,6 +10,8 @@ pub enum SessionError {
     Refused { code: i32, message: str }
     /// The server runs another revision, so trying again can't help.
     Outdated { message: str }
+    /// There was no server to ask.
+    Away { message: str }
     Failed { message: str }
 }
 
@@ -17,6 +19,7 @@ pub fn SessionError.text(e: SessionError) -> str {
     match e {
         .Refused { message, .. } => message.clone(),
         .Outdated { message } => message.clone(),
+        .Away { message } => message.clone(),
         .Failed { message } => message.clone(),
     }
 }
@@ -117,7 +120,7 @@ pub fn log_in(login: Login) -> LoggedIn needs { Link, std.sys.Clock, std.sys.Ran
         rsio.BadKey {} => fail .Failed { message: "the server's public key must be two whole numbers" }
     }
     let socket = Link.open(login.url, .Some("binary"), LOGIN_TIMEOUT_MS) catch {
-        LinkError { why } => fail .Failed { message: "could not connect to ${login.url}: $why" }
+        LinkError { why } => fail .Away { message: "could not connect to ${login.url}: $why" }
     }
     let done = try shake_hands(login, key, socket)
     match move done {

@@ -78,11 +78,12 @@ test "a client waits longer after each failure, and starts over after a good ses
         put("bots/anna/bot.env", "BOT_USERNAME=anna\nPASSWORD=y\nSERVER=localhost\n")?
         let m = admit(1, Round { program: "cook", bot: "anna" }, "", Map.new(), lite.Machine {})?
         let waits: Vec<i64> = []
-        for _ in 0..6 {
+        for i in 0i32..14 {
+            m.failures = i
             m.plan(0, 0.0)
             waits.push(m.due ?? 0)
         }
-        assert waits == [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]
+        assert waits == [5_000, 10_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 40_000, 60_000]
         m.entered(7, 100_000)
         assert m.online && m.line == 7
         m.plan(130_000, 0.0)
@@ -90,6 +91,17 @@ test "a client waits longer after each failure, and starts over after a good ses
         m.entered(8, 200_000)
         m.plan(300_000, 0.0)
         assert m.due == .Some(305_000)
+        // Lost in a fight: at once, and then every three seconds.
+        m.entered(9, 310_000)
+        m.link.in_fight = true
+        waits.clear()
+        for _ in 0..4 {
+            m.plan(400_000, 0.0)
+            waits.push((m.due ?? 0) - 400_000)
+        }
+        assert m.urgent && waits == [1_000, 2_000, 3_000, 3_000]
+        m.entered(10, 410_000)
+        assert !m.urgent
     }
 }
 

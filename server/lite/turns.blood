@@ -42,6 +42,12 @@ pub fn Turns.take(mut t: Turns, now: i64) {
     t.last = now
 }
 
+/// Takes one back that no server heard of.
+pub fn Turns.give_back(mut t: Turns) {
+    t.group = std.num.max(t.group - 1, 0i64)
+    t.window = std.num.max(t.window - 1, 0i64)
+}
+
 /// Makes everyone wait until the server has forgotten the logins so far.
 pub fn Turns.refuse(mut t: Turns, now: i64) { t = Turns { last: now, group: GROUP, window: WINDOW, refused: now } }
 
@@ -71,6 +77,10 @@ pub fn take_turn(o: SessionOptions) -> i64 needs { std.sys.Fs, std.sys.Clock, st
 
 /// Tells the other clients that the server refused one for too many logins.
 pub fn turn_refused(o: SessionOptions) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } { with_turns(o, { mut t, now => t.refuse(now) }) }
+
+/// Gives a turn back after a login that found no server. Otherwise the tries while a server is away use up the turns, and nobody
+/// gets in when it returns.
+pub fn turn_unused(o: SessionOptions) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } { with_turns(o, { mut t, _ => t.give_back() }) }
 
 /// Lets `f` change the shared state. If that fails the client goes ahead on its own.
 priv fn with_turns(o: SessionOptions, f: |mut Turns, i64| -> ()) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {

@@ -37,7 +37,8 @@ Each bot has its login, server and gateway from `bots/<bot>/bot.env`. The variab
 file has to name the `SERVER`.
 
 - A bot whose program fails ends alone. The process ends once all are over, with 1 if any went badly.
-- A client that loses the game logs in again, and its program goes on. Give a program that must not wait
+- A client that loses the game logs in again, and its program goes on. A bot that was in a fight goes first, after a second, as
+  its character stands there with nobody at the controls. While the server is away the others ask every 20 seconds. Give a program that must not wait
   its own rule in `sdk.RunOptions`.
 - Once a minute a line tells how many are at work, the memory, the processor time and how late the clients
   are. If more than 1% are late by 50 ms or more, the process has too much to do and clicks come late.

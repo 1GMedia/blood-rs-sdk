@@ -254,7 +254,8 @@ priv fn Crew.log_in(mut c: Crew, now: i64) needs { lite.Gate, std.sys.Fs, std.sy
         if !(m.due is .Some(at) && now >= at) { continue }
         let wait = lite.take_turn(m.login)
         if wait > 0 {
-            m.due = .Some(now + wait + (lite.random_fraction() * 1_000.0).to_i64())
+            // Whoever stands in a fight asks first.
+            m.due = .Some(now + wait + if m.urgent { 0 } else { 500 + (lite.random_fraction() * 1_000.0).to_i64() })
             continue
         }
         m.due = .None
@@ -280,6 +281,7 @@ priv fn Crew.enter(mut c: Crew, e: lite.Entered, now: i64) -> Option<u64>
             .Some(err) => {
                 c.say("$name: no login: ${err.text()}")
                 if err is .Refused { code, .. } && code == lite.REFUSED_TOO_MANY { lite.turn_refused(c.members[i].login) }
+                if err is .Away { .. } { lite.turn_unused(c.members[i].login) }
                 c.members[i].failures += 1
                 c.members[i].plan(now, lite.random_fraction())
                 let hopeless = err is .Outdated { .. }

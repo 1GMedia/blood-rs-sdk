@@ -27,6 +27,8 @@ pub struct Gateway {
     pub watched: bool = false
     /// The server's ticks since the login.
     pub tick: i32 = 0
+    /// Whether the character stood in a fight at the last tick.
+    pub in_fight: bool = false
     /// Cycles the current `wait` action has left.
     priv wait_left: i32 = 0
     priv counting: Option<Counting> = .None
@@ -155,7 +157,17 @@ pub fn Gateway.on_tick<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W) {
 priv fn Gateway.publish<P: Player<W>, W>(mut g: Gateway, mut p: P, w: W) {
     if !g.connected { return }
     let state = p.state(w, g.tick)
+    g.in_fight = is_in_fight(state)
     g.send(sdk.BotClientMessage { kind: "state", state: std.json.encode(state) })
+}
+
+/// Players' indices as a npc's target begin here.
+priv const PLAYERS_FROM: i32 = 32_768
+
+/// Whether it fights, or something beside it is after a player.
+priv fn is_in_fight(s: sdk.WorldState) -> bool {
+    let .Some(me) = s.player else { return false }
+    me.combat.in_combat || s.nearby_npcs.any({ n => n.target_index >= PLAYERS_FROM && n.distance <= 3 })
 }
 
 /// Moves the actions on. Call it once per cycle.
