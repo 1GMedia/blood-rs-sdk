@@ -1,0 +1,180 @@
+// What prayers cost: for every tick that one is on, so that turning one off and on again saves nothing.
+
+namespace engine
+
+/// Someone with prayers on show, who has this many points left.
+priv fn Play.believer(mut g: Play, points: i32) -> u64 needs { ScriptServices } {
+    let p = g.join("believer${g.w.last_uid}", 3222, 3218)
+    g.set_level(p, engine.stat.HITPOINTS, 99)
+    g.set_level(p, engine.stat.STRENGTH, 99)
+    g.set_level(p, engine.stat.PRAYER, 50)
+    g.w.players[p].levels[engine.stat.PRAYER] = points
+    g.w.players[p].tabs[5] = g.window_of("prayer:prayer_protectfrommelee")
+    g.w.players[p].tabs[1] = g.window_of("stats:attack")
+    g.set_var(p, "prayer_drain_resistance", 60)
+    g.act(p, "[proc,player_combat_stat]", .None, [])
+    g.step(1)
+    p
+}
+
+priv fn Play.click(mut g: Play, p: u64, button: str) needs { ScriptServices } {
+    let com = g.com(button)
+    let _ = g.w.handle(g.d, p, .IfButton { com })
+}
+
+/// Turns a prayer on or off.
+priv fn Play.pray(mut g: Play, p: u64, prayer: str) needs { ScriptServices } { g.click(p, "prayer:prayer_$prayer") }
+
+/// Points left, and what counts towards the next.
+priv fn Play.points(g: Play, p: u64) -> (i32, i32) { (g.w.players[p].levels[engine.stat.PRAYER], g.var(p, "prayer_drain_counter")) }
+
+test "prayer: Protect from Melee costs a point every five ticks, however it is flicked" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.believer(50)
+        g.pray(p, "protectfrommelee")
+        assert g.var(p, "prayer14") == 1
+        for i in 1i32..5 {
+            g.step(1)
+            assert g.points(p) == (50, i * 12)
+        }
+        g.step(1)
+        assert g.points(p) == (49, 0)
+        g.step(20)
+        assert g.points(p) == (45, 0)
+        g.leave(p)
+
+        // Off and on in every tick, and in every fifth.
+        for every in [1i32, 5] {
+            let q = g.believer(50)
+            g.pray(q, "protectfrommelee")
+            for t in 1i32..26 {
+                g.step(1)
+                if t % every == 0 && t < 25 {
+                    g.pray(q, "protectfrommelee")
+                    assert g.var(q, "prayer14") == 0
+                    g.pray(q, "protectfrommelee")
+                    assert g.var(q, "prayer14") == 1
+                }
+            }
+            assert g.points(q) == (45, 0)
+            g.leave(q)
+        }
+
+        // On and off in one tick costs nothing.
+        let r = g.believer(50)
+        g.pray(r, "protectfrommelee")
+        g.pray(r, "protectfrommelee")
+        g.step(1)
+        assert g.var(r, "prayer14") == 0
+        assert g.points(r) == (50, 0)
+        assert complaints() == ""
+    }
+}
+
+test "prayer: a tick of protection blocks a hit and costs that tick" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.believer(50)
+        let guard = g.npc("guard1", 3223, 3218)
+        for flick in 1i32..6 {
+            g.pray(p, "protectfrommelee")
+            let target = g.me(p)
+            let _ = g.run_through("[proc,playerhit_n_melee]", .Npc(guard), target, [.Int(1), .Int(20), .Int(4)])
+            g.step(1)
+            assert g.w.players[p].levels[engine.stat.HITPOINTS] == 99
+            g.pray(p, "protectfrommelee")
+            g.step(6)
+            assert g.points(p) == (if flick < 5 { (50, flick * 12) } else { (49, 0) })
+        }
+        assert complaints() == ""
+    }
+}
+
+test "prayer: cheap prayers, others over the head, windows and gear change only what they should" {
+    provide { Quiet } {
+        let g = Play.full()?
+        // A cheap one that goes off and on does not start the count of the dear ones again: 25 a tick.
+        let p = g.believer(50)
+        for name in ["protectfrommelee", "ultimatestrength", "rapidrestore"] { g.pray(p, name) }
+        g.step(1)
+        for _ in 0..4 {
+            g.pray(p, "rapidrestore")
+            g.pray(p, "rapidrestore")
+            g.step(1)
+        }
+        assert g.points(p) == (48, 5)
+        g.leave(p)
+
+        // One protection takes the place of another, and the count goes on.
+        let p = g.believer(50)
+        g.pray(p, "protectfrommelee")
+        g.step(1)
+        g.pray(p, "protectfrommagic")
+        assert (g.var(p, "prayer14"), g.var(p, "prayer12"), g.var(p, "prayer_drain_effect")) == (0, 1, 12)
+        g.step(1)
+        assert g.points(p) == (50, 24)
+        g.step(3)
+        assert g.points(p) == (49, 0)
+        g.leave(p)
+
+        // A bonus of 30 makes a point last ten ticks.
+        let p = g.believer(50)
+        g.set_var(p, "prayer_drain_resistance", 120)
+        g.pray(p, "protectfrommelee")
+        g.step(9)
+        assert g.points(p) == (50, 108)
+        g.step(1)
+        assert g.points(p) == (49, 0)
+        g.leave(p)
+
+        // A window that opens in every tick holds up nothing.
+        let p = g.believer(50)
+        g.pray(p, "protectfrommelee")
+        for _ in 0..10 {
+            g.click(p, "stats:attack")
+            assert g.w.players[p].has_modal()
+            g.step(1)
+        }
+        assert g.points(p) == (48, 0)
+        assert complaints() == ""
+    }
+}
+
+test "prayer: with the last point everything goes off, and an altar starts the count again" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.believer(1)
+        let plain = g.var(p, "com_maxhit")
+        g.pray(p, "ultimatestrength")
+        g.pray(p, "protectfrommelee")
+        assert g.var(p, "com_maxhit") > plain
+        g.step(2)
+        assert g.points(p).0 == 1
+        g.step(1)
+        assert g.points(p) == (0, 0)
+        assert (g.var(p, "prayer10"), g.var(p, "prayer14"), g.var(p, "prayer_drain_effect")) == (0, 0, 0)
+        assert g.var(p, "com_maxhit") == plain
+        g.leave(p)
+
+        // Something else took the last points.
+        let p = g.believer(5)
+        g.pray(p, "protectfrommelee")
+        g.step(1)
+        g.w.players[p].levels[engine.stat.PRAYER] = 0
+        g.step(1)
+        assert (g.var(p, "prayer14"), g.var(p, "prayer_drain_effect")) == (0, 0)
+        g.leave(p)
+
+        let p = g.believer(49)
+        g.pray(p, "protectfrommelee")
+        g.step(2)
+        g.pray(p, "protectfrommelee")
+        g.step(1)
+        assert g.points(p) == (49, 24)
+        let on = g.me(p)
+        let _ = g.run_through("[label,pray_at_altar]", on, .None, [.Int(50)])
+        assert g.points(p) == (50, 0)
+        assert complaints() == ""
+    }
+}

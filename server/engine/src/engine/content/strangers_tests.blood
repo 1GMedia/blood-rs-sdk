@@ -1,0 +1,236 @@
+// What is not for a player: monsters that came for another, things of a game they are not in, and what they do not see.
+
+namespace engine
+
+/// Where many may fight.
+priv const FIELD: Coord = Coord { level: 0, x: 3308, z: 3744 }
+
+/// Monsters that come for one player.
+priv const THEIRS: [str; 13] = [
+    "viking_enemy1", "viking_enemy2", "viking_enemy3", "viking_enemy4", "viking_draugen", "mm_demon", "trail_hard", "trail_hard2"
+    "horror_dagannoth_jr4", "horror_dagganoth_air", "grandtree_blackdemon", "nezikchened", "skeleton_hellhound"
+]
+
+priv fn Play.owner_of(g: Play, npc: NpcRef) -> i32 { g.w.npcs[npc.slot].vars[id_in(g.d.cache.varns, "npc_aggressive_player").to_u64()] }
+
+/// Puts a monster with 5000 hitpoints and no defence somewhere, which came for a player, or for nobody when that is -1.
+priv fn Play.put_monster(mut g: Play, name: str, x: i32, z: i32, uid: i32) -> NpcRef {
+    let npc = g.npc(name, x, z)
+    if uid != -1 { g.w.npcs[npc.slot].vars[id_in(g.d.cache.varns, "npc_aggressive_player").to_u64()] = uid }
+    g.w.npcs[npc.slot].levels[3] = 5000
+    g.w.npcs[npc.slot].base_levels[3] = 5000
+    g.w.npcs[npc.slot].levels[1] = 0
+    npc
+}
+
+/// Fails unless a monster is as it was, a few ticks later.
+priv fn Play.is_untouched(mut g: Play, npc: NpcRef, name: str, uid: i32) needs { ScriptServices } {
+    g.beat(4)
+    must(g.w.npcs[npc.slot].levels[3] == 5000, "$name was hurt")
+    must(g.owner_of(npc) == uid, "$name was taken over")
+}
+
+priv fn Play.wield(mut g: Play, p: u64, weapon: str) needs { ScriptServices } {
+    g.put(p, "worn", 3, weapon, 100)
+    g.act(p, "[proc,player_combat_stat]", .None, [])
+}
+
+/// Whether a cannon fires at an npc.
+priv fn Play.fires(mut g: Play, p: u64, at: NpcRef) -> bool needs { ScriptServices } {
+    g.set_var(p, "rockthrower", 5)
+    g.act(p, "[proc,cannon_fire]", .Npc(at), [])
+    g.var(p, "rockthrower") == 4
+}
+
+/// Whether the sweep of a halberd at one npc also takes in another.
+priv fn Play.sweeps(mut g: Play, p: u64, at: NpcRef, beside: NpcRef) -> bool needs { ScriptServices } {
+    let to = g.w.npcs[at.slot].mob.at
+    g.w.teleport(p, Coord { z: to.z - 1, ..to })
+    g.set_var(p, "sa_energy", 1000)
+    g.act(p, "[label,pvm_dragon_halberd_sa]", .Npc(at), [])
+    g.owner_of(beside) == g.w.players[p].uid
+}
+
+/// Whether a thrown axe bounces to an npc.
+priv fn Play.bounces(mut g: Play, p: u64, to: NpcRef) -> bool needs { ScriptServices } {
+    g.set_var(p, "sa_energy", 1000)
+    g.act(p, "[proc,pvm_rune_thrownaxe_hit]", .Npc(to), [.Int(g.w.players[p].mob.at.pack()), .Int(g.w.npcs[to.slot].uid), .Int(32)])
+    g.owner_of(to) == g.w.players[p].uid
+}
+
+test "strangers: a monster that came for one player is left alone by everything others have" {
+    provide { Quiet } {
+        let g = Play.full()?
+        assert g.w.ground.is_multiway(FIELD)
+        let owner = g.visitor(FIELD.x, FIELD.z + 5)
+        let stranger = g.visitor(FIELD.x - 3, FIELD.z)
+        g.set_var(stranger, "option_nodef", 1)
+        g.set_var(stranger, "ownedmcannon", Coord { x: FIELD.x - 5, z: FIELD.z - 1, ..FIELD }.pack())
+        let uid = g.w.players[owner].uid
+        let (at_owner, at_stranger) = (g.me(owner), g.me(stranger))
+        for name in THEIRS {
+            let npc = g.put_monster(name, FIELD.x, FIELD.z, uid)
+            for how in ["[proc,npc_is_attackable]", "[proc,npc_is_attackable_opt]"] {
+                must(g.answer(how, at_owner, .Npc(npc), []) == 1, "$how: the owner may not fight $name")
+                g.connect(stranger)
+                must(g.answer(how, at_stranger, .Npc(npc), []) == 0, "$how: a stranger may fight $name")
+                must(g.was_told(stranger, "It's not after you...") || g.was_told(stranger, "That is "), "$name: nobody says why")
+            }
+            // The mother of the lighthouse shoots at whoever does not pray against it.
+            if name == "horror_dagganoth_air" { assert g.w.npcs[npc.slot].mob.target_op == rscache.npc_mode.APPLAYER1 + 1 }
+            g.remove(npc)
+
+            let npc = g.put_monster(name, FIELD.x, FIELD.z, uid)
+            g.connect(stranger)
+            must(!g.fires(stranger, npc), "a cannon fires at $name")
+            g.is_untouched(npc, name, uid)
+            g.wield(stranger, "rune_thrownaxe")
+            must(!g.bounces(stranger, npc), "an axe bounces to $name")
+            g.is_untouched(npc, name, uid)
+            g.remove(npc)
+
+            g.wield(stranger, "dragon_halberd")
+            let foe = g.put_monster("goblin", FIELD.x + 3, FIELD.z + 3, -1)
+            let npc = g.put_monster(name, FIELD.x + 2, FIELD.z + 3, uid)
+            must(!g.sweeps(stranger, foe, npc), "a halberd sweeps $name")
+            g.is_untouched(npc, name, uid)
+            must(!g.was_told(stranger, "It's not after you...") && !g.was_told(stranger, "That is "), "$name: words for nothing")
+            g.remove(npc)
+            g.remove(foe)
+            g.w.teleport(stranger, Coord { x: FIELD.x - 3, ..FIELD })
+        }
+
+        // A goblin that came for nobody is fair game.
+        let goblin = g.put_monster("goblin", FIELD.x, FIELD.z, -1)
+        assert g.fires(stranger, goblin)
+        g.wield(stranger, "rune_thrownaxe")
+        assert g.bounces(stranger, goblin)
+        g.remove(goblin)
+        g.wield(stranger, "dragon_halberd")
+        let foe = g.put_monster("goblin", FIELD.x + 3, FIELD.z + 3, -1)
+        let goblin = g.put_monster("goblin", FIELD.x + 2, FIELD.z + 3, -1)
+        assert g.sweeps(stranger, foe, goblin)
+        assert complaints() == ""
+    }
+}
+
+priv const GAME_THINGS: [str; 8] = [
+    "castlewars_barricade", "castlewars_bandages", "castlewars_explosives_potion", "castlewars_toolkit"
+    "castlewars_climbing_rope", "castlewars_catapult_rock", "castlewars_cloak_saradomin", "castlewars_cloak_zamorak"
+]
+
+/// Whether Telekinetic Grab from one tile brings a thing that lies on another.
+priv fn Play.grabs(mut g: Play, thing: str, x: i32, z: i32, there: Coord) -> bool needs { ScriptServices } {
+    let p = g.visitor(x, z)
+    g.give(p, "airrune", 10)
+    g.give(p, "lawrune", 10)
+    let obj = g.w.ground.add_obj(g.d.cache, Obj.new(there, .Despawn, g.obj(thing), 1), NOBODY, 100)
+    let spell = g.trigger(engine.trigger.APOBJT, g.com("magic:telekinetic_grab"), -1)
+    g.run_ref(p, spell, .Obj(obj), [])
+    g.beat_world(12)
+    if g.w.ground.obj(obj) is .Some(_) { g.w.ground.remove_obj(obj, -1) }
+    let got = g.count(p, thing) == 1
+    must(g.count(p, "lawrune") == (if got { 9 } else { 10 }), "$thing: a rune for nothing")
+    g.leave(p)
+    got
+}
+
+/// Whether a barricade can be set up on a tile.
+priv fn Play.barricades(mut g: Play, x: i32, z: i32) -> bool needs { ScriptServices } {
+    let p = g.visitor(x, z)
+    g.give(p, "castlewars_barricade", 1)
+    g.act(p, "[opheld1,castlewars_barricade]", .None, [])
+    let post: Option<u64> = .None
+    for n in 0..g.w.npcs.len() {
+        let npc = g.w.npcs[n]
+        if npc.mob.active && npc.mob.at == g.w.players[p].mob.at && g.d.cache.npcs.get(npc.kind) is .Some(kind) && kind.debugname.starts_with("castlewars_barricade_") { post = .Some(n) }
+    }
+    if post is .Some(n) { g.w.remove_npc(g.d, n, -1) }
+    assert g.count(p, "castlewars_barricade") == (if post.is_some() { 0 } else { 1 })
+    g.leave(p)
+    post.is_some()
+}
+
+test "strangers: what belongs to Castle Wars stays there" {
+    provide { Quiet } {
+        let g = Play.full()?
+        // From the meadow over the wall, from a corner of the map square outside the walls, and among the players.
+        for thing in GAME_THINGS {
+            assert !g.grabs(thing, 2363, 3086, Coord { level: 0, x: 2372, z: 3087 })
+            assert !g.grabs(thing, 2373, 3075, Coord { level: 0, x: 2376, z: 3082 })
+            assert g.grabs(thing, 2396, 3104, Coord { level: 0, x: 2399, z: 3104 })
+        }
+        assert g.grabs("bones", 2363, 3086, Coord { level: 0, x: 2372, z: 3087 })
+
+        let on = g.me(g.visitor(3222, 3222))
+        for (level, x, z, inside) in [
+            (0i32, 2368i32, 3072i32, 0i32), (0, 2373, 3075, 0), (0, 2431, 3135, 0), (0, 2424, 3130, 0), (1, 2427, 3076, 1), (1, 2372, 3131, 1)
+            (3, 2429, 3074, 1), (3, 2370, 3133, 1), (0, 2400, 3104, 1), (0, 2376, 3082, 1), (0, 2400, 9504, 1)
+        ] { must(g.answer("[proc,in_castlewars_game]", on, .None, [.Int(Coord { level, x, z }.pack())]) == inside, "$level,$x,$z") }
+
+        // The doorway of a bank, a corner outside, the arena.
+        assert !g.barricades(3182, 3432)
+        assert !g.barricades(2373, 3075)
+        assert g.barricades(2396, 3104)
+        assert complaints() == ""
+    }
+}
+
+/// Someone whose client shows the pack, the spells and whoever is around.
+priv fn Play.onlooker(mut g: Play, x: i32, z: i32) -> u64 needs { ScriptServices } {
+    let p = g.visitor(x, z)
+    g.connect(p)
+    g.show_bag(p)
+    g.w.players[p].tabs[6] = g.window_of("magic:wind_strike")
+    p
+}
+
+/// Lets a player see an npc as packets about it do.
+priv fn Play.show_npc(mut g: Play, p: u64, npc: NpcRef) {
+    let area = SeenArea.new()
+    area.npcs.add(g.w.npcs[npc.slot].nid.to_u64())
+    g.w.infos.areas[p] = .Some(move area)
+}
+
+test "strangers: no item, spell or click reaches what a player does not see" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.onlooker(3551, 3550)
+        g.give(p, "fenk_arms", 1)
+        let arms = HeldItem { obj: g.obj("fenk_arms"), slot: 0, com: g.com("inventory:inv") }
+        let doctor = g.npc("fenk_fenkenstrain", 3552, 3550)
+        g.show_npc(p, doctor)
+        let slot = g.w.npcs[doctor.slot].nid
+        let spell_com = g.com("magic:wind_strike")
+        // Fenkenstrain, before and after he has gone up his tower.
+        for (stage, there) in [(1i32, true), (8, false)] {
+            g.set_var(p, "fenk_quest", stage)
+            assert g.w.handle(g.d, p, .OpNpc { op: 1, slot }) == there
+            assert g.w.handle(g.d, p, .OpNpcU { slot, used: arms }) == there
+            assert g.w.handle(g.d, p, .OpNpcT { slot, spell_com }) == there
+        }
+        // His table, in a stage that has a form for it and in one that has none.
+        let kind = id_in(g.d.cache.locs, "fenk_table_multi")
+        let at = Coord { level: 0, x: 3553, z: 3550 }
+        let _ = g.w.ground.add_loc(g.d.cache, Loc.new(at, 4, 2, .Despawn, kind, 10, 0), 100)
+        let orb = g.com("magic:water_orb")
+        for (stage, there) in [(1i32, true), (100, false)] {
+            g.set_var(p, "fenk_quest", stage)
+            assert g.w.handle(g.d, p, .OpLocU { x: at.x, z: at.z, loc: kind, used: arms }) == there
+            assert g.w.handle(g.d, p, .OpLocT { x: at.x, z: at.z, loc: kind, spell_com: orb }) == there
+        }
+
+        // Options that are written "Hidden".
+        let q = g.onlooker(2790, 2930)
+        let gujuo = g.npc("gujuo", 2791, 2930)
+        g.show_npc(q, gujuo)
+        let slot = g.w.npcs[gujuo.slot].nid
+        assert g.w.handle(g.d, q, .OpNpc { op: 1, slot })
+        assert !g.w.handle(g.d, q, .OpNpc { op: 2, slot })
+        let r = g.onlooker(3418, 9641)
+        let rock = id_in(g.d.cache.locs, "loc_4976")
+        assert g.w.handle(g.d, r, .OpLoc { op: 1, x: 3418, z: 9642, loc: rock })
+        assert !g.w.handle(g.d, r, .OpLoc { op: 3, x: 3418, z: 9642, loc: rock })
+        assert complaints() == ""
+    }
+}

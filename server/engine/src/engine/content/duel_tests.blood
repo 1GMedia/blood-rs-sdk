@@ -1,0 +1,356 @@
+// Duels are fought to their end: nobody gets out with their stake, wins from out of reach, or takes along others.
+
+namespace engine
+
+priv const DUEL_CONFIRMED: i32 = 5
+priv const DUEL_STARTED: i32 = 6
+priv const DUEL_WON: i32 = 8
+priv const NO_WEAPONS: i32 = 1 << 2
+priv const WITH_OBSTACLES: i32 = 1 << 10
+
+/// Two who have agreed on a duel and staked 1000 coins each, still outside.
+priv fn Play.duellists(mut g: Play, rules: i32) -> [u64; 2] needs { ScriptServices } {
+    let both = [g.visitor(3363, 3267), g.visitor(3364, 3267)]
+    for i in 0..2u64 {
+        g.set_var(both[i], "duel2accept", g.w.players[both[1 - i]].uid)
+        g.set_var(both[i], "dueloptions", rules)
+        g.give_in(both[i], "dueloffer", "coins", 1000)
+    }
+    both
+}
+
+priv fn Play.start_duel(mut g: Play, p: u64) needs { ScriptServices } { g.act(p, "[queue,duel_arena_prepare_start]", .None, []) }
+
+priv fn Play.is_inside(g: Play, p: u64) -> bool { g.w.players[p].mob.at.z < 3264 }
+
+/// Which of the six arenas it is.
+priv fn Play.arena(g: Play, p: u64) -> (i32, bool) {
+    let at = g.w.players[p].mob.at
+    (if at.z > 3240 { 2 } else if at.z > 3222 { 1 } else { 0 }, at.x > 3360)
+}
+
+/// For how many ticks a player may not leave the game.
+priv fn Play.ban(g: Play, p: u64) -> i32 { g.w.players[p].prevent_logout_until - g.w.tick }
+
+/// Lets those leave who want to. Clients are there all the time.
+priv fn Play.logouts(mut g: Play) needs { ScriptServices } fails { WorldFault } {
+    for p in g.w.online() {
+        g.w.players[p].last_connected = g.w.tick
+        g.w.players[p].last_response = g.w.tick
+    }
+    g.w.process_logouts(g.d)?
+}
+
+priv fn Play.is_here(g: Play, p: u64) -> bool { g.w.players[p].slot != -1 }
+
+test "duels: when all arenas are full, both have their stakes back" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (x, z) in [(3334i32, 3245i32), (3366, 3226), (3334, 3207)] { for i in 0i32..24 { let _ = g.visitor(x + 2 * (i % 11), z + 1 + 3 * (i / 11)) } }
+        for p in g.duellists(0) {
+            g.start_duel(p)
+            assert !g.is_inside(p)
+            assert (g.count(p, "coins"), g.count_in(p, "dueloffer", "coins")) == (1000, 0)
+        }
+    }
+}
+
+test "duels: both stand in the same arena, also when it is nearly full" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for (rules, x) in [(0i32, 3334i32), (WITH_OBSTACLES, 3365)] {
+            let crowd = [g.visitor(x + 2 * (i % 11), 3246 + 3 * (i / 11)) for i in 0i32..23]
+            let both = g.duellists(rules)
+            for p in both { g.start_duel(p) }
+            assert g.is_inside(both[0]) && g.arena(both[0]) == g.arena(both[1])
+            for p in crowd { g.leave(p) }
+        }
+    }
+}
+
+test "duels: nobody leaves the game before the end, and a kick ends the duel for nobody's gain" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let both = g.duellists(0)
+        for p in both { g.start_duel(p) }
+        assert g.is_inside(both[0]) && g.is_inside(both[1])
+        assert g.ban(both[0]) > 5000 && g.ban(both[1]) > 5000
+        // One strikes, and the other is struck.
+        g.act(both[0], "[proc,combat_preventlogout]", .None, [])
+        let target = g.me(both[1])
+        g.act(both[0], "[proc,.pvp_damage]", target, [.Int(0), .Int(0)])
+        assert g.ban(both[0]) > 5000 && g.ban(both[1]) > 5000
+        g.act(both[0], "[proc,duel_reset_all]", .None, [])
+        assert g.ban(both[0]) <= 0
+        // Elsewhere a blow keeps one in for 16 ticks.
+        let brawler = g.visitor(3222, 3222)
+        g.act(brawler, "[proc,combat_preventlogout]", .None, [])
+        assert g.ban(brawler) == 16
+
+        let both = g.duellists(0)
+        for p in both { g.start_duel(p) }
+        g.w.players[both[0]].logging_out = true
+        let name = g.w.players[both[0]].username.clone()
+        g.logouts()?
+        assert !g.is_here(both[0])
+        g.beat(2)
+        assert !g.is_inside(both[1]) && g.count(both[1], "coins") == 1000
+        let left = if g.w.logouts.get_cloned(name) is .Some(wait) { accounts.read_save(wait.save, g.d.cache.invs, g.d.cache.varps)? } else { accounts.SavedPlayer.fresh() }
+        let back = g.bring("back", left, Coord { level: 0, x: 3363, z: 3280 })
+        assert g.count(back, "coins") == 1000
+    }
+}
+
+test "duels: whoever is leaving, or cannot take off a weapon, does not come in" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let both = g.duellists(0)
+        g.w.players[both[0]].logging_out = true
+        g.start_duel(both[0])
+        assert !g.is_inside(both[0]) && !g.is_inside(both[1])
+        for p in both { g.leave(p) }
+
+        for full in [true, false] {
+            let both = g.duellists(NO_WEAPONS)
+            for p in both { g.put(p, "worn", 3, "rune_scimitar", 1) }
+            if full { g.give(both[0], "bones", 28) }
+            g.start_duel(both[0])
+            assert g.is_inside(both[0]) != full
+            assert g.count_in(both[0], "worn", "rune_scimitar") == (if full { 1 } else { 0 })
+            assert g.count(both[0], "rune_scimitar") == (if full { 0 } else { 1 })
+            if full { assert !g.is_inside(both[1]) }
+            for p in both { g.leave(p) }
+        }
+    }
+}
+
+/// Two in the arena who still wait for "FIGHT!", which comes in the eighth tick.
+priv fn Play.counting(mut g: Play) -> [u64; 2] needs { ScriptServices } {
+    let both = g.duellists(0)
+    for p in both { g.set_var(p, "duelstatus", DUEL_CONFIRMED) }
+    for p in both { g.start_duel(p) }
+    for p in both { assert g.is_inside(p) && g.var(p, "duelstatus") == DUEL_CONFIRMED }
+    both
+}
+
+priv fn Play.has_lost(mut g: Play, loser: u64, winner: u64, tick: i32) {
+    for p in [loser, winner] {
+        must(!g.is_inside(p), "still inside when it ends in tick $tick")
+        assert (g.var(p, "duelstatus"), g.w.players[p].levels[engine.stat.HITPOINTS]) == (0, 50)
+    }
+    let won = g.count(winner, "coins") + g.count_in(winner, "duelwinnings", "coins")
+    let left = g.count(loser, "coins") + g.count_in(loser, "dueloffer", "coins")
+    must((won, left) == (2000, 0), "$won and $left coins when it ends in tick $tick")
+}
+
+test "duels: one that is decided during the countdown counts" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let calm = g.counting()
+        g.beat_world(7)
+        for p in calm { assert g.var(p, "duelstatus") == DUEL_CONFIRMED }
+        g.beat_world(1)
+        for p in calm { assert g.var(p, "duelstatus") == DUEL_STARTED }
+        for p in calm { g.leave(p) }
+
+        for tick in 0i32..9 {
+            // Poison, say.
+            let both = g.counting()
+            g.beat_world(tick)
+            g.act(both[0], "[proc,damage_self]", .None, [.Int(g.w.players[both[0]].levels[engine.stat.HITPOINTS])])
+            g.beat_world(20)
+            g.has_lost(both[0], both[1], tick)
+            for p in both { g.leave(p) }
+
+            // One gives up, while both are busy with a spell.
+            let both = g.counting()
+            g.beat_world(tick)
+            g.act(both[0], "[label,duel_forfeit]", .None, [])
+            g.talk(both[0], [1])
+            for p in both {
+                g.w.players[p].mob.delayed = true
+                g.w.players[p].mob.delayed_until = g.w.tick + 6
+            }
+            g.beat_world(12)
+            g.has_lost(both[0], both[1], tick)
+            for p in both { g.leave(p) }
+        }
+    }
+}
+
+priv fn Play.fighting(mut g: Play) -> u64 needs { ScriptServices } {
+    let p = g.visitor(3340, 3250)
+    g.set_var(p, "duelstatus", DUEL_STARTED)
+    g.give_in(p, "dueloffer", "coins", 1000)
+    p
+}
+
+priv fn Play.still_fights(mut g: Play, p: u64) -> bool { g.is_inside(p) && g.var(p, "duelstatus") == DUEL_STARTED && g.count_in(p, "dueloffer", "coins") == 1000 }
+
+test "duels: one ends for the two who fight it and for nobody else" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for way in 0i32..3 {
+            // The time limit has ended the duel between `old` and `one`, who fights `two` now. For `old` it has not run yet.
+            let (old, one, two) = (g.fighting(), g.fighting(), g.fighting())
+            for (p, q) in [(old, one), (one, two), (two, one)] { g.set_var(p, "duel2accept", g.w.players[q].uid) }
+            match way {
+                0 => {
+                    g.act(old, "[label,duel_forfeit]", .None, [])
+                    g.talk(old, [1])
+                }
+                1 => {
+                    g.act(old, "[label,player_death_duel]", .None, [])
+                    g.talk(old, [])
+                }
+                _ => g.act(old, "[proc,duel_arena_logout]", .None, [])
+            }
+            assert g.still_fights(one) && g.still_fights(two)
+            if way == 0 { g.act(old, "[queue,duel_finish]", .None, []) }
+            if way != 1 { assert g.count(old, "coins") == 1000 }
+            for p in [old, one, two] { g.leave(p) }
+        }
+
+        // The loser is gone. The winner gets out, with both stakes.
+        let (winner, loser) = (g.fighting(), g.fighting())
+        g.set_var(winner, "duel2accept", g.w.players[loser].uid)
+        g.set_var(loser, "duel2accept", g.w.players[winner].uid)
+        g.set_var(winner, "duelstatus", DUEL_WON)
+        g.give_in(winner, "duelwinnings", "coins", 1000)
+        g.w.remove_player(g.d, loser)?
+        g.act(winner, "[queue,duel_finish]", .None, [])
+        assert !g.is_inside(winner)
+        g.act(winner, "[if_close,duel_win]", .None, [])
+        assert g.count(winner, "coins") == 2000
+    }
+}
+
+// ---- leaving a fight ----
+
+/// Someone who clicked Logout while something is on its way, for which they have to wait.
+priv fn Play.leaver(mut g: Play) -> u64 needs { ScriptServices } fails { WorldFault } {
+    let p = g.visitor(3222, 3222)
+    g.connect(p)
+    g.queue(p, "[queue,recoil_damage]", .Normal, 3, [.Int(0)])
+    g.w.players[p].request_logout = true
+    g.logouts()?
+    assert g.w.players[p].logging_out && !g.w.players[p].is_valid()
+    p
+}
+
+priv fn Play.strike(mut g: Play, p: u64) needs { ScriptServices } { g.act(p, "[proc,combat_preventlogout]", .None, []) }
+
+test "leaving: a blow that was on its way ends the wish, but not a kick" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.leaver()?
+        g.strike(p)
+        g.logouts()?
+        assert g.is_here(p) && !g.w.players[p].logging_out && g.w.players[p].is_valid()
+        assert g.was_told(p, "You can't log out until 10 seconds after the end of combat")
+        g.beat(17)
+        g.logouts()?
+        assert g.is_here(p)
+        g.w.players[p].request_logout = true
+        g.logouts()?
+        assert !g.is_here(p)
+
+        // Not struck, they are gone as soon as nothing holds them.
+        let p = g.leaver()?
+        g.beat(5)
+        g.logouts()?
+        assert !g.is_here(p)
+
+        for asked in [false, true] {
+            let p = if asked { g.leaver()? } else { g.visitor(3222, 3222) }
+            if asked {
+                g.strike(p)
+                g.logouts()?
+            }
+            g.w.players[p].logging_out = true
+            g.strike(p)
+            g.beat(5)
+            g.logouts()?
+            assert !g.is_here(p)
+        }
+    }
+}
+
+test "leaving: a script that breaks off throws nobody out of a fight, only afterwards" {
+    provide { Quiet } {
+        let g = Play.full()?
+        g.d.config.node.production = true
+        let p = g.visitor(3222, 3222)
+        g.connect(p)
+        let broken = Script { id: -1, name: "[proc,broken]", path: "test.rs2", key: engine.trigger.PROC, lines: [], int_locals: 0, text_locals: 0, int_args: 0, ops: [ScriptOp { code: 65000, ..RETURN }], texts: [], switches: [] }
+        g.d.scripts.all.push(move broken)
+        let script = ScriptRef { index: g.d.scripts.all.len() - 1 }
+        g.strike(p)
+        g.run_ref(p, script, .None, [])
+        // They would stand there without a client.
+        assert g.w.players[p].is_connected() && !g.w.players[p].logging_out
+        g.logouts()?
+        assert g.is_here(p)
+        g.beat(17)
+        g.run_ref(p, script, .None, [])
+        assert g.w.players[p].logging_out
+        g.logouts()?
+        assert !g.is_here(p)
+    }
+}
+
+test "leaving: on the way out one goes for nobody" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let (p, other) = (g.visitor(3222, 3222), g.visitor(3224, 3222))
+        let target = g.me(other)
+        for leaving in [false, true] {
+            assert g.w.set_interaction(g.d, p, target, engine.trigger.APPLAYER1 + 2, -1)
+            g.w.players[p].logging_out = leaving
+            g.beat(1)
+            assert g.w.players[p].mob.target == (if leaving { Target.None } else { target })
+        }
+    }
+}
+
+// ---- who is a murderer ----
+
+/// Somebody sweeps a dragon halberd at a friend who struck first, beside whom stands a third.
+priv fn Play.sweep(mut g: Play, x: i32, z: i32, level: i32) -> (u64, u64) needs { ScriptServices } {
+    let (sweeper, friend, beside) = (g.visitor(x, z - 1), g.visitor(x, z), g.visitor(x + 1, z))
+    for p in [sweeper, friend, beside] { g.set_var(p, "option_nodef", 1) }
+    // Or the first experience would take the level down to what it is worth.
+    for i in 0..21u64 {
+        g.w.players[sweeper].stats[i] = accounts.xp_of_level(50)
+        g.set_level(beside, i, level)
+    }
+    let (at_sweeper, at_friend) = (g.me(sweeper), g.me(friend))
+    g.act(friend, "[proc,set_pk_vars]", at_sweeper, [])
+    assert g.var(sweeper, "pk_skull") <= 0 && g.was_attacked_by(sweeper, friend)
+    g.put(sweeper, "worn", 3, "dragon_halberd", 1)
+    g.act(sweeper, "[proc,player_combat_stat]", .None, [])
+    g.set_var(sweeper, "sa_energy", 1000)
+    g.act(sweeper, "[label,pvp_dragon_halberd_sa]", at_friend, [])
+    assert g.was_attacked_by(friend, sweeper)
+    (sweeper, beside)
+}
+
+priv fn Play.was_attacked_by(g: Play, p: u64, by: u64) -> bool { g.var(p, "pk_predator1") == g.w.players[by].uid }
+
+test "skulls: whoever is swept along by a halberd may strike back without one" {
+    provide { Quiet } {
+        let g = Play.full()?
+        assert g.w.ground.is_multiway(Coord { level: 0, x: 3023, z: 3691 })
+        let (sweeper, beside) = g.sweep(3023, 3691, 50)
+        assert g.was_attacked_by(beside, sweeper) && g.var(sweeper, "pk_skull") > 0
+        let target = g.me(sweeper)
+        g.act(beside, "[proc,set_pk_vars]", target, [])
+        assert g.var(beside, "pk_skull") <= 0
+
+        // Whoever may not be attacked, for their level or their place, is left alone and costs no skull.
+        for (x, z, level) in [(3043i32, 3691i32, 99i32), (3130, 3560, 50)] {
+            let (sweeper, beside) = g.sweep(x, z, level)
+            assert !g.was_attacked_by(beside, sweeper) && g.var(sweeper, "pk_skull") <= 0
+        }
+    }
+}

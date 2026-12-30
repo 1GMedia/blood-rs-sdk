@@ -1,0 +1,514 @@
+// Holes in the content that the original closed in December 2026: things made from nothing, and players who could do
+// what the client does not offer. Each was open before.
+
+namespace engine
+
+priv const THIEVING: u64 = 17
+
+/// Ticks for npcs and players, but without what happens on the ground.
+pub fn Play.beat(mut g: Play, times: i32) needs { ScriptServices } {
+    for _ in 0..times {
+        g.pass_tick()
+        g.w.run_npcs(g.d)
+        for p in g.w.online() { g.w.player_turn(g.d, p) }
+    }
+}
+
+/// Ticks in which scripts that wait for the world go on as well.
+pub fn Play.beat_world(mut g: Play, times: i32) needs { ScriptServices } {
+    for _ in 0..times {
+        g.beat(1)
+        g.w.run_waiting(g.d)
+        g.w.land_objs(g.d)
+    }
+}
+
+/// A new player with every skill at 50, ready to fight.
+pub fn Play.visitor(mut g: Play, x: i32, z: i32) -> u64 needs { ScriptServices } {
+    let p = g.join("visitor${g.w.last_uid}", x, z)
+    for i in 0..21u64 { g.set_level(p, i, 50) }
+    g.act(p, "[proc,player_combat_stat]", .None, [])
+    g.beat(1)
+    p
+}
+
+/// Runs a script for a player if they are free for it, as a click does.
+pub fn Play.act(mut g: Play, p: u64, name: str, target: Target, move args: Vec<ScriptArg>) needs { ScriptServices } {
+    let s = g.w.new_script(g.d, g.script(name), g.me(p), target, move args)
+    let _ = g.w.run_player_script(g.d, p, move s, .Protected)
+}
+
+/// Lets a player's script run to its end: waits, turns pages, and gives these answers in the menus (1 is the first), then the last one.
+pub fn Play.talk(mut g: Play, p: u64, answers: [u64]) needs { ScriptServices } {
+    let next = 0u64
+    for _ in 0..100 {
+        let asks = if g.w.players[p].active_script is .Some(s) { s.execution == .PauseButton } else { return }
+        if !asks {
+            g.beat(1)
+            continue
+        }
+        let buttons = std.mem.take(mut g.w.players[p].resume_buttons)
+        if !buttons.is_empty() {
+            let pick = if next < answers.len() { answers[next] } else { buttons.len() }
+            next += 1
+            g.w.players[p].last_com = buttons[pick - 1]
+        }
+        let waiting = std.mem.take(mut g.w.players[p].active_script)
+        if move waiting is .Some(s) { let _ = g.w.run_player_script(g.d, p, move s, .Forced) }
+    }
+}
+
+/// The scenery of that name on a tile, which must be there.
+pub fn Play.scenery(g: Play, name: str, x: i32, z: i32) -> LocKey fails { LoadFault } {
+    g.w.ground.find_loc(Coord { level: 0, x, z }, id_in(g.d.cache.locs, name)) ?? fail LoadFault { why: "no $name at $x,$z" }
+}
+
+/// The npcs of a kind that are in the world.
+pub fn Play.all_npcs(g: Play, name: str) -> Vec<NpcRef> {
+    let kind = id_in(g.d.cache.npcs, name)
+    [g.w.npc_ref(n) for n in 0..g.w.npcs.len() if g.w.npcs[n].mob.active && g.w.npcs[n].kind == kind]
+}
+
+pub fn Play.remove(mut g: Play, npc: NpcRef) { if g.w.npc(npc) is .Some(n) { g.w.remove_npc(g.d, n, -1) } }
+
+/// How many of an item lie in the zones from one tile to another.
+pub fn Play.lying(g: Play, name: str, from: Coord, to: Coord) -> i32 {
+    let kind = g.obj(name)
+    let n = 0i32
+    let x = from.x & ~7
+    while x <= to.x {
+        let z = from.z & ~7
+        while z <= to.z {
+            if g.w.ground.zone(zone_index(Coord { level: from.level, x, z })) is .Some(zone) {
+                for id in zone.objs { if g.w.ground.obj(id) is .Some(o) && o.active && o.kind == kind { n += o.count } }
+            }
+            z += 8
+        }
+        x += 8
+    }
+    n
+}
+
+/// What high alchemy pays for one of an item, or none if the spell refuses it.
+priv fn Play.alchemy(mut g: Play, item: str) -> Option<i32> needs { ScriptServices } {
+    let p = g.visitor(3222, 3222)
+    g.set_level(p, engine.stat.MAGIC, 99)
+    g.show_bag(p)
+    g.put(p, "inv", 0, item, 1)
+    g.put(p, "inv", 1, "naturerune", 10)
+    g.put(p, "inv", 2, "firerune", 10)
+    g.w.players[p].last_item = g.obj(item)
+    g.w.players[p].last_slot = 0
+    g.run_ref(p, g.trigger(engine.trigger.OPHELDT, g.com("magic:highlvl_alchemy"), -1), .None, [])
+    let (left, runes, coins) = (g.count(p, item), g.count(p, "naturerune"), g.count(p, "coins"))
+    g.leave(p)
+    must(runes == (if left == 0 { 9 } else { 10 }), "alchemy of $item took the wrong runes")
+    if left == 0 { .Some(coins) } else { .None }
+}
+
+priv fn Play.cost(g: Play, item: str) -> i32 { if g.d.cache.objs.by_name(item) is .Some(kind) { kind.cost } else { -1 } }
+
+test "closed holes: what somebody gives out again and again brings no money" {
+    provide { Quiet } {
+        let g = Play.full()?
+        // These are refused. Their value decides what is kept on death, so that stays.
+        for (item, cost) in [("saradomin_cape", 100i32), ("guthix_cape", 100), ("zamorak_cape", 100), ("excalibur", 200)] {
+            must(g.alchemy(item).is_none(), "$item is not refused")
+            assert g.cost(item) == cost
+        }
+
+        // Whoever gave them still does.
+        let ape = g.visitor(2768, 2769)
+        g.act(ape, "[oploc1,mm_denture_crate]", .Loc(g.scenery("mm_denture_crate", 2767, 2769)?), [])
+        g.talk(ape, [1])
+        assert g.count(ape, "mm_monkey_dentures") == 1
+
+        let seeker = g.visitor(2569, 3248)
+        g.give(seeker, "trail_clue_medium_sextant001", 1)
+        g.set_var(seeker, "trail_status", 3 << 5)
+        g.act(seeker, "[opnpc1,brother_kojo]", .Npc(g.npc("brother_kojo", 2569, 3249)), [])
+        g.talk(seeker, [])
+        assert g.count(seeker, "trail_watch") == 1
+
+        let heretic = g.visitor(2465, 3228)
+        g.set_var(heretic, "itgronigen", 7)
+        g.set_var(heretic, "scorpius_given_symbol", 1)
+        g.act(heretic, "[opnpc1,spirit_of_scorpius]", .Npc(g.npc("spirit_of_scorpius", 2465, 3227)), [])
+        g.talk(heretic, [2])
+        assert g.count(heretic, "unholy_symbol_mould") == 1
+
+        let puzzled = g.visitor(3069, 3516)
+        g.give(puzzled, "trail_clue_hard_riddle014", 1)
+        g.act(puzzled, "[opnpc1,oziach]", .Npc(g.npc("oziach", 3069, 3517)), [])
+        g.talk(puzzled, [])
+        assert g.count(puzzled, "trail_clue_hard_riddle014_puzzlebox") == 1
+
+        let boxes = ["trail_clue_hard_riddle0${n}_puzzlebox" for n in [14i32, 16, 17, 18, 19, 20, 21, 25, 26]]
+        for item in ["mm_monkey_dentures", "trail_watch", "unholy_symbol_mould", "stolen_gold"] { must(g.alchemy(item) == .Some(1), "$item") }
+        for item in boxes { must(g.alchemy(item) == .Some(1), item) }
+        assert complaints() == ""
+    }
+}
+
+test "closed holes: what one took is gone for the others, also in the same tick" {
+    provide { Quiet } {
+        let g = Play.full()?
+        // One dose from the chest below the Observatory, also when somebody else shuts it.
+        let (p, other) = (g.visitor(2412, 9446), g.visitor(2412, 9446))
+        let chest = g.scenery("loc_2192", 2412, 9447)?
+        let (open, empty) = (id_in(g.d.cache.locs, "loc_2195"), id_in(g.d.cache.locs, "loc_2193"))
+        g.act(p, "[oploc1,loc_2192]", .Loc(chest), [])
+        g.beat(3)
+        assert g.kind_of(chest) == open
+        g.act(other, "[oploc1,loc_2195]", .Loc(chest), [])
+        g.act(p, "[oploc2,loc_2195]", .Loc(chest), [])
+        g.beat(3)
+        assert (g.count(p, "1doseantipoison"), g.kind_of(chest)) == (1, empty)
+
+        // One thing, or one monster, from the second chest of the caves of Skavid.
+        let skavid = g.scenery("shuttanothchest2", 2511, 3024)?
+        let gang = [g.visitor(2511, 3023) for _ in 0..3]
+        let before = g.w.npc_count()
+        for m in gang { g.act(m, "[oploc1,shuttanothchest2]", .Loc(skavid), []) }
+        g.beat(3)
+        let things = 0i32
+        for m in gang { things += g.carried(m).len().to_i32() }
+        assert things + g.w.npc_count() - before == 1
+
+        // One key, one bar of gold from Toban's chest, and the key back when there is no room for the gold.
+        let toban = g.scenery("tobanchest", 2575, 3031)?
+        for (bones, left) in [(0i32, (0i32, 1i32)), (27, (1, 0))] {
+            let q = g.visitor(2575, 3032)
+            g.give(q, "toban_key", 1)
+            if bones > 0 { g.give(q, "bones", bones) }
+            g.w.players[q].last_use_item = g.obj("toban_key")
+            g.act(q, "[oplocu,tobanchest]", .Loc(toban), [])
+            g.talk(q, [])
+            assert (g.count(q, "toban_key"), g.count(q, "stolen_gold")) == left
+        }
+
+        // One of three thieves at a stall of Ape Atoll, with nobody there to look on.
+        for guard in g.all_npcs("mm_padulah") { g.remove(guard) }
+        let stall = g.scenery("mm_stall_general", 2753, 2775)?
+        let thieves = [g.visitor(2752, 2775) for _ in 0..3]
+        for m in thieves { g.act(m, "[oploc2,mm_stall_general]", .Loc(stall), []) }
+        g.beat(3)
+        let (loot, paid) = (0i32, 0i32)
+        for m in thieves {
+            loot += g.count(m, "hammer") + g.count(m, "pot_empty") + g.count(m, "tinderbox")
+            if g.w.players[m].stats[THIEVING] > 0 { paid += 1 }
+        }
+        assert (loot, paid) == (1, 1)
+        assert complaints() == ""
+    }
+}
+
+priv fn Play.kind_of(g: Play, loc: LocKey) -> i32 { if g.w.ground.loc(loc) is .Some(l) { l.look.kind } else { -1 } }
+
+/// The barrels below the Kharazi Jungle.
+priv fn Play.barrels(g: Play) -> Vec<LocKey> {
+    let kind = id_in(g.d.cache.locs, "skullcavebarrel")
+    let out: Vec<LocKey> = []
+    for i in 0i32..11 {
+        for j in 0i32..11 {
+            if g.w.ground.zone(zone_index(Coord { level: 0, x: 2728 + 8 * i, z: 9288 + 8 * j })) is .Some(zone) {
+                for id in zone.locs { if g.w.ground.loc(id) is .Some(l) && l.active && l.look.kind == kind { out.push(id) } }
+            }
+        }
+    }
+    out
+}
+
+test "closed holes: a barrel that three smash at once comes back as one" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let before = g.barrels()
+        assert !before.is_empty()
+        let at = if g.w.ground.loc(before[0]) is .Some(l) { l.at } else { Coord { level: 0, x: 0, z: 0 } }
+        let gang: Vec<u64> = []
+        for _ in 0..3 {
+            let p = g.visitor(at.x, at.z - 1)
+            // It never fails, and leaves alone what jumps out.
+            g.w.players[p].levels[engine.stat.ATTACK] = 255
+            g.set_var(p, "option_nodef", 1)
+            gang.push(p)
+        }
+        for p in gang { g.act(p, "[oploc1,skullcavebarrel]", .Loc(before[0]), []) }
+        for _ in 0..50 {
+            g.beat_world(1)
+            for p in gang { g.w.players[p].levels[engine.stat.HITPOINTS] = 50 }
+        }
+        assert g.barrels().len() == before.len()
+    }
+}
+
+test "closed holes: quests go on once" {
+    provide { Quiet } {
+        let g = Play.full()?
+        // The boat from Mort'ton is a step of a quest only for those who have not been there.
+        let boat = if g.d.cache.locs.id_of("route_rowboat_mortton") == -1 { "route_rowboat" } else { "route_rowboat_mortton" }
+        for (stage, after) in [(20i32, 25i32), (85, 85), (105, 105)] {
+            let p = g.visitor(3522, 3283)
+            g.set_var(p, "routequest", stage)
+            g.give(p, "coins", 10)
+            g.act(p, "[oploc1,$boat]", .Loc(g.scenery(boat, 3523, 3284)?), [])
+            g.talk(p, [1])
+            assert g.count(p, "coins") == 0
+            assert g.w.players[p].mob.at.z > 3300
+            assert g.var(p, "routequest") == after
+        }
+
+        // The warriors' trial pays one blade, however many Koscheis from earlier visits fall.
+        for falls in [1i32, 3] {
+            let p = g.visitor(2666, 3694)
+            g.set_var(p, "viking", 1)
+            g.set_var(p, "viking_bits", 1 << 16)
+            for _ in 0..falls { g.act(p, "[queue,viking_defeat]", .None, [.Int(-1)]) }
+            assert (g.count(p, "viking_sword"), g.var(p, "viking"), (g.var(p, "viking_bits") >> 16) & 3) == (1, 2, 2)
+        }
+        assert complaints() == ""
+    }
+}
+
+/// Scripts whose quest reward is asked for in the same breath as its stage is set, so nobody can ask twice.
+priv const STAGE_BEFORE: [str; 6] = ["fluffs_complete", "haunted_quest_complete", "itgronigen_quest_complete", "itwatchtower_quest_complete", "priestperil_complete", "seaslug_quest_complete"]
+
+/// The queued scripts that show the scroll of a finished quest, by the files they come from. A new quest is found too.
+priv fn quest_rewards(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if entry.kind is .Dir { for name in quest_rewards(path)? { out.push(name.clone()) } } else if path.ends_with(".rs2") && !entry.name.starts_with("_test") {
+            let name = ""
+            for line in std.text.split(std.text.from_utf8_lossy(std.sys.Fs.read(path)?), "\n") {
+                if line.starts_with("[") {
+                    let head = line.split("]")[0]
+                    let parts = head.split(",")
+                    name = if parts[0].ends_with("queue") && !parts[0].starts_with("[ai_") && parts.len() > 1 { parts[1].clone() } else { "" }
+                }
+                if name != "" && line.contains("~send_quest_complete(") {
+                    out.push(name.clone())
+                    name = ""
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a quest's reward brings that was asked for so many times: quest points, things, experience.
+priv fn Play.paid(mut g: Play, name: str, times: i32) -> (i32, i32, i32) needs { ScriptServices } {
+    // One pays only where its fight was.
+    let p = if name == "quest_horror_complete" { g.visitor(2516, 4627) } else { g.visitor(3222, 3222) }
+    if name == "arena_quest_complete" { g.set_var(p, "arenaquest", 12) }
+    g.w.players[p].open_main_modal(1)
+    for _ in 0..times { g.queue(p, "[queue,$name]", .Normal, 0, if name == "druid_quest_complete" { [.Int(0)] } else { [] }) }
+    g.beat(2)
+    for _ in 0..40 {
+        g.close(p)
+        g.w.players[p].active_script = .None
+        g.beat(1)
+    }
+    let things = 0i32
+    for inv in g.w.players[p].invs { for item in inv.items { if item is .Some(i) { things += i.count } } }
+    let xp = 0i32
+    for n in g.w.players[p].stats { xp += n }
+    let points = g.var(p, "qp")
+    must(points > 0, "$name brings no quest points")
+    g.leave(p)
+    (points, things, xp)
+}
+
+@timeout(ms: 300_000)
+test "closed holes: every quest pays once, however often its reward is asked for" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let all = quest_rewards("${engine_dir()}/../content/scripts")?
+        assert all.len() >= 60
+        for name in all {
+            if STAGE_BEFORE.to_vec().contains(name) { continue }
+            let once = g.paid(name, 1)
+            let more = g.paid(name, 3)
+            must(once == more, "$name pays $once, and $more when it is asked for three times")
+        }
+
+        // The telescope of the Observatory, looked through in Libra.
+        let p = g.visitor(2440, 3160)
+        g.set_var(p, "itgronigen", 6)
+        g.w.players[p].open_main_modal(1)
+        for _ in 0..3 { g.queue(p, "[queue,constellation_dialogue]", .Normal, 0, [.Int(2)]) }
+        for _ in 0..12 {
+            g.close(p)
+            g.beat(1)
+            g.talk(p, [1])
+        }
+        assert (g.count(p, "uncut_sapphire"), g.count(p, "lawrune")) == (1, 3)
+    }
+}
+
+test "closed holes: prices, drains and protections stay within their limits" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.visitor(3211, 3247)
+        let on = g.me(p)
+        // What a general store pays for something of 400 coins when so many more or fewer than usual are there.
+        for (pieces, price) in [
+            (0i32, 160i32), (1, 148), (5, 100), (9, 52), (10, 40), (5000, 40), (1_000_000, 40), (71_582_788, 40), (71_582_789, 40)
+            (100_000_000, 40), (214_748_365, 40), (2_000_000_000, 40), (-1, 172), (-10, 280), (-5000, 2160), (-100_000_000, 2160)
+        ] { assert g.answer("[proc,calc_shop_value]", on, .None, [.Int(400), .Int(30), .Int(400), .Int(pieces)]) == price }
+
+        // A leech drains every skill, but not the last hitpoint: nothing could hurt whoever is at 0 without a blow.
+        for hitpoints in [1i32, 50] {
+            let q = g.visitor(3440, 3400)
+            g.w.players[q].levels[engine.stat.HITPOINTS] = hitpoints
+            for _ in 0..5000 { g.act(q, "[proc,leech_reduce_stats]", .None, []) }
+            assert (g.w.players[q].levels[engine.stat.HITPOINTS], g.w.players[q].levels[engine.stat.ATTACK], g.w.players[q].levels[engine.stat.MAGIC]) == (1, 0, 0)
+        }
+
+        // Antifire lasts 600 ticks, also when the save still holds a tick of the clock before a crash.
+        g.set_tick(5000)
+        for saved in [200_000i32, 5000, 601, 0, -1] {
+            let q = g.visitor(3222, 3222)
+            g.set_var(q, "dragonresist", saved)
+            g.act(q, "[proc,set_antifire_login]", .None, [])
+            assert g.var(q, "dragonresist") <= g.w.tick
+        }
+        for saved in [1i32, 300, 600] {
+            let q = g.visitor(3222, 3222)
+            g.set_var(q, "dragonresist", saved)
+            g.act(q, "[proc,set_antifire_login]", .None, [])
+            assert g.var(q, "dragonresist") == g.w.tick + saved
+            if saved == 600 {
+                g.beat(100)
+                g.act(q, "[proc,set_antifire_logout]", .None, [])
+                assert g.var(q, "dragonresist") == 500
+            }
+        }
+
+        // Neither the clerk of the Grand Exchange nor Gujuo can be fought, though both have a second option.
+        for name in ["[proc,npc_is_attackable]", "[proc,npc_is_attackable_opt]"] {
+            for (who, may) in [("grand_exchange_teller", 0i32), ("gujuo", 0), ("goblin", 1), ("man", 1)] {
+                let npc = g.npc(who, 3212, 3247)
+                assert g.answer(name, on, .Npc(npc), []) == may
+                g.remove(npc)
+            }
+        }
+        assert complaints() == ""
+    }
+}
+
+test "closed holes: the Saradomin wizard of the hard clues leaves about three earth battlestaves in 128" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.visitor(2755, 2965)
+        let (from, to) = (Coord { level: 0, x: 2752, z: 2968 }, Coord { level: 0, x: 2752, z: 2968 })
+        let staves = 0i32
+        for _ in 0..30 {
+            for _ in 0..100 { g.fell(g.npc("trail_hard2", 2755, 2970), p, "trail_hard2") }
+            g.beat_world(6)
+            staves += g.lying("earth_battlestaff", from, to)
+            if g.w.ground.zone(zone_index(from)) is .Some(zone) { for id in zone.objs.clone() { g.w.ground.remove_obj(id, -1) } }
+        }
+        // It was ten.
+        let share = staves.to_f64() / 3000.0 * 128.0
+        assert share > 1.5 && share < 6.0
+    }
+}
+
+/// Runs what happens when an npc falls to a player.
+priv fn Play.fell(mut g: Play, npc: NpcRef, p: u64, kind: str) needs { ScriptServices } {
+    let .Some(n) = g.w.npc(npc) else { return }
+    g.w.npcs[n].hero_points.add(g.w.players[p].name37, 10)
+    g.w.run_npc_script(g.d, n, g.w.new_script(g.d, g.script("[ai_queue3,$kind]"), .Npc(npc), .None, []))
+}
+
+test "closed holes: a sled comes off during a teleport, and is never lost" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let sled = "trollromance_toboggon_waxed"
+        // How many eggs and bottles of rum are carried, and where the sled is afterwards: in the pack, worn, on the ground.
+        for (eggs, rum, spell, after) in [(1i32, 0i32, true, (1i32, 0i32, 0i32)), (28, 0, true, (0, 0, 1)), (27, 1, true, (0, 0, 1)), (28, 0, false, (0, 0, 1))] {
+            let p = g.visitor(2773, 3835)
+            g.put(p, "worn", 3, sled, 1)
+            g.set_var(p, "wearing_sled", 1)
+            g.give(p, "egg", eggs)
+            // A bottle breaks on the way, which makes room.
+            if rum > 0 { g.give(p, "karamja_rum", rum) }
+            if spell {
+                g.act(p, "[proc,player_teleport_normal]", .None, [.Int(Coord { level: 0, x: 3213, z: 3424 }.pack())])
+                g.talk(p, [])
+                assert g.w.players[p].mob.at.z < 3500
+            } else { g.act(p, "[proc,post_tele_checks]", .None, []) }
+            assert g.var(p, "wearing_sled") == 0
+            let lying = g.lying(sled, Coord { level: 0, x: 2760, z: 3832 }, Coord { level: 0, x: 2783, z: 3832 }) + g.lying(sled, Coord { level: 0, x: 3200, z: 3424 }, Coord { level: 0, x: 3223, z: 3424 })
+            assert (g.count(p, sled), g.count_in(p, "worn", sled), lying) == after
+            for x in [2760i32, 2768, 2776] { if g.w.ground.zone(zone_index(Coord { level: 0, x, z: 3832 })) is .Some(zone) { for id in zone.objs.clone() { g.w.ground.remove_obj(id, 0) } } }
+        }
+        assert complaints() == ""
+    }
+}
+
+test "closed holes: one guardian for the treasure of a hard clue, and one hound of Vanstrom's" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for way in 0i32..3 {
+            for guard in g.all_npcs("trail_hard") { g.remove(guard) }
+            let p = g.visitor(3244, 3792)
+            for thing in ["spade", "trail_sextant", "trail_watch", "trail_chart", "trail_clue_hard_sextant010"] { g.give(p, thing, 1) }
+            g.dig(p)
+            assert g.all_npcs("trail_hard").len() == 1
+            let guard = g.all_npcs("trail_hard")[0]
+            if way == 1 {
+                // A spear has pushed him aside, and something else has struck the player since.
+                g.w.npcs[guard.slot].mob.delayed = true
+                let hen = g.npc("chicken", 3246, 3790)
+                g.set_var(p, "aggressive_npc", g.w.npcs[hen.slot].uid)
+            }
+            if way < 2 {
+                g.dig(p)
+                assert g.all_npcs("trail_hard").len() == 1
+            } else {
+                // His defeat still waits in the queue of the player.
+                g.fell(guard, p, "trail_hard")
+                g.remove(guard)
+                g.act(p, "[opheld1,spade]", .None, [])
+                assert g.all_npcs("trail_hard").is_empty()
+                g.beat(3)
+                g.dig(p)
+                assert g.count(p, "trail_clue_hard_sextant010") == 0
+                assert g.all_npcs("trail_hard").is_empty()
+            }
+        }
+
+        let p = g.visitor(3491, 9824)
+        g.set_var(p, "routequest", 80)
+        g.enter_cave(p)?
+        let first = g.all_npcs("skeleton_hellhound")
+        assert first.len() == 1
+        // Not while the first one is anywhere in the room.
+        let nid = g.w.npcs[first[0].slot].nid
+        let _ = g.w.ground.teleport(mut g.w.npcs[first[0].slot].mob, Coord { level: 0, x: 3514, z: 9845 }, .Npc(nid), false)
+        g.w.teleport(p, Coord { level: 0, x: 3491, z: 9824 })
+        g.enter_cave(p)?
+        assert g.all_npcs("skeleton_hellhound").len() == 1
+        // One loot, also if there are two.
+        let other = g.npc("skeleton_hellhound", 3510, 9840)
+        for hound in [first[0], other] {
+            g.fell(hound, p, "skeleton_hellhound")
+            g.beat(8)
+            assert g.var(p, "routequest") == 85
+            assert g.lying("uncut_ruby", Coord { level: 0, x: 3496, z: 9816 }, Coord { level: 0, x: 3527, z: 9855 }) == 2
+        }
+        assert complaints() == ""
+    }
+}
+
+priv fn Play.dig(mut g: Play, p: u64) needs { ScriptServices } {
+    g.act(p, "[opheld1,spade]", .None, [])
+    g.beat(3)
+}
+
+priv fn Play.enter_cave(mut g: Play, p: u64) needs { ScriptServices } fails { LoadFault } {
+    g.act(p, "[oploc2,route_stalagmite_cave_entrace]", .Loc(g.scenery("route_stalagmite_cave_entrace", 3492, 9824)?), [])
+    g.talk(p, [])
+}
