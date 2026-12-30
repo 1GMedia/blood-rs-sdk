@@ -1896,6 +1896,20 @@ struct InterfaceModel {
 }
 ```
 
+### InterfaceItem
+
+Something in a slot of an open interface, as the pieces of a sliding puzzle or a reward are.
+
+```blood
+struct InterfaceItem {
+    /// `ClickComponentWithOption` takes it with the slot.
+    component_id: i32 = 0
+    slot: i32 = 0
+    id: i32 = 0
+    count: i32 = 0
+}
+```
+
 ### InterfaceState
 
 ```blood
@@ -1905,6 +1919,8 @@ struct InterfaceState {
     options: Vec<InterfaceOption> = []
     /// Every model it shows, clickable or not.
     models: Vec<InterfaceModel> = []
+    /// Every item it shows. Those of a bank or a shop are in `bank` and `shop` instead.
+    items: Vec<InterfaceItem> = []
     /// Every part of the interface as a line of text.
     debug_info: Vec<str> = []
 }

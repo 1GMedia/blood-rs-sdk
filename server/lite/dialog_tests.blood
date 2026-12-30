@@ -205,6 +205,25 @@ test "a puzzle's pictures are told by their models" {
     assert std.json.encode(sdk.InterfaceState {}).contains("models") == false
 }
 
+priv fn slots_of(c: Client, game: Game) -> Vec<(i32, i32, i32)> { [(i.component_id, i.slot, i.id) for i in bridge.interface_items(c, game)] }
+
+test "the slots of an open interface are told, but not those of the bank" {
+    let game = test_game()
+    game.define(layer_of_buttons(100, [101, 102, 104]))
+    game.define(inventory(101, 5, 5))
+    game.define(rscache.Component { hide: true, ..layer_of_buttons(102, [103]) })
+    game.define(inventory(103, 5, 5))
+    game.define(inventory(104, 2, 1))
+    let c = test_client(game)
+    c.give(game, 101, [(0, 2749), (24, 2751)])
+    c.give(game, 103, [(0, 2750)])
+    assert slots_of(c, game).is_empty()
+    c.main_modal = 100
+    assert slots_of(c, game) == [(101, 0, 2749), (101, 24, 2751)]
+    assert std.json.encode(c.collect(game, 1).interface).contains(r#""items":[{"componentId":101,"slot":0,"id":2749,"count":1},{"componentId":101,"slot":24,"id":2751,"count":1}]"#)
+    assert !std.json.encode(sdk.InterfaceState {}).contains("items")
+}
+
 test "components that contain each other end" {
     let game = test_game()
     game.define(layer_of_buttons(100, [101, 101, 101, 101, 101, 101]))

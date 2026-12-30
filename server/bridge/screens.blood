@@ -166,6 +166,31 @@ pub fn interface_models<C: Avatar<W>, W>(c: C, w: W) -> Vec<sdk.InterfaceModel> 
     out
 }
 
+/// The items in the slots of the open interface. A bank and a shop have lists of their own.
+pub fn interface_items<C: Avatar<W>, W>(c: C, w: W) -> Vec<sdk.InterfaceItem> {
+    let out: Vec<sdk.InterfaceItem> = []
+    let root = c.screens().main
+    if root == -1 || c.bank_open() || c.shop_open() { return out }
+    walk(
+        c
+        w
+        root
+        REPORT_DEPTH
+        { part, _ =>
+            if part.kind == LAYER && c.hidden(w, part.id) { return false }
+            if part.kind == INVENTORY {
+                let slot: i32 = 0
+                for s in c.slots(part.id) {
+                    if s.item > 0 { out.push(sdk.InterfaceItem { component_id: part.id, slot, id: s.item - 1, count: s.count }) }
+                    slot += 1
+                }
+            }
+            true
+        }
+    )
+    out
+}
+
 /// The exchange's own report of the player's offers, while it is open. Nothing is guessed from
 /// labels or icons.
 pub fn exchange<C: Avatar<W>, W>(c: C, w: W) -> Option<sdk.GeState> {
