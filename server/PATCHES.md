@@ -13,8 +13,9 @@ are tests: `blood test <folder> -k "<part of the name>"`. Tests under `server/en
 content (`cd server/engine && blood run packer.main -- build`). "Scene" is a scene of `sdk/live`, which plays on a
 running server ([how](../sdk/README.md)). "No test" means just that: look for yourself.
 
-**Last sync: 2026-12-16**, reviewed up to Engine-TS `c9fa180d`, Content `e2dd10756` and Client-TS `55331b2`. Start the
-next one from there, and read [what was skipped and why](../docs/upstream-sync-2026-12-16.md) first.
+**Last sync: 2026-12-24** for Content, reviewed up to `a922d4220`, and 2026-12-16 for Engine-TS (`c9fa180d`) and
+Client-TS (`55331b2`). Start the next one from there, and read what was skipped and why first, in
+[December 24](../docs/upstream-sync-2026-12-24.md) and [December 16](../docs/upstream-sync-2026-12-16.md).
 
 ## Taking in new content of the same revision
 
@@ -29,8 +30,9 @@ next one from there, and read [what was skipped and why](../docs/upstream-sync-2
 5. A new script command needs its number in `server/packer/scripts/commands.blood` and in
    `server/engine/src/engine/script/opcode.blood`, and its handler in one of the `*_ops.blood` beside the latter. Ours
    begin at 10000. The build stops at a command it does not know.
-6. After map changes, fetch `sdk/collision-data.json` again from a server that runs them
-   ([DEVELOPERS.md](../DEVELOPERS.md#collision-data-sdkcollision-datajson)), and check that the web map shows all of
+6. After map changes, fetch `sdk/collision-data.json` again from a server of your own that runs them and has no players
+   on it ([DEVELOPERS.md](../DEVELOPERS.md#collision-data-sdkcollision-datajson)): doors that somebody holds open are
+   missing in what it sends. And check that the web map shows all of
    it ([Web map](#clients)).
 7. Play the scenes, above all `grand-exchange`, `banking` and `door-handling`.
 
@@ -74,6 +76,12 @@ Reserved, never to change (their branch `377-wip` ends at interface 18785 and va
   and the slots 6 to 11 are 40496 to 40753. `interface.order` has the slots before `grand_exchange_side`, because each
   window's parts must stand together. Add new ones after 40753 and stay below 65535, which marks a window in the file.
   The gap costs nothing.
+- **Varp 1001** is `cannon_boot`, **1002** `cannon_expiry`, and **1004** `world_edition`, the map a character last logged
+  in on. With the map of April 2005 Zanaris moved by (-768, -5120) and other tiles became walls, and
+  `login_logout/world_edition.rs2` puts people right once, at their first login. Whoever moves or deletes map squares
+  again raises `^world_edition` and adds the move there. A save made by hand needs the present value, or a start in the
+  Lumbridge Swamp Caves is taken for old Zanaris (`WORLD_EDITION` in `sdk/live/start.blood`).
+- **Varp 1020** is `trail_guardian_uid`, which is not saved.
 - **Varp 1000** is `pvp_death_mark`. It was 358 in revision 274, and `move_death_mark` moves the value of old saves.
   That is safe because 358 is never saved in 289. Keep it as long as there may be saves from before, also in
   `market.sqlite`. Every player has room for all varps up to the highest, so don't go much higher.
@@ -81,23 +89,27 @@ Reserved, never to change (their branch `377-wip` ends at interface 18785 and va
 
 At the end, to be renumbered with a revision:
 
-- `loc.pack`: `grand_exchange_booth` is **5248** (4671 in 274). It cannot go far above, since each id takes memory.
-- `npc.pack`: `grand_exchange_teller` is **1679** (1359 in 274). It must stay below 2048: clients are told an npc's
-  kind in 11 bits.
-- `maps/m49_53.jm2` names both by number: `0 44 51: 5248 10 1`, and `0 45 53: 1679` among the npcs. No save has
+- `loc.pack`: `grand_exchange_booth` is **7999** (5248 before the data of April 2005). It cannot go far above, since each
+  id takes memory.
+- `npc.pack`: `grand_exchange_teller` is **2047** (1679 before), the highest there can be: clients are told an npc's kind
+  in 11 bits.
+- `maps/m49_53.jm2` names both by number: `0 44 51: 7999 10 1`, and `0 45 53: 2047` among the npcs. No save has
   either.
 
 Tests: "exchange" in `server/engine` finds the booth, the teller and every part of the windows in the packed content.
 
 ## Content
 
-- **Items that people give out again are worth 1 coin.** 134 quest items that an npc hands out for free have `cost=1`,
+- **Items that people give out again are worth 1 coin.** 127 quest items that an npc hands out for free have `cost=1`,
   so that nobody lives off alchemy: talisman, Wolfbane, god books, cat medal, ghostspeak amulet and so on, in
-  `quests/*/configs/*.obj`. 57 had a price, 77 had none. `liquid_honey` stays at 0. Taking over their `.obj` block
+  `quests/*/configs/*.obj`. 50 had a price, 77 had none. So are nine things of the older
+  areas that a crate, a chest, a clue or a monster gives again without end, such as Toban's gold and the puzzle boxes.
+  The three god capes have `param=no_alchemy` instead, because their price decides what is kept on death. `liquid_honey` stays at 0. Taking over their `.obj` block
   brings the price back. Test: "alchemy: quest items that people hand out again are worth one coin".
 - **Miscellania's coffers** neither make nor lose money (`managing_miscellania.rs2`): they count again, after the
   number is typed, what the player and the coffers hold. Found and first fixed by kadeski in [PR
-  #73](https://github.com/MaxBittker/rs-sdk/pull/73), and reported to LostCity. Drop ours when their branch has a fix.
+  #73](https://github.com/MaxBittker/rs-sdk/pull/73), and reported to LostCity. LostCity has a repair of its own by now, but ours also asks for room
+  in the backpack, so it stays.
   Tests: "rewards: Miscellania's coffers neither make nor lose money", "rewards: the coffers count again what changed
   while they asked".
 - **Npcs and locs that change with a variable** (for Creature of Fenkenstrain): `multivar=` with `multinpc=` or
@@ -122,6 +134,25 @@ Tests: "exchange" in `server/engine` finds the booth, the teller and every part 
   `shop.rs2`, `ironman_pvp_xp` in `pvp_combat.rs2` and `pvp_magic.rs2`, `ironman_obj_used` in `firemaking.rs2` (see
   [Hiscores](#accounts-saves-and-hiscores)). Numbers 10011 and 10013 to 10016; `map_random_events` is 10002.
 - **The Grand Exchange:** its interface, booth, teller and triggers ([Grand Exchange](#grand-exchange)).
+- **Prayers are paid for tick by tick** (`skill_prayer/scripts/prayer.rs2`). `prayer_drain` is a soft timer with an
+  interval of 0, so it runs in the tick a prayer is put on and in each one after, also while a window is open. The rest
+  of a point stays when prayers go off, so that putting them on and off saves nothing. An altar clears it. It needs
+  timers with an interval of 0 to run once a tick. Tests: "prayer: ..." in `prayer_tests.blood`.
+- **Closed holes.** Many small changes to scripts and prices, by which things were made from nothing or one player could
+  spoil another's game. A block taken over whole opens them again. The rules behind them:
+  - After every wait a script looks again whether the scenery is still there and the item still in the backpack.
+  - A quest's reward looks at the stage before it pays, as a queue can wait behind an open window.
+  - A price is looked for as a whole before anything is handed over.
+  - What belongs to a player, such as a guardian or a monster that was called, answers to that player only.
+
+  Tests: "closed holes: ...", "strangers: ..." and "alchemy: ...", beside `closed_holes_tests.blood`.
+- **A duel is fought out.** Nobody leaves the arena while the duel may last, whichever way the client asks
+  (`combat_preventlogout` in `logout.rs2`). Only its own two decide it, and both stand in one arena. A client that gives
+  no answer at all is removed after 10 minutes: no winner, both keep their stakes. Tests: "duels: ..." in
+  `duel_tests.blood`.
+- **The price of a shop** stays right with a stock of many millions (`calc_shop_value` in `shop.rs2`).
+- **The maze of the random event** lets no lamp or strange box be opened in it, as these write into the variable in
+  which its reward counts down.
 - Smaller fixes to smithing arrowheads and nails and to telekinetic grab. No tests of their own.
 
 ## Game world
@@ -149,6 +180,25 @@ Tests: "exchange" in `server/engine` finds the booth, the teller and every part 
 - **No bans by machine.** Theirs bans for two days for some messages and reports; bots trip over that.
   `World.say_privately` and `World.take_report`. Test: "reports".
 - **Nobody becomes staff by logging in,** whatever the world. `server/accounts/login_link.blood`. No test of its own.
+- **Full ground:** 129 things lie in a square of 8 by 8 tiles, and for one more the least valuable stack makes room, the
+  oldest among equals. Theirs takes the oldest, so that a heap of ashes buried what somebody had left. Test: "a full
+  zone gives up its pile of the least value".
+- **A login that breaks off** before the player has a look gets one from the engine. Theirs writes none, and everybody
+  who came near was logged out. Test: "sessions: whoever
+  sees a player whose login script broke off stays in the game".
+- **Leaving under a ban:** a blow that lands after a player asked to leave makes the wish void, and a script that breaks
+  does not throw its player out of a fight. Whoever is kicked goes at once (`asked_to_leave` in `sessions.blood`).
+  Tests: "leaving: ...".
+- **A first login is written down before anyone gets in** (code 13 while the ledger is busy). So whoever puts back an
+  older ledger has to remove the `.sav` files of names it does not know. Tests: "sessions:
+  a new name is let in once the ledger has it, for which all of a tick wait once", "sessions: what a busy ledger does
+  not take is owed, and comes before older saves".
+- **Unseen scenery and people:** a click, an item or a spell counts only for what this player sees of a loc or npc that
+  changes, and an option named `hidden`, in whatever case, is none. A new kind of click needs the check too
+  (`handlers/world_click.blood`). Test: "strangers: no item, spell or click reaches what a player does not
+  see".
+- **`inv_moveitem`** drops what does not fit out of what was taken, not out of what the script asked for. Test: "what
+  is moved is as much as there was, whatever a script asks for".
 - **Going on in a dialog that offers a choice** does nothing until something is chosen. Otherwise the last choice was
   repeated (`press_continue` in `handlers/buttons.blood`). Test: "a choice is made with one of its buttons"; scene
   `alkharid-gate-choice`.
@@ -231,6 +281,12 @@ Theirs is another one. Only a few places meet what they change:
 
 ## Clients
 
+- **What programs are told since the spells of Desert Treasure:** the spellbook (`player.spellbook`), the models of a
+  window's pictures and buttons (`interface.models`, `modelId`), so that the door puzzle of Barrows can be solved, and
+  the name and options of scenery as this player sees it. The names are those of the original, as its programs and ours
+  use each other's gateways. `server/bridge`, `sdk/wire`. Tests: "the book of spells is told once
+  the magic tab is there", "a puzzle's pictures are told by their models".
+
 `server/webclient` follows Client-TS. `server/lite`, `server/bridge` and `server/webclient/src/bot` have no
 counterpart there.
 
@@ -249,6 +305,6 @@ counterpart there.
 - The page `/bot` takes `?bot=` and `?password=` and writes both back. Test: "the bot page keeps the deployment token
   only when there is one".
 - **Web map** (`server/mapview`): all areas on one map, in three bands of map squares: rows 42 to 62 above ground, 142
-  to 161 below, 69 to 77 for the rest, columns 29 to 56. After taking in maps, compare `server/content/maps/m*_*.jm2`
+  to 161 below, 68 to 79 for the rest, columns 29 to 59. After taking in maps, compare `server/content/maps/m*_*.jm2`
   with `BANDS` in `atlas.blood`: a square outside is not shown. 289 added Ape Atoll at rows 42 and 43, and its dungeon
-  at 142 and 143. Tests: "world rows map into three stacked bands", "an archive's squares land on their tiles".
+  at 142 and 143. April 2005 added Port Phasmatys in column 57, Dragontooth Island in 59 and the Shadow Dungeon in row 79. Tests: "world rows map into three stacked bands", "an archive's squares land on their tiles".

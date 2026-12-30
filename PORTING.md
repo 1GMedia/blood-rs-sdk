@@ -3,7 +3,8 @@
 Every program of RS-SDK was written in TypeScript or JavaScript, and is now written in
 [Blood](https://github.com/anomalyco/blood) 0.0.26. This file says what replaced what, what is gone, and where the
 programs behave differently on purpose. "The original" is the source in the commit `d2bdcffea`, the last one before
-the port, and names of files that end in `.ts` are its files.
+the port, and names of files that end in `.ts` are its files. What the original changed later is in here up to its
+commit `79e9967c` of 29 December 2026; [the note on that](docs/original-sync-2026-12-29.md) says where and how.
 
 JavaScript is left where a browser needs it to start WebAssembly, and nowhere else:
 
@@ -271,6 +272,8 @@ variables and messages.
 - `/viewer/index.html` is sent as a page. The original sent it without a type, and the browser showed nothing.
 - `web` refuses a request head above 8 KiB or 32 header lines with 431, and a path with a badly formed
   escape or `%2F` with 400. The original took larger heads and answered such paths with 404.
+- `web` tells in `/api/exportCollision` also what stops arrows and spells, for bots that shoot. The original leaves
+  that out.
 - `web` answers a missing pack file with an empty 500, not Bun's error page.
 - `/tickstats` counts at most 2,000 routes and adds up the rest as `(other)`.
 - `web.painter` answers a request for an item that does not exist with 404. The original read such an item
@@ -357,6 +360,7 @@ variables and messages.
   unanswered number question is forgotten too.
 - `lite` refuses `::` commands over 254 characters, which don't fit their packet, and coordinates outside
   the world. A damaged interface script counts as -1 instead of running for ever.
+- The clients report no model for a window's part whose item was taken away. The original reports model 65535.
 - `lite` gives up a login step after 30 seconds. The original waited for ever.
 - `lite` puts the keys of its JSON in the order of the `sdk` types. The values are the same.
 - `lite` keeps the files of each server once per process, so the first login to a server decides the
@@ -459,6 +463,6 @@ variables and messages.
 - Tests sit beside the code as `*_tests.blood` and use no paths outside this repository.
 - Comments say what a reader cannot see from the code, not its history.
 
-To compare with the original, check out `d2bdcffea` in a folder of its own. It needs [Bun](https://bun.sh):
+To compare with the original, check out `79e9967c` in a folder of its own. It needs [Bun](https://bun.sh):
 `bun install` and then `bun run tools/pack/Build.ts`, both in its `server/engine`, make the reference output in
 `data/pack`.

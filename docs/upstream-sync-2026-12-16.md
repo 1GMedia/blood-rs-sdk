@@ -3,7 +3,7 @@
 Covers LostCity branch `289` in all three repos since our last sync (2026-11-16).
 
 > This is a record from before the engine, packer and clients were rewritten in Blood. The `.ts` files, `tools/pack`,
-> `src/lite` and `src/bot` named below are those of commit `d2bdcffea`. There has been no sync since, but the
+> `src/lite` and `src/bot` named below are those of commit `d2bdcffea`. The one since was of content alone, but the
 > conflicts and the steps "To take it" no longer apply: upstream code has to be written again by hand. See
 > [PATCHES.md](../server/PATCHES.md) for how, and [PORTING.md](../PORTING.md) for which package replaced which folder.
 
