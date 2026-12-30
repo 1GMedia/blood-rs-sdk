@@ -54,8 +54,9 @@ A character whose program is gone stays where it is, and in a fight it dies ther
 - **A second one** ends at once.
 - **After a crash or `kill -9`** a second process of the same program, which waits from the start and takes next to no
   time or memory, logs the same bots in again and brings them home the same way, for up to 20 minutes. It says what it
-  does in `runs/crew-<pid>.log`, and each bot's program in `bots/<bot>/crew-rescue.log`. It lets go of a bot that a new crew plays, so nobody has to wait for it. The new login
-  may be refused for some seconds. A machine that goes down takes both processes with it.
+  does in `runs/crew-<pid>.log`, and each bot's program in `bots/<bot>/crew-rescue.log`. Nobody has to wait for it: a bot
+  that a new crew claims plays on until that crew's login takes the character over. The game may refuse that login for some
+  seconds. A machine that goes down takes both processes with it.
 
 The crew removes its own stop files. One that a person left stays.
 

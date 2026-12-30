@@ -326,6 +326,7 @@ priv fn Crew.on_cycle(mut c: Crew, mut fleet: lite.Fleet, now: i64) -> Vec<u64> 
 priv fn Crew.lost(mut c: Crew, id: u64, reason: lite.EndReason, now: i64) needs { Desk, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let .Some(i) = c.find(id) else { return }
     Desk.hang_up(c.members[i].line)
+    if c.members[i].given { c.members.retain({ m => m.id != id }); return }
     c.members[i].plan(now, lite.random_fraction())
     c.say("${c.members[i].name()}: out of the game (${reason.text()})")
 }
@@ -349,13 +350,14 @@ priv fn Crew.finish(mut c: Crew, mut fleet: lite.Fleet, id: u64, code: u8)
     needs { lite.Link, Desk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
         let .Some(i) = c.find(id) else { return }
         let name = c.members[i].name()
-        if c.options.rescues && code != 0 && c.members[i].tries < MOST_TRIES {
+        let given = c.members[i].given
+        if c.options.rescues && !given && code != 0 && c.members[i].tries < MOST_TRIES {
             c.members[i].tries += 1
             c.members[i].seated = false
             c.members[i].again = now_ms() + TRY_AGAIN_MS
             return c.say("$name: not home yet, see its log. Trying again")
         }
-        take_back(c.members[i].stop_file())
+        if !given { take_back(c.members[i].stop_file()) }
         Desk.hang_up(c.members[i].line)
         fleet.leave(id)
         c.members.retain({ m => m.id != id })
@@ -399,27 +401,35 @@ priv fn Crew.is_home(mut c: Crew, now: i64) -> bool needs { std.sys.Clock, std.s
 
 /// Writes down who has to be brought home if this process dies. After a crash it is the other way round: a new crew
 /// takes a bot out of the note, and gets it.
-priv fn Crew.keep_note(mut c: Crew, mut fleet: lite.Fleet, now: i64) needs { lite.Link, Desk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn Crew.keep_note(mut c: Crew, mut fleet: lite.Fleet, now: i64) needs { lite.Link, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if c.note.is_empty() { return }
-    if c.options.rescues && now > c.checked + 1_000 {
+    // Right before it writes too, or it would put back a bot that a new crew has just taken out.
+    if c.options.rescues && (now > c.checked + 1_000 || c.note_text() != c.noted) {
         c.checked = now
         let text = lite.read_text(c.note) ?? ""
-        for m in c.members.filter({ m => !holds(text, m.name()) }) {
-            c.say("${m.name()}: somebody else plays it now")
-            Desk.hang_up(m.line)
-            fleet.leave(m.id)
-            c.members.retain({ x => x.id != m.id })
+        let (gone, names): (Vec<u64>, Vec<str>) = ([], [])
+        for m in mut c.members {
+            if m.given || holds(text, m.name()) { continue }
+            // The game lets nobody take a character over twice within 10 seconds. Until then it would stand there alone.
+            m.given = true
+            names.push(m.name())
+            if !m.online { gone.push(m.id) }
         }
+        for n in names { c.say("$n: somebody else plays it now") }
+        for id in gone { fleet.leave(id) }
+        c.members.retain({ m => !gone.contains(m.id) })
     }
-    let text = std.text.join(["${line_home(m.seat.round)}\n" for m in c.members if m.goes_home && (m.seated || c.options.rescues)], "")
+    let text = c.note_text()
     if text == c.noted { return }
     write_note(c.note, text)
     c.noted = text
 }
 
+priv fn Crew.note_text(c: Crew) -> str { std.text.join(["${line_home(m.seat.round)}\n" for m in c.members if m.goes_home && !m.given && (m.seated || c.options.rescues)], "") }
+
 /// Leaves nothing behind for a guard to do.
 priv fn Crew.tidy(c: Crew) needs { std.sys.Fs, std.sys.Stdio } {
-    for m in c.members { take_back(m.stop_file()) }
+    for m in c.members { if !m.given { take_back(m.stop_file()) } }
     if !c.note.is_empty() { remove_if_there(c.note) }
 }
 
