@@ -3,6 +3,8 @@ namespace mapview
 /// The map page: fetches the map, then feeds the browser's events to a `MapView`.
 pub struct App {
     priv stage: Stage = .Asking
+    /// The map's address.
+    priv map_url: Vec<u8>
     /// An empty map until the stage is `Ready`.
     priv view: MapView
     priv map_id: i32 = 0
@@ -40,19 +42,19 @@ priv const MAX_SIDE: f64 = 8192.0
 priv const CROWD_EVERY_MS: f64 = 1500.0
 priv const CROWD_TIMEOUT_MS: f64 = 5000.0
 
-pub fn App.new() -> App needs { webhost.Browser } {
+pub fn App.new(map_url: [u8]) -> App needs { webhost.Browser } {
     let width = webhost.Browser.canvas_width()
     let height = webhost.Browser.canvas_height()
     webhost.Browser.canvas_cursor("grab")
     webhost.Browser.canvas_fill("black", 0.0, 0.0, width.to_f64(), height.to_f64())
-    let app = App { view: MapView.new(Atlas.empty(0, 0), width, height) }
+    let app = App { map_url: map_url.to_vec(), view: MapView.new(Atlas.empty(0, 0), width, height) }
     app.ask()
     app
 }
 
 priv fn App.ask(mut app: App) needs { webhost.Browser } {
     draw_progress("Requesting map", 0)
-    app.map_id = webhost.Browser.fetch("/worldmap.jag", "")
+    app.map_id = webhost.Browser.fetch(app.map_url, "")
     app.stage = .Asking
 }
 

@@ -109,15 +109,18 @@ test "the collision export lists tiles, zones and doors" {
 }
 
 test "the map page starts the client's map module" {
-    provide { std.sys.Fs = std.sys.MemFs() } {
+    provide { std.sys.Fs = std.sys.MemFs(), std.sys.Clock.Fixed, std.sys.Stdio.Capture, World.None, SpritePainter.None, Market.None, Site.Live(Config {}) } {
         std.sys.Fs.make_dir_all("/site/out/standard")?
         std.sys.Fs.write("/site/out/standard/host.js", [1])?
         std.sys.Fs.write("/site/out/standard/mapview.wasm", [2])?
         let c = Config { public_dir: "/site/public", webclient_out: "/site/out" }
         let page = static_page(Ask { path: "/mapview" }) ?? http.Response.empty(0)
         assert page.status == 200 && page.content_type.starts_with("text/html")
+        // A new map comes with the next start, not from the browser's cache.
+        assert page.header("Cache-Control") == .Some("no-cache")
+        assert body_of(page).contains("'/worldmap.jag?v=${cachebust()}'")
         for (path, kind) in [("/client/host.js", "application/javascript"), ("/client/mapview.wasm", "application/wasm")] {
-            assert body_of(page).contains("'$path'")
+            assert body_of(page).contains("'$path?v=${cachebust()}'")
             let file = public_file(c, Ask { path: path.clone() }) ?? http.Response.empty(0)
             assert file.status == 200 && file.content_type == kind
         }
