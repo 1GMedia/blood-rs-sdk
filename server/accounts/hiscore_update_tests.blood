@@ -148,6 +148,17 @@ test "saves: a variable that an old version saved as 0 stays 0" {
     assert read_save(write_save(back), game.invs, game.varps)?.vars == [(1, 9)]
 }
 
+test "saves: progress on the agility courses moves to its new variables" {
+    let varps: rscache.Configs<rscache.VarPlayerType> = rscache.Configs.new()
+    for id in 0i32..300 { varps.push(rscache.VarPlayerType { id, debugname: "", scope: if id == 266 { rscache.SCOPE_PERM } else { 0 } }) }
+    for (name, id) in [("gnome_course_progress", 253i32), ("barbarian_course_progress", 254), ("wilderness_course_progress", 255)] { let _ = varps.ids.insert(name.clone(), id) }
+    let p = SavedPlayer.fresh()
+    p.vars = [(254, 9), (264, 5), (265, 6), (266, 7)]
+    let back = read_save(write_save(p), sample_game().invs, varps)?
+    // What the new variable holds is newer, and a variable that is saved is not an old one.
+    assert [back.var(id) for id in [253i32, 254, 255, 264, 265, 266]] == [5, 9, 0, 0, 0, 7]
+}
+
 test "saves: a playtime that cannot be is refused, and a boosted level loads as the base level" {
     let game = sample_game()
     for ms in [-1i64, 9_007_199_254_740_992] {

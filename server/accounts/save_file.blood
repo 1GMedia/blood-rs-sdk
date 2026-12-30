@@ -220,6 +220,7 @@ pub fn read_save(bytes: [u8], invs: rscache.Configs<rscache.InvType>, varps: rsc
         if dat.overrun { break }
     }
     move_death_mark(mut p, varps)
+    move_agility_progress(mut p, varps)
 
     for _ in 0..dat.g1() {
         let type_id = dat.g2()
@@ -295,6 +296,19 @@ priv fn move_death_mark(mut p: SavedPlayer, varps: rscache.Configs<rscache.VarPl
     if varps.get(358) is .Some(v) && v.scope == rscache.SCOPE_PERM { return }
     p.set_var(mark, old)
     p.set_var(358, 0)
+}
+
+/// The progress on three agility courses, which used to be variables 264 to 266. Those ids now belong to variables that
+/// are never saved, so a value there is old progress: it moves to the new ids.
+priv fn move_agility_progress(mut p: SavedPlayer, varps: rscache.Configs<rscache.VarPlayerType>) {
+    for (old, name) in [(264i32, "gnome_course_progress"), (265, "barbarian_course_progress"), (266, "wilderness_course_progress")] {
+        let new = varps.id_of(name)
+        let value = p.var(old)
+        if new == -1 || new == old || value == 0 { continue }
+        if varps.get(old) is .Some(v) && v.scope == rscache.SCOPE_PERM { continue }
+        if p.var(new) == 0 { p.set_var(new, value) }
+        p.set_var(old, 0)
+    }
 }
 
 /// The save of the newest version for `p`. All of `p.vars` that are not 0 and all of `p.invs` are
