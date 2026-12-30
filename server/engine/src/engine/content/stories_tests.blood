@@ -1,0 +1,244 @@
+// Whole stories, such as a run through Barrows or a quest from its first word to its reward, played
+// from recordings. The original server's play-throughs decided once what to click. Here the same
+// clicks must have the same end: everyone goes where they went, the dice are thrown as often, and
+// clients get the same bytes. So a story also ends differently when the content is changed on
+// purpose: it was recorded with the content of 29 December 2026.
+//
+// A recording has one thing on each line, and what a story does itself comes before its tick:
+//   enter TICK NAME SAVE STAFF     NAME logs in with a save
+//   send TICK NAME BYTES           what the client of NAME sends
+//   god TICK NAME 1                hitpoints, prayer and run energy are full before every tick
+//   leave TICK NAME                NAME is gone, after the logout script
+//   check TICK DIGEST              what `Digest` made of everything before TICK
+// The rest puts something in place without playing for it: variables, levels, items, npcs.
+
+namespace engine
+
+priv struct Story {
+    g: Play
+    names: Vec<str> = []
+    gods: Vec<str> = []
+    /// The connection of each of the names.
+    sockets: Vec<u64> = []
+    last_socket: u64 = 0
+    digest: Digest = Digest {}
+}
+
+/// The slot of a player, or 0 when they are not here.
+priv fn Story.slot(s: Story, name: str) -> u64 { s.g.w.player_by_name(rsio.to_base37(name)) ?? 0 }
+
+priv fn series_of(text: str) -> Vec<i32> { if text == "-" { [] } else { [(try std.num.parse_i32(n)).ok() ?? 0 for n in std.text.split(text, ",")] } }
+
+priv fn Story.enter(mut s: Story, name: str, save: str, staff_level: i32) fails { accounts.SaveError } {
+    s.g.w.logouts.clear()
+    let kept = accounts.read_save(unhex(save), s.g.d.cache.invs, s.g.d.cache.varps)?
+    let me = Player.restore(s.g.d, name, kept)
+    s.last_socket += 1
+    me.client = .Some(Client { socket: s.last_socket, reader: PacketReader.new(), writer: PacketWriter.new(rsio.Isaac.new([0, 0, 0, 0])) })
+    me.session = name.clone()
+    me.address = "127.0.0.1"
+    me.staff_level = staff_level
+    if (try s.names.index_of(name)) is .Ok(i) { s.sockets[i] = s.last_socket } else {
+        s.names.push(name.clone())
+        s.sockets.push(s.last_socket)
+    }
+    s.g.w.arrivals.push(move me)
+}
+
+/// Does what a line says. A line that is not known fails the test.
+priv fn Story.do(mut s: Story, cable: std.sync.Shared<std.sync.Mutex<Cable>>, line: str) needs { CycleServices, std.test.Asserts } fails { WorldFault, ScriptFault, accounts.SaveError } {
+    let f = std.text.split(line, " ")
+    let name = f[2]
+    let n = [field(f, i) for i in 0..f.len()]
+    match f[0] {
+        "dice" => {
+            s.g.w.dice = Dice.new()
+            std.sync.Shared.with_mutex(cable, { mut c => c.seed = 1 })
+            return
+        }
+        "members" => {
+            s.g.d.config.node.members = n[2] == 1
+            s.g.w.ground.rules.members = n[2] == 1
+            return
+        }
+        "enter" => {
+            s.enter(name, f[3], n[4])?
+            return
+        }
+        "new" => {
+            let last = s.g.w.arrivals.len() - 1
+            s.g.w.arrivals[last].vars[n[3].to_u64()] = n[4]
+            return
+        }
+        "god" => {
+            s.gods.retain { other => other != name }
+            if n[3] == 1 { s.gods.push(name.clone()) }
+            return
+        }
+        "send" => {
+            let bytes = unhex(f[3])
+            let socket = s.sockets[s.names.index_of(name) ?? 0]
+            std.sync.Shared.with_mutex(cable, { mut c =>
+                let all = c.sent.get_cloned(socket) ?? []
+                all.push_bytes(bytes)
+                let _ = c.sent.insert(socket, all)
+            })
+            return
+        }
+        "npcvar" => {
+            s.g.w.npcs[n[2].to_u64()].vars[n[3].to_u64()] = n[4]
+            return
+        }
+        "npcstats" => {
+            let base = series_of(f[3])
+            let now = series_of(f[4])
+            for i in 0..6u64 {
+                s.g.w.npcs[n[2].to_u64()].base_levels[i] = base[i]
+                s.g.w.npcs[n[2].to_u64()].levels[i] = now[i]
+            }
+            s.g.w.npcs[n[2].to_u64()].mob.target_op = n[5]
+            return
+        }
+        "npctele" => {
+            let _ = s.g.w.ground.teleport(mut s.g.w.npcs[n[2].to_u64()].mob, Coord { level: n[5], x: n[3], z: n[4] }, .Npc(n[2]), false)
+            return
+        }
+        "npcstop" => {
+            s.g.w.npcs[n[2].to_u64()].mob.clear_waypoints()
+            return
+        }
+        "addnpc" => {
+            let at = Coord { level: n[6], x: n[4], z: n[5] }
+            let npc = match s.g.d.cache.npcs.get(n[3]) { .Some(k) => Npc.new(s.g.d.cache, at, k, .Despawn), .None => Npc.blank() }
+            let added = s.g.w.add_npc(s.g.d, move npc, n[7])
+            assert (added ?? NpcRef { slot: 0, serial: 0 }).slot == n[2].to_u64()
+            return
+        }
+        "removenpc" => {
+            s.g.w.remove_npc(s.g.d, n[2].to_u64(), n[3])
+            return
+        }
+        _ => {}
+    }
+    let p = s.slot(name)
+    if p == 0 { assert line == "of someone who is here" }
+    match f[0] {
+        "var" => s.g.w.players[p].vars[n[3].to_u64()] = n[4]
+        "setVar" => s.g.w.players[p].set_var(s.g.d.cache, n[3], n[4])
+        "stat" => {
+            let i = n[3].to_u64()
+            s.g.w.players[p].stats[i] = n[4]
+            s.g.w.players[p].base_levels[i] = n[5]
+            s.g.w.players[p].levels[i] = n[6]
+            s.g.w.players[p].combat_level = s.g.w.players[p].work_out_combat_level()
+        }
+        "invAdd" => { let _ = s.g.w.inv_add(s.g.d, p, n[3], n[4], n[5])? }
+        "invDel" => { let _ = s.g.w.inv_del(s.g.d, p, n[3], n[4], n[5], -1)? }
+        "invSet" => s.g.w.inv_set(s.g.d, p, n[3], n[4], n[5], n[6])?
+        "emptyInv" => if s.g.w.find_inv(s.g.d, p, n[3]) is .Some(place) { s.g.w.change_inv(p, place, { mut v => v.clear() }) }
+        "closeModal" => s.g.w.close_modal(s.g.d, p, true)
+        "clearPendingAction" => s.g.w.clear_pending_action(s.g.d, p)
+        "clearWaypoints" => s.g.w.players[p].mob.clear_waypoints()
+        "teleJump" => s.g.w.tele_jump(p, Coord { level: n[5], x: n[3], z: n[4] })
+        "clearTimer" => s.g.w.players[p].clear_timer(s.g.d.scripts, n[3])
+        "executeScript" => {
+            let target: Target = if f[6].starts_with("n") { .Npc(s.g.w.npc_ref((try std.num.parse_i32(f[6][1..])).ok().unwrap_or(0).to_u64())) } else { .None }
+            let script = s.g.w.new_script(s.g.d, s.g.script(f[3]), s.g.me(p), target, [.Int(v) for v in series_of(f[5])])
+            let _ = s.g.w.run_player_script(s.g.d, p, move script, if n[4] == 1 { .Protected } else { .Open })
+        }
+        "enqueueScript" => {
+            let kinds: [QueueKind] = [.Normal, .Long, .Engine, .Weak, .Strong, .Soft]
+            s.g.w.players[p].enqueue(s.g.script(f[3]), kinds[n[4].to_u64()], n[5], [.Int(v) for v in series_of(f[6])])
+        }
+        "leave" => {
+            let script = s.g.w.new_script(s.g.d, s.g.trigger(engine.trigger.LOGOUT, -1, -1), s.g.me(p), .None, [])
+            script.pointers |= engine.pointer.PROTECTED_PLAYER
+            s.g.w.execute(s.g.d, mut script)
+            s.g.w.remove_player(s.g.d, p)?
+        }
+        _ => assert line == "something that can be done"
+    }
+}
+
+/// A tick, and what came of it.
+priv fn Story.tick(mut s: Story, cable: std.sync.Shared<std.sync.Mutex<Cable>>) needs { CycleServices } fails { WorldFault } {
+    for name in s.names {
+        let p = s.slot(name)
+        if p == 0 { continue }
+        s.g.w.players[p].last_response = s.g.w.tick
+        s.g.w.players[p].last_connected = s.g.w.tick
+        if !s.gods.contains(name) || s.g.w.players[p].levels[engine.stat.HITPOINTS] == 0 { continue }
+        for i in [engine.stat.HITPOINTS, engine.stat.PRAYER] { s.g.w.players[p].levels[i] = s.g.w.players[p].base_levels[i] }
+        s.g.w.players[p].run_energy = 10_000
+    }
+    s.g.w.cycle(s.g.d)?
+    let places = Digest {}
+    for n in s.g.w.npcs {
+        if n.mob.active {
+            places.add(n.mob.at.x)
+            places.add(n.mob.at.z)
+        }
+    }
+    s.digest.add(places.value)
+    s.digest.add(std.sync.Shared.with_mutex(cable, { mut c => c.fills }))
+    for i in 0..s.names.len() {
+        let p = s.slot(s.names[i])
+        let at = if p == 0 { Coord { level: 0, x: 0, z: 0 } } else { s.g.w.players[p].mob.at }
+        let socket = s.sockets[i]
+        let got = std.sync.Shared.with_mutex(cable, { mut c => c.got.remove(socket) ?? [] })
+        let bytes = Digest {}
+        for b in got { bytes.add(b.to_i32()) }
+        for n in [at.x, at.z, got.len().to_i32(), bytes.value] { s.digest.add(n) }
+    }
+}
+
+/// Plays a recording. Returns the first check that something else came out of, or nothing.
+priv fn play_story(cable: std.sync.Shared<std.sync.Mutex<Cable>>, name: str) -> str
+    needs { CycleServices, std.sys.Fs, std.test.Asserts } fails { LoadFault, WorldFault, ScriptFault, accounts.SaveError, std.Malformed, std.sys.IoError } {
+    std.sync.Shared.with_mutex(cable, { mut c => c = Cable {} })
+    let s = Story { g: Play.full()? }
+    s.g.d.config.node.xp_rate = 1
+    let lines = std.text.split(std.sys.Fs.read_text("${engine_dir()}/src/engine/content/stories/$name.txt")?.trim(), "\n")
+    for line in lines {
+        let f = std.text.split(line, " ")
+        while s.g.w.tick < field(f, 1) { s.tick(cable)? }
+        if f[0] == "check" || f[0] == "end" {
+            if s.digest.value != field(f, 2) { return "$name: $line" }
+        } else { s.do(cable, line)? }
+    }
+    ""
+}
+
+/// Where a story is played: the real files, but no time, no output and nobody else.
+priv bundle Stage = {
+    std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, ExchangeLedger.Closed
+    web.World.None, web.Market.None, web.SpritePainter.None
+}
+
+@timeout(ms: 300_000)
+test "story: a run through Barrows, for six brothers and their chest" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "barrows")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: what each of the sixteen ancient spells does to one and to many" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "ancient-spells")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: who ancient spells freeze, heal and miss" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "ancient-mechanics")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: Desert Treasure from the first word to the Ancient Magicks" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "desert-treasure")? == "" }
+}
