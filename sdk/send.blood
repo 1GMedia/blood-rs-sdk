@@ -98,6 +98,7 @@ priv fn quoted(texts: Vec<str>) -> str {
 
 /// Presses a plain button.
 pub fn Bot.send_click_component(mut b: Bot, component_id: i32) -> ActionResult needs { Link } fails { Halt } {
+    if b.wrong_book(component_id) is .Some(r) { return r }
     b.send_action(.ClickComponent { component_id })?
 }
 
@@ -200,16 +201,30 @@ pub fn Bot.send_toggle_prayer(mut b: Bot, prayer: Prayer) -> ActionResult needs 
     b.send_action(.TogglePrayer { prayer_index: prayer.index() })?
 }
 
+/// The refusal of a spell from the book that is not switched on. The server drops it without a word.
+priv fn Bot.wrong_book(b: Bot, component: i32) -> Option<ActionResult> {
+    let now: Option<Spellbook> = if b.state.player is .Some(p) { p.spellbook } else { .None }
+    let (.Some(on), .Some(needed)) = (now, sdk.spell.book_of(component)) else { return .None }
+    if on == needed { return .None }
+    .Some(refused("wrong_spellbook", "Spell $component is in the ${needed.name()} spellbook, but the ${on.name()} one is switched on"))
+}
+
+/// Casts one of the `sdk.spell` spells. This and the calls below fail with `wrong_spellbook` if the
+/// spell is in the book that is not switched on.
 pub fn Bot.send_spell_on_npc(mut b: Bot, npc_index: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    if b.wrong_book(spell) is .Some(r) { return r }
     b.send_action(.SpellOnNpc { npc_index, spell_component: spell })?
 }
 pub fn Bot.send_spell_on_player(mut b: Bot, player_index: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    if b.wrong_book(spell) is .Some(r) { return r }
     b.send_action(.SpellOnPlayer { player_index, spell_component: spell })?
 }
 pub fn Bot.send_spell_on_item(mut b: Bot, slot: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    if b.wrong_book(spell) is .Some(r) { return r }
     b.send_action(.SpellOnItem { slot, spell_component: spell })?
 }
 pub fn Bot.send_spell_on_ground_item(mut b: Bot, x: i32, z: i32, item_id: i32, spell: i32) -> ActionResult needs { Link } fails { Halt } {
+    if b.wrong_book(spell) is .Some(r) { return r }
     b.send_action(.SpellOnGroundItem { x, z, item_id, spell_component: spell })?
 }
 
@@ -218,6 +233,7 @@ pub fn Bot.send_spell_on_loc(mut b: Bot, x: i32, z: i32, loc_id: i32, spell: i32
     for (name, value) in [("x", x), ("z", z), ("locId", loc_id), ("spellComponent", spell)] {
         if value < 0 || value > 0xffff { return refused("invalid_argument", "Invalid $name: $value (expected an integer 0-65535)") }
     }
+    if b.wrong_book(spell) is .Some(r) { return r }
     b.send_action(.SpellOnLoc { x, z, loc_id, spell_component: spell })?
 }
 

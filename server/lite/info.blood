@@ -138,6 +138,7 @@ priv fn Client.returning_player(c: Client, game: Game, index: i32) -> Player {
 }
 
 /// Reads who a player is and what they wear.
+@overflow(wrap)
 pub fn Player.dress(mut p: Player, game: Game, look: [u8]) {
     let buf = rsio.Packet.of(look)
     let _ = buf.g1()
@@ -153,8 +154,10 @@ pub fn Player.dress(mut p: Player, game: Game, look: [u8]) {
         }
         if p.appearance[part] >= 512 && game.item(p.appearance[part] - 512) is .Some(item) && item.team != 0 { p.team = item.team }
     }
-    // Five colours and seven animations.
-    buf.skip(19)
+    let colours = [buf.g1() for _ in 0..5]
+    p.head = (colours[0] << 24) + (colours[4] << 18) + (p.appearance[0] << 12) + (p.appearance[8] << 6) + p.appearance[11]
+    // Seven animations.
+    buf.skip(14)
     p.name = screen_name(buf.g8())
     p.combat_level = buf.g1()
 }

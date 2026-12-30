@@ -160,6 +160,51 @@ test "interface options leave out hidden layers and prefer the shown text" {
     assert options[0].component_id == 103
 }
 
+priv fn picture(id: i32, model: i32, button: i32) -> rscache.Component {
+    rscache.Component { com_type: rscache.com_type.MODEL, model, button_type: button, width: 93, height: 93, option: "Ok", ..text_line(id, "") }
+}
+
+priv fn models_of(c: Client, game: Game) -> Vec<(i32, i32)> { [(m.component_id, m.model_id) for m in bridge.interface_models(c, game)] }
+
+test "a puzzle's pictures are told by their models" {
+    let game = test_game()
+    game.define(layer_of_buttons(100, [101, 102, 103, 104]))
+    game.define(picture(101, 6716, 0))
+    // As the files have an unlabelled button.
+    game.define(picture(102, 6713, rscache.com_button.NORMAL))
+    game.define(picture(103, 0, rscache.com_button.NORMAL))
+    game.define(rscache.Component { hide: true, ..layer_of_buttons(104, [105]) })
+    game.define(picture(105, 6714, rscache.com_button.NORMAL))
+    let c = test_client(game)
+    assert models_of(c, game).is_empty()
+    c.main_modal = 100
+    assert models_of(c, game) == [(101, 6716), (102, 6713)]
+    let options = bridge.interface_options(c, game, false)
+    assert [(o.component_id, o.text.clone(), o.model_id) for o in options] == [(102, "Ok", Option.Some(6713)), (103, "Ok", Option.None)]
+    let lines = c.component_lines(game, 100)
+    assert lines[1].ends_with(" model=6716") && lines[2].ends_with(" model=6713") && !lines[3].contains("model=")
+    let state = std.json.encode(c.collect(game, 1).interface)
+    assert state.contains(r#""options":[{"index":1,"text":"Ok","componentId":102,"modelId":6713},{"index":2,"text":"Ok","componentId":103}],"models":[{"componentId":101,"modelId":6716},{"componentId":102,"modelId":6713}]"#)
+
+    // The server shows other ones, to this player only.
+    for (op, com, model) in [(lite.server_prot.IF_SETMODEL, 101i32, 6720i32), (lite.server_prot.IF_SETNPCHEAD, 102, 520)] {
+        assert c.get_packet(game, op, { mut p =>
+            p.p2(com)
+            p.p2(model)
+        })
+    }
+    assert c.get_packet(game, lite.server_prot.IF_SETOBJECT, { mut p =>
+        p.p2(103)
+        p.p2(4151)
+        p.p2(100)
+    })
+    assert models_of(c, game) == [(101, 6720), (102, 520), (103, 4151)]
+    let other = test_client(game)
+    other.main_modal = 100
+    assert models_of(other, game) == [(101, 6716), (102, 6713)]
+    assert std.json.encode(sdk.InterfaceState {}).contains("models") == false
+}
+
 test "components that contain each other end" {
     let game = test_game()
     game.define(layer_of_buttons(100, [101, 101, 101, 101, 101, 101]))

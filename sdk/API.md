@@ -200,7 +200,7 @@ struct WalkEnd {
 | `bot.eat_food(target: ItemTarget) -> Outcome` | Eats or drinks something. An empty name takes the first thing that can be eaten. |
 | `bot.attack(target: CombatTarget, timeout_ms: u64 = 5_000) -> Outcome` | Attacks an npc or a player, walking there if needed. It returns once the fight has begun. The server allows attacks on players only in the wilderness and against a similar level. Its own words are then in `message`, with the reason `not_attackable`. |
 | `bot.attack_player(target: PlayerTarget, timeout_ms: u64 = 5_000) -> Outcome` | `attack` that looks only among players. |
-| `bot.cast_spell(target: CombatTarget, spell: SpellChoice, timeout_ms: u64 = 3_000) -> Outcome` | Casts a fighting spell on an npc or a player. Magic experience shows that it hit. A miss that used up the runes is a success with `hit` false. |
+| `bot.cast_spell(target: CombatTarget, spell: SpellChoice, timeout_ms: u64 = 3_000) -> Outcome` | Casts a fighting spell on an npc or a player. A splash is a success with `hit` false. `hit` is nothing if the target was gone before the outcome could be seen. A spell of the other book fails with `wrong_spellbook`, and nothing is sent. |
 | `bot.cast_spell_on_player(target: PlayerTarget, spell: SpellChoice, timeout_ms: u64 = 3_000) -> Outcome` | `cast_spell` that looks only among players. |
 | `bot.activate_prayer(prayer: Prayer) -> Outcome` | Turns a prayer on, if the level and the prayer points allow it. |
 | `bot.deactivate_prayer(prayer: Prayer) -> Outcome` |  |
@@ -237,11 +237,16 @@ trait SpellChoice { fn spell_id(s: Self) -> Option<i32> from {}; }
 
 The spells of the game, as `Bot.cast_spell` and the `send_spell_on_*` calls take them.
 
+A player can cast from one of two books at a time: `bot.state.player.spellbook` says which. The
+Ancient Magicks take the place of the ordinary spells once Desert Treasure is done and the altar in
+the pyramid has switched them on.
+
 | Call | What it does |
 |---|---|
-| `sdk.spell.by_name(name: str) -> Option<i32>` | The fighting spell of that name, as in `Fire Strike` or `fire_strike`. |
+| `sdk.spell.by_name(name: str) -> Option<i32>` | The spell of that name that is cast on an npc or a player, as in `Fire Strike` or `ice_barrage`. |
+| `sdk.spell.book_of(spell: i32) -> Option<sdk.Spellbook>` | The book a spell is in. Nothing for components that are no known spell. |
 
-`sdk.spell.WIND_STRIKE`, `sdk.spell.CONFUSE`, `sdk.spell.WATER_STRIKE`, `sdk.spell.ENCHANT_LVL1`, `sdk.spell.EARTH_STRIKE`, `sdk.spell.WEAKEN`, `sdk.spell.FIRE_STRIKE`, `sdk.spell.WIND_BOLT`, `sdk.spell.CURSE`, `sdk.spell.LOW_ALCHEMY`, `sdk.spell.WATER_BOLT`, `sdk.spell.VARROCK_TELEPORT`, `sdk.spell.ENCHANT_LVL2`, `sdk.spell.EARTH_BOLT`, `sdk.spell.LUMBRIDGE_TELEPORT`, `sdk.spell.FIRE_BOLT`, `sdk.spell.FALADOR_TELEPORT`, `sdk.spell.WIND_BLAST`, `sdk.spell.SUPERHEAT`, `sdk.spell.CAMELOT_TELEPORT`, `sdk.spell.WATER_BLAST`, `sdk.spell.ENCHANT_LVL3`, `sdk.spell.EARTH_BLAST`, `sdk.spell.HIGH_ALCHEMY`, `sdk.spell.CHARGE_WATER_ORB`, `sdk.spell.ENCHANT_LVL4`, `sdk.spell.FIRE_BLAST`, `sdk.spell.CHARGE_EARTH_ORB`, `sdk.spell.WIND_WAVE`, `sdk.spell.CHARGE_FIRE_ORB`, `sdk.spell.WATER_WAVE`, `sdk.spell.CHARGE_AIR_ORB`, `sdk.spell.ENCHANT_LVL5`, `sdk.spell.EARTH_WAVE`, `sdk.spell.FIRE_WAVE`, `sdk.spell.BIND`
+`sdk.spell.WIND_STRIKE`, `sdk.spell.CONFUSE`, `sdk.spell.WATER_STRIKE`, `sdk.spell.EARTH_STRIKE`, `sdk.spell.WEAKEN`, `sdk.spell.FIRE_STRIKE`, `sdk.spell.WIND_BOLT`, `sdk.spell.CURSE`, `sdk.spell.WATER_BOLT`, `sdk.spell.EARTH_BOLT`, `sdk.spell.FIRE_BOLT`, `sdk.spell.CRUMBLE_UNDEAD`, `sdk.spell.WIND_BLAST`, `sdk.spell.WATER_BLAST`, `sdk.spell.EARTH_BLAST`, `sdk.spell.FIRE_BLAST`, `sdk.spell.WIND_WAVE`, `sdk.spell.WATER_WAVE`, `sdk.spell.EARTH_WAVE`, `sdk.spell.FIRE_WAVE`, `sdk.spell.SARADOMIN_STRIKE`, `sdk.spell.CLAWS_OF_GUTHIX`, `sdk.spell.FLAMES_OF_ZAMORAK`, `sdk.spell.IBAN_BLAST`, `sdk.spell.VULNERABILITY`, `sdk.spell.ENFEEBLE`, `sdk.spell.STUN`, `sdk.spell.BIND`, `sdk.spell.SNARE`, `sdk.spell.ENTANGLE`, `sdk.spell.MAGIC_DART`, `sdk.spell.TELEOTHER_LUMBRIDGE`, `sdk.spell.TELEOTHER_FALADOR`, `sdk.spell.TELEOTHER_CAMELOT`, `sdk.spell.TELE_BLOCK`, `sdk.spell.ENCHANT_LVL1`, `sdk.spell.BONES_TO_BANANAS`, `sdk.spell.LOW_ALCHEMY`, `sdk.spell.VARROCK_TELEPORT`, `sdk.spell.ENCHANT_LVL2`, `sdk.spell.LUMBRIDGE_TELEPORT`, `sdk.spell.TELEKINETIC_GRAB`, `sdk.spell.FALADOR_TELEPORT`, `sdk.spell.SUPERHEAT`, `sdk.spell.CAMELOT_TELEPORT`, `sdk.spell.ENCHANT_LVL3`, `sdk.spell.HIGH_ALCHEMY`, `sdk.spell.CHARGE_WATER_ORB`, `sdk.spell.ENCHANT_LVL4`, `sdk.spell.CHARGE_EARTH_ORB`, `sdk.spell.CHARGE_FIRE_ORB`, `sdk.spell.CHARGE_AIR_ORB`, `sdk.spell.ENCHANT_LVL5`, `sdk.spell.CHARGE`, `sdk.spell.ARDOUGNE_TELEPORT`, `sdk.spell.WATCHTOWER_TELEPORT`, `sdk.spell.TROLLHEIM_TELEPORT`, `sdk.spell.SMOKE_RUSH`, `sdk.spell.SHADOW_RUSH`, `sdk.spell.BLOOD_RUSH`, `sdk.spell.ICE_RUSH`, `sdk.spell.SMOKE_BURST`, `sdk.spell.SHADOW_BURST`, `sdk.spell.BLOOD_BURST`, `sdk.spell.ICE_BURST`, `sdk.spell.SMOKE_BLITZ`, `sdk.spell.SHADOW_BLITZ`, `sdk.spell.BLOOD_BLITZ`, `sdk.spell.ICE_BLITZ`, `sdk.spell.SMOKE_BARRAGE`, `sdk.spell.SHADOW_BARRAGE`, `sdk.spell.BLOOD_BARRAGE`, `sdk.spell.ICE_BARRAGE`, `sdk.spell.PADDEWWA_TELEPORT`, `sdk.spell.SENNTISTEN_TELEPORT`, `sdk.spell.KHARYRLL_TELEPORT`, `sdk.spell.LASSAR_TELEPORT`, `sdk.spell.DAREEYAK_TELEPORT`, `sdk.spell.CARRALLANGAR_TELEPORT`, `sdk.spell.ANNAKARL_TELEPORT`, `sdk.spell.GHORROCK_TELEPORT`
 
 ## Fletching, crafting and smithing
 
@@ -842,7 +847,7 @@ struct ShutDoor {
 | `bot.send_set_combat_style(style: i32) -> ActionResult` | Picks a style of the combat tab, 0 to 3. |
 | `bot.send_special_attack(on: bool = true) -> ActionResult` | Switches the special attack on or off and waits until it is. Does nothing if it already is. It fails with `no_special_attack` or `insufficient_energy`. The dragon battleaxe and Excalibur act at once and never stay on. |
 | `bot.send_toggle_prayer(prayer: Prayer) -> ActionResult` |  |
-| `bot.send_spell_on_npc(npc_index: i32, spell: i32) -> ActionResult` |  |
+| `bot.send_spell_on_npc(npc_index: i32, spell: i32) -> ActionResult` | Casts one of the `sdk.spell` spells. This and the calls below fail with `wrong_spellbook` if the spell is in the book that is not switched on. |
 | `bot.send_spell_on_player(player_index: i32, spell: i32) -> ActionResult` |  |
 | `bot.send_spell_on_item(slot: i32, spell: i32) -> ActionResult` |  |
 | `bot.send_spell_on_ground_item(x: i32, z: i32, item_id: i32, spell: i32) -> ActionResult` |  |
@@ -914,7 +919,7 @@ struct SayOptions {
 | `sdk.option_named(options: [MenuOption], text: str) -> Option<MenuOption>` | The option whose whole text is `text`, ignoring case. |
 | `sdk.option_with(options: [MenuOption], text: str) -> Option<MenuOption>` | The first option that contains `text`, in lower case. |
 
-`sdk.CANNOT_REACH`, `sdk.PVP_REFUSALS`, `sdk.ALREADY_FIGHTING`, `sdk.NO_RUNES`
+`sdk.CANNOT_REACH`, `sdk.PVP_REFUSALS`, `sdk.ALREADY_FIGHTING`, `sdk.NO_RUNES`, `sdk.MAGIC_LEVEL_TOO_LOW`, `sdk.SPLASH_SPOTANIM`
 
 ### Outcome
 
@@ -943,7 +948,7 @@ struct Outcome {
     xp_gained: i32 = 0
     /// Hitpoints regained.
     hp_gained: i32 = 0
-    /// Whether a spell hit. `.None` for everything else, and while it isn't known.
+    /// Whether a spell hit. `.None` for everything else, and when the outcome of a cast was not seen.
     hit: Option<bool> = .None
 }
 ```
@@ -1502,6 +1507,7 @@ bundle Online = { std.sys.Host, dotenv.Files, http.DnsLookup, Atlas.Live, Link.L
 |---|---|
 | `world_state.skill(name: str) -> Option<SkillState>` | A skill by its name. "hp" and "hitpoint" mean Hitpoints. |
 | `world_state.xp(name: str) -> i32` | The experience in a skill, or 0 if the state doesn't have it. |
+| `spellbook.name() -> str` |  |
 | `sdk.is_player_chat(kind: i32) -> bool` |  |
 
 `sdk.PLAYER_CHAT_TYPES`, `sdk.TRADE_REQUEST_CHAT_TYPE`
@@ -1580,6 +1586,18 @@ enum TargetType {
 }
 ```
 
+### Spellbook
+
+Only the spells of one book can be cast at a time.
+
+```blood
+enum Spellbook {
+    Standard
+    /// Ancient Magicks, which an altar in the pyramid switches on after Desert Treasure.
+    Ancient
+}
+```
+
 ### PlayerCombatState
 
 ```blood
@@ -1613,6 +1631,8 @@ struct PlayerState {
     /// The current animation, or -1.
     anim_id: i32 = -1
     spotanim_id: i32 = -1
+    /// The spells the player has now. Absent until the magic tab is there, and from older clients.
+    spellbook: Option<Spellbook> = .None
     combat: PlayerCombatState = PlayerCombatState {}
     /// Hitpoints are zero.
     is_dead: bool = false
@@ -1838,6 +1858,19 @@ struct InterfaceOption {
     index: i32 = 0
     text: str = ""
     component_id: i32 = 0
+    /// The model that the button shows, if it shows one.
+    model_id: Option<i32> = .None
+}
+```
+
+### InterfaceModel
+
+A part of an interface that shows a model, as the pieces of a puzzle do.
+
+```blood
+struct InterfaceModel {
+    component_id: i32 = 0
+    model_id: i32 = 0
 }
 ```
 
@@ -1848,6 +1881,8 @@ struct InterfaceState {
     is_open: bool = false
     interface_id: i32 = -1
     options: Vec<InterfaceOption> = []
+    /// Every model it shows, clickable or not.
+    models: Vec<InterfaceModel> = []
     /// Every part of the interface as a line of text.
     debug_info: Vec<str> = []
 }

@@ -116,10 +116,23 @@ pub fn Game.varbit(game: Game, id: i32, vars: [i32]) -> Option<i32> {
 pub fn Game.visible_npc(game: Game, id: i32, vars: [i32]) -> Option<view rscache.NpcType> {
     let .Some(npc) = game.npcs.get(id) else { return .None }
     if npc.multinpc.is_empty() { return .Some(npc) }
-    let index: Option<i32> = if npc.multivarbit != -1 { game.varbit(npc.multivarbit, vars) } else if npc.multivarp != -1 { .Some(var_at(vars, npc.multivarp)) } else { .None }
+    let .Some(seen) = game.form(npc.multinpc, npc.multivarbit, npc.multivarp, vars) else { return .None }
+    game.npcs.get(seen)
+}
+
+/// The same for the loc `id` of the map.
+pub fn Game.visible_loc(game: Game, id: i32, vars: [i32]) -> Option<view rscache.LocType> {
+    let .Some(loc) = game.locs.get(id) else { return .None }
+    if loc.multiloc.is_empty() { return .Some(loc) }
+    let .Some(seen) = game.form(loc.multiloc, loc.multivarbit, loc.multivarp, vars) else { return .None }
+    game.locs.get(seen)
+}
+
+/// Which of several forms these variables pick.
+priv fn Game.form(game: Game, forms: [i32], varbit: i32, varp: i32, vars: [i32]) -> Option<i32> {
+    let index: Option<i32> = if varbit != -1 { game.varbit(varbit, vars) } else if varp != -1 { .Some(var_at(vars, varp)) } else { .None }
     let .Some(i) = index else { return .None }
-    if i < 0 || i.to_u64() >= npc.multinpc.len() { return .None }
-    game.npcs.get(npc.multinpc[i.to_u64()])
+    if i < 0 || i.to_u64() >= forms.len() { .None } else { .Some(forms[i.to_u64()]) }
 }
 
 /// The prayer book is the interface with exactly fifteen toggles that each test one variable for 1.

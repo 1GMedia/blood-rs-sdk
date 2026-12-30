@@ -113,6 +113,58 @@ test "a shopkeeper is no opponent" {
     assert hit.combat.in_combat && hit.combat.target_index == -1 && hit.combat.target_type == .None
 }
 
+test "an npc that shows another one is fought as what it shows" {
+    let game = rats()
+    game.define_npc(rscache.NpcType { id: 3, multivarp: 2, multinpc: [2, 1, -1] })
+    let c = fighter(game)
+    c.rat({ mut n => n.kind = 3 })
+    c.vars = [0, 0, 1]
+    assert player_at(mut c, game, 1).combat.target_index == 7
+    for hidden in [0i32, 2] {
+        c.vars = [0, 0, hidden]
+        assert player_at(mut c, game, 2).combat.target_type == .None
+    }
+}
+
+test "the book of spells is told once the magic tab is there" {
+    let game = rats()
+    let c = fighter(game)
+    let books: [(i32, Option<sdk.Spellbook>); 4] = [(-1, .None), (1151, .Some(.Standard)), (12855, .Some(.Ancient)), (5, .None)]
+    for (tab, book) in books {
+        assert c.get_packet(game, lite.server_prot.IF_SETICON, { mut p =>
+            p.p2(tab & 0xffff)
+            p.p1(6)
+        })
+        assert player_at(mut c, game, 1).spellbook == book
+    }
+    c.side_tabs[6] = 12855
+    assert std.json.encode(player_at(mut c, game, 2)).contains(r#""spotanimId":-1,"spellbook":"ancient","combat""#)
+    assert !std.json.encode(sdk.PlayerState {}).contains("spellbook")
+}
+
+test "scenery has the name and options that the player sees, under the map's own id" {
+    let game = rats()
+    game.define_loc(52)
+    game.locs.all[50].name = .Some("ham_multi_trapdoor")
+    game.locs.all[50].multivarp = 2
+    game.locs.all[50].multiloc = [-1, 51, 52]
+    game.locs.all[51].name = .Some("Trapdoor")
+    game.locs.all[51].op = [.Some("Open"), .None, .None, .Some("Pick-Lock"), .None]
+    game.locs.all[52].name = .Some("Trapdoor")
+    game.locs.all[52].op = [.Some("Climb-down"), .Some("Close"), .None, .None, .None]
+    let c = fighter(game)
+    c.scene.set_base(game, TEST_BASE, TEST_BASE)
+    c.scene.add_loc(0, TEST_BASE + 2, TEST_BASE + 1, LocPlace { id: 50, shape: 22, angle: 0 })
+    let seen: Vec<str> = []
+    for value in 0..4i32 {
+        c.vars = [0, 0, value]
+        let locs = c.collect(game, 1).nearby_locs
+        seen.push(std.text.join([std.text.join([o.text.clone() for o in l.options_with_index], ",") for l in locs], ";"))
+        assert locs.all({ l => l.id == 50 && l.name == "Trapdoor" && l.x == TEST_BASE + 2 && l.z == TEST_BASE + 1 })
+    }
+    assert seen == ["", "Open,Pick-Lock", "Climb-down,Close", ""]
+}
+
 test "players are faced under numbers of their own" {
     let game = rats()
     let c = fighter(game)

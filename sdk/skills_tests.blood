@@ -13,7 +13,9 @@ priv fn view(tick: i32, items: str = "", skills: str = "", locs: str = "", more:
     standing_at(3200, 3201, tick, ",\"nearbyLocs\":[$around],\"inventory\":[$items],\"skills\":[$skills]$more")
 }
 
-priv fn cow(options: str) -> str { ",\"nearbyNpcs\":[{\"index\":5,\"name\":\"Cow\",\"x\":3201,\"z\":3201,\"distance\":1,\"reachable\":true,\"optionsWithIndex\":[$options]}]" }
+priv fn cow(options: str, graphic: i32 = -1) -> str {
+    ",\"nearbyNpcs\":[{\"index\":5,\"name\":\"Cow\",\"x\":3201,\"z\":3201,\"distance\":1,\"reachable\":true,\"spotanimId\":$graphic,\"optionsWithIndex\":[$options]}]"
+}
 
 test "gear goes on and comes off, and food is found by its option" {
     let axe = held(0, 1351, "Bronze axe", option(2, "Wield"))
@@ -69,7 +71,12 @@ test "a cast shows by experience or by the runes" {
     let fewer = held(0, 558, "Mind rune", "", 4)
     let near = cow(option(2, "Attack"))
     let cases = [
-        (view(3, fewer, skill("Magic", 106), "", near), true, "", Option.Some(true)),
+        (view(3, fewer, skill("Magic", 106), "", cow(option(2, "Attack"), 92)), true, "", Option.Some(true)),
+        // A splash pays as much as a hit.
+        (view(3, fewer, skill("Magic", 106), "", cow(option(2, "Attack"), SPLASH_SPOTANIM)), true, "", Option.Some(false)),
+        (view(3, fewer, skill("Magic", 106), "", near), true, "", Option.None),
+        (view(3, fewer, skill("Magic", 106)), true, "", Option.None),
+        (view(3, runes, skill("Magic", 100), "", "$near${said(3, "Your Magic level is not high enough for this spell.")}"), false, "level_too_low", Option.None),
         (view(3, fewer, skill("Magic", 100), "", near), true, "", Option.Some(false)),
         (view(3, runes, skill("Magic", 100), "", near), false, "out_of_reach", Option.None),
         (view(3, runes, skill("Magic", 100), "", "$near${said(3, "You do not have enough mind runes.")}"), false, "no_runes", Option.None),
@@ -314,6 +321,40 @@ test "a spell on a player hits or is refused" {
             let how = b.cast_spell("zezima", sdk.spell.WIND_STRIKE)?
             assert (how.reason, how.xp_gained) == (reason.clone(), if reason.is_empty() { 20 } else { 0 })
         }
+    }
+}
+
+priv fn with_book(player: str) -> str {
+    "{\"tick\":1,\"player\":{$player},\"inventory\":[${held(0, 1637, "Sapphire ring")}],\"nearbyPlayers\":[{\"index\":4,\"name\":\"Anna\",\"distance\":1}]}"
+}
+
+test "nothing is sent for a spell of the other book" {
+    let wrong: Option<str> = .Some("wrong_spellbook")
+    provide { Link.Fake([rule_start(with_book(r#""spellbook":"ancient""#)), rule_on("clickComponent", []), rule_on("clickComponent", [])], "") } {
+        let b = connect(test_config())?
+        let before = FakeCtl.sent().len()
+        assert b.send_spell_on_player(4, sdk.spell.WIND_STRIKE)?.reason == wrong
+        assert b.send_spell_on_npc(1, sdk.spell.SNARE)?.reason == wrong
+        assert b.send_spell_on_item(0, sdk.spell.HIGH_ALCHEMY)?.reason == wrong
+        assert b.send_spell_on_ground_item(1, 1, 1, sdk.spell.TELEKINETIC_GRAB)?.reason == wrong
+        assert b.send_spell_on_loc(1, 1, 1, sdk.spell.CHARGE_AIR_ORB)?.reason == wrong
+        let button = b.send_click_component(sdk.spell.VARROCK_TELEPORT)?
+        assert !button.success && button.reason == wrong && button.phase == .Some(.Validation)
+        assert button.message == "Spell 1164 is in the standard spellbook, but the ancient one is switched on"
+        assert b.enchant_item("sapphire ring", 1)?.reason == "wrong_spellbook"
+        assert FakeCtl.sent().len() == before
+        assert b.send_click_component(sdk.spell.KHARYRLL_TELEPORT)?.success && b.send_click_component(353)?.success
+    }
+    provide { Link.Fake([rule_start(with_book(r#""spellbook":"standard""#))], "") } {
+        let b = connect(test_config())?
+        let before = FakeCtl.sent().len()
+        assert b.cast_spell("anna", "ice barrage")?.reason == "wrong_spellbook"
+        assert FakeCtl.sent().len() == before
+    }
+    // A client that says nothing about it leaves the choice to the server.
+    provide { Link.Fake([rule_start(with_book(r#""name":"Bert""#)), rule_on("spellOnItem", []), rule_on("spellOnPlayer", [])], "") } {
+        let b = connect(test_config())?
+        assert b.send_spell_on_item(0, sdk.spell.HIGH_ALCHEMY)?.success && b.send_spell_on_player(4, sdk.spell.ICE_BARRAGE)?.success
     }
 }
 

@@ -72,14 +72,13 @@ impl bridge.Avatar<()> for Client {
             let .Some(at) = c.cast.npcs.find(index) else { continue }
             let n: view Npc = c.cast.npcs.slab.items[at]
             let kinds: view Table<NpcType> = c.cast.lib.kinds.npcs
-            let can_attack = kinds.at(n.kind).ops.any({ o => o.lower() == "attack" })
             let look: Option<bridge.NpcLook> = .None
             let seen = c.cast.seen_npc(n.kind)
             if kinds.has(seen) {
                 let t: view NpcType = kinds.at(seen)
                 look = .Some(bridge.NpcLook { id: seen, name: named(t.name), combat_level: std.num.max(t.vislevel, 0), size: t.size, options: offers(t.ops) })
             }
-            out.push(bridge.Npc { index, body: n.body.seen(), can_attack, look })
+            out.push(bridge.Npc { index, body: n.body.seen(), look })
         }
         out
     }
@@ -89,7 +88,9 @@ impl bridge.Avatar<()> for Client {
         for i in 0..codes.len() {
             if codes[i] == 0 { continue }
             let id = codes[i] >> 14 & 0x7fff
-            let l: view LocType = c.cast.lib.kinds.locs.at(id)
+            let shown = c.cast.seen_loc(id)
+            if shown == -1 { continue }
+            let l: view LocType = c.cast.lib.kinds.locs.at(shown)
             if l.name.is_empty() { continue }
             out.push(bridge.Loc { id, name: l.name.clone(), options: offers(l.ops), goal: c.loc_goal(x, z, id), scenery: i == 0 })
         }
@@ -114,7 +115,7 @@ impl bridge.Avatar<()> for Client {
         .Some(bridge.Line { key: l.sequence.to_i64(), kind: l.kind, text: l.text.clone(), sender: l.sender.clone() })
     }
     fn menu(c: Self) -> Vec<sdk.MenuAction> { [sdk.MenuAction { option: e.text.clone(), action_code: e.action, param_a: e.a, param_b: e.b, param_c: e.c } for e in c.menu.entries] }
-    fn screens(c: Self) -> bridge.Screens { bridge.Screens { main: c.main_modal, chat: c.chat_modal, combat: c.tabs[0], waiting: c.paused_button } }
+    fn screens(c: Self) -> bridge.Screens { bridge.Screens { main: c.main_modal, chat: c.chat_modal, combat: c.tabs[0], magic: c.tabs[6], waiting: c.paused_button } }
     fn part(c: Self, _w: (), id: i32) -> Option<bridge.Part> {
         let com: view Component = c.ui.all.at(id)
         if com.id == -1 { return .None }
@@ -126,6 +127,7 @@ impl bridge.Avatar<()> for Client {
             width: com.width
             height: com.height
             client_code: com.client_code
+            model: com.model.id
             operand: if com.compares.is_empty() { .None } else { .Some(com.compares[0].1) }
             children: [child.id for child in com.children]
         })
@@ -194,7 +196,8 @@ impl bridge.Avatar<()> for Client {
             { part, depth =>
                 let com: view Component = c.ui.all.at(part.id)
                 let ops = [o.clone() for o in com.ops if !o.is_empty()]
-                if com.button <= 0 && ops.is_empty() && com.button_text.is_empty() { return true }
+                let has_model = com.kind == MODEL && com.model.id > 0
+                if com.button <= 0 && ops.is_empty() && com.button_text.is_empty() && !has_model { return true }
                 let line = "  ".repeat(depth.to_u64())
                 line.push("${part.id}:")
                 if com.button > 0 { line.push(" buttonType=${com.button}") }
@@ -204,6 +207,7 @@ impl bridge.Avatar<()> for Client {
                     line.push(" iop=[$all]")
                 }
                 if !com.text.is_empty() { line.push(" text=\"${com.text}\"") }
+                if has_model { line.push(" model=${com.model.id}") }
                 out.push(move line)
                 true
             }

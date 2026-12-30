@@ -135,9 +135,31 @@ pub fn interface_options<C: Avatar<W>, W>(c: C, w: W, unnamed: bool) -> Vec<sdk.
                 let index = out.len().to_i32() + 1
                 let text = plain_text(raw)
                 if text.is_empty() { text = plain_text(part.label) }
+                // An unlabelled button is called "Ok" or "Select", so its model is told as well.
+                let model: Option<i32> = if part.kind == MODEL && part.model > 0 { .Some(part.model) } else { .None }
+                if text.is_empty() && model is .Some(id) { text = "Model $id" }
                 if text.is_empty() && unnamed && !(raw.is_empty() && part.label.is_empty()) { text = "Option $index" }
-                if !text.is_empty() { out.push(sdk.InterfaceOption { index, text, component_id: part.id }) }
+                if !text.is_empty() { out.push(sdk.InterfaceOption { index, text, component_id: part.id, model_id: model }) }
             }
+            true
+        }
+    )
+    out
+}
+
+/// The models that the open interface shows, on buttons and elsewhere. Some puzzles consist of them.
+pub fn interface_models<C: Avatar<W>, W>(c: C, w: W) -> Vec<sdk.InterfaceModel> {
+    let out: Vec<sdk.InterfaceModel> = []
+    let root = c.screens().main
+    if root == -1 { return out }
+    walk(
+        c
+        w
+        root
+        REPORT_DEPTH
+        { part, _ =>
+            if part.kind == LAYER && c.hidden(w, part.id) { return false }
+            if part.kind == MODEL && part.model > 0 { out.push(sdk.InterfaceModel { component_id: part.id, model_id: part.model }) }
             true
         }
     )

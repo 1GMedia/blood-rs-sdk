@@ -216,6 +216,45 @@ test "a loc's shape decides where to stand to use it" {
 
 priv fn code_of(x: i32, z: i32, id: i32) -> i32 { 0x40000000 + x + (z << 7) + (id << 14) }
 
+test "scenery and npcs are told as the player sees them" {
+    let c = test_bot()
+    let trapdoor = Multi { varp: 90, ids: [-1, 1, 2] }
+    c.cast.lib.kinds.locs.rows.push(LocType { id: 0, name: "ham_multi_trapdoor", width: 1, length: 1, multi: trapdoor.clone(), ..LocType {} })
+    c.cast.lib.kinds.locs.rows.push(LocType { id: 1, name: "Trapdoor", ops: ["Open", "", "", "Pick-Lock", ""], ..LocType {} })
+    c.cast.lib.kinds.locs.rows.push(LocType { id: 2, name: "Trapdoor", ops: ["Climb-down", "Close", "", "", ""], ..LocType {} })
+    c.world.set_wall(0, HERE + 2, HERE + 1, 0, 1, 0, .Loc(0), .None, code_of(HERE + 2, HERE + 1, 0), WALL_STRAIGHT)
+    c.cast.lib.kinds.npcs.rows.push(NpcType { id: 1, size: 1, multi: trapdoor, ops: [], ..NpcType {} })
+    c.cast.lib.kinds.npcs.rows.push(NpcType { id: 2, name: "Rat", size: 1, ops: ["", "Attack"], ..NpcType {} })
+    c.cast.npcs.put(7, Npc { kind: 1, body: standing(HERE + 1, HERE), ..Npc {} })
+    c.npc_ids.push(7)
+    c.cast.players.put(SELF, Player { body: Body { face_entity: 7, ..standing(HERE, HERE) }, ..Player {} })
+    c.cast.vars = Vec.filled(100, 0)
+    let seen: Vec<(str, bool)> = []
+    for value in 0..3i32 {
+        c.cast.vars[90] = value
+        let state = c.bot_state(1)
+        seen.push((std.text.join([std.text.join([o.text.clone() for o in l.options_with_index], ",") for l in state.nearby_locs], ";"), (state.player ?? sdk.PlayerState {}).combat.target_index == 7))
+        assert state.nearby_locs.all({ l => l.id == 0 && l.name == "Trapdoor" })
+    }
+    assert seen == [("", false), ("Open,Pick-Lock", false), ("Climb-down,Close", true)]
+}
+
+test "pictures are told by their models, and the magic tab by its book" {
+    let c = test_bot()
+    c.define(Component { id: 300, kind: LAYER, children: [Child { id: 301, x: 0, y: 0 }, Child { id: 302, x: 0, y: 0 }, Child { id: 303, x: 0, y: 0 }] })
+    c.define(Component { id: 301, kind: MODEL, width: 93, height: 93, button: 0, model: ModelRef { kind: MODEL_FILE, id: 6716 } })
+    c.define(Component { id: 302, kind: MODEL, width: 93, height: 93, button: BUTTON_OK, button_text: "Ok", model: ModelRef { kind: MODEL_FILE, id: 6713 } })
+    c.define(Component { id: 303, kind: MODEL, width: 93, height: 93, button: BUTTON_OK, model: ModelRef { kind: MODEL_FILE, id: 6714 } })
+    c.main_modal = 300
+    c.tabs[6] = 12855
+    let state = c.bot_state(1)
+    assert (state.player ?? sdk.PlayerState {}).spellbook == .Some(.Ancient)
+    let shown = state.interface
+    assert [(m.component_id, m.model_id) for m in shown.models] == [(301, 6716), (302, 6713), (303, 6714)]
+    assert [(o.index, o.text.clone(), o.component_id, o.model_id) for o in shown.options] == [(1, "Ok", 302, Option.Some(6713)), (2, "Model 6714", 303, Option.Some(6714))]
+    assert shown.debug_info[1].ends_with("301: model=6716") && shown.debug_info[2].contains("302:") && shown.debug_info[2].ends_with(" model=6713")
+}
+
 test "a square counts as reachable just when the client finds a route to it" {
     let d = Dice { random: JavaRandom.new(5) }
     let c = Collision.new()

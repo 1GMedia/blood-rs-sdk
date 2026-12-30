@@ -37,13 +37,11 @@ impl bridge.Avatar<Game> for Client {
         let out: Vec<bridge.Npc> = []
         for index in c.npc_ids {
             let .Some(npc) = c.npcs.get_view(index) else { continue }
-            let own = game.npcs.get(npc.kind)
-            let can_attack = own is .Some(kind) && bridge.menu_options(kind.op).any({ o => o.text.lower() == "attack" })
             let look: Option<bridge.NpcLook> = .None
             if game.visible_npc(npc.kind, c.vars) is .Some(kind) {
                 look = .Some(bridge.NpcLook { id: kind.id, name: bridge.name_or_unknown(kind.name), combat_level: kind.vislevel, size: kind.size, options: bridge.menu_options(kind.op) })
             }
-            out.push(bridge.Npc { index, body: npc.body.body(), can_attack, look })
+            out.push(bridge.Npc { index, body: npc.body.body(), look })
         }
         out
     }
@@ -51,7 +49,7 @@ impl bridge.Avatar<Game> for Client {
         let out: Vec<bridge.Loc> = []
         for layer in LOC_LAYERS {
             let .Some(place) = c.scene.loc_at(game, layer, c.level, x, z) else { continue }
-            let .Some(loc) = game.locs.get(place.id) else { continue }
+            let .Some(loc) = game.visible_loc(place.id, c.vars) else { continue }
             let .Some(name) = loc.name else { continue }
             out.push(bridge.Loc { id: place.id, name: name.clone(), options: bridge.menu_options(loc.op), goal: .Some(c.scene.loc_goal(game, c.level, x, z, place.id)), scenery: layer == LAYER_GROUND })
         }
@@ -77,8 +75,8 @@ impl bridge.Avatar<Game> for Client {
     }
     // There is no mouse to open one.
     fn menu(_c: Self) -> Vec<sdk.MenuAction> { [] }
-    fn screens(c: Self) -> bridge.Screens { bridge.Screens { main: c.main_modal, chat: c.chat_modal, combat: c.side_tabs[0], waiting: c.dialog_waiting } }
-    fn part(_c: Self, game: Game, id: i32) -> Option<bridge.Part> {
+    fn screens(c: Self) -> bridge.Screens { bridge.Screens { main: c.main_modal, chat: c.chat_modal, combat: c.side_tabs[0], magic: c.side_tabs[6], waiting: c.dialog_waiting } }
+    fn part(c: Self, game: Game, id: i32) -> Option<bridge.Part> {
         let .Some(com) = game.components.get(id) else { return .None }
         .Some(bridge.Part {
             id: com.id
@@ -88,6 +86,7 @@ impl bridge.Avatar<Game> for Client {
             width: com.width
             height: com.height
             client_code: com.client_code
+            model: c.ui.model(game, com.id)
             operand: if com.script_operand.is_empty() { .None } else { .Some(com.script_operand[0]) }
             children: [child.id for child in com.children]
         })

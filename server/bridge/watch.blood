@@ -169,7 +169,7 @@ pub fn Watch.collect<C: Avatar<W>, W>(mut w: Watch, mut c: C, world: W, tick: i3
     if me is .Some(m) {
         let reach = w.reach(mut c, world, m)
         name = m.name.clone()
-        state.player = .Some(w.collect_player(m, npcs, people, vitals, place, c.cycle(), tick))
+        state.player = .Some(sdk.PlayerState { spellbook: spellbook(c.screens().magic), ..w.collect_player(m, npcs, people, vitals, place, c.cycle(), tick) })
         state.nearby_npcs = w.collect_npcs(m.body, npcs, place, reach, c.cycle())
         state.nearby_players = collect_players(c, world, m.body, people, place, reach)
         state.nearby_locs = collect_locs(c, world, m.body, place, SCAN_RADIUS, reach)
@@ -192,11 +192,21 @@ pub fn Watch.collect<C: Avatar<W>, W>(mut w: Watch, mut c: C, world: W, tick: i3
         is_open: open
         interface_id: screens.main
         options: c.interface_options(world)
+        models: interface_models(c, world)
         debug_info: if open { c.interface_lines(world) } else { [] }
     }
     state.modal_open = open
     state.modal_interface = screens.main
     state
+}
+
+/// The spells behind the magic tab, once the server has put any there.
+priv fn spellbook(tab: i32) -> Option<sdk.Spellbook> {
+    match tab {
+        STANDARD_SPELLS => .Some(.Standard)
+        ANCIENT_SPELLS => .Some(.Ancient)
+        _ => .None
+    }
 }
 
 priv fn seen_revision(s: Seen) -> Option<i64> { if s.revision == 0 { .None } else { .Some(s.revision) } }
@@ -301,7 +311,7 @@ priv fn Watch.fight_target(w: Watch, me: Body, npcs: [Npc], people: [Person], cy
         let can_attack = false
         for npc in npcs {
             if npc.index != target { continue }
-            can_attack = npc.can_attack
+            can_attack = npc.look is .Some(look) && look.options.any({ o => o.text.lower() == "attack" })
             until = npc.body.combat_until
         }
         if !can_attack { return (.None, -1) }

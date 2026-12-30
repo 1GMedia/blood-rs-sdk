@@ -208,7 +208,8 @@ impl SpellChoice for str { fn spell_id(s: Self) -> Option<i32> { sdk.spell.by_na
 
 /// Casts a fighting spell on an npc or a player.
 ///
-/// Magic experience shows that it hit. A miss that used up the runes is a success with `hit` false.
+/// A splash is a success with `hit` false. `hit` is nothing if the target was gone before the outcome
+/// could be seen. A spell of the other book fails with `wrong_spellbook`, and nothing is sent.
 pub fn Bot.cast_spell<T: CombatTarget, S: SpellChoice>(mut b: Bot, target: T, spell: S, timeout_ms: u64 = 3_000) -> Outcome
     needs { Link } fails { Halt } {
     let id = SpellChoice.spell_id(spell) ?? return did_not("unknown_spell", "Unknown spell - pass one of the sdk.spell constants, such as sdk.spell.WIND_STRIKE, or the name of a combat spell")
@@ -226,18 +227,37 @@ pub fn Bot.cast_spell<T: CombatTarget, S: SpellChoice>(mut b: Bot, target: T, sp
     }
     if !sent.success { return sent_outcome(sent) }
     let _ = b.wait_until(timeout_ms, { s =>
-        s.xp("Magic") > xp || server_said(s, mark, CANNOT_REACH) is .Some { .. } || server_said(s, mark, NO_RUNES) is .Some { .. } || server_said(s, mark, PVP_REFUSALS) is .Some { .. }
+        s.xp("Magic") > xp || server_said(s, mark, CANNOT_REACH) is .Some { .. } || server_said(s, mark, NO_RUNES) is .Some { .. }
+            || server_said(s, mark, MAGIC_LEVEL_TOO_LOW) is .Some { .. } || server_said(s, mark, PVP_REFUSALS) is .Some { .. }
     })?
     if server_said(b.state, mark, NO_RUNES) is .Some { .. } { return did_not("no_runes", "Not enough runes to cast spell") }
+    if server_said(b.state, mark, MAGIC_LEVEL_TOO_LOW) is .Some { .. } { return did_not("level_too_low", "Magic level too low to cast spell") }
     match server_said(b.state, mark, PVP_REFUSALS) { .Some(why) => return did_not("not_attackable", "Cannot cast on $name: $why"), .None => () }
     if b.cannot_reach(mark) { return did_not("out_of_reach", "Cannot reach $name - obstacle in the way") }
     let gained = b.state.xp("Magic") - xp
-    if gained > 0 { return Outcome { hit: .Some(true), xp_gained: gained, ..did("Hit $name for $gained Magic XP") } }
+    if gained > 0 {
+        // A splash pays the same Magic experience as a hit. Only the graphic tells them apart, which the
+        // server puts on the target together with the cast.
+        return match b.graphic_on(found) {
+            -1 => Outcome { xp_gained: gained, ..did("Cast on $name for $gained Magic XP (outcome not seen)") },
+            SPLASH_SPOTANIM => Outcome { hit: .Some(false), xp_gained: gained, ..did("Splashed on $name") },
+            _ => Outcome { hit: .Some(true), xp_gained: gained, ..did("Hit $name for $gained Magic XP") },
+        }
+    }
     // A miss costs the runes too. If they are all still there, nothing was cast.
     if !before.is_empty() && inventory_print(b.state) == before {
         return did_not("out_of_reach", "No evidence $name was cast on - no XP, no runes consumed (unreachable target?)")
     }
     Outcome { hit: .Some(false), ..did("Splashed on $name") }
+}
+
+/// The graphic that plays on a target now, or -1.
+priv fn Bot.graphic_on(b: Bot, foe: Foe) -> i32 {
+    match foe {
+        .Npc(n) => if b.state.nearby_npcs.find({ o => o.index == n.index }) is .Some(o) { o.spotanim_id } else { -1 },
+        .Player(p) => if b.state.nearby_players.find({ o => o.index == p.index }) is .Some(o) { o.spotanim_id ?? -1 } else { -1 },
+        .Name(_) => -1,
+    }
 }
 
 /// `cast_spell` that looks only among players.
