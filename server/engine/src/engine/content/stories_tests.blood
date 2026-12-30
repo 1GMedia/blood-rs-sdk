@@ -7,6 +7,7 @@
 // A recording has one thing on each line, and what a story does itself comes before its tick:
 //   enter TICK NAME SAVE STAFF     NAME logs in with a save
 //   send TICK NAME BYTES           what the client of NAME sends
+//   now TICK NAME BYTES            the same, but it is done at once, not in the next tick
 //   god TICK NAME 1                hitpoints, prayer and run energy are full before every tick
 //   leave TICK NAME                NAME is gone, after the logout script
 //   check TICK DIGEST              what `Digest` made of everything before TICK
@@ -61,6 +62,21 @@ priv fn Story.do(mut s: Story, cable: std.sync.Shared<std.sync.Mutex<Cable>>, li
             s.g.w.ground.rules.members = n[2] == 1
             return
         }
+        "events" => {
+            s.g.d.config.extra.random_events = n[2] == 1
+            return
+        }
+        "shelf" => {
+            let item: Option<Item> = if n[5] == -1 { .None } else { .Some(Item { id: n[5], count: n[6] }) }
+            let p = s.slot(name)
+            let place = if name == "-" { s.g.w.shared_inv(s.g.d, n[3]).map({ move i => InvPlace.Shared(i) }) } else { s.g.w.find_inv(s.g.d, p, n[3]) }
+            if place is .Some(at) { s.g.w.change_inv(p, at, { mut v => v.set(n[4].to_u64(), item) }) } else { assert line == "an inventory" }
+            return
+        }
+        "wander" => {
+            s.g.d.cache.npcs.all[n[2].to_u64()].wanderrange = n[3]
+            return
+        }
         "enter" => {
             s.enter(name, f[3], n[4])?
             return
@@ -83,6 +99,27 @@ priv fn Story.do(mut s: Story, cable: std.sync.Shared<std.sync.Mutex<Cable>>, li
                 all.push_bytes(bytes)
                 let _ = c.sent.insert(socket, all)
             })
+            return
+        }
+        "addobj" => {
+            let obj = Obj.new(Coord { level: n[6], x: n[4], z: n[5] }, .Despawn, n[2], n[3])
+            let receiver = (try std.num.parse_i64(f[7])).ok().unwrap_or(NOBODY)
+            let _ = s.g.w.ground.add_obj(s.g.d.cache, move obj, receiver, n[8])
+            return
+        }
+        "removeobj" => {
+            let at = Coord { level: n[5], x: n[3], z: n[4] }
+            for id in s.g.w.ground.objs_at(at) {
+                if s.g.w.ground.obj(id) is .Some(o) && o.kind == n[2] && "${o.receiver}" == f[6] {
+                    s.g.w.ground.remove_obj(id, n[7])
+                    return
+                }
+            }
+            assert line == "a thing that lies there"
+        }
+        "revertloc" => {
+            let at = Coord { level: n[5], x: n[3], z: n[4] }
+            if s.g.w.ground.find_loc(at, n[2]) is .Some(id) { s.g.w.ground.revert_loc(s.g.d.cache, id) } else { assert line == "a loc that stands there" }
             return
         }
         "npcvar" => {
@@ -123,6 +160,11 @@ priv fn Story.do(mut s: Story, cable: std.sync.Shared<std.sync.Mutex<Cable>>, li
     let p = s.slot(name)
     if p == 0 { assert line == "of someone who is here" }
     match f[0] {
+        "now" => {
+            let bytes = unhex(f[3])
+            let head = if bytes[0] == 67 || bytes[0] == 234 { 2u64 } else { 1 }
+            if ClientMessage.decode(bytes[0], [b for b in bytes[head..]]) is .Some(message) { let _ = s.g.w.handle(s.g.d, p, message) }
+        }
         "var" => s.g.w.players[p].vars[n[3].to_u64()] = n[4]
         "setVar" => s.g.w.players[p].set_var(s.g.d.cache, n[3], n[4])
         "stat" => {
@@ -150,6 +192,15 @@ priv fn Story.do(mut s: Story, cable: std.sync.Shared<std.sync.Mutex<Cable>>, li
             let kinds: [QueueKind] = [.Normal, .Long, .Engine, .Weak, .Strong, .Soft]
             s.g.w.players[p].enqueue(s.g.script(f[3]), kinds[n[4].to_u64()], n[5], [.Int(v) for v in series_of(f[6])])
         }
+        "openMainModal" => s.g.w.players[p].open_main_modal(n[3])
+        "last" => {
+            s.g.w.players[p].last_item = n[3]
+            s.g.w.players[p].last_slot = n[4]
+            s.g.w.players[p].last_use_item = n[5]
+            s.g.w.players[p].last_use_slot = n[6]
+        }
+        "asksOut" => s.g.w.players[p].request_logout = true
+        "gone" => s.g.w.remove_player(s.g.d, p)?
         "leave" => {
             let script = s.g.w.new_script(s.g.d, s.g.trigger(engine.trigger.LOGOUT, -1, -1), s.g.me(p), .None, [])
             script.pointers |= engine.pointer.PROTECTED_PLAYER
@@ -241,4 +292,130 @@ test "story: Desert Treasure from the first word to the Ancient Magicks" {
     let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
     defer std.sync.Shared.release_mutex(move cable)
     provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "desert-treasure")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: Between a Rock, with the cannon and the arzinian being" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "between-a-rock")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: The Golem, from the broken golem to the reward" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "the-golem")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: Mountain Daughter, from the first word to the helmet" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "mountain-daughter")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: One Small Favour, from the first word to the last lamp" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "one-small-favour")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: The Feud, from the first word to the reward" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "the-feud")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: Ghosts Ahoy, from the first word to the ectophial" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "ghosts-ahoy")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: Roving Elves, on foot from the first word to the crystal" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "roving-elves")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: 44 talks with people who change name none by an internal name" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "names-in-chat")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: Horror from the Deep, from the first word to the reward" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "old-quests-lighthouse")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: the quest log of Legends' Quest tells of Gujuo" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "old-quests-log")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: quests of spring 2005 give things again that are worth one coin" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "given-again")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: what bars, crates and chests of the older places hand out" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "handouts-places")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: what older quests hand out again" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "handouts-quests")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: a shop's prices at any stock" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "shop-prices")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: nothing happens to what is not there" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "unseen")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: what the older areas give again" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "given-again-old")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: clues, their guardians and random events give nothing without end" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "handouts-trails")? == "" }
+}
+
+@timeout(ms: 300_000)
+test "story: crafts, cannons and poison look again after every pause" {
+    let cable: std.sync.Shared<std.sync.Mutex<Cable>> = std.sync.Shared.new_mutex(Cable {})
+    defer std.sync.Shared.release_mutex(move cable)
+    provide { Stage, SeriesRandom(cable), Replayed(cable), web.Site.Live(web.Config {}) } { assert play_story(cable, "looked-at-again")? == "" }
 }
