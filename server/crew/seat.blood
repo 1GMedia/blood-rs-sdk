@@ -22,6 +22,8 @@ pub struct Seat {
     pub settings: Map<str, str> = Map.new()
     /// The file that appears when the bot should come home and end: `bots/<bot>/farm.stop`.
     pub stop_file: str = ""
+    /// Whether the program only brings the bot home after its crew died.
+    pub is_rescue: bool = false
 }
 
 /// The value of `--name=value` among the bot's words.
@@ -87,9 +89,11 @@ priv const ATTEMPT_WAIT_MS: u64 = 5_000
 priv const PATIENCE_MS: u64 = 180_000
 
 /// The bot's run, as `sdk.Run.new` makes it for a program alone.
-pub fn Seat.run(s: Seat) -> sdk.Run {
-    sdk.Run.new(s.round.bot, sdk.RunOptions { on_disconnect: .Wait { timeout_ms: PATIENCE_MS } })
-}
+pub fn Seat.run(s: Seat) -> sdk.Run { sdk.Run.new(s.round.bot, sdk.RunOptions { on_disconnect: s.when_lost() }) }
+
+/// A rescue ends with its connection. Often the bot has just begun a new line, and whoever connected again would take it
+/// away from there. If not, the crew starts the program once more.
+fn Seat.when_lost(s: Seat) -> sdk.OnDisconnect { if s.is_rescue { .Fail } else { .Wait { timeout_ms: PATIENCE_MS } } }
 
 /// Connects to the bot's client, which may be out of the game for a moment. If that fails for good, the
 /// bot's log says why.
