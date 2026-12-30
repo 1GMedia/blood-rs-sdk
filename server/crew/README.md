@@ -29,6 +29,7 @@ chop bert
 | `--inbox=folder` | Takes more rounds without a restart, see below. |
 | `--logs=folder` | Where each bot's log goes. By default it is `bots/<bot>/crew.log`. |
 | `--no-clients` | The bots' clients run elsewhere already. |
+| `--no-guard` | Nobody brings the bots home after a crash, see below. |
 | `--gap=1500` | Milliseconds between the first logins. |
 
 Each bot has its login, server and gateway from `bots/<bot>/bot.env`. The variables `BOT_<NAME>_USERNAME` and
@@ -38,15 +39,32 @@ file has to name the `SERVER`.
 - A bot whose program fails ends alone. The process ends once all are over, with 1 if any went badly.
 - A client that loses the game logs in again, and its program goes on. Give a program that must not wait
   its own rule in `sdk.RunOptions`.
-- `Ctrl-C` or `SIGTERM` ends everybody, and the server saves the characters.
 - Once a minute a line tells how many are at work, the memory, the processor time and how late the clients
   are. If more than 1% are late by 50 ms or more, the process has too much to do and clicks come late.
 - Never give a crew a bot that has a client or a script somewhere else.
 
+## The end
+
+A character whose program is gone stays where it is, and in a fight it dies there. So:
+
+- **The first `Ctrl-C`, `SIGTERM` or hang-up** leaves every bot the file `bots/<bot>/farm.stop`, as a person could.
+  Its program finishes what it is at, goes to a safe place and ends. Twice a minute a line says who is still busy. After
+  10 minutes the crew ends anyway and names those that are not safe. Programs that don't look for the
+  file play on until the others are home and end with the crew.
+- **A second one** ends at once.
+- **After a crash or `kill -9`** a second process of the same program, which waits from the start and takes next to no
+  time or memory, logs the same bots in again and brings them home the same way, for up to 20 minutes. It says what it
+  does in `runs/crew-<pid>.log`. It lets go of a bot that a new crew plays, so nobody has to wait for it. The new login
+  may be refused for some seconds. A machine that goes down takes both processes with it.
+
+The crew removes its own stop files. One that a person left stays.
+
+Give a service manager as long before its `SIGKILL`, `TimeoutStopSec=660` in systemd: it kills the second process too.
+
 ## Your own programs
 
 Blood compiles programs, so a crew knows only those that it was built with. Add yours to `Programs` and
-`play` in `bots/crew.blood`. A program is a function that takes a `mut sdk.Bot`, so the same one can also
+`play` in `bots/crew.blood`. `goes_home` says whether it ends in a safe place once the stop file is there. A program is a function that takes a `mut sdk.Bot`, so the same one can also
 have a `main` of its own.
 
 ## Inbox

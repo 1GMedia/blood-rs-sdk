@@ -56,6 +56,9 @@ priv fn chatted<C: Avatar<W>, W>(c: C, _w: W, said: Said, head: str, move failur
     .Done { result: sdk.ActionResult { success: true, message: "$head: ${said.text}$cut$masked", data: to_value(report) } }
 }
 
+/// The server takes in so many clicks a tick.
+priv const MOST_PAGES: i32 = 5
+
 /// Has the client do what an SDK program asked for. `watch` is what the state the program acts on
 /// came from.
 pub fn execute<C: Avatar<W>, W>(mut c: C, w: W, mut watch: Watch, action: sdk.Action) -> Outcome {
@@ -89,11 +92,13 @@ pub fn execute<C: Avatar<W>, W>(mut c: C, w: W, mut watch: Watch, action: sdk.Ac
             let how = c.use_object(w, x, z, item_id, option_index)
             used(mut c, w, how, "Interacting with ground item $item_id", "Failed to interact with ground item")
         }
-        .ClickDialogOption { option_index, guard, .. } => {
+        .ClickDialogOption { option_index, guard, pages, .. } => {
             if guard is .Some(g) && !on_page(c, w, mut watch, g, option_index) {
                 return .Done { result: sdk.ActionResult { success: false, message: "Dialogue changed before the click; read fresh state and choose again", reason: .Some("stale_dialog"), phase: .Some(.Validation) } }
             }
-            sent(c.click_dialog(w, option_index), "Clicked dialog option $option_index", "Failed to click dialog option")
+            let clicked = c.click_dialog(w, option_index)
+            if pages is .Some(n) && clicked { c.turn_pages(std.num.min(n, MOST_PAGES) - 1) }
+            sent(clicked, "Clicked dialog option $option_index", "Failed to click dialog option")
         }
         .SearchGe { query, .. } => sent(c.search_exchange(w, query), "GE search dispatched", "Open the GE catalogue before searching")
         .ClickComponent { component_id, .. } => sent(c.press(w, component_id), "Clicked component $component_id", "Failed to click component")
@@ -109,6 +114,10 @@ pub fn execute<C: Avatar<W>, W>(mut c: C, w: W, mut watch: Watch, action: sdk.Ac
         .UseItemOnNpc { item_slot, npc_index, .. } => {
             let how = c.use_item_on_npc(w, item_slot, npc_index)
             used(mut c, w, how, "Using item on NPC #$npc_index", "Failed to use item on NPC")
+        }
+        .UseItemOnGroundItem { item_slot, x, z, item_id, .. } => {
+            let how = c.use_item_on_object(w, item_slot, x, z, item_id)
+            used(mut c, w, how, "Using item on ground item $item_id at ($x, $z)", "Failed to use item on ground item")
         }
         .UseEquipmentItem { slot, option_index, .. } => sent(c.use_equipment(slot, option_index), "Using equipment slot $slot", "Failed to use equipment item")
         .ShopBuy { slot, amount, .. } => sent(c.buy(slot, amount), "Buying from slot $slot", "Failed to buy from shop")
@@ -239,6 +248,7 @@ pub fn describe(action: sdk.Action) -> str {
         .ClickComponentWithOption { component_id, option_index, .. } => "Click component $component_id option $option_index"
         .UseItemOnItem { source_slot, target_slot, .. } => "Use slot $source_slot on $target_slot"
         .UseItemOnNpc { item_slot, npc_index, .. } => "Use slot $item_slot on NPC #$npc_index"
+        .UseItemOnGroundItem { item_slot, x, z, item_id, .. } => "Use slot $item_slot on ground item $item_id at ($x, $z)"
         .SpellOnNpc { npc_index, spell_component, .. } => "Cast $spell_component on NPC #$npc_index"
         .SpellOnPlayer { player_index, spell_component, .. } => "Cast $spell_component on player #$player_index"
         .SpellOnLoc { x, z, loc_id, spell_component, .. } => "Cast $spell_component on loc $loc_id at ($x, $z)"

@@ -36,12 +36,15 @@ pub struct BadMap {
     pub why: str
 }
 
-/// Doors that open from one side only. A walk through one would trap the character, so they count
-/// as walls: the front door of Draynor Manor and three in the cellar of Melzar's Maze.
-priv const ONE_WAY_DOORS: [(i32, i32); 5] = [(3108, 3353), (3109, 3353), (2924, 9654), (2927, 9649), (2931, 9640)]
+/// Doors that a walk can't use, so they count as walls. The front door of Draynor Manor and three in the cellar of
+/// Melzar's Maze open from one side only and would trap the character. The gate of Al Kharid wants 10 coins first, and
+/// there is a way around it in the north.
+priv const NO_WAY_DOORS: [(i32, i32); 7] = [
+    (3108, 3353), (3109, 3353), (2924, 9654), (2927, 9649), (2931, 9640), (3268, 3227), (3268, 3228),
+]
 
-priv fn is_one_way(x: i32, z: i32) -> bool {
-    for (door_x, door_z) in ONE_WAY_DOORS { if x == door_x && z == door_z { return true } }
+priv fn is_no_way(x: i32, z: i32) -> bool {
+    for (door_x, door_z) in NO_WAY_DOORS { if x == door_x && z == door_z { return true } }
     false
 }
 
@@ -99,7 +102,7 @@ pub fn WorldMap.of_bytes(d: [u8]) -> WorldMap fails { BadMap } {
     for i in 0i32..137 { for j in 0i32..81 { m.collision.allocate(2304 + i * 8, 2944 + j * 8, 0) } }
     for row in doors {
         let (level, x, z) = cell(row, 6) ?? fail BadMap { why: "a door is off the map" }
-        if level == 0 && is_one_way(x, z) { continue }
+        if level == 0 && is_no_way(x, z) { continue }
         let door = Door { level, x, z, shape: (row.n[3] & 31).to_i32(), angle: (row.n[4] & 3).to_i32(), blocks_sight: row.n[5] != 0 }
         m.swing(door, .Remove)
         m.doors.insert(place(level, x, z), door)
@@ -152,6 +155,11 @@ pub fn WorldMap.piece(m: WorldMap, level: i32, from: (i32, i32), to: (i32, i32))
         }
     }
     part
+}
+
+/// Whether one can step from the tile by `dx`, `dz`, one tile at most each way. Closed doors count as open.
+pub fn WorldMap.can_step(m: WorldMap, level: i32, x: i32, z: i32, dx: i32, dz: i32) -> bool {
+    m.collision.can_step(level, x, z, dx, dz, 1, 0, .Normal)
 }
 
 /// Whether anything is known around the tile. If not, it is most likely sea.

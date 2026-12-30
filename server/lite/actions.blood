@@ -174,6 +174,16 @@ pub fn Client.use_item_on_loc(mut c: Client, game: Game, slot: i32, x: i32, z: i
     c.send_loc(game, x, z, id, lite.client_prot.OPLOCU, [item, slot, bridge.BACKPACK], "target_not_found")
 }
 
+pub fn Client.use_item_on_ground_item(mut c: Client, game: Game, slot: i32, x: i32, z: i32, id: i32) -> bridge.Sent {
+    if !c.in_game { return .Refused { reason: "not_in_game" } }
+    let item = c.item_in(bridge.BACKPACK, slot)
+    if item == 0 { return .Refused { reason: "item_not_found" } }
+    let .Some((sx, sz)) = c.scene_tile(x, z) else { return .Refused { reason: "out_of_scene" } }
+    let ok = c.approach(game, bridge.Goal { x: sx, z: sz }) || c.approach(game, bridge.Goal.entity(sx, sz, 1))
+    c.send(lite.client_prot.OPOBJU, [x, z, id, item, slot, bridge.BACKPACK])
+    bridge.routed(ok)
+}
+
 pub fn Client.cast_on_npc(mut c: Client, game: Game, index: i32, spell: i32) -> bridge.Sent {
     if !c.in_game { return .Refused { reason: "not_in_game" } }
     let .Some(goal) = c.npc_tile(index) else { return .Refused { reason: "target_not_found" } }
@@ -273,6 +283,12 @@ pub fn Client.click_dialog(mut c: Client, game: Game, option: i32) -> bool {
     c.send(if continues { lite.client_prot.RESUME_PAUSEBUTTON } else { lite.client_prot.IF_BUTTON }, [component])
     if continues { c.dialog_waiting = true }
     true
+}
+
+/// Continues `count` more pages that the server hasn't shown yet. It ignores those that come too many: a question
+/// waits for one of its buttons, and a script that is busy or over takes none.
+pub fn Client.turn_pages(mut c: Client, count: i32) {
+    for _ in 0..count { c.send(lite.client_prot.RESUME_PAUSEBUTTON, [c.chat_modal]) }
 }
 
 // Shops and banks.

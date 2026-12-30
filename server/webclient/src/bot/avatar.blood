@@ -270,6 +270,14 @@ impl bridge.Avatar<()> for Client {
         let .Some(item) = c.item_in(bridge.BACKPACK, slot) else { return refused("item_not_found") }
         c.act_on_loc(x, z, id, OUT_OPLOCU, [item, slot, bridge.BACKPACK])
     }
+    fn use_item_on_object(mut c: Self, _w: (), slot: i32, x: i32, z: i32, id: i32) -> bridge.Sent {
+        if !c.plays() { return refused("not_in_game") }
+        let .Some(item) = c.item_in(bridge.BACKPACK, slot) else { return refused("item_not_found") }
+        let .Some((sx, sz)) = c.square_of(x, z) else { return refused("out_of_scene") }
+        let ok = c.go_beside(sx, sz, 0) || c.go_beside(sx, sz, 1)
+        c.send_all(OUT_OPOBJU, [x, z, id, item, slot, bridge.BACKPACK])
+        bridge.routed(ok)
+    }
     fn cast_on_npc(mut c: Self, _w: (), index: i32, spell: i32) -> bridge.Sent {
         if !c.plays() { return refused("not_in_game") }
         if index < 0 { return refused("invalid_target") }
@@ -318,6 +326,8 @@ impl bridge.Avatar<()> for Client {
         if continues { c.paused_button = true }
         true
     }
+    /// In a window people want to see each page.
+    fn turn_pages(mut _c: Self, _count: i32) {}
     fn search_exchange(mut c: Self, _w: (), query: str) -> bool {
         if !c.ingame || c.dialog_open { return false }
         c.sync_market()

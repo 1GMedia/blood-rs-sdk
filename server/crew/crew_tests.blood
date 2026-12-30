@@ -115,3 +115,40 @@ test "lateness" {
     for ms in [-3.0f64, 1.0, 2.0, 81.0] { l.add(ms) }
     assert l.text() == "late by 21.0 ms on average, 81 at most, 50 or more in 25.00%"
 }
+
+test "a note names who has to be brought home, and a new crew takes its bots out" {
+    let anna = Round { program: "cook", bot: "Anna", words: ["--start=bank", "Anna", "--live"] }
+    assert line_home(anna) == "cook Anna --live"
+    let note = "cook Anna --live\ncook bert\n"
+    assert without(note, "anna") == .Some("cook bert\n") && without(note, "ann") is .None && without("cook bert\n", "bert") == .Some("")
+    assert holds(note, "BERT") && !holds(note, "live") && !holds("", "anna")
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("runs")?
+        std.sys.Fs.make_dir_all("bots/bert")?
+        put("runs/crew-1.txt", note)?
+        put("runs/crew-2.txt", "cook bert\n")?
+        put("runs/crew-3.txt", "cook bert\n")?
+        call_home(stop_file(".", "bert"))
+        claim(".", "bert", "./runs/crew-3.txt")
+        assert lite.read_text("runs/crew-1.txt") == .Some("cook Anna --live\n")
+        assert !std.sys.Fs.exists("runs/crew-2.txt")? && std.sys.Fs.exists("runs/crew-3.txt")?
+        assert !std.sys.Fs.exists("bots/bert/farm.stop")?
+    }
+}
+
+test "a crew takes back only its own stop files" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("bots/anna")?
+        let path = stop_file(".", "anna")
+        put(path, "")?
+        call_home(path)
+        assert !is_from_crew(path)
+        take_back(path)
+        assert std.sys.Fs.exists(path)?
+        std.sys.Fs.remove(path)?
+        call_home(path)
+        assert is_from_crew(path)
+        take_back(path)
+        assert !std.sys.Fs.exists(path)?
+    }
+}

@@ -1,0 +1,107 @@
+/// The safe end of a crew. Told to stop, it leaves each bot the file `bots/<bot>/farm.stop` and waits until the
+/// programs have brought them home. If it dies without that, a second process of the same program takes over.
+namespace crew
+
+/// What a crew writes into a stop file, to know its own from those that a person left.
+priv const MARK: str = "the crew stops\n"
+/// How long the bots may take to a safe place.
+priv const HOME_MS: i64 = 600_000
+/// The same after a crash, logins and all.
+priv const RESCUE_MS: i64 = 1_200_000
+priv const REMIND_MS: i64 = 30_000
+/// A signal so soon after the first one is the same one again: a shell and its terminal both send it.
+priv const ECHO_MS: i64 = 1_000
+/// How often a bot's program is tried again on the way home after a crash, and how long after it ended.
+priv const MOST_TRIES: i32 = 5
+priv const TRY_AGAIN_MS: i64 = 5_000
+const BRING_HOME: str = "bring-home"
+
+/// Whether the stop file at `path` is a crew's own. A program that finds one when it starts is on its way home.
+pub fn is_from_crew(path: str) -> bool needs { std.sys.Fs } { lite.read_text(path) == .Some(MARK) }
+
+fn stop_file(root: str, bot: str) -> str { "$root/bots/$bot/farm.stop" }
+
+/// Leaves a stop file, unless a person's is there.
+fn call_home(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.exists(path)) == .Ok(true) { return }
+    write_note(path, MARK)
+}
+
+fn take_back(path: str) needs { std.sys.Fs, std.sys.Stdio } { if is_from_crew(path) { remove_if_there(path) } }
+
+fn write_note(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())) is .Err(err) { lite.complain("[crew] $path: $err") }
+}
+
+// --- The note: `runs/crew-<pid>.txt` has the lines of the bots at work, as a list has them ---
+
+fn line_of(r: Round) -> str { "${r.program} ${std.text.join(r.words, " ")}" }
+
+/// The line for the way home: the bot goes on from where it stands.
+fn line_home(r: Round) -> str {
+    line_of(Round { program: r.program.clone(), bot: r.bot.clone(), words: r.words.filter({ w => !w.starts_with("--start") }) })
+}
+
+/// A note without the lines of `bot`, or nothing if it has none.
+fn without(text: str, bot: str) -> Option<str> {
+    let lines = [l.clone() for l in text.split("\n") if !l.is_empty()]
+    let left = lines.filter({ l => !plays(l, bot) })
+    if left.len() == lines.len() { return .None }
+    .Some(std.text.join([("$l\n") for l in left], ""))
+}
+
+/// Whether a line of a note is about `bot`.
+priv fn plays(line: str, bot: str) -> bool {
+    let words = [w.clone() for w in line.split_whitespace()]
+    words.len() > 1 && words[1..].to_vec().find({ w => !w.starts_with("-") }).map({ move w => w.lower() }) == .Some(bot.lower())
+}
+
+/// Whether a note still has a line for `bot`.
+fn holds(text: str, bot: str) -> bool { [l.clone() for l in text.split("\n")].any({ l => plays(l, bot) }) }
+
+/// Takes a bot out of the notes of earlier crews, so that whoever brings home theirs lets go of it.
+fn claim(root: str, bot: str, own: str) needs { std.sys.Fs, std.sys.Stdio } {
+    // Without the folder there are no notes.
+    for f in std.sys.Fs.list("$root/runs") ?? [] {
+        let path = "$root/runs/${f.name}"
+        if !f.name.starts_with("crew-") || !f.name.ends_with(".txt") || path == own { continue }
+        if without(lite.read_text(path) ?? "", bot) is .Some(left) { if left.is_empty() { remove_if_there(path) } else { write_note(path, left) } }
+    }
+    take_back(stop_file(root, bot))
+}
+
+// --- The second process ---
+
+priv fn log_of(note: str) -> str { note.replace(".txt", ".log") }
+
+/// Starts the process that waits for this one's end. It hears of it when the pipe between them closes, however that
+/// came about, and has nothing to do if the note is gone by then.
+fn start_guard(note: str, options: Options) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    let program = std.sys.Process.self_path() catch { err => { lite.complain("[crew] nobody watches over this crew: $err"); return .None } }
+    let command = std.sys.command(program)
+    command.args = [note.clone(), "--$BRING_HOME", "--gap=300"]
+    if !options.logs.is_empty() { command.args.push("--logs=${options.logs}") }
+    if !options.clients { command.args.push("--no-clients") }
+    let log = std.sys.Stream.File { path: log_of(note), append: true }
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: log.clone(), stderr: log, own_group: true, reset_sigpipe: true, detached: true }
+    match try std.sys.spawn_io(command, how) {
+        .Ok(child) => .Some(move child),
+        .Err(err) => { lite.complain("[crew] nobody watches over this crew: $err"); .None }
+    }
+}
+
+fn dismiss(move guard: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move guard is .Some(child) {
+        match std.sys.IoChild.detach(move child) { .Ok(_) => (), .Err(e) => { let std.sys.IoDetachError { child: still, .. } = move e; let _ = std.sys.IoChild.abort(move still) } }
+    }
+}
+
+/// Waits until the crew before is gone. False if it left nobody behind.
+fn was_left(note: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let heard = std.bytes.Bytes.with_capacity(16)
+    loop { match try std.sys.Stdio.read_in(mut heard) { .Ok(n) if n > 0 => heard.clear(), _ => break } }
+    let left = lite.read_text(note) ?? ""
+    if !left.trim().is_empty() { return true }
+    for path in [note.clone(), log_of(note)] { remove_if_there(path) }
+    false
+}

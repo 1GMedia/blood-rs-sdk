@@ -66,3 +66,19 @@ test "a piece of the map has the same walls" {
     }
     assert !part.is_allocated(3200, 3200, 0)
 }
+
+test "the map in the repository knows what stops an arrow" {
+    provide { std.sys.SystemFs } {
+        let m = WorldMap.parse(std.sys.Fs.read_text(MAP_FILE)?)?
+        // Rock in Taverley Dungeon, a wall either way, a solid object, and a door that opens from one side only.
+        assert !m.sees(0, (2830, 9564), (2830, 9567)) && !m.sees(0, (3266, 3374), (3266, 3377)) && !m.sees(0, (3287, 3203), (3290, 3203))
+        assert !m.sees(0, (3262, 3220), (3266, 3220)) && !m.sees(0, (3108, 3352), (3108, 3355))
+        // A low object, a fence and water only stop a walk. A door counts as open.
+        assert m.sees(0, (3264, 3239), (3268, 3239)) && m.sees(0, (3264, 3253), (3264, 3256)) && m.sees(0, (3281, 3221), (3285, 3221))
+        assert m.sees(0, (3215, 3221), (3211, 3221))
+        // The toll gate of Al Kharid stays shut, and a walk goes around it.
+        assert !m.sees(0, (3269, 3227), (3266, 3227))
+        let way = m.path(Waypoint { x: 3269, z: 3167, level: 0 }, 3234, 3230, [])
+        assert way[way.len() - 1] == Waypoint { x: 3234, z: 3230, level: 0 } && way.any({ w => w.z > 3300 })
+    }
+}

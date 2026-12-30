@@ -25,10 +25,15 @@ pub fn Scene.set_base(mut s: Scene, game: Game, x: i32, z: i32) {
     s.build(game)
 }
 
-/// The packed loc in a layer at a world tile, or 0.
+/// The packed loc in a layer at a world tile, or 0. The map files have what stands on a bridge one level above the one
+/// that the game puts it on, and the server's changes don't.
 priv fn Scene.packed_at(s: Scene, game: Game, layer: u64, level: i32, x: i32, z: i32) -> i32 {
-    s.overlay.get_cloned(overlay_key(layer, level, x, z)) ?? game.world.at(layer, level, x, z)
+    if s.overlay.get_cloned(overlay_key(layer, level, x, z)) is .Some(changed) { return changed }
+    let filed = if is_bridge(game, x, z) { level + 1 } else { level }
+    if filed > 3 { 0 } else { game.world.at(layer, filed, x, z) }
 }
+
+priv fn is_bridge(game: Game, x: i32, z: i32) -> bool { game.world.terrain(1, x, z) & MAP_LINK_BELOW != 0 }
 
 /// The loc in a layer at a tile of the build area.
 pub fn Scene.loc_at(s: Scene, game: Game, layer: u64, level: i32, x: i32, z: i32) -> Option<LocPlace> {
@@ -90,18 +95,16 @@ priv fn Scene.build(mut s: Scene, game: Game) {
         for x in 1..bridge.SCENE_SIZE - 1 {
             for z in 1..bridge.SCENE_SIZE - 1 {
                 for layer in 0u64..4 {
-                    let .Some(place) = s.loc_at(game, layer, level, x, z) else { continue }
-                    if s.ground_level(game, level, x, z) is .Some(at) { block_loc(mut s.levels[at], game, x, z, place) }
+                    if s.loc_at(game, layer, level, x, z) is .Some(place) { block_loc(mut s.levels[level.to_u64()], game, x, z, place) }
                 }
             }
         }
     }
 }
 
-/// The level whose collision map a tile belongs to. Under a bridge everything moves one level down.
+/// The level whose collision map a tile of the map files belongs to. On a bridge everything moves one level down.
 priv fn Scene.ground_level(s: Scene, game: Game, level: i32, x: i32, z: i32) -> Option<u64> {
-    let bridge = game.world.terrain(1, s.base_x + x, s.base_z + z) & MAP_LINK_BELOW != 0
-    if !bridge { return .Some(level.to_u64()) }
+    if !is_bridge(game, s.base_x + x, s.base_z + z) { return .Some(level.to_u64()) }
     if level == 0 { .None } else { .Some((level - 1).to_u64()) }
 }
 

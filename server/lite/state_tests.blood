@@ -548,3 +548,33 @@ test "an npc with several looks is seen as the one that its variable picks" {
     }
     assert seen == ["Rat", "nothing", "Shop keeper", "nothing", "Rat", "nothing", "Shop keeper", "Shop keeper"]
 }
+
+test "what the map files put above a bridge stands on the bridge, and the server's changes stay where they are" {
+    let b = LocIndexBuilder.new()
+    let at = TEST_BASE + ZONE
+    let door = LocPlace { id: 1533, shape: bridge.CENTREPIECE_STRAIGHT, angle: 0 }
+    b.add_terrain(1, at, at, MAP_LINK_BELOW)
+    b.add_loc(1, at, at, door)
+    b.add_loc(1, at + 1, at, door)
+    // Under the bridge, where nobody walks.
+    b.add_loc(0, at, at, LocPlace { id: 77, shape: bridge.CENTREPIECE_STRAIGHT, angle: 0 })
+    let game = test_game()
+    game.world = LocIndexBuilder.finish(move b)
+    let c = test_client(game)
+    assert c.scene.loc_at(game, LAYER_GROUND, 0, ZONE, ZONE) == .Some(door)
+    assert c.scene.loc_at(game, LAYER_GROUND, 1, ZONE, ZONE) is .None
+    assert c.scene.loc_at(game, LAYER_GROUND, 1, ZONE + 1, ZONE) == .Some(door)
+    c.scene.remove_loc(0, at, at, door.shape)
+    assert c.scene.loc_at(game, LAYER_GROUND, 0, ZONE, ZONE) is .None
+}
+
+test "a loc with several looks is seen as the one that its variable picks, else not at all" {
+    let game = test_game()
+    game.define_loc(2)
+    for (i, name) in [(0u64, "Empty bin"), (1, "Full bin"), (2, "Bin")] { game.locs.all[i].name = .Some(name.clone()) }
+    game.locs.all[2].multivarp = 1
+    game.locs.all[2].multiloc = [0, 1, -1]
+    let seen: Vec<str> = []
+    for value in [0i32, 1, 2, 3] { seen.push(if game.visible_loc(2, [0, value]) is .Some(l) { l.name.clone() ?? "" } else { "nothing" }) }
+    assert seen == ["Empty bin", "Full bin", "nothing", "nothing"]
+}

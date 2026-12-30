@@ -421,3 +421,20 @@ test "the special attack bar of every weapon tab is found by its option" {
         assert bars >= 14
     }
 }
+
+test "one click turns several pages, and the state tells what they said" {
+    let game = dialog_game()
+    let c = test_client(game)
+    c.open_chat(game, 9230)
+    assert c.answer(game, .ClickDialogOption { option_index: 0, reason: "test", pages: .Some(9) }).success
+    // Five are all that the server takes in a tick.
+    let one = wire(lite.client_prot.RESUME_PAUSEBUTTON, [9231])
+    let sent = c.out.take()
+    assert sent.len() == one.len() * 5
+    c.new_text(game, 9201, "the first page")
+    c.new_text(game, 9201, "the second page")
+    c.open_chat(game, 9200)
+    assert c.collect(game, 7).dialog.passed == ["the first page", "the second page"]
+    assert c.collect(game, 7).dialog.passed.len() == 2
+    assert c.collect(game, 8).dialog.passed.is_empty()
+}

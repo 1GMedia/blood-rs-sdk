@@ -31,6 +31,8 @@ priv const SKILL_NAMES: [str; 21] = [
 /// Variables the server keeps settings in.
 pub const VAR_ATTACK_STYLE: i32 = 43
 priv const VAR_SKULL: i32 = 78
+priv const VAR_BARROWS: i32 = 452
+priv const VAR_BARROWS_KILLS: i32 = 453
 priv const VAR_BANK_NOTES: i32 = 115
 priv const VAR_SHOP_BUYS_AT: i32 = 127
 priv const VAR_SHOP_SELLS_AT: i32 = 128
@@ -102,6 +104,10 @@ pub struct Watch {
     priv max_dialogs: u64 = 20
     priv last_dialog: i32 = -1
     pub pages: Pages = Pages {}
+    /// Texts the server wrote in the tick `wrote_tick`, with their interface, and those of the tick before its state.
+    priv written: Vec<(i32, str)> = []
+    priv wrote_tick: i32 = -1
+    priv news: Vec<(i32, str)> = []
     /// Leaves out whether targets can be reached, which takes a search of the whole build area.
     pub skip_reach: bool = false
 }
@@ -164,6 +170,7 @@ pub fn Watch.collect<C: Avatar<W>, W>(mut w: Watch, mut c: C, world: W, tick: i3
         special_energy: .Some(special_energy(c, world))
         special_active: .Some(special_on(c, world))
         op_feedback: .Some(w.collect_feedback(me, vitals.map_flags_cleared, tick))
+        barrows: .Some(sdk.BarrowsVars { tunnels: c.setting(VAR_BARROWS), kills: c.setting(VAR_BARROWS_KILLS) })
     }
     let name = ""
     if me is .Some(m) {
@@ -186,6 +193,8 @@ pub fn Watch.collect<C: Avatar<W>, W>(mut w: Watch, mut c: C, world: W, tick: i3
         is_waiting: screens.waiting
         page_id: w.pages.current(c, world)
         all_components: c.dialog_parts(world)
+        // A window such as the journal isn't part of the talk.
+        passed: [text.clone() for (root, text) in w.texts_of(tick) if (root != screens.main || root == -1) && !text.is_empty()]
     }
     let open = screens.main != -1
     state.interface = sdk.InterfaceState {
@@ -534,6 +543,22 @@ priv fn Watch.collect_dialogs(mut w: Watch, tick: i32, publish: bool) -> Vec<sdk
     let out = [sdk.DialogEntry { text: d.text.clone(), tick: d.first_seen.tick ?? tick, observation_id: seen_revision(d.first_seen), interface_id: d.interface_id } for d in w.dialogs]
     out.reverse()
     out
+}
+
+priv const MAX_NEWS: u64 = 200
+
+/// Notes a text that the server put into the interface `root`.
+pub fn Watch.wrote(mut w: Watch, root: i32, text: str) {
+    w.news.push((root, text.clone()))
+    // Nobody may ever ask for a state.
+    if w.news.len() > MAX_NEWS { w.news.drop_front(1) }
+}
+
+/// All texts that came with this tick.
+priv fn Watch.texts_of(mut w: Watch, tick: i32) -> Vec<(i32, str)> {
+    if tick != w.wrote_tick { w.written = []; w.wrote_tick = tick }
+    for t in move std.mem.take(mut w.news) { w.written.push(t) }
+    w.written.clone()
 }
 
 /// Remembers the open dialog's text, once per interface.

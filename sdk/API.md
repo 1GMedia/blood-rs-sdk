@@ -829,6 +829,7 @@ struct ShutDoor {
 | `bot.send_use_item_on_item(source_slot: i32, target_slot: i32) -> ActionResult` | Uses one inventory item on another. It refuses while a shop, bank or trade is open. Those replace the inventory tab, and the server would drop the action without a word. |
 | `bot.send_use_item_on_loc(item_slot: i32, x: i32, z: i32, loc_id: i32) -> ActionResult` |  |
 | `bot.send_use_item_on_npc(item_slot: i32, npc_index: i32) -> ActionResult` |  |
+| `bot.send_use_item_on_ground_item(item_slot: i32, x: i32, z: i32, item_id: i32) -> ActionResult` |  |
 | `bot.send_click_dialog(option: i32 = 0) -> ActionResult` | Picks a dialog option by its `DialogOption.index`, which counts from 1. With 0 it clicks "continue". `click_dialog` finds the option by its text. |
 | `bot.click_dialog(text: str) -> ActionResult` | Picks the dialog option whose text matches. The client refuses with `stale_dialog` if the dialog moved on meanwhile. |
 | `bot.send_click_component(component_id: i32) -> ActionResult` | Presses a plain button. |
@@ -1373,6 +1374,7 @@ struct BotEnv {
 | `world_map.sees(level: i32, from: (i32, i32), to: (i32, i32)) -> bool` | Whether an arrow or a spell gets from one tile to another. A closed door stops it in the game, but counts as open here. |
 | `world_map.can_walk_straight(level: i32, from: (i32, i32), to: (i32, i32)) -> bool` | Whether one can walk straight from one tile to another. Closed doors count as open. |
 | `world_map.piece(level: i32, from: (i32, i32), to: (i32, i32)) -> routefinder.Collision` | A copy of a small part of the map, corners included, for a program that asks about the same place all the time. No walk and no sight leads out of it. |
+| `world_map.can_step(level: i32, x: i32, z: i32, dx: i32, dz: i32) -> bool` | Whether one can step from the tile by `dx`, `dz`, one tile at most each way. Closed doors count as open. |
 | `world_map.is_land(level: i32, x: i32, z: i32) -> bool` | Whether anything is known around the tile. If not, it is most likely sea. |
 | `world_map.door_at(level: i32, x: i32, z: i32) -> Option<Door>` |  |
 | `world_map.path(from: Waypoint, x: i32, z: i32, shut: [Door], max_corners: u64 = 500) -> Vec<Waypoint>` | The corners of the shortest walk, or of the walk that ends nearest if there is none. `shut` are doors to go around. |
@@ -1558,6 +1560,8 @@ struct WorldState {
     /// The special attack is switched on for the next hit.
     special_active: Option<bool> = .None
     op_feedback: Option<OpFeedbackState> = .None
+    /// Absent from clients that don't publish it.
+    barrows: Option<BarrowsVars> = .None
     /// The tick on which the lite client already attacked the King Black Dragon by itself.
     fast_kbd_attack_tick: Option<i32> = .None
     fast_kbd_prayer_on: Option<PrayerPackets> = .None
@@ -1571,6 +1575,19 @@ struct WorldState {
 struct PrayerPackets {
     tick: i32 = 0
     prayer_indices: Vec<i32> = []
+}
+```
+
+### BarrowsVars
+
+The two variables the server keeps a player's Barrows run in, as they are. Their bits are in the content script of the minigame.
+
+```blood
+struct BarrowsVars {
+    /// Tunnel, ladder, locked doors and the answer to the puzzle.
+    tunnels: i32 = 0
+    /// Brothers and levels killed, and how many chests were opened.
+    kills: i32 = 0
 }
 ```
 
@@ -1847,6 +1864,9 @@ struct DialogState {
     text: Option<str> = .None
     /// Every part of the dialog, clickable or not.
     all_components: Vec<DialogComponent> = []
+    /// What the server wrote on dialog pages in this tick, line by line. After a click that turns several `pages` it
+    /// has those that were never open for long enough to be seen.
+    passed: Vec<str> = []
 }
 ```
 
@@ -2272,6 +2292,9 @@ enum Action {
         option_index: i32
         reason: str = "SDK"
         guard: Option<DialogGuard> = .None
+        /// Also goes through the pages after this one, so many in all. The server takes 5 a tick and stops at the
+        /// next question by itself. What they say comes in `DialogState.passed`. A client that can't do it turns one.
+        pages: Option<i32> = .None
     }
     /// Presses a plain button or a spell.
     ClickComponent { component_id: i32, reason: str = "SDK" }
@@ -2310,6 +2333,7 @@ enum Action {
     UseItemOnItem { source_slot: i32, target_slot: i32, reason: str = "SDK" }
     UseItemOnLoc { item_slot: i32, x: i32, z: i32, loc_id: i32, reason: str = "SDK" }
     UseItemOnNpc { item_slot: i32, npc_index: i32, reason: str = "SDK" }
+    UseItemOnGroundItem { item_slot: i32, x: i32, z: i32, item_id: i32, reason: str = "SDK" }
     Say { message: str, reason: str = "SDK" }
     PrivateMessage { target_name: str, message: str, reason: str = "SDK" }
     SpellOnNpc { npc_index: i32, spell_component: i32, reason: str = "SDK" }
