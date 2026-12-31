@@ -735,7 +735,7 @@ trait Named {
 | `bot.wait_for_change(timeout_ms: u64, ready: (WorldState) -> bool) -> bool` | Like `wait_until`, but only a state that arrives from now on counts. |
 | `bot.next_state(end: u64) -> bool` | Waits for the next state until `end`, a `Link.now`. For a loop that remembers something between states. |
 | `bot.wait_for_update() -> bool` | Waits for the next state. False if none comes within five seconds. |
-| `bot.wait_ticks(ticks: i32 = 1) -> bool` | Waits for `ticks` game ticks. False if the game stopped sending states. |
+| `bot.wait_ticks(ticks: i32 = 1) -> bool` | Waits for `ticks` game ticks. False if the game stopped sending states or began anew after a login. |
 | `bot.pause(ms: u64)` | Waits for `ms` milliseconds, taking in states meanwhile. |
 | `bot.wait_for_ready(timeout_ms: u64 = 15_000) -> bool` | Waits until the character is in the game with something around it. |
 | `bot.wait_for_connection(timeout_ms: u64 = 60_000) -> bool` | Waits for a lost connection to come back. False if it didn't in time. |

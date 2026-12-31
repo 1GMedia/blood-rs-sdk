@@ -64,6 +64,10 @@ pub struct ShutDoor {
     pub until: u64
 }
 
+/// What the gateway says when the game client leaves.
+priv const CLIENT_GONE: str = "Bot disconnected"
+priv const LOGGED_IN_AGAIN: str = "The game client logged in again"
+
 priv struct Request {
     id: str
     answer: Option<Answer> = .None
@@ -161,7 +165,7 @@ priv fn Bot.lost(mut b: Bot, why: str) needs { Link } {
     Link.close()
     b.authenticated = false
     if b.last_error.is_empty() || b.may_reconnect { b.last_error = why.clone() }
-    for q in mut b.asked { if q.answer is .None { q.answer = .Some(.Failed { why: "Connection closed" }) } }
+    b.fail_open("Connection closed")
     if b.connection is .Connecting && b.reconnect_attempt == 0 {
         // The first connection. `connect` reports it instead of trying again.
         b.connection = .Disconnected
@@ -183,6 +187,11 @@ priv fn Bot.lost(mut b: Bot, why: str) needs { Link } {
     let delay = std.num.min(b.config.reconnect_base_delay.saturating_mul(1u64 << doublings), b.config.reconnect_max_delay)
     b.reconnect_at = Link.now() + delay
     Link.log("[Bot] Connection lost: $why. Trying again in ${delay}ms (attempt ${b.reconnect_attempt})")
+}
+
+/// Every request that still waits for its answer ends as a failed one.
+priv fn Bot.fail_open(mut b: Bot, why: str) {
+    for q in mut b.asked { if q.answer is .None { q.answer = .Some(.Failed { why: why.clone() }) } }
 }
 
 /// Ends the connection. The character stays in the game.
@@ -319,6 +328,9 @@ priv fn Bot.take_error(mut b: Bot, m: SyncToSdkMessage) needs { Link } {
         b.may_reconnect = false
         b.last_error = why.clone()
     }
+    // The game client is gone and takes its open clicks along. To wait for their answer took up to `action_timeout`: a fighter who was
+    // back in the game stood there for it with a full pack of food.
+    if why == CLIENT_GONE && m.action_id is .None { b.fail_open(why) }
     let known = false
     for q in mut b.asked {
         if m.action_id == .Some(q.id.clone()) || m.screenshot_id == .Some(q.id.clone()) {
@@ -338,6 +350,9 @@ priv fn Bot.take_state(mut b: Bot, m: SyncToSdkMessage) -> Step needs { Link } {
     let state = try { std.json.decode<WorldState>(m.state)? } catch { std.json.Bad { .. } => return .Other }
     if !b.config.show_chat { state.game_messages.retain({ g => !is_player_chat(g.kind) }) }
     let _ = b.chat.record(state.game_messages)
+    // The ticks count from the login, so fewer than before are another session of the game client. Nobody is left to answer what the
+    // last one was asked.
+    if b.has_state && state.tick < b.state.tick { b.fail_open(LOGGED_IN_AGAIN) }
     b.state = state
     b.has_state = true
     b.state_received_at = m.state_received_at ?? Link.unix_ms()
@@ -372,11 +387,12 @@ pub fn Bot.next_state(mut b: Bot, end: u64) -> bool needs { Link } fails { Halt 
 /// Waits for the next state. False if none comes within five seconds.
 pub fn Bot.wait_for_update(mut b: Bot) -> bool needs { Link } fails { Halt } { b.wait_for_change(5_000, { _ => true })? }
 
-/// Waits for `ticks` game ticks. False if the game stopped sending states.
+/// Waits for `ticks` game ticks. False if the game stopped sending states or began anew after a login.
 pub fn Bot.wait_ticks(mut b: Bot, ticks: i32 = 1) -> bool needs { Link } fails { Halt } {
     if ticks <= 0 { return true }
-    let target = b.state.tick.saturating_add(ticks)
-    b.wait_for_change(ticks.to_u64() * 1_000 + 5_000, { s => s.tick >= target })?
+    let from = b.state.tick
+    let target = from.saturating_add(ticks)
+    b.wait_for_change(ticks.to_u64() * 1_000 + 5_000, { s => s.tick >= target || s.tick < from })? && b.state.tick >= target
 }
 
 /// Waits for `ms` milliseconds, taking in states meanwhile.
@@ -465,7 +481,7 @@ priv fn result_of(move answer: Option<Answer>) -> ActionResult {
     match move answer {
         .Some(.Result(r)) => r,
         .Some(.Failed { why }) => {
-            let reason = if why == "Connection closed" { "disconnected" } else { "error" }
+            let reason = if why == "Connection closed" || why == CLIENT_GONE || why == LOGGED_IN_AGAIN { "disconnected" } else { "error" }
             ActionResult { success: false, message: why, reason: .Some(reason), phase: .Some(.Dispatch) }
         }
         .Some(.Screenshot(_)) | .None => {

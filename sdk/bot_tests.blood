@@ -63,6 +63,42 @@ test "a lost connection comes back with growing delays" {
     }
 }
 
+test "a click that was open when the game client left does not wait for its timeout" {
+    let gone = r#"{"type":"sdk_error","error":"Bot disconnected"}"#
+    let late = r#"{"type":"sdk_action_result","actionId":"$ID","result":{"success":true,"message":"late"}}"#
+    provide { Link.Fake([rule_login(), Rule { on: "closeModal", say: ["!wait 700", gone, late] }, Rule { on: "closeShop", say: [says_ok()] }], "") } {
+        let b = connect(test_config())?
+        let start = Link.now()
+        let r = b.send_action(.CloseModal {})?
+        assert !r.success && r.reason == .Some("disconnected") && Link.now() - start == 700
+        // The bot itself is still connected, and the answer of the old session comes too late for anything.
+        assert b.is_connected() && b.send_action(.CloseShop {})?.success
+    }
+}
+
+test "nor does it when the only sign is a state of the next login" {
+    provide { Link.Fake([rule_login(), Rule { on: "closeModal", say: [says_state("{\"tick\":6}"), "!wait 700", says_state("{\"tick\":2}")] }], "") } {
+        let b = connect(test_config())?
+        let start = Link.now()
+        let r = b.send_action(.CloseModal {})?
+        assert !r.success && r.reason == .Some("disconnected") && Link.now() - start == 700
+        assert b.state.tick == 2
+        // Ticks that will not come for a long time are not waited for either.
+        FakeCtl.say([says_state("{\"tick\":90}"), "!wait 600", says_state("{\"tick\":1}")])
+        assert b.wait_for_update()? && b.state.tick == 90
+        start = Link.now()
+        assert !b.wait_ticks(50)? && Link.now() - start == 600
+    }
+}
+
+test "another error without an action leaves the open clicks alone" {
+    let other = r#"{"type":"sdk_error","error":"something else"}"#
+    provide { Link.Fake([rule_login(), Rule { on: "closeModal", say: [other, "!wait 500", says_ok()] }], "") } {
+        let b = connect(test_config())?
+        assert b.send_action(.CloseModal {})?.success
+    }
+}
+
 test "a bot that another controller took over stays off" {
     let taken = r#"{"type":"sdk_error","error":"Disconnected: another controller connected"}"#
     provide { Link.Fake([rule_login(), Rule { on: "closeModal", say: [taken, "!close"] }], "") } {
