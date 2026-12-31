@@ -1,0 +1,216 @@
+/// What a player could still do with a window that keeps a queue waiting, or in the tick between the last blow and the death.
+namespace engine
+
+priv const MAGIC: u64 = 6
+
+priv fn Play.click_guide(mut g: Play, p: u64) -> bool needs { ScriptServices } {
+    g.w.players[p].tabs[1] = g.window_of("stats:attack")
+    let com = g.com("stats:attack")
+    g.w.receive(g.d, p, .IfButton { com })
+}
+
+/// Uses an option of an item in the pack.
+priv fn Play.held(mut g: Play, p: u64, op: i32, item: str) -> bool needs { ScriptServices } {
+    g.show_bag(p)
+    let obj = g.obj(item)
+    let slot = g.carried(p).find_index({ i => i == obj }) ?? 0
+    let com = g.com("inventory:inv")
+    g.w.receive(g.d, p, .OpHeld { op, item: HeldItem { obj, slot: slot.to_i32(), com } })
+}
+
+test "held back: whoever is leaving opens no window any more" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.join("stayer", 3222, 3222)
+        g.step(1)
+        assert g.click_guide(p)
+        assert g.w.players[p].has_modal()
+        g.close(p)
+        g.w.players[p].logging_out = true
+        assert !g.click_guide(p)
+        assert !g.w.players[p].has_modal()
+        // What the client reports by itself still counts.
+        assert g.w.receive(g.d, p, .AppletFocus { focus: 1 })
+        assert complaints() == ""
+    }
+}
+
+test "held back: the dead neither eat nor drop anything" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.join("deadman", 3222, 3222)
+        g.set_level(p, engine.stat.HITPOINTS, 50)
+        g.give(p, "shark", 2)
+        g.give(p, "rune_platebody", 1)
+        g.step(1)
+        // Without health, but with no death to come, one may go on.
+        g.w.players[p].levels[engine.stat.HITPOINTS] = 0
+        assert g.held(p, 1, "shark")
+        g.step(4)
+        assert g.count(p, "shark") == 1
+        g.w.players[p].levels[engine.stat.HITPOINTS] = 0
+        g.queue(p, "[queue,player_death]", .Normal, 0, [.Int(0)])
+        assert g.var(p, "death") == 0
+        assert !g.held(p, 1, "shark")
+        assert !g.held(p, 5, "rune_platebody")
+        assert g.w.players[p].levels[engine.stat.HITPOINTS] == 0
+        assert g.count(p, "shark") == 1
+        assert g.count(p, "rune_platebody") == 1
+        g.step(20)
+        assert g.w.players[p].levels[engine.stat.HITPOINTS] > 0
+        assert g.click_guide(p)
+        assert complaints() == ""
+    }
+}
+
+/// Two at a board of the games room, with the game begun.
+priv fn Play.board(mut g: Play, game: str) -> [u64; 2] needs { ScriptServices } {
+    let both = [g.join("${game}a", 2207, 4940), g.join("${game}b", 2208, 4940)]
+    for i in 0u64..2 {
+        let other = g.w.players[both[1 - i]].uid
+        g.set_var(both[i], "duel2accept", other)
+        g.set_varbit(both[i], "boardgames_piece", i.to_i32() + 1)
+        g.set_varbit(both[i], "boardgames_game", if game == "draughts" { 0 } else { 1 })
+    }
+    g.run(both[0], "[if_button,boardgames_${game}_options:challenge]", .None, [])
+    g.step(1)
+    both
+}
+
+priv fn Play.shows(g: Play, p: u64, window: str) -> bool { g.w.players[p].modal_main == g.window_of(window) }
+
+priv fn Play.has_clock(g: Play, p: u64, game: str) -> bool {
+    let clock = g.script("[softtimer,${game}_force_move]")
+    g.w.players[p].timers.any({ t => t.script.index == clock.index })
+}
+
+test "held back: whoever takes too long at a board is moved for, and both see how it ended" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for game in ["draughts", "runelink"] {
+            let both = g.board(game)
+            for p in both { must(g.shows(p, "boardgames_$game:com_0"), "$game: no board") }
+            let turn = g.varbit(both[0], "boardgames_myturn")
+            for _ in 0..30 { if g.varbit(both[0], "boardgames_myturn") == turn { g.step(1) } }
+            must(g.varbit(both[0], "boardgames_myturn") != turn, "$game: nobody moves for the slow one")
+            g.close(both[0])
+            g.step(5)
+            for p in both { must(g.shows(p, "boardgames_${game}_view:com_0"), "$game: no result") }
+            for p in both { g.close(p) }
+            g.step(3)
+            for p in both {
+                must(!g.has_clock(p, game), "$game: the clock runs on")
+                g.leave(p)
+            }
+        }
+        assert complaints() == ""
+    }
+}
+
+test "held back: the clock of a board game stops where there is no board" {
+    provide { Quiet } {
+        let g = Play.full()?
+        for game in ["draughts", "runelink"] {
+            let p = g.join("${game}c", 3367, 3268)
+            let other = g.join("${game}d", 3368, 3268)
+            let uid = g.w.players[other].uid
+            g.set_var(p, "duel2accept", uid)
+            let clock = g.script("[softtimer,${game}_force_move]")
+            g.w.set_timer(g.d, p, ScriptTimer { soft: true, script: clock, args: [], interval: 2, clock: g.w.tick })
+            must(g.has_clock(p, game), "$game: it was never set")
+            g.step(8)
+            must(!g.has_clock(p, game), "$game: it runs on")
+            must(g.var(p, "duel2accept") == uid, "$game: it reached into the duel")
+            for q in [p, other] {
+                must(g.w.players[q].mob.at.x > 3300, "$game: carried off")
+                g.leave(q)
+            }
+        }
+        assert complaints() == ""
+    }
+}
+
+test "held back: no fire and no experience from logs that are gone" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let logs = g.obj("logs")
+        for is_taken in [false, true] {
+            let at = Coord { level: 0, x: if is_taken { 3240 } else { 3230 }, z: 3250 }
+            let p = g.join_at("burner", at)
+            g.set_level(p, FIREMAKING, 99)
+            g.give(p, "tinderbox", 1)
+            g.give(p, "logs", 1)
+            g.step(1)
+            let xp = g.w.players[p].stats[FIREMAKING]
+            let slot = g.carried(p).find_index({ i => i == logs }) ?? 0
+            g.run(p, "[label,light_logs_inv]", .None, [.Int(slot.to_i32())])
+            // Somebody takes them in the tick in which the player steps aside.
+            for _ in 0..30 { if g.w.players[p].mob.at == at { g.step(1) } }
+            must(g.w.players[p].mob.at != at, "taken: $is_taken: never stepped aside")
+            must(g.w.players[p].stats[FIREMAKING] == xp, "taken: $is_taken: burns already")
+            let key = g.w.ground.find_obj(at, logs, g.w.players[p].name37)
+            must(key.is_some(), "taken: $is_taken: no logs there")
+            if is_taken && (key is .Some(k)) { g.w.ground.remove_obj(k, 0) }
+            g.step(3)
+            must((g.w.players[p].stats[FIREMAKING] > xp) != is_taken, "taken: $is_taken")
+            g.leave(p)
+        }
+        assert complaints() == ""
+    }
+}
+
+test "held back: a way through a gate or off a boat leads nowhere from elsewhere" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let p = g.join("carried", 3222, 3222)
+        for name in ["shantay_pass_enter", "trawler_player_flood", "trawler_player_unflood", "trawler_player_sink_flooded", "trawler_player_sink_unflooded"] {
+            g.queue(p, "[queue,$name]", .Normal, 0, [.Int(0)])
+            g.step(5)
+            must(g.w.players[p].mob.at == Coord { level: 0, x: 3222, z: 3222 }, "$name: went to ${g.w.players[p].mob.at}")
+        }
+        g.leave(p)
+        let q = g.join("walker", 3304, 3118)
+        g.queue(q, "[queue,shantay_pass_enter]", .Normal, 0, [.Int(0)])
+        g.step(5)
+        assert g.w.players[q].mob.at.z == 3115
+        g.leave(q)
+        for (name, x, to) in [("trawler_player_flood", 29i32, 31i32), ("trawler_player_unflood", 31, 29), ("trawler_player_sink_unflooded", 29, 30), ("trawler_player_sink_flooded", 31, 30)] {
+            let r = g.join("sailor", x * 64 + 33, 75 * 64 + 25)
+            g.queue(r, "[queue,$name]", .Normal, 0, [.Int(0)])
+            g.step(2)
+            must(g.w.players[r].mob.at.x / 64 == to, "$name: went to ${g.w.players[r].mob.at}")
+            g.leave(r)
+        }
+        assert complaints() == ""
+    }
+}
+
+test "held back: spells on Ungadulu want a level and runes" {
+    provide { Quiet } {
+        let g = Play.full()?
+        let there = g.all_npcs("ungadulu_good")
+        let npc = if there.is_empty() { g.npc("ungadulu_good", 2792, 9328) } else { there[0] }
+        let at = g.w.npcs[npc.slot].mob.at
+        let p = g.join_at("caster", Coord { level: at.level, x: at.x + 1, z: at.z })
+        g.set_level(p, engine.stat.HITPOINTS, 50)
+        g.connect(p)
+        g.show_bag(p)
+        let curse = g.com("magic:curse")
+        g.w.players[p].tabs[6] = g.window_of("magic:curse")
+        for (level, runes, works) in [(1i32, 1i32, false), (50, 0, false), (50, 1, true)] {
+            g.set_level(p, MAGIC, level)
+            for (rune, n) in [("bodyrune", 1i32), ("waterrune", 2), ("earthrune", 3)] {
+                let had = g.count(p, rune)
+                if had > 0 { g.take(p, rune, had) }
+                if runes > 0 { g.give(p, rune, n * 10) }
+            }
+            let xp = g.w.players[p].stats[MAGIC]
+            g.show_npc(p, npc)
+            assert g.w.receive(g.d, p, .OpNpcT { slot: g.w.npcs[npc.slot].nid, spell_com: curse })
+            g.step(6)
+            must((g.w.players[p].stats[MAGIC] > xp) == works, "level $level, runes $runes")
+            if works { assert g.count(p, "bodyrune") == 9 }
+        }
+        assert complaints() == ""
+    }
+}

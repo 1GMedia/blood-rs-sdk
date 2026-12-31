@@ -179,6 +179,15 @@ priv fn Player.queue_of(p: Player, kind: QueueKind) -> view Vec<QueuedScript> {
     }
 }
 
+/// Struck down, with its death still to run: often a tick later, after the packets of that tick.
+///
+/// Goes by the queued death and not by the hitpoints alone, so nobody can be left unable to act.
+pub fn Player.is_dying(p: Player, scripts: Scripts) -> bool {
+    if p.levels[engine.stat.HITPOINTS] > 0 { return false }
+    let .Some(death) = scripts.by_name("[queue,player_death]") else { return false }
+    p.queue.any({ q => q.script.index == death.index })
+}
+
 priv fn Player.edit_queue<R>(mut p: Player, kind: QueueKind, edit: (mut Vec<QueuedScript>) -> R) -> R {
     match kind {
         .Engine => edit(mut p.engine_queue)
