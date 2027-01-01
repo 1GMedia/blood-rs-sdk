@@ -108,6 +108,16 @@ priv fn is_open_now(s: WorldState, x: i32, z: i32, id: i32) -> bool {
     true
 }
 
+/// Whether something at `x`, `z` can be opened.
+priv fn is_shut(s: WorldState, x: i32, z: i32) -> bool {
+    s.nearby_locs.any({ l => l.x == x && l.z == z && option_named(l.options_with_index, "open") is .Some { .. } })
+}
+
+priv const SHUT: [str; 2] = ["locked", "won't open"]
+
+/// Whether the server says that the door stays shut. The doors of the guilds answer with somebody who talks.
+priv fn is_refused(s: WorldState, mark: i64) -> bool { server_said(s, mark, SHUT) is .Some { .. } || s.dialog.is_open }
+
 /// Opens whatever stands at `x`, `z`.
 pub fn Bot.open_door_at(mut b: Bot, x: i32, z: i32) -> DoorResult needs { Link } fails { Halt } {
     let door = b.state.nearby_locs.find({ l => l.x == x && l.z == z }) ?? return .NotFound
@@ -118,10 +128,10 @@ pub fn Bot.open_door_at(mut b: Bot, x: i32, z: i32) -> DoorResult needs { Link }
         let mark = b.message_mark()
         let _ = b.send_interact_loc(x, z, door.id, open.op_index)?
         let _ = b.wait_until(8_000, { s =>
-            server_said(s, mark, ["locked", "can't reach", "cannot reach"]) is .Some { .. } || is_open_now(s, x, z, door.id)
+            is_refused(s, mark) || server_said(s, mark, ["can't reach", "cannot reach"]) is .Some { .. } || is_open_now(s, x, z, door.id)
         })?
-        if server_said(b.state, mark, ["locked"]) is .Some { .. } { return .Locked }
         if !b.cannot_reach(mark) && is_open_now(b.state, x, z, door.id) { return .Opened }
+        if is_refused(b.state, mark) { return .Locked }
     }
     .CannotReach
 }
@@ -135,11 +145,12 @@ pub fn Bot.try_another_way(mut b: Bot, at: Option<(i32, i32)>) -> bool needs { L
     true
 }
 
-/// The nearest thing within `tiles` that can be opened.
+/// The nearest thing within `tiles` that can be opened, but for the doors that routes avoid.
 priv fn Bot.nearest_door(b: Bot, tiles: i32) -> Option<NearbyLoc> {
     let best: Option<NearbyLoc> = .None
     for l in b.state.nearby_locs {
         if l.distance > tiles || option_named(l.options_with_index, "open") is .None { continue }
+        if b.shut_doors.any({ d => d.level == b.floor() && d.x == l.x && d.z == l.z }) { continue }
         let nearer = match best { .Some(n) => l.distance < n.distance, .None => true }
         if nearer { best = .Some(l.clone()) }
     }
@@ -148,6 +159,7 @@ priv fn Bot.nearest_door(b: Bot, tiles: i32) -> Option<NearbyLoc> {
 
 /// Opens the nearest door, gate or fence within `tiles`. False if there is none or it stays shut.
 pub fn Bot.open_nearest_door(mut b: Bot, tiles: i32 = 15) -> bool needs { Link } fails { Halt } {
+    b.drop_old_doors()
     let door = b.nearest_door(tiles) ?? return false
     let how = b.open_door_at(door.x, door.z)?
     how is .Opened || how is .AlreadyOpen
@@ -263,6 +275,12 @@ priv struct Walk {
 
 priv const WALK_ROUTES: u64 = 50
 priv const WALK_DOORS: u64 = 3
+/// How long a door that shuts by itself stands open, with a tick to spare.
+priv const SHUTS_AFTER: i32 = 4
+/// How often a walk tries to be the next one through such a door.
+priv const WALK_TURNS: u64 = 40
+/// So near, other players use the same doors.
+priv const CROWD: i32 = 4
 
 priv fn Bot.walk_route(mut b: Bot, x: i32, z: i32, tolerance: i32) -> Outcome needs { Link } fails { Halt } {
     match b.walk_trouble(x, z, .None)? { .Some(o) => return o, .None => () }
@@ -340,12 +358,35 @@ priv fn Bot.walk_trouble(mut b: Bot, x: i32, z: i32, life: Option<i32>) -> Optio
 /// Opens the nearest door for a walk that is stuck. If it won't open three times, routes avoid it.
 priv fn Bot.clear_way(mut b: Bot, mut w: Walk) -> bool needs { Link } fails { Halt } {
     if w.doors_opened >= WALK_DOORS { return false }
+    if b.state.nearby_players.any({ p => p.distance <= CROWD }) {
+        // While somebody goes through a door it can't be seen.
+        let _ = b.wait_until(SHUTS_AFTER.to_u64() * 1_000, { s => s.nearby_locs.any({ l => l.distance <= 2 && option_named(l.options_with_index, "open") is .Some { .. } }) })?
+        if b.nearest_door(2) is .Some(door) { return b.take_turn(mut w, door.x, door.z)? }
+    }
     if b.open_nearest_door()? {
         w.doors_opened += 1
         let _ = b.wait_ticks(1)?
         return true
     }
     match b.nearest_door(15) { .Some(door) => b.note_failure(mut w, b.floor(), door.x, door.z), .None => () }
+    false
+}
+
+/// Gets through a door that others use too. Some doors lead only the one who opens them to the other side, and shut again after
+/// 3 ticks: with many in front of one, most clicks come too late.
+priv fn Bot.take_turn(mut b: Bot, mut w: Walk, x: i32, z: i32) -> bool needs { Link } fails { Halt } {
+    for _ in 0..WALK_TURNS {
+        if !b.walk_beside(x, z)? && b.distance_to(x, z) > 1 { return false }
+        let from = (b.x(), b.z())
+        if b.open_door_at(x, z)? is .Locked {
+            b.note_failure(mut w, b.floor(), x, z)
+            return false
+        }
+        // One that stays open needs no turns.
+        let end = b.state.tick.saturating_add(SHUTS_AFTER)
+        let _ = b.wait_until(SHUTS_AFTER.to_u64() * 1_500, { s => is_shut(s, x, z) || s.tick >= end })?
+        if (b.x(), b.z()) != from || !is_shut(b.state, x, z) { return true }
+    }
     false
 }
 

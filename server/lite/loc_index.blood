@@ -63,14 +63,34 @@ pub fn LocIndex.len(index: LocIndex) -> u64 {
 /// The packed loc of a layer at a world tile, or 0.
 pub fn LocIndex.at(index: LocIndex, layer: u64, level: i32, x: i32, z: i32) -> i32 {
     let key = pack_coord(level, x, z)
+    let i = index.first_from(layer, key)
+    if i < index.sections[layer].keys.len() && index.sections[layer].keys[i] == key { index.sections[layer].values[i] } else { 0 }
+}
+
+/// Where the keys of a layer from `key` on begin.
+priv fn LocIndex.first_from(index: LocIndex, layer: u64, key: i32) -> u64 {
     let low: u64 = 0
     let high = index.sections[layer].keys.len()
     while low < high {
         let mid = (low + high) / 2
         if index.sections[layer].keys[mid] < key { low = mid + 1 } else { high = mid }
     }
-    if low < index.sections[layer].keys.len() && index.sections[layer].keys[low] == key { index.sections[layer].values[low] } else { 0 }
+    low
 }
+
+/// Adds what a layer has in `count` tiles northwards from a world tile to `out`, as steps from that tile and packed locs.
+/// For many tiles this is much faster than [[LocIndex.at]], since tiles with nothing cost nothing.
+pub fn LocIndex.column(index: LocIndex, layer: u64, level: i32, x: i32, z: i32, count: i32, mut out: Vec<(i32, i32)>) {
+    let first = pack_coord(level, x, z)
+    for i in index.first_from(layer, first)..index.sections[layer].keys.len() {
+        let step = index.sections[layer].keys[i] - first
+        if step >= count { return }
+        out.push((step, index.sections[layer].values[i]))
+    }
+}
+
+/// The same for the terrain flags.
+pub fn LocIndex.terrain_column(index: LocIndex, level: i32, x: i32, z: i32, count: i32, mut out: Vec<(i32, i32)>) { index.column(TERRAIN, level, x, z, count, mut out) }
 
 /// The terrain flags of a world tile.
 pub fn LocIndex.terrain(index: LocIndex, level: i32, x: i32, z: i32) -> i32 { index.at(TERRAIN, level, x, z) }

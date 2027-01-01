@@ -84,28 +84,44 @@ priv fn Scene.build(mut s: Scene, game: Game) {
     s.stale = false
     if s.levels.is_empty() { s.levels = [bridge.CollisionMap.new() for _ in 0..bridge.SCENE_LEVELS] }
     for map in mut s.levels { map.reset() }
-    for level in 0i32..4 {
-        for x in 0..bridge.SCENE_SIZE {
-            for z in 0..bridge.SCENE_SIZE {
-                if game.world.terrain(level, s.base_x + x, s.base_z + z) & MAP_BLOCK == 0 { continue }
-                if s.ground_level(game, level, x, z) is .Some(at) { s.levels[at].block_ground(x, z) }
+    let size = bridge.SCENE_SIZE
+    let changes = !s.overlay.is_empty()
+    let found: Vec<(i32, i32)> = []
+    let bridges = Vec.filled<bool>(size.to_u64(), false)
+    for x in 0..size {
+        let world_x = s.base_x + x
+        found.clear()
+        game.world.terrain_column(1, world_x, s.base_z, size, mut found)
+        for z in 0..bridges.len() { bridges[z] = false }
+        for (z, flags) in found { if flags & MAP_LINK_BELOW != 0 { bridges[z.to_u64()] = true } }
+        for filed in 0i32..4 {
+            found.clear()
+            game.world.terrain_column(filed, world_x, s.base_z, size, mut found)
+            for (z, flags) in found {
+                // On a bridge everything moves one level down.
+                let level = if bridges[z.to_u64()] { filed - 1 } else { filed }
+                if flags & MAP_BLOCK != 0 && level >= 0 { s.levels[level.to_u64()].block_ground(x, z) }
             }
-        }
-        // The outer ring is already blocked, and locs on it are left out.
-        for x in 1..bridge.SCENE_SIZE - 1 {
-            for z in 1..bridge.SCENE_SIZE - 1 {
-                for layer in 0u64..4 {
-                    if s.loc_at(game, layer, level, x, z) is .Some(place) { block_loc(mut s.levels[level.to_u64()], game, x, z, place) }
+            // The outer ring is already blocked, and locs on it are left out.
+            if x == 0 || x == size - 1 { continue }
+            for layer in 0u64..4 {
+                found.clear()
+                game.world.column(layer, filed, world_x, s.base_z + 1, size - 2, mut found)
+                for (step, packed) in found {
+                    let z = step + 1
+                    let level = if bridges[z.to_u64()] { filed - 1 } else { filed }
+                    if level < 0 || (changes && s.overlay.contains(overlay_key(layer, level, world_x, s.base_z + z))) { continue }
+                    if unpack_loc(packed) is .Some(place) { block_loc(mut s.levels[level.to_u64()], game, x, z, place) }
                 }
             }
         }
     }
-}
-
-/// The level whose collision map a tile of the map files belongs to. On a bridge everything moves one level down.
-priv fn Scene.ground_level(s: Scene, game: Game, level: i32, x: i32, z: i32) -> Option<u64> {
-    if !is_bridge(game, s.base_x + x, s.base_z + z) { return .Some(level.to_u64()) }
-    if level == 0 { .None } else { .Some((level - 1).to_u64()) }
+    for (key, packed) in s.overlay.entries() {
+        let x = ((key >> 14) & 0x3fff).to_i32() - s.base_x
+        let z = (key & 0x3fff).to_i32() - s.base_z
+        if x < 1 || z < 1 || x >= size - 1 || z >= size - 1 { continue }
+        if unpack_loc(packed) is .Some(place) { block_loc(mut s.levels[((key >> 28) & 3).to_u64()], game, x, z, place) }
+    }
 }
 
 priv fn block_loc(mut map: bridge.CollisionMap, game: Game, x: i32, z: i32, place: LocPlace) {
@@ -137,5 +153,67 @@ pub fn loc_goal(game: Game, x: i32, z: i32, place: LocPlace) -> bridge.Goal {
             bridge.Goal { x, z, width: if turned { loc.length } else { loc.width }, length: if turned { loc.width } else { loc.length }, blocked_sides: sides }
         }
         _ => bridge.Goal { x, z, wall: place.shape + 1, angle: place.angle }
+    }
+}
+
+/// The collision maps as they are put together tile by tile, which is how the game's own client does it.
+priv fn Scene.build_slowly(s: Scene, game: Game) -> Vec<bridge.CollisionMap> {
+    let out = [bridge.CollisionMap.new() for _ in 0..bridge.SCENE_LEVELS]
+    for level in 0i32..4 {
+        for x in 0..bridge.SCENE_SIZE {
+            for z in 0..bridge.SCENE_SIZE {
+                let (wx, wz) = (s.base_x + x, s.base_z + z)
+                let at = if is_bridge(game, wx, wz) { level - 1 } else { level }
+                if at >= 0 && game.world.terrain(level, wx, wz) & MAP_BLOCK != 0 { out[at.to_u64()].block_ground(x, z) }
+                if x == 0 || z == 0 || x == bridge.SCENE_SIZE - 1 || z == bridge.SCENE_SIZE - 1 { continue }
+                for layer in 0u64..4 {
+                    if s.loc_at(game, layer, level, x, z) is .Some(place) { block_loc(mut out[level.to_u64()], game, x, z, place) }
+                }
+            }
+        }
+    }
+    out
+}
+
+test "the collision maps are the same as when every tile is looked up" {
+    let random = std.rand.seeded(11)
+    for round in 0..4 {
+        let game = Game {}
+        for id in 0i32..30 {
+            game.locs.all.push(rscache.LocType.blank(id))
+            let kind = game.locs.all.len() - 1
+            game.locs.all[kind].width = 1 + random.below(4).to_i32()
+            game.locs.all[kind].length = 1 + random.below(4).to_i32()
+            game.locs.all[kind].blockwalk = random.below(5) > 0
+            game.locs.all[kind].blockrange = random.below(2) == 0
+            game.locs.all[kind].active = random.below(2).to_i32()
+        }
+        // Some of it lies outside the build area.
+        let (from_x, from_z) = (3200i32 - 4, 3200i32 - 4)
+        let b = LocIndexBuilder.new()
+        for _ in 0..6_000 {
+            let (level, x, z) = (random.below(4).to_i32(), from_x + random.below(112).to_i32(), from_z + random.below(112).to_i32())
+            b.add_terrain(level, x, z, 1 + random.below(3).to_i32())
+            b.add_loc(random.below(4).to_i32(), x, z, LocPlace { id: random.below(30).to_i32(), shape: random.below(23).to_i32(), angle: random.below(4).to_i32() })
+        }
+        game.world = LocIndexBuilder.finish(move b)
+        let s = Scene {}
+        s.set_base(game, 3200, 3200)
+        if round > 0 {
+            for _ in 0..800 {
+                let (level, x, z) = (random.below(4).to_i32(), 3200 + random.below(104).to_i32(), 3200 + random.below(104).to_i32())
+                let shape = random.below(23).to_i32()
+                if random.below(2) == 0 { s.remove_loc(level, x, z, shape) }
+                else { s.add_loc(level, x, z, LocPlace { id: random.below(30).to_i32(), shape, angle: random.below(4).to_i32() }) }
+            }
+            s.refresh(game)
+        }
+        let expected = s.build_slowly(game)
+        let blocked: i32 = 0
+        for level in 0u64..4 {
+            assert s.levels[level].flags == expected[level].flags
+            for f in expected[level].flags { if f != 0 { blocked += 1 } }
+        }
+        assert blocked > 10_000
     }
 }
