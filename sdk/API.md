@@ -1380,7 +1380,7 @@ struct BotEnv {
 | `world_map.is_land(level: i32, x: i32, z: i32) -> bool` | Whether anything is known around the tile. If not, it is most likely sea. |
 | `world_map.door_at(level: i32, x: i32, z: i32) -> Option<Door>` |  |
 | `world_map.path(from: Waypoint, x: i32, z: i32, shut: [Door], max_corners: u64 = 500) -> Vec<Waypoint>` | The corners of the shortest walk, or of the walk that ends nearest if there is none. `shut` are doors to go around. |
-| `world_map.doors_along(path: [Waypoint]) -> Vec<Door>` | The doors on the path or right beside it, in its order. |
+| `world_map.doors_along(from: Waypoint, path: [Waypoint]) -> Vec<Door>` | The doors that a walk from `from` along the corners of `path` goes through, in its order. Those right beside it don't count: one that leads whoever opens it to the other side would take the character off its way, and back through a door it has just come out of. |
 
 ### WorldMap
 

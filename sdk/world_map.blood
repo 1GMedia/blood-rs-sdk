@@ -176,20 +176,38 @@ pub fn WorldMap.path(mut m: WorldMap, from: Waypoint, x: i32, z: i32, shut: [Doo
     tiles.map({ t => Waypoint { x: t.x, z: t.z, level: from.level } })
 }
 
-priv const BESIDE: [(i32, i32); 5] = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0)]
-
-/// The doors on the path or right beside it, in its order.
-pub fn WorldMap.doors_along(m: WorldMap, path: [Waypoint]) -> Vec<Door> {
+/// The doors that a walk from `from` along the corners of `path` goes through, in its order. Those right beside it don't count: one that
+/// leads whoever opens it to the other side would take the character off its way, and back through a door it has just come out of.
+pub fn WorldMap.doors_along(m: WorldMap, from: Waypoint, path: [Waypoint]) -> Vec<Door> {
     let found: Vec<Door> = []
+    let (x, z) = (from.x, from.z)
     for w in path {
-        for (dx, dz) in BESIDE {
-            match m.door_at(w.level, w.x + dx, w.z + dz) {
-                .Some(d) => { if !found.contains(d) { found.push(d) } }
-                .None => (),
-            }
+        while (x, z) != (w.x, w.z) {
+            let (to_x, to_z) = (x + std.num.clamp(w.x - x, -1, 1), z + std.num.clamp(w.z - z, -1, 1))
+            for d in m.doors_between(from.level, (x, z), (to_x, to_z)) { if !found.contains(d) { found.push(d) } }
+            x = to_x
+            z = to_z
         }
     }
     found
+}
+
+/// The doors in the way of one step. A step across a corner passes the edges on both sides of it.
+priv fn WorldMap.doors_between(m: WorldMap, level: i32, a: (i32, i32), b: (i32, i32)) -> Vec<Door> {
+    let out: Vec<Door> = []
+    let edges: Vec<((i32, i32), (i32, i32))> = if a.0 == b.0 || a.1 == b.1 { [(a, b)] } else {
+        let (c, d) = ((b.0, a.1), (a.0, b.1))
+        [(a, c), (a, d), (c, b), (d, b)]
+    }
+    for (p, q) in edges {
+        for (here, there) in [(p, q), (q, p)] {
+            let .Some(d) = m.door_at(level, here.0, here.1) else { continue }
+            // Only a plain door stands on one edge of its tile. The others fill more of it.
+            let (dx, dz) = match d.angle & 3 { 0 => (-1i32, 0i32), 1 => (0i32, 1i32), 2 => (1i32, 0i32), _ => (0i32, -1i32) }
+            if (d.shape != 0 || (here.0 + dx, here.1 + dz) == there) && !out.contains(d) { out.push(d) }
+        }
+    }
+    out
 }
 
 /// One `[0,3096,3352,2]` of the map's file.
