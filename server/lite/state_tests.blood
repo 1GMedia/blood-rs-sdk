@@ -45,6 +45,29 @@ test "damage is dated in ticks, and the target is what the player faces" {
     assert c.collect(game, 13).combat_events.len() == 1
 }
 
+priv fn Client.point_at(mut c: Client, game: Game, kind: i32, x: i32, z: i32) {
+    assert c.get_packet(game, lite.server_prot.HINT_ARROW, { mut p =>
+        p.p1(kind)
+        p.p2(x)
+        p.p2(z)
+        p.p1(60)
+    })
+}
+
+test "the arrow of the game is told while it points at a tile" {
+    let game = rats()
+    let c = fighter(game)
+    c.point_at(game, 2, 2761, 9546)
+    assert c.collect(game, 2).arrow == .Some(sdk.ArrowTile { x: 2761, z: 9546 })
+    // Over an npc it is of no use as a tile.
+    c.point_at(game, 1, 7, 0)
+    assert c.collect(game, 3).arrow is .None
+    c.point_at(game, 6, 2772, 9546)
+    assert c.collect(game, 4).arrow is .Some(_)
+    c.point_at(game, 255, 0, 0)
+    assert c.collect(game, 5).arrow is .None
+}
+
 test "looking at a state does not publish what is in it" {
     let game = rats()
     let c = fighter(game)

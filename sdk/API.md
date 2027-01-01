@@ -1564,6 +1564,8 @@ struct WorldState {
     op_feedback: Option<OpFeedbackState> = .None
     /// Absent from clients that don't publish it.
     barrows: Option<BarrowsVars> = .None
+    /// The tile under the yellow arrow that the game shows at times, such as over a pillar of the Agility Arena.
+    arrow: Option<ArrowTile> = .None
     /// The tick on which the lite client already attacked the King Black Dragon by itself.
     fast_kbd_attack_tick: Option<i32> = .None
     fast_kbd_prayer_on: Option<PrayerPackets> = .None
@@ -1590,6 +1592,17 @@ struct BarrowsVars {
     tunnels: i32 = 0
     /// Brothers and levels killed, and how many chests were opened.
     kills: i32 = 0
+}
+```
+
+### ArrowTile
+
+A tile that the game points at.
+
+```blood
+struct ArrowTile {
+    x: i32
+    z: i32
 }
 ```
 
@@ -1641,8 +1654,12 @@ struct PlayerState {
     /// Position inside the loaded scene, 128 units to a tile. Use `world_x` and `world_z`.
     x: i32 = 0
     z: i32 = 0
+    /// The tile on which the player is drawn. It trails a moving player by up to a tick.
     world_x: i32 = 0
     world_z: i32 = 0
+    /// The tile the player really stands on, as `tile_x` of an NPC. Absent from older clients.
+    tile_x: Option<i32> = .None
+    tile_z: Option<i32> = .None
     /// The floor: 0 is the ground.
     level: i32 = 0
     run_energy: i32 = 0
