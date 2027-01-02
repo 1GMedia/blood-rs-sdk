@@ -134,8 +134,11 @@ priv fn update_skills(mut db: bsqlite.Database, log: QueryLog, id: i64, player: 
     }
     // The total level was reached with the latest level of any skill.
     put_score(mut db, log, "hiscore_large", id, profile, 0, level, xp, stamp(player, ticks, ms, relogs), earlier)?
+    // A row that somebody took off the boards by hand stands there with a negative type, and the skill is not recorded again.
+    let removed = log.query(mut db, "SELECT type FROM hiscore WHERE account_id = ? AND profile = ? AND type < 0", [.Int(id), sql_text(profile)])?
+    let gone: Vec<i64> = [-cell_int(removed, r, 0) for r in 0..removed.len()]
     for i in 0..STATS {
-        if i == UNUSED_STAT || player.base_levels[i] < LEAST_RANKED_LEVEL { continue }
+        if i == UNUSED_STAT || player.base_levels[i] < LEAST_RANKED_LEVEL || gone.contains(i.to_i64() + 1) { continue }
         let reached = stamp(player, player.level_playtime[i], player.level_playtime_ms[i], player.level_relogs[i])
         put_score(mut db, log, "hiscore", id, profile, i.to_i64() + 1, player.base_levels[i].to_i64(), player.xp[i].to_i64(), reached, earlier)?
     }

@@ -256,6 +256,15 @@ test "boards: a level counts from when it was reached, not from the logout" {
         assert score(mut db, "hiscore", 2, 15)?.3 == 1009
         assert score(mut db, "hiscore_large", 2, 0)?.3 == 1009
 
+        // A record that was taken off the board by hand does not come back from the save.
+        db_script(mut db, "UPDATE hiscore SET type = -type WHERE account_id = 2 AND type = 11")?
+        gain(mut r, FISHING, 1000)
+        gain(mut r, WOODCUTTING, 1000)
+        update_hiscores(mut db, DbAt { path: ":memory:" }, QueryLog {}, game, two, r, "main")?
+        assert cell_int(db_query(mut db, "SELECT COUNT(*) FROM hiscore WHERE account_id = 2 AND type = 11", [])?, 0, 0) == 0
+        assert cell_int(db_query(mut db, "SELECT value FROM hiscore WHERE account_id = 2 AND type = -11", [])?, 0, 0) == 10_000_000
+        assert cell_int(db_query(mut db, "SELECT value FROM hiscore WHERE account_id = 2 AND type = 9", [])?, 0, 0) == 5_001_001
+
         // A level without a stamp falls back to the playtime at logout.
         let old = SavedPlayer.fresh()
         old.base_levels[MINING] = 20

@@ -329,19 +329,35 @@ test "ironman: to burn logs that another dropped costs one's standing" {
     }
 }
 
-test "ironman: experience from fighting players counts after the world's multiplier" {
+test "ironman: fighting players gives experience only in duels and Castle Wars, after the world's multiplier" {
     provide { Quiet } {
         let g = Play.bare()?
         g.d.config.node.xp_rate = 25
+        let spell: i32 = id_in(g.d.cache.db_rows, "magic_spell_fire_blast")
         let p = g.newcomer("pvp_script")
-        // One damage gives 4 experience in attack and 1.3 in hitpoints.
-        g.run(p, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(1), .Int(1000)])
-        assert g.is_iron(p)
-        assert g.w.players[p].ironman.pvp_xp == 1325
-        for _ in 0..7 { g.run(p, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(10), .Int(1000)]) }
-        assert g.is_iron(p)
-        g.run(p, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(10), .Int(1000)])
-        assert g.lost_for(p, engine.ironman_reason.PVP_XP)
+        let before = g.w.players[p].stats
+        for style in 0i32..12 { g.run(p, "[proc,give_combat_experience_pvp]", .None, [.Int(style), .Int(30), .Int(1125)]) }
+        g.run(p, "[proc,give_spell_xp_pvp]", .None, [.Int(spell)])
+        assert g.w.players[p].stats == before
+        assert g.is_iron(p) && g.w.players[p].ironman.pvp_xp == 0
+        // The same spell on a monster still does.
+        g.run(p, "[proc,give_spell_xp]", .None, [.Int(spell)])
+        assert g.w.players[p].stats[MAGIC] > before[MAGIC]
+
+        for (name, x, z) in [("duel_xp", 3345i32, 3250i32), ("castlewars_xp", 2400, 3103)] {
+            let f = g.newcomer(name)
+            g.w.players[f].mob.at = Coord { level: 0, x, z }
+            let start = g.w.players[f].stats
+            // One damage gives 4 experience in attack and 1.3 in hitpoints.
+            g.run(f, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(1), .Int(1000)])
+            assert g.is_iron(f)
+            assert g.w.players[f].ironman.pvp_xp == 1325
+            assert g.w.players[f].stats[engine.stat.ATTACK] > start[engine.stat.ATTACK]
+            g.run(f, "[proc,give_spell_xp_pvp]", .None, [.Int(spell)])
+            assert g.w.players[f].stats[MAGIC] > start[MAGIC]
+            for _ in 0..8 { g.run(f, "[proc,give_combat_experience_pvp]", .None, [.Int(0), .Int(10), .Int(1000)]) }
+            assert g.lost_for(f, engine.ironman_reason.PVP_XP)
+        }
         assert complaints() == ""
     }
 }

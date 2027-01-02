@@ -2,8 +2,8 @@
 
 The original went on in TypeScript after this port began: Desert Treasure, Barrows, Ancient Magicks, some 40 closed
 holes and prayers that are paid for tick by tick. This covers its commits from `d2bdcffea` to `79e9967c`, 50 with
-merges. Since then came two more, on 30 December: `48ce6555` and `9cd6bca3`, at the
-end of the table. **Next time:** go on from `9cd6bca3`.
+merges. Since then came three more, on 30 December `48ce6555` and `9cd6bca3`, and on 2 January
+`fba5b5ce`, at the end of the table. **Next time:** go on from `fba5b5ce`.
 
 `server/content` and the pages of `wiki` are the original's. Two things in the content are ours: the
 login script, because new characters start in Lumbridge ([PORTING.md](../PORTING.md)), and the Git hook.
@@ -25,6 +25,7 @@ also what stops arrows and spells.
 | the rest | Scripts and prices alone | `server/content` |
 | `48ce6555` | Players have their turns in an order by chance, new every 100 to 150 ticks, and no longer by address. Tests that count ticks keep the order of the logins | `engine/turns.blood` |
 | `9cd6bca3` | The dead and the leaving do nothing more, though their packets are still read. Its scripts: queues that waited behind a window check where the player is, spells on Ungadulu want a level and runes, no fire from logs that are gone | `handlers/handle.blood`, `engine/entity/player_scripts.blood`, `server/content` |
+| `fba5b5ce` | Experience from fighting players only in duels and Castle Wars. Rows that were taken off the hiscores by hand stay off | `server/content`, `server/accounts/hiscore_update.blood` |
 
 Nothing had to be done for two changes. The sounds of 2005 have numbers above 1,000, for which the original needed
 a longer table; ours has no such limit. And an unknown item could hang its picture worker, which cannot happen here.

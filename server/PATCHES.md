@@ -133,6 +133,8 @@ Tests: "exchange" in `server/engine` finds the booth, the teller and every part 
 - **Commands for the hiscores:** `runite_mined` in `mining.rs2`, `ironman_shop_buy` and `ironman_shop_sell` in
   `shop.rs2`, `ironman_pvp_xp` in `pvp_combat.rs2` and `pvp_magic.rs2`, `ironman_obj_used` in `firemaking.rs2` (see
   [Hiscores](#accounts-saves-and-hiscores)). Numbers 10011 and 10013 to 10016; `map_random_events` is 10002.
+- **Players who fight players** get experience only in duels and Castle Wars (`~pvp_xp_enabled` in `pvp_combat.rs2`), for
+  hits and for spells. Test: "ironman: fighting players gives experience only in duels and Castle Wars, ...".
 - **The Grand Exchange:** its interface, booth, teller and triggers ([Grand Exchange](#grand-exchange)).
 - **Prayers are paid for tick by tick** (`skill_prayer/scripts/prayer.rs2`). `prayer_drain` is a soft timer with an
   interval of 0, so it runs in the tick a prayer is put on and in each one after, also while a window is open. The rest
@@ -250,6 +252,8 @@ its use by programs.
 - **Hiscores** are ours: `server/web/hiscore*.blood` and `server/accounts/hiscore_update.blood`.
   - Equal levels are ranked by the time it took. That time is taken when the level is reached, not later, or those who
     play on would fall. Test: "boards: a level counts from when it was reached, not from the logout".
+  - A row whose `type` somebody made negative by hand is off the board, and that skill is not recorded for the account
+    again. Same test.
   - Each login after the first costs 6 ticks, as it ends every wait in the game. Tests: "sessions: only a full login
     after the first counts as another", "hiscores: a time is shown at today's pace, whatever it was at".
   - Iron men: new players are, until they trade, stake, use the exchange, pick up or burn what others dropped, buy
